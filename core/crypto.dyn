@@ -1,0 +1,147 @@
+// Cryptographic primitives for dam:
+// - SHA-256 hex fingerprinting for resource props & drift detection
+// - ChaCha20-Poly1305 AEAD encryption for stack secrets at rest
+
+use "core/bytes"
+use aead "core/crypto/chacha20poly1305"
+use "core/crypto/sha256"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/crypto/random"
+use "std/fs"
+
+pub const KeyLen: usize = 32
+pub const NonceLen: usize = 12
+pub const TagLen: usize = 16
+
+const HexDigits: []const u8 = "0123456789abcdef"
+
+pub fn hex_encode(arena: *mem.Arena, data: []const u8) str {
+  out := mem.push_bytes(arena, data.len * 2)
+  for i in 0..data.len {
+    b := data[i]
+    out[i * 2] = HexDigits[(b >> 4) & 15]
+    out[i * 2 + 1] = HexDigits[b & 15]
+  }
+  return out
+}
+
+fn hex_nibble(ch: u8) u8!io.IoErr {
+  if ch >= '0' && ch <= '9' { return ch - '0' }
+  if ch >= 'a' && ch <= 'f' { return ch - 'a' + 10 }
+  if ch >= 'A' && ch <= 'F' { return ch - 'A' + 10 }
+  fail .InvalidInput
+}
+
+pub fn hex_decode(arena: *mem.Arena, text: []const u8) []u8!io.IoErr {
+  if text.len % 2 != 0 { fail .InvalidInput }
+  out := mem.push_bytes(arena, text.len / 2)
+  i: usize = 0
+  for i < out.len {
+    hi := try hex_nibble(text[i * 2])
+    lo := try hex_nibble(text[i * 2 + 1])
+    out[i] = (hi << 4) | lo
+    i += 1
+  }
+  return out
+}
+
+pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], data)
+  return hex_encode(arena, digest[..])
+}
+
+pub fn short_hash(arena: *mem.Arena, data: []const u8) str {
+  full := sha256_hex(arena, data)
+  if full.len > 16 { return full[..16] }
+  return full
+}
+
+pub fn generate_key() [32]u8!io.IoErr {
+  key: [32]u8
+  random.fill(key[..]) catch { fail .InvalidInput }
+  return key
+}
+
+pub fn ensure_master_key(arena: *mem.Arena, state_dir: str) [32]u8!io.IoErr {
+  if state_dir.len == 0 || bytes.equal(state_dir, ":memory:") {
+    key: [32]u8
+    _ = sha256.sum(key[..], "dam-in-memory-dev-key")
+    return key
+  }
+  try fs.make_directory_all(state_dir)
+  key_path := strings.format(arena, "{}/master.key", state_dir)
+  if fs.exists(key_path) {
+    raw := try fs.read_all(arena, key_path, 256)
+    trimmed := trim_ascii(raw)
+    decoded := try hex_decode(arena, trimmed)
+    if decoded.len != KeyLen { fail .InvalidInput }
+    key: [32]u8
+    for i in 0..KeyLen { key[i] = decoded[i] }
+    return key
+  }
+  key := try generate_key()
+  encoded := strings.format(arena, "{}\n", hex_encode(arena, key[..]))
+  f := try fs.create_private(key_path)
+  defer fs.close(&f)
+  try fs.write(&f, encoded)
+  return key
+}
+
+pub fn encrypt_secret(arena: *mem.Arena, key: *const [32]u8, aad: str, plaintext: str) str!io.IoErr {
+  nonce: [12]u8
+  random.fill(nonce[..]) catch { fail .InvalidInput }
+  tag: [16]u8
+  cipher := mem.push_bytes(arena, plaintext.len)
+  aead.seal(cipher, tag[..], plaintext, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
+  return strings.format(
+    arena,
+    "v1:{}:{}:{}",
+    hex_encode(arena, nonce[..]),
+    hex_encode(arena, tag[..]),
+    hex_encode(arena, cipher),
+  )
+}
+
+pub fn decrypt_secret(arena: *mem.Arena, key: *const [32]u8, aad: str, encoded: str) str!io.IoErr {
+  if !bytes.starts_with(encoded, "v1:") { fail .InvalidInput }
+  rest := encoded[3..]
+  c1 := find_byte(rest, ':')
+  if c1 == rest.len { fail .InvalidInput }
+  nonce_hex := rest[..c1]
+  rest2 := rest[c1 + 1..]
+  c2 := find_byte(rest2, ':')
+  if c2 == rest2.len { fail .InvalidInput }
+  tag_hex := rest2[..c2]
+  cipher_hex := rest2[c2 + 1..]
+
+  nonce := try hex_decode(arena, nonce_hex)
+  tag := try hex_decode(arena, tag_hex)
+  cipher := try hex_decode(arena, cipher_hex)
+  if nonce.len != NonceLen || tag.len != TagLen { fail .InvalidInput }
+
+  plain := mem.push_bytes(arena, cipher.len)
+  aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
+  return plain
+}
+
+fn find_byte(s: []const u8, needle: u8) usize {
+  for i in 0..s.len {
+    if s[i] == needle { return i }
+  }
+  return s.len
+}
+
+pub fn trim_ascii(s: []const u8) []const u8 {
+  start: usize = 0
+  end := s.len
+  for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r') {
+    start += 1
+  }
+  for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\n' || s[end - 1] == '\r') {
+    end -= 1
+  }
+  return s[start..end]
+}

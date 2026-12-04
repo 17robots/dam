@@ -1,0 +1,203 @@
+// Dependency Graph (DAG) builder, cycle detector, and deterministic Kahn topological sorter for dam.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+
+pub struct GraphEdge {
+  from: str,
+  to: str,
+}
+
+pub struct ResourceGraph {
+  apply_order: []str,
+  destroy_order: []str,
+  edges: []GraphEdge,
+  ok: bool,
+  error: str,
+}
+
+fn index_of_address(resources: []const ResourceSpec, addr: str) isize {
+  for i in 0..resources.len {
+    if bytes.equal(resources[i].address, addr) {
+      return #cast(isize, i)
+    }
+  }
+  return -1
+}
+
+fn str_less(a: str, b: str) bool {
+  n := a.len
+  if b.len < n { n = b.len }
+  for i in 0..n {
+    if a[i] != b[i] { return a[i] < b[i] }
+  }
+  return a.len < b.len
+}
+
+// Builds the resource dependency DAG from both implicit `${ref.<res>.<attr>}` refs
+// and explicit `depends_on` lists, checks for unknown refs & cycles, and computes
+// deterministic topological apply & reverse destroy orders.
+pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
+  n := stack.resources.len
+  if n == 0 {
+    return ResourceGraph{ ok: true }
+  }
+
+  // Adjacency matrix `adj[dep * n + target] = true` means `dep` must run before `target`.
+  adj := mem.push_array<bool>(arena, n * n)
+  indegree := mem.push_array<usize>(arena, n)
+  edges := array.make<GraphEdge>(arena)
+
+  for i in 0..n {
+    r := &stack.resources[i]
+
+    // Explicit depends_on
+    for dep in r.depends_on {
+      dep_idx := index_of_address(stack.resources, dep)
+      if dep_idx < 0 {
+        return ResourceGraph{
+          ok: false,
+          error: strings.format(arena, "resource '{}' depends_on unknown resource '{}'", r.address, dep),
+        }
+      }
+      u := #cast(usize, dep_idx)
+      if u == i {
+        return ResourceGraph{
+          ok: false,
+          error: strings.format(arena, "resource '{}' cannot depend on itself", r.address),
+        }
+      }
+      if !adj[u * n + i] {
+        adj[u * n + i] = true
+        indegree[i] += 1
+        array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
+      }
+    }
+
+    // Implicit ${ref.<res>.<attr>} edges
+    refs := extract_resource_refs(arena, r.props)
+    for dep in refs {
+      dep_idx := index_of_address(stack.resources, dep)
+      if dep_idx < 0 {
+        return ResourceGraph{
+          ok: false,
+          error: strings.format(arena, "resource '{}' references unknown resource '{}'", r.address, dep),
+        }
+      }
+      u := #cast(usize, dep_idx)
+      if u == i {
+        return ResourceGraph{
+          ok: false,
+          error: strings.format(arena, "resource '{}' cannot reference itself", r.address),
+        }
+      }
+      if !adj[u * n + i] {
+        adj[u * n + i] = true
+        indegree[i] += 1
+        array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
+      }
+    }
+  }
+
+  // Validate output references point to real resources too.
+  for out in stack.outputs {
+    refs := extract_resource_refs(arena, out.value)
+    for dep in refs {
+      if index_of_address(stack.resources, dep) < 0 {
+        return ResourceGraph{
+          ok: false,
+          error: strings.format(arena, "output '{}' references unknown resource '{}'", out.name, dep),
+        }
+      }
+    }
+  }
+
+  // Deterministic Kahn's topological sort (always pick lexicographically smallest ready node).
+  visited := mem.push_array<bool>(arena, n)
+  apply_order := mem.push_array<str>(arena, n)
+  emitted: usize = 0
+
+  for emitted < n {
+    best: isize = -1
+    for i in 0..n {
+      if !visited[i] && indegree[i] == 0 {
+        if best < 0 || str_less(stack.resources[i].address, stack.resources[#cast(usize, best)].address) {
+          best = #cast(isize, i)
+        }
+      }
+    }
+    if best < 0 {
+      // Cycle detected: report involved nodes.
+      b := strings.Builder{}
+      strings.append(arena, &b, "dependency cycle detected involving: ")
+      first := true
+      for i in 0..n {
+        if !visited[i] {
+          if !first { strings.append(arena, &b, ", ") }
+          strings.append(arena, &b, stack.resources[i].address)
+          first = false
+        }
+      }
+      return ResourceGraph{ ok: false, error: strings.bytes(&b) }
+    }
+    u := #cast(usize, best)
+    visited[u] = true
+    apply_order[emitted] = stack.resources[u].address
+    emitted += 1
+    for v in 0..n {
+      if adj[u * n + v] {
+        indegree[v] -= 1
+      }
+    }
+  }
+
+  destroy_order := mem.push_array<str>(arena, n)
+  for i in 0..n {
+    destroy_order[i] = apply_order[n - 1 - i]
+  }
+
+  return ResourceGraph{
+    apply_order: apply_order,
+    destroy_order: destroy_order,
+    edges: edges.items,
+    ok: true,
+  }
+}
+
+pub fn format_graph_text(arena: *mem.Arena, stack: *const StackSpec, graph: *const ResourceGraph) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, strings.format(arena, "Stack: {} ({} resource(s))\n", stack.name, graph.apply_order.len))
+  strings.append(arena, &b, "Apply order:\n")
+  for i in 0..graph.apply_order.len {
+    addr := graph.apply_order[i]
+    spec := find_resource_spec(stack, addr)
+    kind: str = ""
+    if spec != nil { kind = spec.kind }
+    strings.append(arena, &b, strings.format(arena, "  {}. {} ({})\n", i + 1, addr, kind))
+  }
+  if graph.edges.len > 0 {
+    strings.append(arena, &b, "Edges:\n")
+    for e in graph.edges {
+      strings.append(arena, &b, strings.format(arena, "  {} -> {}\n", e.from, e.to))
+    }
+  }
+  return strings.bytes(&b)
+}
+
+pub fn format_graph_dot(arena: *mem.Arena, stack: *const StackSpec, graph: *const ResourceGraph) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, strings.format(arena, "digraph \"{}\" {{\n", stack.name))
+  for addr in graph.apply_order {
+    spec := find_resource_spec(stack, addr)
+    kind: str = ""
+    if spec != nil { kind = spec.kind }
+    strings.append(arena, &b, strings.format(arena, "  \"{}\" [label=\"{}\\n({})\"];\n", addr, addr, kind))
+  }
+  for e in graph.edges {
+    strings.append(arena, &b, strings.format(arena, "  \"{}\" -> \"{}\";\n", e.from, e.to))
+  }
+  strings.append(arena, &b, "}\n")
+  return strings.bytes(&b)
+}

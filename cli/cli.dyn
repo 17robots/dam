@@ -1,0 +1,543 @@
+// Dam CLI: DCF-native Infrastructure-as-Code planner, DAG applier, and state manager.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use core "../core"
+use dcf "../deps/dcf"
+
+pub const Version: str = "0.1.0-dev"
+const DefaultStatePath: str = ".dam/state.db"
+
+pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 2 {
+    print_usage()
+    return 0
+  }
+  cmd := args[1]
+  rest := args[2..]
+
+  if bytes.equal(cmd, "help") || bytes.equal(cmd, "-h") || bytes.equal(cmd, "--help") {
+    print_usage()
+    return 0
+  }
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
+    console.println("dam {}", Version)
+    return 0
+  }
+  if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
+  if bytes.equal(cmd, "graph") { return cmd_graph(arena, rest) }
+  if bytes.equal(cmd, "plan") { return cmd_plan(arena, rest) }
+  if bytes.equal(cmd, "apply") { return cmd_apply(arena, rest) }
+  if bytes.equal(cmd, "refresh") { return cmd_refresh(arena, rest) }
+  if bytes.equal(cmd, "destroy") { return cmd_destroy(arena, rest) }
+  if bytes.equal(cmd, "output") { return cmd_output(arena, rest) }
+  if bytes.equal(cmd, "state") { return cmd_state(arena, rest) }
+  if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
+  if bytes.equal(cmd, "secret") { return cmd_secret(arena, rest) }
+
+  console.eprintln("error: unknown command '{}'", cmd)
+  print_usage()
+  return 2
+}
+
+fn print_usage() {
+  console.println("dam {} — DCF-native Infrastructure as Code engine", Version)
+  console.println("")
+  console.println("Usage:")
+  console.println("  dam validate <stack.dcf> [--var k=v] [--vars-file f.dcf]  Validate schemas, inputs & DAG")
+  console.println("  dam graph    <stack.dcf> [--dot]                          Print resource dependency DAG")
+  console.println("  dam plan     <stack.dcf> [--var k=v] [--vars-file f.dcf]  Detect drift & plan changes")
+  console.println("  dam apply    <stack.dcf> [--var k=v] [--vars-file f.dcf]  Apply infrastructure in DAG order")
+  console.println("  dam refresh  <stack.dcf> [--state PATH]                   Refresh live state from providers")
+  console.println("  dam destroy  <stack.dcf> [--state PATH]                   Destroy in reverse DAG order")
+  console.println("  dam output   [name] [--dcf] [--state PATH]                Print stack outputs (or valid .dcf)")
+  console.println("  dam state    list|show|rm [addr] [--state PATH]           Inspect or manage state entries")
+  console.println("  dam history  [--state PATH]                               Show apply/refresh/destroy runs")
+  console.println("  dam secret   set|get|list|rm ...                          Manage AEAD-encrypted stack secrets")
+  console.println("  dam version                                               Print version")
+}
+
+fn has_flag(args: [][]const u8, name: str) bool {
+  for a in args {
+    if bytes.equal(a, name) { return true }
+  }
+  return false
+}
+
+fn find_flag(args: [][]const u8, name: str, fallback: str) str {
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], name) && i + 1 < args.len {
+      return args[i + 1]
+    }
+    i += 1
+  }
+  return fallback
+}
+
+fn is_value_flag(arg: []const u8) bool {
+  return bytes.equal(arg, "--state") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file")
+}
+
+fn first_positional(args: [][]const u8) str {
+  i: usize = 0
+  for i < args.len {
+    if is_value_flag(args[i]) {
+      i += 2
+      continue
+    }
+    if bytes.starts_with(args[i], "--") {
+      i += 1
+      continue
+    }
+    return args[i]
+  }
+  return ""
+}
+
+fn collect_cli_vars(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
+  list := array.make<core.KvPair>(arena)
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], "--var") && i + 1 < args.len {
+      raw := args[i + 1]
+      eq: usize = raw.len
+      for j in 0..raw.len {
+        if raw[j] == '=' {
+          eq = j
+          break
+        }
+      }
+      if eq > 0 && eq < raw.len {
+        array.push(&list, core.KvPair{ key: raw[..eq], value: raw[eq + 1..] })
+      }
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return list.items
+}
+
+fn load_optional_vars_file(arena: *mem.Arena, args: [][]const u8, ok_out: *bool) *const dcf.Value {
+  path := find_flag(args, "--vars-file", "")
+  if path.len == 0 {
+    ok_out.* = true
+    return nil
+  }
+  v := core.load_vars_dcf_file(arena, path) catch {
+    console.eprintln("error: failed to load --vars-file '{}'", path)
+    ok_out.* = false
+    return nil
+  }
+  ok_out.* = true
+  return v
+}
+
+fn resolve_state_path(args: [][]const u8, stack_state_path: str) str {
+  flag := find_flag(args, "--state", "")
+  if flag.len > 0 { return flag }
+  if stack_state_path.len > 0 { return stack_state_path }
+  return DefaultStatePath
+}
+
+fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: dam validate <stack.dcf> [--var k=v] [--vars-file f.dcf]")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("invalid stack '{}':\n{}", path, loaded.error)
+    return 1
+  }
+  vars_ok := true
+  vars_file := load_optional_vars_file(arena, args, &vars_ok)
+  if !vars_ok { return 1 }
+  cli_vars := collect_cli_vars(arena, args)
+
+  in_res := core.resolve_inputs(arena, &loaded.stack, cli_vars, vars_file)
+  if !in_res.ok {
+    console.eprintln("input error: {}", in_res.error)
+    return 1
+  }
+  graph := core.build_graph(arena, &loaded.stack)
+  if !graph.ok {
+    console.eprintln("graph error: {}", graph.error)
+    return 1
+  }
+  console.println(
+    "valid: stack '{}' ({} input(s), {} resource(s), {} edge(s), {} output(s))",
+    loaded.stack.name,
+    loaded.stack.inputs.len,
+    loaded.stack.resources.len,
+    graph.edges.len,
+    loaded.stack.outputs.len,
+  )
+  return 0
+}
+
+fn cmd_graph(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: dam graph <stack.dcf> [--dot]")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  graph := core.build_graph(arena, &loaded.stack)
+  if !graph.ok {
+    console.eprintln("graph error: {}", graph.error)
+    return 1
+  }
+  if has_flag(args, "--dot") {
+    console.print("{}", core.format_graph_dot(arena, &loaded.stack, &graph))
+  } else {
+    console.print("{}", core.format_graph_text(arena, &loaded.stack, &graph))
+  }
+  return 0
+}
+
+fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: dam plan <stack.dcf> [--var k=v] [--vars-file f.dcf] [--state PATH]")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  vars_ok := true
+  vars_file := load_optional_vars_file(arena, args, &vars_ok)
+  if !vars_ok { return 1 }
+  cli_vars := collect_cli_vars(arena, args)
+
+  db_path := resolve_state_path(args, loaded.stack.state_path)
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  plan := core.plan_stack(arena, &store, &loaded.stack, cli_vars, vars_file)
+  if !plan.ok {
+    console.eprintln("plan failed: {}", plan.error)
+    return 1
+  }
+  console.print("{}", core.format_plan(arena, &plan))
+  return 0
+}
+
+fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: dam apply <stack.dcf> [--var k=v] [--vars-file f.dcf] [--state PATH]")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  vars_ok := true
+  vars_file := load_optional_vars_file(arena, args, &vars_ok)
+  if !vars_ok { return 1 }
+  cli_vars := collect_cli_vars(arena, args)
+
+  db_path := resolve_state_path(args, loaded.stack.state_path)
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.apply_stack(arena, &store, &loaded.stack, cli_vars, vars_file)
+  if !res.ok {
+    console.eprintln("apply failed: {}", res.error)
+    return 1
+  }
+  console.print("{}", core.format_plan(arena, &res.plan))
+  console.println(
+    "applied run {} (created {}, updated {}, destroyed {})",
+    res.run_id,
+    res.created,
+    res.updated,
+    res.destroyed,
+  )
+  return 0
+}
+
+fn cmd_refresh(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: dam refresh <stack.dcf> [--state PATH]")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  db_path := resolve_state_path(args, loaded.stack.state_path)
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.refresh_stack(arena, &store, &loaded.stack)
+  if !res.ok {
+    console.eprintln("refresh failed: {}", res.error)
+    return 1
+  }
+  console.println("refreshed {} resource(s): {} drifted, {} missing", res.checked, res.drifted, res.missing)
+  return 0
+}
+
+fn cmd_destroy(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: dam destroy <stack.dcf> [--state PATH]")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  db_path := resolve_state_path(args, loaded.stack.state_path)
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  res := core.destroy_stack(arena, &store, &loaded.stack)
+  if !res.ok {
+    console.eprintln("destroy failed: {}", res.error)
+    return 1
+  }
+  console.println("destroyed {} resource(s) (run {})", res.destroyed, res.run_id)
+  return 0
+}
+
+fn cmd_output(arena: *mem.Arena, args: [][]const u8) i32 {
+  db_path := resolve_state_path(args, "")
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  filter_name := first_positional(args)
+  as_dcf := has_flag(args, "--dcf")
+  outs := core.list_outputs(arena, &store) catch []
+
+  if outs.len == 0 {
+    if !as_dcf { console.println("No outputs recorded.") }
+    return 0
+  }
+
+  if as_dcf {
+    console.println("// Generated by dam output --dcf")
+    for o in outs {
+      if filter_name.len > 0 && !bytes.equal(o.name, filter_name) { continue }
+      console.println("{}", o.value_dcf)
+    }
+    return 0
+  }
+
+  found := false
+  for o in outs {
+    if filter_name.len > 0 && !bytes.equal(o.name, filter_name) { continue }
+    found = true
+    console.println("{}", o.value_dcf)
+  }
+  if filter_name.len > 0 && !found {
+    console.eprintln("output '{}' not found", filter_name)
+    return 1
+  }
+  return 0
+}
+
+fn cmd_state(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 {
+    console.eprintln("usage: dam state <list|show|rm> [address] [--state PATH]")
+    return 2
+  }
+  sub := args[0]
+  rest := args[1..]
+  db_path := resolve_state_path(rest, "")
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  if bytes.equal(sub, "list") {
+    items := core.list_resources(arena, &store) catch []
+    if items.len == 0 {
+      console.println("State is empty.")
+      return 0
+    }
+    for r in items {
+      console.println("{}  [{}]  status={}  id={}  hash={}", r.address, r.kind, r.status, r.provider_id, r.props_hash)
+    }
+    return 0
+  }
+
+  addr := first_positional(rest)
+  if bytes.equal(sub, "show") {
+    if addr.len == 0 {
+      console.eprintln("usage: dam state show <address> [--state PATH]")
+      return 2
+    }
+    r := core.get_resource(arena, &store, addr) catch {
+      console.eprintln("resource '{}' not found in state", addr)
+      return 1
+    }
+    console.println("address = {}", r.address)
+    console.println("kind = {}", r.kind)
+    console.println("provider = {}", r.provider)
+    console.println("provider_id = \"{}\"", r.provider_id)
+    console.println("status = {}", r.status)
+    console.println("props_hash = {}", r.props_hash)
+    console.println("")
+    console.println("// outputs:")
+    console.print("{}", r.outputs_dcf)
+    return 0
+  }
+
+  if bytes.equal(sub, "rm") {
+    if addr.len == 0 {
+      console.eprintln("usage: dam state rm <address> [--state PATH]")
+      return 2
+    }
+    core.delete_resource(&store, addr) catch {
+      console.eprintln("failed to remove '{}'", addr)
+      return 1
+    }
+    console.println("removed '{}' from state", addr)
+    return 0
+  }
+
+  console.eprintln("unknown state subcommand '{}'", sub)
+  return 2
+}
+
+fn cmd_history(arena: *mem.Arena, args: [][]const u8) i32 {
+  db_path := resolve_state_path(args, "")
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  runs := core.list_runs(arena, &store, 20) catch []
+  if runs.len == 0 {
+    console.println("No runs recorded.")
+    return 0
+  }
+  for r in runs {
+    console.println("run {}  stack={}  action={}  {}  at={}", r.id, r.stack_name, r.action, r.summary, r.created_at)
+  }
+  return 0
+}
+
+fn cmd_secret(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 {
+    console.eprintln("usage: dam secret <set|get|list|rm> ...")
+    return 2
+  }
+  sub := args[0]
+  rest := args[1..]
+  db_path := resolve_state_path(rest, "")
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  if bytes.equal(sub, "list") {
+    items := core.list_secrets(arena, &store) catch []
+    if items.len == 0 {
+      console.println("No secrets stored.")
+      return 0
+    }
+    for s in items {
+      console.println("{}  updated_at={}", s.name, s.updated_at)
+    }
+    return 0
+  }
+
+  pos0: str = ""
+  pos1: str = ""
+  i: usize = 0
+  for i < rest.len {
+    if is_value_flag(rest[i]) {
+      i += 2
+      continue
+    }
+    if bytes.starts_with(rest[i], "--") {
+      i += 1
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = rest[i]
+    } else if pos1.len == 0 {
+      pos1 = rest[i]
+    }
+    i += 1
+  }
+
+  if bytes.equal(sub, "set") {
+    if pos0.len == 0 || pos1.len == 0 {
+      console.eprintln("usage: dam secret set <name> <value> [--state PATH]")
+      return 2
+    }
+    core.put_secret(arena, &store, pos0, pos1) catch {
+      console.eprintln("error: failed to store secret '{}'", pos0)
+      return 1
+    }
+    console.println("stored encrypted secret '{}'", pos0)
+    return 0
+  }
+
+  if bytes.equal(sub, "get") {
+    if pos0.len == 0 {
+      console.eprintln("usage: dam secret get <name> [--state PATH]")
+      return 2
+    }
+    val := core.get_secret(arena, &store, pos0) catch {
+      console.eprintln("error: secret '{}' not found", pos0)
+      return 1
+    }
+    console.println("{}", val)
+    return 0
+  }
+
+  if bytes.equal(sub, "rm") || bytes.equal(sub, "delete") {
+    if pos0.len == 0 {
+      console.eprintln("usage: dam secret rm <name> [--state PATH]")
+      return 2
+    }
+    core.delete_secret(&store, pos0) catch {
+      console.eprintln("error: failed to remove secret '{}'", pos0)
+      return 1
+    }
+    console.println("removed secret '{}'", pos0)
+    return 0
+  }
+
+  console.eprintln("unknown secret subcommand '{}'", sub)
+  return 2
+}

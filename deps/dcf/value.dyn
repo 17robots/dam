@@ -1,0 +1,248 @@
+// DCF values: the tree a parse builds. Every node, key and decoded string
+// belongs to the parse arena; rewinding or releasing it invalidates them.
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+
+pub enum Kind { Missing, String, Integer, Float, Bool, Duration, Size, List, Table }
+
+// One value. Lists and tables chain their children through first and next;
+// a table's children carry their key. Integers keep their magnitude and
+// sign, so every integer from -2^63 through 2^64-1 is exact. Numbers also
+// keep their text without underscores (decimal for integers, as written for
+// floats). A table made by dotted keys (a.b = 1) is dotted; one written as a
+// block is not.
+pub struct Value {
+  kind: Kind,
+  text: []const u8,
+  magnitude: u64,
+  negative: bool,
+  float: f64,
+  boolean: bool,
+  count: usize,
+  first: *Value,
+  last: *Value,
+  next: *Value,
+  key: []const u8,
+  line: usize,
+  column: usize,
+  key_line: usize,
+  key_column: usize,
+  dotted: bool,
+  from_use: bool,
+  overridable: bool,
+  use_path: []const u8,
+  use_resolved: []const u8,
+  source_path: []const u8,
+  uses: *UseDecl,
+}
+
+// The value of a key that is absent, or of a list position past the end.
+pub const missing: Value = Value{}
+
+// What went wrong, where: line and column start at 1 (columns count Unicode
+// scalar values), path names the keys and list positions that lead to the
+// value, such as routes[1].method. All text belongs to the arena given to the
+// call that failed.
+pub struct Problem {
+  line: usize,
+  column: usize,
+  path: []const u8,
+  message: []const u8,
+}
+
+// Syntax: the text is not DCF. Schema: the schema is wrong, or does not fit
+// the program's types. Data: the data breaks the schema or the types.
+pub enum Err { Syntax, Schema, Data }
+
+// Rich error carrying the Problem directly, used by parse<T>, parse_value,
+// parse_schema, decode_value<T>, encode<T>, and schema_of<T>.
+pub enum Error {
+  Syntax(Problem),
+  Schema(Problem),
+  Data(Problem),
+}
+
+fn wrap_err(err: Err, problem: Problem) Error {
+  case err {
+    Err.Syntax => return Error.Syntax(problem)
+    Err.Schema => return Error.Schema(problem)
+    Err.Data => return Error.Data(problem)
+  }
+}
+
+// Extracts the Problem carried by an Error.
+pub fn error_problem(err: Error) Problem {
+  case err {
+    Error.Syntax(p) => return p
+    Error.Schema(p) => return p
+    Error.Data(p) => return p
+  }
+}
+
+// Formats an Error as "line:column: path: message" (or without path).
+pub fn format_error(arena: *mem.Arena, err: Error) []const u8 {
+  p := error_problem(err)
+  return describe(arena, &p)
+}
+
+// "line:column: path: message", or without the path when there is none.
+pub fn describe(arena: *mem.Arena, problem: *const Problem) []const u8 {
+  if problem.path.len == 0 {
+    return strings.format(arena, "{}:{}: {}", problem.line, problem.column, problem.message)
+  }
+  return strings.format(arena, "{}:{}: {}: {}", problem.line, problem.column, problem.path, problem.message)
+}
+
+pub fn kind(value: *const Value) Kind {
+  if value == nil { return Kind.Missing }
+  return value.kind
+}
+
+pub fn is_missing(value: *const Value) bool {
+  return kind(value) == Kind.Missing
+}
+
+// The member of table named key, or missing.
+pub fn get(table: *const Value, key: []const u8) *const Value {
+  if kind(table) != Kind.Table { return &missing }
+  child := table.first
+  for child != nil {
+    if bytes.equal(child.key, key) { return child }
+    child = child.next
+  }
+  return &missing
+}
+
+// The item of list at index, or missing.
+pub fn at(list: *const Value, index: usize) *const Value {
+  if kind(list) != Kind.List { return &missing }
+  child := list.first
+  position: usize = 0
+  for child != nil {
+    if position == index { return child }
+    position += 1
+    child = child.next
+  }
+  return &missing
+}
+
+// The number of list items or table members; zero for anything else.
+pub fn length(value: *const Value) usize {
+  if kind(value) == Kind.List || kind(value) == Kind.Table { return value.count }
+  return 0
+}
+
+// A string's text; empty for anything else.
+pub fn text(value: *const Value) []const u8 {
+  if kind(value) != Kind.String { return "" }
+  return value.text
+}
+
+pub fn boolean(value: *const Value) bool {
+  return kind(value) == Kind.Bool && value.boolean
+}
+
+// An integer as i64; zero when it is not an integer or does not fit.
+pub fn int64(value: *const Value) i64 {
+  if kind(value) != Kind.Integer { return 0 }
+  if value.negative {
+    if value.magnitude > 0x8000000000000000 { return 0 }
+    return #wrapping(0 - #cast(i64, value.magnitude))
+  }
+  if value.magnitude > 0x7fffffffffffffff { return 0 }
+  return #cast(i64, value.magnitude)
+}
+
+// An integer as u64; zero when it is not a nonnegative integer.
+pub fn uint64(value: *const Value) u64 {
+  if kind(value) != Kind.Integer || value.negative { return 0 }
+  return value.magnitude
+}
+
+// A float, or an integer as binary64; zero for anything else.
+pub fn float64(value: *const Value) f64 {
+  if kind(value) == Kind.Float { return value.float }
+  if kind(value) == Kind.Integer {
+    result := #cast(f64, value.magnitude)
+    if value.negative { return -result }
+    return result
+  }
+  return 0.0
+}
+
+// A duration in nanoseconds; zero for anything else.
+pub fn duration_ns(value: *const Value) u64 {
+  if kind(value) != Kind.Duration { return 0 }
+  return value.magnitude
+}
+
+// A byte size in bytes; zero for anything else.
+pub fn size_bytes(value: *const Value) u64 {
+  if kind(value) != Kind.Size { return 0 }
+  return value.magnitude
+}
+
+// Deep copy of value into arena.
+pub fn clone_value(arena: *mem.Arena, value: *const Value) *Value {
+  copy := mem.push<Value>(arena)
+  copy.* = value.*
+  copy.first = nil
+  copy.last = nil
+  copy.next = nil
+  copy.count = 0
+  copy.key = ""
+  if value.text.len > 0 { copy.text = strings.clone(arena, value.text) }
+  child := value.first
+  for child != nil {
+    inner := clone_value(arena, child)
+    if child.key.len > 0 { inner.key = strings.clone(arena, child.key) }
+    if copy.last == nil { copy.first = inner } else { copy.last.next = inner }
+    copy.last = inner
+    copy.count += 1
+    child = child.next
+  }
+  return copy
+}
+
+fn merge_tables(arena: *mem.Arena, base: *Value, overlay: *const Value) {
+  member := overlay.first
+  for member != nil {
+    existing: *Value = nil
+    prev: *Value = nil
+    cursor := base.first
+    for cursor != nil {
+      if bytes.equal(cursor.key, member.key) {
+        existing = cursor
+        break
+      }
+      prev = cursor
+      cursor = cursor.next
+    }
+    if existing == nil {
+      added := clone_value(arena, member)
+      added.key = strings.clone(arena, member.key)
+      if base.last == nil { base.first = added } else { base.last.next = added }
+      base.last = added
+      base.count += 1
+    } else if existing.kind == Kind.Table && member.kind == Kind.Table {
+      merge_tables(arena, existing, member)
+    } else {
+      replaced := clone_value(arena, member)
+      replaced.key = strings.clone(arena, member.key)
+      replaced.next = existing.next
+      if prev == nil { base.first = replaced } else { prev.next = replaced }
+      if base.last == existing { base.last = replaced }
+    }
+    member = member.next
+  }
+}
+
+// Returns a new table merging overlay on top of base. Nested tables merge
+// recursively by key; scalars and lists replace in place.
+pub fn merge(arena: *mem.Arena, base: *const Value, overlay: *const Value) *const Value {
+  if kind(base) != Kind.Table { return clone_value(arena, overlay) }
+  result := clone_value(arena, base)
+  if kind(overlay) == Kind.Table { merge_tables(arena, result, overlay) }
+  return result
+}

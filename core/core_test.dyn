@@ -1,0 +1,172 @@
+// Unit tests for dam core: DCF stack loading, typed inputs, ${input.*}/${ref.*}/${secret.*}
+// interpolation, DAG topological sort & cycle detection, state locking, drift detection, and apply/destroy.
+
+use "core/bytes"
+use "heap/mem"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+fn test_load_examples_with_extend() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  local := load_stack_file(arena, "examples/local_stack.dcf")
+  testing.expect(local.ok, local.error)
+  testing.expect(bytes.equal(local.stack.name, "local-infra"), "local stack name")
+  testing.expect(local.stack.inputs.len == 3, "3 inputs")
+  testing.expect(local.stack.resources.len == 3, "3 resources")
+  testing.expect(local.stack.outputs.len == 4, "4 outputs")
+
+  prod := load_stack_file(arena, "examples/prod_stack.dcf")
+  testing.expect(prod.ok, prod.error)
+  testing.expect(bytes.equal(prod.stack.name, "prod-infra"), "extended prod name")
+  testing.expect(prod.stack.resources.len == 3, "inherited 3 resources")
+}
+
+fn test_dag_topological_order_and_cycle_detection() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  local := load_stack_file(arena, "examples/local_stack.dcf")
+  testing.expect(local.ok, local.error)
+
+  g := build_graph(arena, &local.stack)
+  testing.expect(g.ok, g.error)
+  testing.expect(g.apply_order.len == 3, "3 nodes in apply_order")
+  testing.expect(bytes.equal(g.apply_order[0], "root_dir"), "root_dir first")
+  testing.expect(bytes.equal(g.apply_order[1], "app_banner"), "app_banner second")
+  testing.expect(bytes.equal(g.apply_order[2], "desk_vars"), "desk_vars third")
+  testing.expect(bytes.equal(g.destroy_order[0], "desk_vars"), "desk_vars destroyed first")
+  testing.expect(bytes.equal(g.destroy_order[2], "root_dir"), "root_dir destroyed last")
+
+  // Cycle detection: a -> b -> a
+  cyc_src := "name = cyc\nresources {\n  a { kind = local.file, props { p = \"${ref.b.path}\" } }\n  b { kind = local.file, props { p = \"${ref.a.path}\" } }\n}\n"
+  cyc := parse_stack_source(arena, cyc_src, "cyc.dcf")
+  testing.expect(cyc.ok, cyc.error)
+  cg := build_graph(arena, &cyc.stack)
+  testing.expect(!cg.ok, "cycle must fail graph build")
+  testing.expect(bytes.contains(cg.error, "cycle"), "error mentions cycle")
+}
+
+fn test_typed_inputs_and_overrides() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  local := load_stack_file(arena, "examples/local_stack.dcf")
+  testing.expect(local.ok, local.error)
+
+  vars_file := load_vars_dcf_file(arena, "examples/staging.vars.dcf") catch {
+    testing.expect(false, "load_vars_dcf_file failed")
+    return
+  }
+  cli_vars: [1]KvPair = [KvPair{ key: "env", value: "canary" }]
+  in_res := resolve_inputs(arena, &local.stack, cli_vars[..], vars_file)
+  testing.expect(in_res.ok, in_res.error)
+  // CLI --var overrides --vars-file, while app_port comes from staging.vars.dcf (8088)
+  testing.expect(bytes.equal(in_res.inputs[0].as_text, "canary"), "CLI env wins")
+  testing.expect(bytes.equal(in_res.inputs[2].as_text, "8088"), "vars-file port applied")
+
+  // Invalid int type rejected
+  bad_vars: [1]KvPair = [KvPair{ key: "app_port", value: "not-an-int" }]
+  bad := resolve_inputs(arena, &local.stack, bad_vars[..], nil)
+  testing.expect(!bad.ok, "bad int must fail")
+}
+
+fn test_state_lock_and_secrets() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  acquire_lock(&store, "holder-1") catch {
+    testing.expect(false, "first lock must succeed")
+    return
+  }
+  second_locked := true
+  acquire_lock(&store, "holder-2") catch {
+    second_locked = false
+  }
+  testing.expect(!second_locked, "second lock must fail while held")
+  release_lock(&store)
+
+  acquire_lock(&store, "holder-2") catch {
+    testing.expect(false, "lock after release must succeed")
+    return
+  }
+  release_lock(&store)
+
+  put_secret(arena, &store, "db_pass", "top-secret-42") catch {
+    testing.expect(false, "put_secret failed")
+    return
+  }
+  got := get_secret(arena, &store, "db_pass") catch {
+    testing.expect(false, "get_secret failed")
+    return
+  }
+  testing.expect(bytes.equal(got, "top-secret-42"), "secret round-trip")
+}
+
+fn test_apply_drift_and_destroy_lifecycle() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  put_secret(arena, &store, "api_key", "key-xyz-999") catch {
+    testing.expect(false, "put_secret failed")
+    return
+  }
+
+  base := "/tmp/dam-unit-test-dir"
+  src := "name = unit-life\ninputs {\n  env { type = string, default = test }\n}\nresources {\n  d { kind = local.dir, props { path = \"/tmp/dam-unit-test-dir\" } }\n  f { kind = local.file, props { path = \"${ref.d.path}/cfg.txt\", content = \"env=${input.env} key=${secret.api_key}\" } }\n}\noutputs {\n  cfg_path = \"${ref.f.path}\"\n  cfg_sha = \"${ref.f.sha256}\"\n}\n"
+  loaded := parse_stack_source(arena, src, "life.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  // 1. Apply
+  ap := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap.ok, ap.error)
+  testing.expect(ap.created == 2, "2 resources created")
+  testing.expect(fs.exists("/tmp/dam-unit-test-dir/cfg.txt"), "file created on disk")
+
+  // Ensure plaintext secret was NOT written into SQLite state props_dcf!
+  st_f := get_resource(arena, &store, "f") catch {
+    testing.expect(false, "state for f missing")
+    return
+  }
+  testing.expect(!bytes.contains(st_f.props_dcf, "key-xyz-999"), "plaintext secret must never be persisted in state")
+
+  // 2. Idempotent plan (0 changes)
+  p0 := plan_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(p0.ok && !p0.has_changes, "idempotent plan")
+
+  // 3. Simulate external drift (modify file outside dam)
+  fs.write_all("/tmp/dam-unit-test-dir/cfg.txt", "tampered!") catch {
+    testing.expect(false, "tamper write failed")
+    return
+  }
+  p_drift := plan_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(p_drift.ok && p_drift.drifts == 1, "drift detected on modified file")
+
+  // 4. Re-apply repairs drift
+  ap2 := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap2.ok && ap2.updated == 1, "drift repaired")
+  content := fs.read_all(arena, "/tmp/dam-unit-test-dir/cfg.txt", 4096) catch {
+    testing.expect(false, "read_all failed")
+    return
+  }
+  testing.expect(bytes.equal(content, "env=test key=key-xyz-999"), "content restored")
+
+  // 5. Destroy in reverse DAG order (removes file BEFORE directory!)
+  ds := destroy_stack(arena, &store, &loaded.stack)
+  testing.expect(ds.ok && ds.destroyed == 2, ds.error)
+  testing.expect(!fs.exists(base), "dir cleanly removed after file")
+}

@@ -1,0 +1,297 @@
+// SQLite StateStore for dam:
+// - Exclusive state locking (prevents concurrent apply/destroy corruption)
+// - Tracked resource state (provider ID, props hash, outputs DCF, live status)
+// - Stack outputs (exportable as canonical .dcf for `desk`)
+// - Run audit log & ChaCha20-Poly1305 AEAD-encrypted secrets
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/time"
+use sq "vendor/sqlite"
+
+const InitSql: []const u8 = #load("migrations/001_init.sql")
+
+pub struct ResourceState {
+  address: str,
+  kind: str,
+  provider: str,
+  provider_id: str,
+  props_dcf: str,
+  props_hash: str,
+  outputs_dcf: str,
+  status: str,
+  updated_at: i64,
+}
+
+pub struct OutputState {
+  name: str,
+  value_dcf: str,
+  sensitive: bool,
+  updated_at: i64,
+}
+
+pub struct RunRecord {
+  id: i64,
+  stack_name: str,
+  action: str,
+  summary: str,
+  created_at: i64,
+}
+
+pub struct SecretMeta {
+  name: str,
+  updated_at: i64,
+}
+
+pub struct StateStore {
+  db: sq.Database,
+  db_path: str,
+  state_dir: str,
+  master_key: [32]u8,
+  open: bool,
+}
+
+pub fn now_unix_secs() i64 {
+  inst := time.realtime_now()
+  return inst.seconds
+}
+
+pub fn parent_dir_of(path: str) str {
+  if path.len == 0 || bytes.equal(path, ":memory:") { return ":memory:" }
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return "."
+}
+
+pub fn open_sqlite_store(arena: *mem.Arena, db_path: str) StateStore!io.IoErr {
+  state_dir := parent_dir_of(db_path)
+  if !bytes.equal(state_dir, ":memory:") && !bytes.equal(state_dir, ".") {
+    try fs.make_directory_all(state_dir)
+  }
+  path_buf := mem.push_bytes(arena, db_path.len + 1)
+  db := try sq.open(db_path, path_buf)
+  _ = sq.busy_timeout(db, 5000) catch {}
+  sql_buf := mem.push_bytes(arena, InitSql.len + 1)
+  try sq.execute(db, InitSql, sql_buf)
+  key := try ensure_master_key(arena, state_dir)
+  return StateStore{
+    db: db,
+    db_path: strings.clone(arena, db_path),
+    state_dir: strings.clone(arena, state_dir),
+    master_key: key,
+    open: true,
+  }
+}
+
+pub fn close_store(store: *StateStore) {
+  if store.open {
+    sq.close(store.db)
+    store.open = false
+  }
+}
+
+pub fn acquire_lock(store: *const StateStore, holder: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "INSERT INTO state_lock (id, holder, acquired_at) VALUES (1, ?, ?)")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, holder)
+  try sq.bind_i64(&prep.statement, 2, now_unix_secs())
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn release_lock(store: *const StateStore) {
+  prep := sq.prepare(store.db, "DELETE FROM state_lock WHERE id = 1") catch { return }
+  defer sq.finalize(&prep.statement)
+  _ = sq.step(&prep.statement) catch sq.State.Done
+}
+
+pub fn put_resource(store: *const StateStore, rec: *const ResourceState) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO resources (address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET kind=excluded.kind, provider=excluded.provider, provider_id=excluded.provider_id, props_dcf=excluded.props_dcf, props_hash=excluded.props_hash, outputs_dcf=excluded.outputs_dcf, status=excluded.status, updated_at=excluded.updated_at",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, rec.address)
+  try sq.bind_text(&prep.statement, 2, rec.kind)
+  try sq.bind_text(&prep.statement, 3, rec.provider)
+  try sq.bind_text(&prep.statement, 4, rec.provider_id)
+  try sq.bind_text(&prep.statement, 5, rec.props_dcf)
+  try sq.bind_text(&prep.statement, 6, rec.props_hash)
+  try sq.bind_text(&prep.statement, 7, rec.outputs_dcf)
+  try sq.bind_text(&prep.statement, 8, rec.status)
+  try sq.bind_i64(&prep.statement, 9, rec.updated_at)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn get_resource(arena: *mem.Arena, store: *const StateStore, address: str) ResourceState!io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at FROM resources WHERE address = ?",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, address)
+  has := try sq.next(&prep.statement)
+  if !has { fail .NotFound }
+  return scan_resource(arena, &prep.statement)
+}
+
+pub fn delete_resource(store: *const StateStore, address: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "DELETE FROM resources WHERE address = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, address)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn list_resources(arena: *mem.Arena, store: *const StateStore) []ResourceState!io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at FROM resources ORDER BY address",
+  )
+  defer sq.finalize(&prep.statement)
+  rows := array.make<ResourceState>(arena)
+  for try sq.next(&prep.statement) {
+    array.push(&rows, scan_resource(arena, &prep.statement))
+  }
+  return rows.items
+}
+
+fn scan_resource(arena: *mem.Arena, stmt: *const sq.Statement) ResourceState {
+  return ResourceState{
+    address: sq.text(arena, stmt, 0),
+    kind: sq.text(arena, stmt, 1),
+    provider: sq.text(arena, stmt, 2),
+    provider_id: sq.text(arena, stmt, 3),
+    props_dcf: sq.text(arena, stmt, 4),
+    props_hash: sq.text(arena, stmt, 5),
+    outputs_dcf: sq.text(arena, stmt, 6),
+    status: sq.text(arena, stmt, 7),
+    updated_at: sq.integer(stmt, 8),
+  }
+}
+
+pub fn clear_outputs(store: *const StateStore) !io.IoErr {
+  prep := try sq.prepare(store.db, "DELETE FROM outputs")
+  defer sq.finalize(&prep.statement)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn put_output(store: *const StateStore, name: str, value_dcf: str, sensitive: bool) !io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO outputs (name, value_dcf, sensitive, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET value_dcf=excluded.value_dcf, sensitive=excluded.sensitive, updated_at=excluded.updated_at",
+  )
+  defer sq.finalize(&prep.statement)
+  sens_i: i64 = 0
+  if sensitive { sens_i = 1 }
+  try sq.bind_text(&prep.statement, 1, name)
+  try sq.bind_text(&prep.statement, 2, value_dcf)
+  try sq.bind_i64(&prep.statement, 3, sens_i)
+  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn list_outputs(arena: *mem.Arena, store: *const StateStore) []OutputState!io.IoErr {
+  prep := try sq.prepare(store.db, "SELECT name, value_dcf, sensitive, updated_at FROM outputs ORDER BY name")
+  defer sq.finalize(&prep.statement)
+  rows := array.make<OutputState>(arena)
+  for try sq.next(&prep.statement) {
+    array.push(&rows, OutputState{
+      name: sq.text(arena, &prep.statement, 0),
+      value_dcf: sq.text(arena, &prep.statement, 1),
+      sensitive: sq.integer(&prep.statement, 2) != 0,
+      updated_at: sq.integer(&prep.statement, 3),
+    })
+  }
+  return rows.items
+}
+
+pub fn record_run(store: *const StateStore, stack_name: str, action: str, summary: str) i64!io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO runs (stack_name, action, summary, created_at) VALUES (?, ?, ?, ?)",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, stack_name)
+  try sq.bind_text(&prep.statement, 2, action)
+  try sq.bind_text(&prep.statement, 3, summary)
+  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
+  _ = try sq.step(&prep.statement)
+  return sq.last_insert_rowid(store.db)
+}
+
+pub fn list_runs(arena: *mem.Arena, store: *const StateStore, limit: i64) []RunRecord!io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "SELECT id, stack_name, action, summary, created_at FROM runs ORDER BY id DESC LIMIT ?",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_i64(&prep.statement, 1, limit)
+  rows := array.make<RunRecord>(arena)
+  for try sq.next(&prep.statement) {
+    array.push(&rows, RunRecord{
+      id: sq.integer(&prep.statement, 0),
+      stack_name: sq.text(arena, &prep.statement, 1),
+      action: sq.text(arena, &prep.statement, 2),
+      summary: sq.text(arena, &prep.statement, 3),
+      created_at: sq.integer(&prep.statement, 4),
+    })
+  }
+  return rows.items
+}
+
+fn secret_aad(arena: *mem.Arena, name: str) str {
+  return strings.format(arena, "dam-secret:{}", name)
+}
+
+pub fn put_secret(arena: *mem.Arena, store: *const StateStore, name: str, plaintext: str) !io.IoErr {
+  aad := secret_aad(arena, name)
+  cipher := try encrypt_secret(arena, &store.master_key, aad, plaintext)
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO secrets (name, ciphertext, updated_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET ciphertext=excluded.ciphertext, updated_at=excluded.updated_at",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, name)
+  try sq.bind_text(&prep.statement, 2, cipher)
+  try sq.bind_i64(&prep.statement, 3, now_unix_secs())
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn get_secret(arena: *mem.Arena, store: *const StateStore, name: str) str!io.IoErr {
+  prep := try sq.prepare(store.db, "SELECT ciphertext FROM secrets WHERE name = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, name)
+  has := try sq.next(&prep.statement)
+  if !has { fail .NotFound }
+  cipher := sq.text(arena, &prep.statement, 0)
+  return try decrypt_secret(arena, &store.master_key, secret_aad(arena, name), cipher)
+}
+
+pub fn delete_secret(store: *const StateStore, name: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "DELETE FROM secrets WHERE name = ?")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, name)
+  _ = try sq.step(&prep.statement)
+}
+
+pub fn list_secrets(arena: *mem.Arena, store: *const StateStore) []SecretMeta!io.IoErr {
+  prep := try sq.prepare(store.db, "SELECT name, updated_at FROM secrets ORDER BY name")
+  defer sq.finalize(&prep.statement)
+  rows := array.make<SecretMeta>(arena)
+  for try sq.next(&prep.statement) {
+    array.push(&rows, SecretMeta{
+      name: sq.text(arena, &prep.statement, 0),
+      updated_at: sq.integer(&prep.statement, 1),
+    })
+  }
+  return rows.items
+}

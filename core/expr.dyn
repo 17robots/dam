@@ -1,0 +1,497 @@
+// Typed input resolution and ${input.*}, ${ref.<res>.<attr>}, ${secret.*} expression evaluator for dam.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub struct InputValue {
+  name: str,
+  value: *const dcf.Value,
+  as_text: str,
+  sensitive: bool,
+}
+
+pub struct InputResolveResult {
+  inputs: []InputValue,
+  ok: bool,
+  error: str,
+}
+
+pub struct ResourceOutputsEntry {
+  address: str,
+  outputs: *const dcf.Value,
+}
+
+pub struct EvalResult {
+  value: *const dcf.Value,
+  has_unknown: bool,
+  has_sensitive: bool,
+  ok: bool,
+  error: str,
+}
+
+pub fn make_string_val(arena: *mem.Arena, text: str) *dcf.Value {
+  v := mem.push<dcf.Value>(arena)
+  v.* = dcf.Value{ kind: .String, text: text }
+  return v
+}
+
+pub fn make_table_val(arena: *mem.Arena) *dcf.Value {
+  v := mem.push<dcf.Value>(arena)
+  v.* = dcf.Value{ kind: .Table }
+  return v
+}
+
+pub fn make_list_val(arena: *mem.Arena) *dcf.Value {
+  v := mem.push<dcf.Value>(arena)
+  v.* = dcf.Value{ kind: .List }
+  return v
+}
+
+pub fn table_add(table: *dcf.Value, key: str, child: *dcf.Value) {
+  child.key = key
+  child.next = nil
+  if table.first == nil {
+    table.first = child
+    table.last = child
+  } else {
+    table.last.next = child
+    table.last = child
+  }
+  table.count += 1
+}
+
+pub fn list_add(list: *dcf.Value, child: *dcf.Value) {
+  child.key = ""
+  child.next = nil
+  if list.first == nil {
+    list.first = child
+    list.last = child
+  } else {
+    list.last.next = child
+    list.last = child
+  }
+  list.count += 1
+}
+
+pub fn clone_dcf_node(arena: *mem.Arena, src: *const dcf.Value) *dcf.Value {
+  out := mem.push<dcf.Value>(arena)
+  out.* = src.*
+  out.first = nil
+  out.last = nil
+  out.next = nil
+  out.count = 0
+  if src.kind == .Table {
+    child := src.first
+    for child != nil {
+      table_add(out, child.key, clone_dcf_node(arena, child))
+      child = child.next
+    }
+  } else if src.kind == .List {
+    child := src.first
+    for child != nil {
+      list_add(out, clone_dcf_node(arena, child))
+      child = child.next
+    }
+  }
+  return out
+}
+
+// Formats a scalar DCF value into plain text for string interpolation.
+pub fn value_to_interp_text(arena: *mem.Arena, v: *const dcf.Value) str {
+  case dcf.kind(v) {
+    .String => return v.text
+    .Integer => {
+      if v.negative {
+        return strings.format(arena, "-{}", v.magnitude)
+      }
+      return strings.format(arena, "{}", v.magnitude)
+    }
+    .Float => return v.text
+    .Bool => {
+      if v.boolean { return "true" }
+      return "false"
+    }
+    .Duration => return v.text
+    .Size => return v.text
+    _ => return trim_ascii(dcf.format_value(arena, v))
+  }
+}
+
+fn dcf_kind_matches_input_type(v: *const dcf.Value, expected: str) bool {
+  k := dcf.kind(v)
+  if bytes.equal(expected, "string") { return k == .String }
+  if bytes.equal(expected, "int") { return k == .Integer }
+  if bytes.equal(expected, "float") { return k == .Float || k == .Integer }
+  if bytes.equal(expected, "bool") { return k == .Bool }
+  if bytes.equal(expected, "duration") { return k == .Duration }
+  if bytes.equal(expected, "size") { return k == .Size }
+  return true
+}
+
+fn parse_cli_input_value(arena: *mem.Arena, raw: str, expected: str) *const dcf.Value!io.IoErr {
+  if bytes.equal(expected, "string") {
+    return make_string_val(arena, raw)
+  }
+  // Parse scalar via DCF parser using a synthetic `v = <raw>` document so int/float/bool/duration/size work natively.
+  doc := strings.format(arena, "v = {}\n", raw)
+  problem: dcf.Problem
+  tree := dcf.parse_tree(arena, doc, &problem) catch {
+    fail .InvalidInput
+  }
+  val := dcf.get(tree, "v")
+  if !dcf_kind_matches_input_type(val, expected) {
+    fail .InvalidInput
+  }
+  return val
+}
+
+// Resolves all declared stack inputs using precedence: CLI --var > --vars-file > stack default.
+pub fn resolve_inputs(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+) InputResolveResult {
+  out := array.make<InputValue>(arena)
+
+  // Reject unknown CLI vars not declared in stack.inputs (when inputs are declared).
+  for cv in cli_vars {
+    found := false
+    for decl in stack.inputs {
+      if bytes.equal(decl.name, cv.key) {
+        found = true
+        break
+      }
+    }
+    if !found {
+      return InputResolveResult{
+        ok: false,
+        error: strings.format(arena, "unknown input variable '{}' passed via --var", cv.key),
+      }
+    }
+  }
+
+  for decl in stack.inputs {
+    chosen: *const dcf.Value = nil
+
+    // 1. Check CLI --var override
+    for cv in cli_vars {
+      if bytes.equal(cv.key, decl.name) {
+        parsed := parse_cli_input_value(arena, cv.value, decl.type_name) catch {
+          return InputResolveResult{
+            ok: false,
+            error: strings.format(arena, "input '{}' expects type '{}', got '{}'", decl.name, decl.type_name, cv.value),
+          }
+        }
+        chosen = parsed
+      }
+    }
+
+    // 2. Check --vars-file table
+    if chosen == nil && vars_file != nil && dcf.kind(vars_file) == .Table {
+      fv := dcf.get(vars_file, decl.name)
+      if !dcf.is_missing(fv) {
+        if !dcf_kind_matches_input_type(fv, decl.type_name) {
+          return InputResolveResult{
+            ok: false,
+            error: strings.format(arena, "vars-file input '{}' expects type '{}'", decl.name, decl.type_name),
+          }
+        }
+        chosen = fv
+      }
+    }
+
+    // 3. Fallback to default
+    if chosen == nil && decl.has_default {
+      if !dcf_kind_matches_input_type(decl.default_val, decl.type_name) {
+        return InputResolveResult{
+          ok: false,
+          error: strings.format(arena, "default for input '{}' does not match type '{}'", decl.name, decl.type_name),
+        }
+      }
+      chosen = decl.default_val
+    }
+
+    if chosen == nil {
+      return InputResolveResult{
+        ok: false,
+        error: strings.format(arena, "missing required input '{}' (type {})", decl.name, decl.type_name),
+      }
+    }
+
+    array.push(&out, InputValue{
+      name: decl.name,
+      value: chosen,
+      as_text: value_to_interp_text(arena, chosen),
+      sensitive: decl.sensitive,
+    })
+  }
+
+  return InputResolveResult{ inputs: out.items, ok: true }
+}
+
+// Walks any DCF value and collects every resource address referenced via `${ref.<addr>.<attr>}`.
+pub fn extract_resource_refs(arena: *mem.Arena, val: *const dcf.Value) []str {
+  refs := array.make<str>(arena)
+  collect_refs_walk(arena, val, &refs)
+  return refs.items
+}
+
+fn push_unique_str(list: *array.Array<str>, value: str) {
+  for existing in list.items {
+    if bytes.equal(existing, value) { return }
+  }
+  array.push(list, value)
+}
+
+fn collect_refs_walk(arena: *mem.Arena, val: *const dcf.Value, out: *array.Array<str>) {
+  case dcf.kind(val) {
+    .String => {
+      scan_string_refs(val.text, out)
+    }
+    .List => {
+      item := val.first
+      for item != nil {
+        collect_refs_walk(arena, item, out)
+        item = item.next
+      }
+    }
+    .Table => {
+      child := val.first
+      for child != nil {
+        collect_refs_walk(arena, child, out)
+        child = child.next
+      }
+    }
+    _ => {}
+  }
+}
+
+fn scan_string_refs(text: []const u8, out: *array.Array<str>) {
+  i: usize = 0
+  for i + 2 < text.len {
+    if text[i] == '$' && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close < text.len {
+        expr := trim_ascii(text[i + 2..close])
+        if bytes.starts_with(expr, "ref.") {
+          rest := expr[4..]
+          dot := find_dot(rest)
+          if dot > 0 && dot < rest.len {
+            push_unique_str(out, rest[..dot])
+          }
+        }
+        i = close + 1
+        continue
+      }
+    }
+    i += 1
+  }
+}
+
+fn find_close_brace(text: []const u8, start: usize) usize {
+  i := start
+  for i < text.len {
+    if text[i] == '}' { return i }
+    i += 1
+  }
+  return text.len
+}
+
+fn find_dot(text: []const u8) usize {
+  for i in 0..text.len {
+    if text[i] == '.' { return i }
+  }
+  return text.len
+}
+
+fn lookup_input(inputs: []const InputValue, name: str) *const InputValue {
+  for i in 0..inputs.len {
+    if bytes.equal(inputs[i].name, name) { return &inputs[i] }
+  }
+  return nil
+}
+
+fn lookup_output_attr(outputs: []const ResourceOutputsEntry, res_addr: str, attr: str) *const dcf.Value {
+  for entry in outputs {
+    if bytes.equal(entry.address, res_addr) && entry.outputs != nil {
+      v := dcf.get(entry.outputs, attr)
+      if !dcf.is_missing(v) { return v }
+      return nil
+    }
+  }
+  return nil
+}
+
+fn lookup_resource_known(outputs: []const ResourceOutputsEntry, res_addr: str) bool {
+  for entry in outputs {
+    if bytes.equal(entry.address, res_addr) && entry.outputs != nil {
+      return true
+    }
+  }
+  return false
+}
+
+// Evaluates `${input.*}`, `${ref.<res>.<attr>}`, and `${secret.*}` across a DCF tree.
+// When `mask_sensitive` is true (used for `dam plan` / display), sensitive inputs & secrets render as `<sensitive>`.
+pub fn eval_value(
+  arena: *mem.Arena,
+  val: *const dcf.Value,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  allow_unknown: bool,
+  mask_sensitive: bool,
+) EvalResult {
+  case dcf.kind(val) {
+    .String => {
+      return eval_string(arena, val.text, inputs, live_outputs, store, allow_unknown, mask_sensitive)
+    }
+    .List => {
+      list := make_list_val(arena)
+      has_unk := false
+      has_sens := false
+      item := val.first
+      for item != nil {
+        sub := eval_value(arena, item, inputs, live_outputs, store, allow_unknown, mask_sensitive)
+        if !sub.ok { return sub }
+        if sub.has_unknown { has_unk = true }
+        if sub.has_sensitive { has_sens = true }
+        list_add(list, clone_dcf_node(arena, sub.value))
+        item = item.next
+      }
+      return EvalResult{ value: list, has_unknown: has_unk, has_sensitive: has_sens, ok: true }
+    }
+    .Table => {
+      tbl := make_table_val(arena)
+      has_unk := false
+      has_sens := false
+      child := val.first
+      for child != nil {
+        sub := eval_value(arena, child, inputs, live_outputs, store, allow_unknown, mask_sensitive)
+        if !sub.ok { return sub }
+        if sub.has_unknown { has_unk = true }
+        if sub.has_sensitive { has_sens = true }
+        table_add(tbl, child.key, clone_dcf_node(arena, sub.value))
+        child = child.next
+      }
+      return EvalResult{ value: tbl, has_unknown: has_unk, has_sensitive: has_sens, ok: true }
+    }
+    _ => {
+      return EvalResult{ value: val, ok: true }
+    }
+  }
+}
+
+fn eval_single_token(
+  arena: *mem.Arena,
+  expr: str,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  allow_unknown: bool,
+  mask_sensitive: bool,
+) EvalResult {
+  if bytes.starts_with(expr, "input.") {
+    name := expr[6..]
+    inp := lookup_input(inputs, name)
+    if inp == nil {
+      return EvalResult{ ok: false, error: strings.format(arena, "unknown input '{}'", name) }
+    }
+    if inp.sensitive && mask_sensitive {
+      return EvalResult{ value: make_string_val(arena, "<sensitive>"), has_sensitive: true, ok: true }
+    }
+    return EvalResult{ value: inp.value, has_sensitive: inp.sensitive, ok: true }
+  }
+
+  if bytes.starts_with(expr, "secret.") {
+    name := expr[7..]
+    if mask_sensitive {
+      return EvalResult{ value: make_string_val(arena, "<sensitive>"), has_sensitive: true, ok: true }
+    }
+    if store == nil || !store.open {
+      return EvalResult{ ok: false, error: strings.format(arena, "cannot resolve secret '{}' without state store", name) }
+    }
+    plain := get_secret(arena, store, name) catch {
+      return EvalResult{ ok: false, error: strings.format(arena, "secret '{}' not found in state store", name) }
+    }
+    return EvalResult{ value: make_string_val(arena, plain), has_sensitive: true, ok: true }
+  }
+
+  if bytes.starts_with(expr, "ref.") {
+    rest := expr[4..]
+    dot := find_dot(rest)
+    if dot == 0 || dot + 1 >= rest.len {
+      return EvalResult{ ok: false, error: strings.format(arena, "invalid ref syntax '${{{}}}' (expected ref.<resource>.<attr>)", expr) }
+    }
+    res_addr := rest[..dot]
+    attr := rest[dot + 1..]
+    found := lookup_output_attr(live_outputs, res_addr, attr)
+    if found != nil {
+      return EvalResult{ value: found, ok: true }
+    }
+    if allow_unknown {
+      return EvalResult{ value: make_string_val(arena, "<known after apply>"), has_unknown: true, ok: true }
+    }
+    if !lookup_resource_known(live_outputs, res_addr) {
+      return EvalResult{ ok: false, error: strings.format(arena, "referenced resource '{}' has no outputs yet", res_addr) }
+    }
+    return EvalResult{ ok: false, error: strings.format(arena, "resource '{}' has no output attribute '{}'", res_addr, attr) }
+  }
+
+  return EvalResult{ ok: false, error: strings.format(arena, "unknown expression '${{{}}}'", expr) }
+}
+
+fn eval_string(
+  arena: *mem.Arena,
+  text: []const u8,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  allow_unknown: bool,
+  mask_sensitive: bool,
+) EvalResult {
+  // Fast path: whole string is a single `${...}` token -> preserve exact typed DCF Value (int, size, duration, bool, etc.)!
+  if text.len >= 4 && text[0] == '$' && text[1] == '{' && text[text.len - 1] == '}' {
+    close := find_close_brace(text, 2)
+    if close == text.len - 1 {
+      expr := trim_ascii(text[2..close])
+      return eval_single_token(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive)
+    }
+  }
+
+  // General string interpolation
+  out := strings.Builder{}
+  has_unk := false
+  has_sens := false
+  i: usize = 0
+  for i < text.len {
+    if i + 2 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close < text.len {
+        expr := trim_ascii(text[i + 2..close])
+        tok := eval_single_token(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive)
+        if !tok.ok { return tok }
+        if tok.has_unknown { has_unk = true }
+        if tok.has_sensitive { has_sens = true }
+        strings.append(arena, &out, value_to_interp_text(arena, tok.value))
+        i = close + 1
+        continue
+      }
+    }
+    single: [1]u8 = [text[i]]
+    strings.append(arena, &out, single[..])
+    i += 1
+  }
+  return EvalResult{
+    value: make_string_val(arena, strings.bytes(&out)),
+    has_unknown: has_unk,
+    has_sensitive: has_sens,
+    ok: true,
+  }
+}

@@ -1,0 +1,20 @@
+# Dam Architecture
+
+`dam` is a pure-Dyn, single-binary Infrastructure as Code engine designed to compose cleanly alongside `desk` via DCF 0.5:
+
+1. **Schema & Stack Loader (`schemas/`, `core/spec.dyn`)**
+   - Canonical `.schema.dcf` schemas (`input`, `provider`, `resource`, `stack`) are embedded via `schemas/embed.dyn`.
+   - Environments compose via DCF `use` / `extend` (e.g. `prod_stack.dcf` extending `local_stack.dcf`) plus typed `--vars-file` DCF overlays.
+2. **Expression & Input Engine (`core/expr.dyn`)**
+   - Resolves typed inputs (`CLI --var` > `--vars-file` > stack default) with strict type validation (`string | int | float | bool | duration | size`).
+   - Evaluates `${input.*}`, `${ref.<resource>.<attr>}`, and `${secret.*}` across arbitrary nested DCF trees, preserving exact DCF scalar types on single-token expressions and redacting sensitive values in plan/state snapshots.
+3. **Dependency Graph (`core/graph.dyn`)**
+   - Extracts implicit `${ref.<resource>.<attr>}` edges + explicit `depends_on` edges.
+   - Validates every reference target statically and runs deterministic Kahn's topological sort (`apply_order` + reverse `destroy_order`) with cycle reporting.
+4. **State Store & Secrets (`core/store.dyn`, `core/crypto.dyn`)**
+   - Embedded SQLite (`vendor/sqlite`, WAL mode) with exclusive state locking (`state_lock`), tracked resource props/hashes/outputs, stack outputs, run audit history, and ChaCha20-Poly1305 AEAD-encrypted secrets (`0600` `master.key`).
+5. **Provider Engine (`core/provider.dyn`)**
+   - Built-in `local` provider (`local.dir`, `local.file`, `local.template_dcf`, `local.exec`) with SHA-256 content drift detection.
+   - Out-of-process HTTP provider plugin protocol (`kind = http`, `POST /read`, `/create`, `/update`, `/delete`) exchanging JSON `{ address, kind, provider_id, props }` ↔ `{ exists, drifted, provider_id, outputs }`.
+6. **Reconciliation Engine (`core/engine.dyn`)**
+   - `plan_stack`, `apply_stack`, `refresh_stack`, `destroy_stack` with live provider reads, automatic drift repair, orphan cleanup, and clean `.dcf` output generation.

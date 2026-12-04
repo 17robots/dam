@@ -1,0 +1,325 @@
+// DCF stack loading, schema validation, and typed spec decoding for dam.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+pub struct KvPair {
+  key: str,
+  value: str,
+}
+
+pub struct InputSpec {
+  name: str,
+  type_name: str,
+  has_default: bool,
+  default_val: *const dcf.Value,
+  description: str,
+  sensitive: bool,
+}
+
+pub struct ProviderSpec {
+  kind: str,
+  name: str,
+  endpoint: str,
+  auth_header: str,
+}
+
+pub struct ResourceSpec {
+  address: str,
+  kind: str,
+  provider_name: str,
+  resource_type: str,
+  depends_on: []str,
+  props: *const dcf.Value,
+  triggers: []KvPair,
+}
+
+pub struct OutputSpec {
+  name: str,
+  value: *const dcf.Value,
+}
+
+pub struct StackSpec {
+  name: str,
+  state_driver: str,
+  state_path: str,
+  providers: []ProviderSpec,
+  inputs: []InputSpec,
+  resources: []ResourceSpec,
+  outputs: []OutputSpec,
+  canonical_dcf: str,
+  stack_hash: str,
+}
+
+pub struct StackLoadResult {
+  stack: StackSpec,
+  ok: bool,
+  error: str,
+}
+
+fn dir_of(path: []const u8) []const u8 {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return "."
+}
+
+fn join_path(arena: *mem.Arena, base_dir: []const u8, rel: []const u8) []const u8 {
+  if rel.len > 0 && rel[0] == '/' { return rel }
+  clean := rel
+  for bytes.starts_with(clean, "./") { clean = clean[2..] }
+  if base_dir.len == 0 || bytes.equal(base_dir, ".") { return clean }
+  if bytes.equal(base_dir, "/") { return strings.format(arena, "/{}", clean) }
+  return strings.format(arena, "{}/{}", base_dir, clean)
+}
+
+fn fs_loader_fn(arena: *mem.Arena, _user: rawptr, base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
+  resolved := join_path(arena, dir_of(base_path), import_path)
+  data := fs.read_all(arena, resolved, 16 * mem.MiB) catch {
+    return dcf.SchemaLoadResult{
+      ok: false,
+      resolved_path: resolved,
+      error_message: strings.format(arena, "cannot read imported file '{}'", resolved),
+    }
+  }
+  return dcf.SchemaLoadResult{ ok: true, source: data, resolved_path: resolved }
+}
+
+fn embedded_schema_loader_fn(arena: *mem.Arena, _user: rawptr, _base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
+  clean := import_path
+  for bytes.starts_with(clean, "./") { clean = clean[2..] }
+  if bytes.ends_with(clean, "input.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.InputSchemaSrc, resolved_path: "embedded/input.schema.dcf" }
+  }
+  if bytes.ends_with(clean, "provider.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.ProviderSchemaSrc, resolved_path: "embedded/provider.schema.dcf" }
+  }
+  if bytes.ends_with(clean, "resource.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.ResourceSchemaSrc, resolved_path: "embedded/resource.schema.dcf" }
+  }
+  if bytes.ends_with(clean, "stack.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.StackSchemaSrc, resolved_path: "embedded/stack.schema.dcf" }
+  }
+  return dcf.SchemaLoadResult{
+    ok: false,
+    resolved_path: import_path,
+    error_message: strings.format(arena, "unknown embedded schema '{}'", import_path),
+  }
+}
+
+fn load_embedded_stack_schema(arena: *mem.Arena, problem: *dcf.Problem) *const dcf.Schema!dcf.Err {
+  loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
+  return try dcf.schema_with_loader(arena, schemas.StackSchemaSrc, "embedded/stack.schema.dcf", &loader, problem)
+}
+
+pub fn load_stack_file(arena: *mem.Arena, path: str) StackLoadResult {
+  source := fs.read_all(arena, path, 16 * mem.MiB) catch {
+    return StackLoadResult{ ok: false, error: strings.format(arena, "cannot read stack '{}'", path) }
+  }
+  return parse_stack_source(arena, source, path)
+}
+
+pub fn parse_stack_source(arena: *mem.Arena, source: []const u8, base_path: str) StackLoadResult {
+  problem: dcf.Problem
+  loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
+  raw_val := dcf.parse_tree_with_loader(arena, source, base_path, &loader, &problem) catch {
+    return StackLoadResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+  stack_schema := load_embedded_stack_schema(arena, &problem) catch {
+    return StackLoadResult{ ok: false, error: strings.format(arena, "internal schema error: {}", dcf.describe(arena, &problem)) }
+  }
+  problems := dcf.check_all(arena, raw_val, stack_schema)
+  if problems.len > 0 {
+    b := strings.Builder{}
+    for i in 0..problems.len {
+      if i > 0 { strings.append(arena, &b, "\n") }
+      strings.append(arena, &b, dcf.describe(arena, &problems[i]))
+    }
+    return StackLoadResult{ ok: false, error: strings.bytes(&b) }
+  }
+  resolved := dcf.resolve(arena, raw_val, stack_schema, &problem) catch {
+    return StackLoadResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+  return decode_stack_value(arena, resolved)
+}
+
+// Loads a `--vars-file` DCF file into a root DCF Value table (supports `use`/`extend`).
+pub fn load_vars_dcf_file(arena: *mem.Arena, path: str) *const dcf.Value!io.IoErr {
+  source := try fs.read_all(arena, path, 4 * mem.MiB)
+  problem: dcf.Problem
+  loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
+  val := dcf.parse_tree_with_loader(arena, source, path, &loader, &problem) catch {
+    fail .InvalidInput
+  }
+  return val
+}
+
+fn val_str(v: *const dcf.Value, fallback: str) str {
+  if dcf.kind(v) == .String { return v.text }
+  return fallback
+}
+
+fn val_bool(v: *const dcf.Value, fallback: bool) bool {
+  if dcf.kind(v) == .Bool { return v.boolean }
+  return fallback
+}
+
+fn decode_string_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) != .List { return [] }
+  list := array.make<str>(arena)
+  item := v.first
+  for item != nil {
+    if dcf.kind(item) == .String { array.push(&list, item.text) }
+    item = item.next
+  }
+  return list.items
+}
+
+fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
+  if dcf.kind(v) != .Table { return [] }
+  list := array.make<KvPair>(arena)
+  child := v.first
+  for child != nil {
+    if dcf.kind(child) == .String {
+      array.push(&list, KvPair{ key: child.key, value: child.text })
+    }
+    child = child.next
+  }
+  return list.items
+}
+
+fn split_kind(kind: str) [2]str {
+  dot: usize = kind.len
+  for i in 0..kind.len {
+    if kind[i] == '.' {
+      dot = i
+      break
+    }
+  }
+  if dot == kind.len {
+    return ["local", kind]
+  }
+  return [kind[..dot], kind[dot + 1..]]
+}
+
+fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult {
+  canonical := dcf.format_value(arena, root)
+  stack := StackSpec{
+    name: val_str(dcf.get(root, "name"), "default"),
+    state_driver: "sqlite",
+    state_path: ".dam/state.db",
+    canonical_dcf: canonical,
+    stack_hash: short_hash(arena, canonical),
+  }
+
+  state_val := dcf.get(root, "state")
+  if dcf.kind(state_val) == .Table {
+    stack.state_driver = val_str(dcf.get(state_val, "driver"), "sqlite")
+    stack.state_path = val_str(dcf.get(state_val, "path"), ".dam/state.db")
+  }
+
+  // Providers (builtin `local` is always implicitly available)
+  provs := array.make<ProviderSpec>(arena)
+  p_node := dcf.get(root, "providers")
+  if dcf.kind(p_node) == .List {
+    item := p_node.first
+    for item != nil {
+      array.push(&provs, ProviderSpec{
+        kind: val_str(dcf.get(item, "kind"), "builtin"),
+        name: val_str(dcf.get(item, "name"), "local"),
+        endpoint: val_str(dcf.get(item, "endpoint"), ""),
+        auth_header: val_str(dcf.get(item, "auth_header"), ""),
+      })
+      item = item.next
+    }
+  }
+  stack.providers = provs.items
+
+  // Inputs
+  inputs := array.make<InputSpec>(arena)
+  in_node := dcf.get(root, "inputs")
+  if dcf.kind(in_node) == .Table {
+    child := in_node.first
+    for child != nil {
+      def := dcf.get(child, "default")
+      array.push(&inputs, InputSpec{
+        name: child.key,
+        type_name: val_str(dcf.get(child, "type"), "string"),
+        has_default: !dcf.is_missing(def),
+        default_val: def,
+        description: val_str(dcf.get(child, "description"), ""),
+        sensitive: val_bool(dcf.get(child, "sensitive"), false),
+      })
+      child = child.next
+    }
+  }
+  stack.inputs = inputs.items
+
+  // Resources
+  res_list := array.make<ResourceSpec>(arena)
+  r_node := dcf.get(root, "resources")
+  if dcf.kind(r_node) == .Table {
+    child := r_node.first
+    for child != nil {
+      kind_str := val_str(dcf.get(child, "kind"), "")
+      parts := split_kind(kind_str)
+      array.push(&res_list, ResourceSpec{
+        address: child.key,
+        kind: kind_str,
+        provider_name: parts[0],
+        resource_type: parts[1],
+        depends_on: decode_string_list(arena, dcf.get(child, "depends_on")),
+        props: dcf.get(child, "props"),
+        triggers: decode_kv_map(arena, dcf.get(child, "triggers")),
+      })
+      child = child.next
+    }
+  }
+  stack.resources = res_list.items
+
+  // Outputs
+  out_list := array.make<OutputSpec>(arena)
+  o_node := dcf.get(root, "outputs")
+  if dcf.kind(o_node) == .Table {
+    child := o_node.first
+    for child != nil {
+      array.push(&out_list, OutputSpec{
+        name: child.key,
+        value: child,
+      })
+      child = child.next
+    }
+  }
+  stack.outputs = out_list.items
+
+  return StackLoadResult{ stack: stack, ok: true }
+}
+
+pub fn find_resource_spec(stack: *const StackSpec, address: str) *const ResourceSpec {
+  for i in 0..stack.resources.len {
+    if bytes.equal(stack.resources[i].address, address) {
+      return &stack.resources[i]
+    }
+  }
+  return nil
+}
+
+pub fn find_provider_spec(stack: *const StackSpec, name: str) *const ProviderSpec {
+  for i in 0..stack.providers.len {
+    if bytes.equal(stack.providers[i].name, name) {
+      return &stack.providers[i]
+    }
+  }
+  return nil
+}

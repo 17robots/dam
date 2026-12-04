@@ -1,0 +1,556 @@
+// Provider CRUD dispatcher for dam:
+// 1. Built-in `local` provider: local.dir, local.file, local.template_dcf, local.exec
+// 2. Out-of-process HTTP Provider Plugin protocol (POST /read, /create, /update, /delete)
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use "std/process"
+use "std/time"
+use dcf "../deps/dcf"
+
+pub struct ProviderResult {
+  exists: bool,
+  drifted: bool,
+  provider_id: str,
+  outputs: *const dcf.Value,
+  ok: bool,
+  error: str,
+}
+
+// Dispatches a provider Read (for drift detection & refresh).
+pub fn provider_read(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  state: *const ResourceState,
+  desired_props: *const dcf.Value,
+) ProviderResult {
+  if bytes.equal(state.provider, "local") {
+    return local_read(arena, state, desired_props)
+  }
+  prov := find_provider_spec(stack, state.provider)
+  if prov == nil || !bytes.equal(prov.kind, "http") {
+    return ProviderResult{ ok: false, error: strings.format(arena, "unknown provider '{}'", state.provider) }
+  }
+  return http_provider_call(arena, prov, "/read", state.address, state.kind, state.provider_id, desired_props)
+}
+
+// Dispatches a provider Create.
+pub fn provider_create(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  spec: *const ResourceSpec,
+  props: *const dcf.Value,
+) ProviderResult {
+  if bytes.equal(spec.provider_name, "local") {
+    return local_apply(arena, spec.resource_type, props, false)
+  }
+  prov := find_provider_spec(stack, spec.provider_name)
+  if prov == nil || !bytes.equal(prov.kind, "http") {
+    return ProviderResult{ ok: false, error: strings.format(arena, "unknown provider '{}'", spec.provider_name) }
+  }
+  return http_provider_call(arena, prov, "/create", spec.address, spec.kind, "", props)
+}
+
+// Dispatches a provider Update.
+pub fn provider_update(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  spec: *const ResourceSpec,
+  provider_id: str,
+  props: *const dcf.Value,
+) ProviderResult {
+  if bytes.equal(spec.provider_name, "local") {
+    return local_apply(arena, spec.resource_type, props, true)
+  }
+  prov := find_provider_spec(stack, spec.provider_name)
+  if prov == nil || !bytes.equal(prov.kind, "http") {
+    return ProviderResult{ ok: false, error: strings.format(arena, "unknown provider '{}'", spec.provider_name) }
+  }
+  return http_provider_call(arena, prov, "/update", spec.address, spec.kind, provider_id, props)
+}
+
+// Dispatches a provider Delete.
+pub fn provider_delete(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  state: *const ResourceState,
+) ProviderResult {
+  if bytes.equal(state.provider, "local") {
+    return local_delete(arena, state)
+  }
+  prov := find_provider_spec(stack, state.provider)
+  if prov == nil || !bytes.equal(prov.kind, "http") {
+    return ProviderResult{ ok: false, error: strings.format(arena, "unknown provider '{}'", state.provider) }
+  }
+  props := parse_stored_dcf(arena, state.props_dcf)
+  return http_provider_call(arena, prov, "/delete", state.address, state.kind, state.provider_id, props)
+}
+
+pub fn parse_stored_dcf(arena: *mem.Arena, text: str) *const dcf.Value {
+  if text.len == 0 { return make_table_val(arena) }
+  problem: dcf.Problem
+  v := dcf.parse_tree(arena, text, &problem) catch {
+    return make_table_val(arena)
+  }
+  return v
+}
+
+// --- Built-in `local` provider ---
+
+fn prop_str(props: *const dcf.Value, key: str) str {
+  v := dcf.get(props, key)
+  if dcf.kind(v) == .String { return v.text }
+  return ""
+}
+
+fn prop_str_list(arena: *mem.Arena, props: *const dcf.Value, key: str) []str {
+  v := dcf.get(props, key)
+  if dcf.kind(v) != .List { return [] }
+  list := array.make<str>(arena)
+  item := v.first
+  for item != nil {
+    if dcf.kind(item) == .String { array.push(&list, item.text) }
+    item = item.next
+  }
+  return list.items
+}
+
+fn local_apply(arena: *mem.Arena, rtype: str, props: *const dcf.Value, _is_update: bool) ProviderResult {
+  if bytes.equal(rtype, "dir") {
+    path := prop_str(props, "path")
+    if path.len == 0 {
+      return ProviderResult{ ok: false, error: "local.dir requires props.path" }
+    }
+    fs.make_directory_all(path) catch {
+      return ProviderResult{ ok: false, error: strings.format(arena, "local.dir: failed to create '{}'", path) }
+    }
+    out := make_table_val(arena)
+    table_add(out, "path", make_string_val(arena, path))
+    b := mem.push<dcf.Value>(arena)
+    b.* = dcf.Value{ kind: .Bool, boolean: true }
+    table_add(out, "exists", b)
+    return ProviderResult{ exists: true, provider_id: path, outputs: out, ok: true }
+  }
+
+  if bytes.equal(rtype, "file") {
+    path := prop_str(props, "path")
+    content := prop_str(props, "content")
+    if path.len == 0 {
+      return ProviderResult{ ok: false, error: "local.file requires props.path" }
+    }
+    dir := parent_dir_of(path)
+    if dir.len > 0 && !bytes.equal(dir, ".") {
+      fs.make_directory_all(dir) catch {}
+    }
+    fs.write_all(path, content) catch {
+      return ProviderResult{ ok: false, error: strings.format(arena, "local.file: failed to write '{}'", path) }
+    }
+    digest := sha256_hex(arena, content)
+    out := make_table_val(arena)
+    table_add(out, "path", make_string_val(arena, path))
+    table_add(out, "sha256", make_string_val(arena, digest))
+    sz := mem.push<dcf.Value>(arena)
+    sz.* = dcf.Value{ kind: .Integer, magnitude: #cast(u64, content.len) }
+    table_add(out, "size", sz)
+    return ProviderResult{ exists: true, provider_id: path, outputs: out, ok: true }
+  }
+
+  if bytes.equal(rtype, "template_dcf") {
+    path := prop_str(props, "path")
+    data := dcf.get(props, "data")
+    if path.len == 0 || dcf.kind(data) != .Table {
+      return ProviderResult{ ok: false, error: "local.template_dcf requires props.path and props.data table" }
+    }
+    dir := parent_dir_of(path)
+    if dir.len > 0 && !bytes.equal(dir, ".") {
+      fs.make_directory_all(dir) catch {}
+    }
+    rendered := dcf.format_value(arena, data)
+    fs.write_all(path, rendered) catch {
+      return ProviderResult{ ok: false, error: strings.format(arena, "local.template_dcf: failed to write '{}'", path) }
+    }
+    digest := sha256_hex(arena, rendered)
+    out := make_table_val(arena)
+    table_add(out, "path", make_string_val(arena, path))
+    table_add(out, "sha256", make_string_val(arena, digest))
+    sz := mem.push<dcf.Value>(arena)
+    sz.* = dcf.Value{ kind: .Integer, magnitude: #cast(u64, rendered.len) }
+    table_add(out, "size", sz)
+    return ProviderResult{ exists: true, provider_id: path, outputs: out, ok: true }
+  }
+
+  if bytes.equal(rtype, "exec") {
+    cmd := prop_str_list(arena, props, "create_cmd")
+    workdir := prop_str(props, "workdir")
+    if cmd.len == 0 {
+      return ProviderResult{ ok: false, error: "local.exec requires props.create_cmd" }
+    }
+    cap := run_exec_cmd(arena, cmd, workdir) catch {
+      return ProviderResult{ ok: false, error: "local.exec create_cmd failed to run" }
+    }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+      return ProviderResult{
+        ok: false,
+        error: strings.format(arena, "local.exec create_cmd exited with code {}: {}", cap.exit.code, trim_ascii(cap.errors)),
+      }
+    }
+    stdout := trim_ascii(cap.output)
+    out := make_table_val(arena)
+    table_add(out, "stdout", make_string_val(arena, stdout))
+    code_v := mem.push<dcf.Value>(arena)
+    code_v.* = dcf.Value{ kind: .Integer, magnitude: #cast(u64, cap.exit.code) }
+    table_add(out, "exit_code", code_v)
+    return ProviderResult{ exists: true, provider_id: short_hash(arena, stdout), outputs: out, ok: true }
+  }
+
+  return ProviderResult{ ok: false, error: strings.format(arena, "unknown local resource type 'local.{}'", rtype) }
+}
+
+fn local_read(arena: *mem.Arena, state: *const ResourceState, _desired_props: *const dcf.Value) ProviderResult {
+  stored_props := parse_stored_dcf(arena, state.props_dcf)
+  stored_outs := parse_stored_dcf(arena, state.outputs_dcf)
+  parts := split_kind_local(state.kind)
+  rtype := parts[1]
+
+  if bytes.equal(rtype, "dir") {
+    path := state.provider_id
+    if path.len == 0 { path = prop_str(stored_props, "path") }
+    if !fs.exists(path) {
+      return ProviderResult{ exists: false, drifted: true, provider_id: path, outputs: make_table_val(arena), ok: true }
+    }
+    out := make_table_val(arena)
+    table_add(out, "path", make_string_val(arena, path))
+    b := mem.push<dcf.Value>(arena)
+    b.* = dcf.Value{ kind: .Bool, boolean: true }
+    table_add(out, "exists", b)
+    return ProviderResult{ exists: true, drifted: false, provider_id: path, outputs: out, ok: true }
+  }
+
+  if bytes.equal(rtype, "file") || bytes.equal(rtype, "template_dcf") {
+    path := state.provider_id
+    if path.len == 0 { path = prop_str(stored_props, "path") }
+    if !fs.exists(path) {
+      return ProviderResult{ exists: false, drifted: true, provider_id: path, outputs: make_table_val(arena), ok: true }
+    }
+    live_bytes := fs.read_all(arena, path, 16 * mem.MiB) catch {
+      return ProviderResult{ exists: false, drifted: true, provider_id: path, outputs: make_table_val(arena), ok: true }
+    }
+    live_sha := sha256_hex(arena, live_bytes)
+    prev_sha := prop_str(stored_outs, "sha256")
+    drifted := bytes.equal(state.status, "drifted") || (prev_sha.len > 0 && !bytes.equal(live_sha, prev_sha))
+    if _desired_props != nil && dcf.kind(_desired_props) == .Table {
+      if bytes.equal(rtype, "file") {
+        desired_sha := sha256_hex(arena, prop_str(_desired_props, "content"))
+        if !bytes.equal(live_sha, desired_sha) { drifted = true }
+      } else {
+        data := dcf.get(_desired_props, "data")
+        if dcf.kind(data) == .Table {
+          desired_sha := sha256_hex(arena, dcf.format_value(arena, data))
+          if !bytes.equal(live_sha, desired_sha) { drifted = true }
+        }
+      }
+    }
+
+    out := make_table_val(arena)
+    table_add(out, "path", make_string_val(arena, path))
+    table_add(out, "sha256", make_string_val(arena, live_sha))
+    sz := mem.push<dcf.Value>(arena)
+    sz.* = dcf.Value{ kind: .Integer, magnitude: #cast(u64, live_bytes.len) }
+    table_add(out, "size", sz)
+    return ProviderResult{ exists: true, drifted: drifted, provider_id: path, outputs: out, ok: true }
+  }
+
+  if bytes.equal(rtype, "exec") {
+    read_cmd := prop_str_list(arena, stored_props, "read_cmd")
+    workdir := prop_str(stored_props, "workdir")
+    if read_cmd.len == 0 {
+      return ProviderResult{ exists: true, drifted: false, provider_id: state.provider_id, outputs: stored_outs, ok: true }
+    }
+    cap := run_exec_cmd(arena, read_cmd, workdir) catch {
+      return ProviderResult{ exists: false, drifted: true, provider_id: state.provider_id, outputs: stored_outs, ok: true }
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      return ProviderResult{ exists: false, drifted: true, provider_id: state.provider_id, outputs: make_table_val(arena), ok: true }
+    }
+    return ProviderResult{ exists: true, drifted: false, provider_id: state.provider_id, outputs: stored_outs, ok: true }
+  }
+
+  return ProviderResult{ exists: true, drifted: false, provider_id: state.provider_id, outputs: stored_outs, ok: true }
+}
+
+fn local_delete(arena: *mem.Arena, state: *const ResourceState) ProviderResult {
+  stored_props := parse_stored_dcf(arena, state.props_dcf)
+  parts := split_kind_local(state.kind)
+  rtype := parts[1]
+
+  if bytes.equal(rtype, "file") || bytes.equal(rtype, "template_dcf") {
+    path := state.provider_id
+    if path.len == 0 { path = prop_str(stored_props, "path") }
+    if path.len > 0 && fs.exists(path) {
+      fs.remove(path) catch {
+        return ProviderResult{ ok: false, error: strings.format(arena, "local.file: failed to remove '{}'", path) }
+      }
+    }
+    return ProviderResult{ exists: false, ok: true }
+  }
+
+  if bytes.equal(rtype, "dir") {
+    path := state.provider_id
+    if path.len == 0 { path = prop_str(stored_props, "path") }
+    if path.len > 0 && fs.exists(path) {
+      fs.remove_directory(path) catch {
+        // Directory may contain unmanaged files; fail gracefully with message.
+        return ProviderResult{ ok: false, error: strings.format(arena, "local.dir: failed to remove '{}' (not empty?)", path) }
+      }
+    }
+    return ProviderResult{ exists: false, ok: true }
+  }
+
+  if bytes.equal(rtype, "exec") {
+    cmd := prop_str_list(arena, stored_props, "destroy_cmd")
+    workdir := prop_str(stored_props, "workdir")
+    if cmd.len > 0 {
+      cap := run_exec_cmd(arena, cmd, workdir) catch {
+        return ProviderResult{ ok: false, error: "local.exec destroy_cmd failed to spawn" }
+      }
+      if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+        return ProviderResult{
+          ok: false,
+          error: strings.format(arena, "local.exec destroy_cmd exited with code {}", cap.exit.code),
+        }
+      }
+    }
+    return ProviderResult{ exists: false, ok: true }
+  }
+
+  return ProviderResult{ exists: false, ok: true }
+}
+
+fn split_kind_local(kind: str) [2]str {
+  for i in 0..kind.len {
+    if kind[i] == '.' {
+      return [kind[..i], kind[i + 1..]]
+    }
+  }
+  return ["local", kind]
+}
+
+fn inherit_base_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  keys: [4]str = ["PATH", "HOME", "USER", "TMPDIR"]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return list.items
+}
+
+fn resolve_exe(arena: *mem.Arena, name: str) str {
+  for ch in name {
+    if ch == '/' { return name }
+  }
+  found := process.find_executable(arena, name) catch { return "" }
+  return found
+}
+
+fn run_exec_cmd(arena: *mem.Arena, cmd: []const str, workdir: str) process.Captured!io.IoErr {
+  exe := resolve_exe(arena, cmd[0])
+  if exe.len == 0 { fail .NotFound }
+  argv := mem.push_array<[]const u8>(arena, cmd.len)
+  for i in 0..cmd.len { argv[i] = cmd[i] }
+  return try process.capture(
+    arena,
+    exe,
+    argv,
+    process.Options{ environment: inherit_base_env(arena), directory: workdir, group: true },
+    process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 1024 * 1024, error_limit: 256 * 1024 },
+  )
+}
+
+// --- Out-of-process HTTP Provider Plugin Protocol ---
+
+struct ParsedHttpEndpoint {
+  host: str,
+  port: u16,
+  prefix: str,
+  ok: bool,
+}
+
+fn parse_http_endpoint(url: str) ParsedHttpEndpoint {
+  if !bytes.starts_with(url, "http://") {
+    return ParsedHttpEndpoint{ ok: false }
+  }
+  rest := url[7..]
+  slash := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  authority := rest[..slash]
+  prefix: str = ""
+  if slash < rest.len {
+    prefix = rest[slash..]
+    for prefix.len > 0 && prefix[prefix.len - 1] == '/' {
+      prefix = prefix[..prefix.len - 1]
+    }
+  }
+  colon := authority.len
+  for i in 0..authority.len {
+    if authority[i] == ':' {
+      colon = i
+      break
+    }
+  }
+  host := authority[..colon]
+  port: u16 = 80
+  if colon + 1 < authority.len {
+    port = parse.value<u16>(authority[colon + 1..]) catch {
+      return ParsedHttpEndpoint{ ok: false }
+    }
+  }
+  return ParsedHttpEndpoint{ host: host, port: port, prefix: prefix, ok: true }
+}
+
+fn json_to_dcf(arena: *mem.Arena, jv: *const json.Value) *dcf.Value {
+  case json.kind(jv) {
+    .String => return make_string_val(arena, jv.text)
+    .Bool => {
+      v := mem.push<dcf.Value>(arena)
+      v.* = dcf.Value{ kind: .Bool, boolean: jv.boolean }
+      return v
+    }
+    .Number => {
+      // Parse as DCF scalar so integer/float kinds are preserved accurately.
+      doc := strings.format(arena, "v = {}\n", jv.text)
+      problem: dcf.Problem
+      tree := dcf.parse_tree(arena, doc, &problem) catch {
+        return make_string_val(arena, jv.text)
+      }
+      return clone_dcf_node(arena, dcf.get(tree, "v"))
+    }
+    .Array => {
+      list := make_list_val(arena)
+      item := jv.first
+      for item != nil {
+        list_add(list, json_to_dcf(arena, item))
+        item = item.next
+      }
+      return list
+    }
+    .Object => {
+      tbl := make_table_val(arena)
+      child := jv.first
+      for child != nil {
+        table_add(tbl, child.key, json_to_dcf(arena, child))
+        child = child.next
+      }
+      return tbl
+    }
+    _ => return make_string_val(arena, "")
+  }
+}
+
+fn http_provider_call(
+  arena: *mem.Arena,
+  prov: *const ProviderSpec,
+  verb_path: str,
+  address: str,
+  kind: str,
+  provider_id: str,
+  props: *const dcf.Value,
+) ProviderResult {
+  ep := parse_http_endpoint(prov.endpoint)
+  if !ep.ok {
+    return ProviderResult{
+      ok: false,
+      error: strings.format(arena, "provider '{}': unsupported endpoint '{}' (expected http://host:port)", prov.name, prov.endpoint),
+    }
+  }
+  addr_str := strings.format(arena, "{}:{}", ep.host, ep.port)
+  sock_addr := socket.parse_ipv4(addr_str) catch {
+    return ProviderResult{
+      ok: false,
+      error: strings.format(arena, "provider '{}': cannot parse IPv4/localhost address '{}'", prov.name, addr_str),
+    }
+  }
+  conn := net.connect_tcp_ipv4(&sock_addr) catch {
+    return ProviderResult{
+      ok: false,
+      error: strings.format(arena, "provider '{}': failed to connect to {}", prov.name, prov.endpoint),
+    }
+  }
+  defer net.connection_close(&conn)
+
+  props_json := dcf.to_json(arena, props, false)
+  if props_json.len == 0 { props_json = "{}" }
+  body := strings.format(
+    arena,
+    "{{\"address\":{},\"kind\":{},\"provider_id\":{},\"props\":{}}}",
+    json.write_string(arena, address),
+    json.write_string(arena, kind),
+    json.write_string(arena, provider_id),
+    props_json,
+  )
+  target := strings.format(arena, "{}{}", ep.prefix, verb_path)
+  resp := http.client_do_connection(arena, &conn, "POST", target, addr_str, body) catch {
+    return ProviderResult{
+      ok: false,
+      error: strings.format(arena, "provider '{}': HTTP POST {} failed", prov.name, target),
+    }
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return ProviderResult{
+      ok: false,
+      error: strings.format(arena, "provider '{}' returned HTTP {}: {}", prov.name, resp.status, trim_ascii(resp.body)),
+    }
+  }
+
+  parsed := json.parse(arena, resp.body) catch {
+    return ProviderResult{
+      ok: false,
+      error: strings.format(arena, "provider '{}' returned invalid JSON", prov.name),
+    }
+  }
+
+  err_v := json.object_get(parsed, "error")
+  if json.is_string(err_v) && err_v.text.len > 0 {
+    return ProviderResult{ ok: false, error: err_v.text }
+  }
+
+  exists := true
+  ex_v := json.object_get(parsed, "exists")
+  if json.is_bool(ex_v) { exists = ex_v.boolean }
+
+  drifted := false
+  dr_v := json.object_get(parsed, "drifted")
+  if json.is_bool(dr_v) { drifted = dr_v.boolean }
+
+  pid := provider_id
+  pid_v := json.object_get(parsed, "provider_id")
+  if json.is_string(pid_v) { pid = pid_v.text }
+
+  outs_val: *const dcf.Value = make_table_val(arena)
+  outs_v := json.object_get(parsed, "outputs")
+  if json.is_object(outs_v) {
+    outs_val = json_to_dcf(arena, outs_v)
+  }
+
+  return ProviderResult{
+    exists: exists,
+    drifted: drifted,
+    provider_id: pid,
+    outputs: outs_val,
+    ok: true,
+  }
+}

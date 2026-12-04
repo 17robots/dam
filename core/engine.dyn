@@ -1,0 +1,543 @@
+// Core IaC engine for dam:
+// - plan_stack   (refresh live state + detect drift + DAG diff)
+// - apply_stack  (lock state + execute DAG in topological order + write outputs)
+// - refresh_stack (query providers for live state & report drift)
+// - destroy_stack (lock state + destroy in reverse topological order)
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use dcf "../deps/dcf"
+
+pub enum PlanActionKind {
+  Create,
+  Update,
+  DriftRepair,
+  Destroy,
+  Unchanged,
+}
+
+pub struct ResourcePlanItem {
+  kind: PlanActionKind,
+  address: str,
+  resource_kind: str,
+  summary: str,
+  old_hash: str,
+  new_hash: str,
+  has_unknown: bool,
+  has_sensitive: bool,
+}
+
+pub struct StackPlan {
+  stack_name: str,
+  items: []ResourcePlanItem,
+  creates: usize,
+  updates: usize,
+  drifts: usize,
+  destroys: usize,
+  unchanged: usize,
+  has_changes: bool,
+  ok: bool,
+  error: str,
+}
+
+pub struct ApplyResult {
+  plan: StackPlan,
+  created: usize,
+  updated: usize,
+  destroyed: usize,
+  run_id: i64,
+  ok: bool,
+  error: str,
+}
+
+pub struct RefreshResult {
+  checked: usize,
+  drifted: usize,
+  missing: usize,
+  ok: bool,
+  error: str,
+}
+
+pub struct DestroyResult {
+  destroyed: usize,
+  run_id: i64,
+  ok: bool,
+  error: str,
+}
+
+fn find_state(list: []const ResourceState, address: str) *const ResourceState {
+  for i in 0..list.len {
+    if bytes.equal(list[i].address, address) { return &list[i] }
+  }
+  return nil
+}
+
+fn build_live_outputs_map(arena: *mem.Arena, states: []const ResourceState) array.Array<ResourceOutputsEntry> {
+  out := array.make<ResourceOutputsEntry>(arena)
+  for st in states {
+    array.push(&out, ResourceOutputsEntry{
+      address: st.address,
+      outputs: parse_stored_dcf(arena, st.outputs_dcf),
+    })
+  }
+  return out
+}
+
+fn upsert_live_output(list: *array.Array<ResourceOutputsEntry>, address: str, outputs: *const dcf.Value) {
+  for i in 0..list.items.len {
+    if bytes.equal(list.items[i].address, address) {
+      list.items[i].outputs = outputs
+      return
+    }
+  }
+  array.push(list, ResourceOutputsEntry{ address: address, outputs: outputs })
+}
+
+fn compute_props_hash(arena: *mem.Arena, spec: *const ResourceSpec, props: *const dcf.Value) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, spec.kind)
+  strings.append(arena, &b, "\n")
+  strings.append(arena, &b, dcf.format_value(arena, props))
+  for tr in spec.triggers {
+    strings.append(arena, &b, strings.format(arena, "\ntrigger:{}={}", tr.key, tr.value))
+  }
+  return short_hash(arena, strings.bytes(&b))
+}
+
+// Plans changes for `stack` against `store` (including live drift detection).
+pub fn plan_stack(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+) StackPlan {
+  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
+  if !in_res.ok {
+    return StackPlan{ stack_name: stack.name, ok: false, error: in_res.error }
+  }
+  graph := build_graph(arena, stack)
+  if !graph.ok {
+    return StackPlan{ stack_name: stack.name, ok: false, error: graph.error }
+  }
+
+  tracked := list_resources(arena, store) catch []
+  live_outs := build_live_outputs_map(arena, tracked)
+
+  items := array.make<ResourcePlanItem>(arena)
+  creates: usize = 0
+  updates: usize = 0
+  drifts: usize = 0
+  destroys: usize = 0
+  unchanged: usize = 0
+
+  // 1. Evaluate desired resources in topological order
+  for addr in graph.apply_order {
+    spec := find_resource_spec(stack, addr)
+    if spec == nil { continue }
+
+    eval_real := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, true, false)
+    if !eval_real.ok {
+      return StackPlan{ stack_name: stack.name, ok: false, error: strings.format(arena, "resource '{}': {}", addr, eval_real.error) }
+    }
+    desired_hash := compute_props_hash(arena, spec, eval_real.value)
+    prev := find_state(tracked, addr)
+
+    if prev == nil {
+      creates += 1
+      array.push(&items, ResourcePlanItem{
+        kind: .Create,
+        address: addr,
+        resource_kind: spec.kind,
+        summary: strings.format(arena, "create {} ({})", spec.kind, desired_hash),
+        new_hash: desired_hash,
+        has_unknown: eval_real.has_unknown,
+        has_sensitive: eval_real.has_sensitive,
+      })
+      continue
+    }
+
+    // Check live state via provider.read for out-of-band drift.
+    read_res := provider_read(arena, stack, prev, eval_real.value)
+    if read_res.ok && !read_res.exists {
+      drifts += 1
+      array.push(&items, ResourcePlanItem{
+        kind: .DriftRepair,
+        address: addr,
+        resource_kind: spec.kind,
+        summary: strings.format(arena, "recreate {} (missing externally)", spec.kind),
+        old_hash: prev.props_hash,
+        new_hash: desired_hash,
+        has_unknown: eval_real.has_unknown,
+        has_sensitive: eval_real.has_sensitive,
+      })
+    } else if read_res.ok && read_res.drifted {
+      drifts += 1
+      array.push(&items, ResourcePlanItem{
+        kind: .DriftRepair,
+        address: addr,
+        resource_kind: spec.kind,
+        summary: strings.format(arena, "repair drift on {} (modified externally)", spec.kind),
+        old_hash: prev.props_hash,
+        new_hash: desired_hash,
+        has_unknown: eval_real.has_unknown,
+        has_sensitive: eval_real.has_sensitive,
+      })
+    } else if eval_real.has_unknown || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
+      updates += 1
+      array.push(&items, ResourcePlanItem{
+        kind: .Update,
+        address: addr,
+        resource_kind: spec.kind,
+        summary: strings.format(arena, "update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash),
+        old_hash: prev.props_hash,
+        new_hash: desired_hash,
+        has_unknown: eval_real.has_unknown,
+        has_sensitive: eval_real.has_sensitive,
+      })
+    } else {
+      unchanged += 1
+      array.push(&items, ResourcePlanItem{
+        kind: .Unchanged,
+        address: addr,
+        resource_kind: spec.kind,
+        summary: strings.format(arena, "unchanged ({})", prev.props_hash),
+        old_hash: prev.props_hash,
+        new_hash: desired_hash,
+        has_sensitive: eval_real.has_sensitive,
+      })
+    }
+  }
+
+  // 2. Find orphaned resources in state that are no longer declared in stack
+  for st in tracked {
+    if find_resource_spec(stack, st.address) == nil {
+      destroys += 1
+      array.push(&items, ResourcePlanItem{
+        kind: .Destroy,
+        address: st.address,
+        resource_kind: st.kind,
+        summary: strings.format(arena, "destroy {} (removed from stack)", st.kind),
+        old_hash: st.props_hash,
+      })
+    }
+  }
+
+  return StackPlan{
+    stack_name: stack.name,
+    items: items.items,
+    creates: creates,
+    updates: updates,
+    drifts: drifts,
+    destroys: destroys,
+    unchanged: unchanged,
+    has_changes: (creates + updates + drifts + destroys) > 0,
+    ok: true,
+  }
+}
+
+pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, strings.format(arena, "Stack: {}\n", plan.stack_name))
+  for item in plan.items {
+    sym: str = "="
+    case item.kind {
+      .Create => { sym = "+" }
+      .Update => { sym = "~" }
+      .DriftRepair => { sym = "!" }
+      .Destroy => { sym = "-" }
+      .Unchanged => { sym = "=" }
+    }
+    strings.append(arena, &b, strings.format(arena, "  {} {}: {}\n", sym, item.address, item.summary))
+  }
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+      arena,
+      "Plan: {} create, {} update, {} drift, {} destroy, {} unchanged\n",
+      plan.creates,
+      plan.updates,
+      plan.drifts,
+      plan.destroys,
+      plan.unchanged,
+    ),
+  )
+  return strings.bytes(&b)
+}
+
+// Applies `stack` in topological order under an exclusive state lock,
+// dynamically resolving `${ref.*}` outputs as upstream resources finish.
+pub fn apply_stack(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+) ApplyResult {
+  holder := strings.format(arena, "dam-pid-{}", process.process_id())
+  acquire_lock(store, holder) catch {
+    return ApplyResult{ ok: false, error: "state is locked by another dam process" }
+  }
+  defer release_lock(store)
+
+  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
+  if !in_res.ok {
+    return ApplyResult{ ok: false, error: in_res.error }
+  }
+  graph := build_graph(arena, stack)
+  if !graph.ok {
+    return ApplyResult{ ok: false, error: graph.error }
+  }
+
+  plan := plan_stack(arena, store, stack, cli_vars, vars_file)
+  if !plan.ok {
+    return ApplyResult{ ok: false, error: plan.error }
+  }
+
+  tracked := list_resources(arena, store) catch []
+  live_outs := build_live_outputs_map(arena, tracked)
+
+  created: usize = 0
+  updated: usize = 0
+  destroyed: usize = 0
+
+  // 1. Apply resources in topological order
+  for addr in graph.apply_order {
+    spec := find_resource_spec(stack, addr)
+    if spec == nil { continue }
+
+    eval_res := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, false, false)
+    if !eval_res.ok {
+      return ApplyResult{
+        plan: plan,
+        created: created,
+        updated: updated,
+        destroyed: destroyed,
+        ok: false,
+        error: strings.format(arena, "resource '{}': {}", addr, eval_res.error),
+      }
+    }
+
+    // Redacted snapshot stored in SQLite when sensitive values were used so plaintext secrets stay out of state.
+    props_for_state := eval_res.value
+    if eval_res.has_sensitive {
+      masked := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, false, true)
+      if masked.ok { props_for_state = masked.value }
+    }
+    desired_hash := compute_props_hash(arena, spec, eval_res.value)
+    prev := find_state(tracked, addr)
+
+    need_create := prev == nil
+    need_update := false
+
+    if prev != nil {
+      read_res := provider_read(arena, stack, prev, eval_res.value)
+      if read_res.ok && !read_res.exists {
+        need_create = true
+      } else if (read_res.ok && read_res.drifted) || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
+        need_update = true
+      }
+    }
+
+    if need_create {
+      res := provider_create(arena, stack, spec, eval_res.value)
+      if !res.ok {
+        return ApplyResult{
+          plan: plan,
+          created: created,
+          updated: updated,
+          destroyed: destroyed,
+          ok: false,
+          error: strings.format(arena, "create '{}': {}", addr, res.error),
+        }
+      }
+      rec := ResourceState{
+        address: addr,
+        kind: spec.kind,
+        provider: spec.provider_name,
+        provider_id: res.provider_id,
+        props_dcf: dcf.format_value(arena, props_for_state),
+        props_hash: desired_hash,
+        outputs_dcf: dcf.format_value(arena, res.outputs),
+        status: "ready",
+        updated_at: now_unix_secs(),
+      }
+      put_resource(store, &rec) catch {
+        return ApplyResult{ ok: false, error: strings.format(arena, "failed to save state for '{}'", addr) }
+      }
+      upsert_live_output(&live_outs, addr, res.outputs)
+      created += 1
+    } else if need_update {
+      res := provider_update(arena, stack, spec, prev.provider_id, eval_res.value)
+      if !res.ok {
+        return ApplyResult{
+          plan: plan,
+          created: created,
+          updated: updated,
+          destroyed: destroyed,
+          ok: false,
+          error: strings.format(arena, "update '{}': {}", addr, res.error),
+        }
+      }
+      rec := ResourceState{
+        address: addr,
+        kind: spec.kind,
+        provider: spec.provider_name,
+        provider_id: res.provider_id,
+        props_dcf: dcf.format_value(arena, props_for_state),
+        props_hash: desired_hash,
+        outputs_dcf: dcf.format_value(arena, res.outputs),
+        status: "ready",
+        updated_at: now_unix_secs(),
+      }
+      put_resource(store, &rec) catch {
+        return ApplyResult{ ok: false, error: strings.format(arena, "failed to save state for '{}'", addr) }
+      }
+      upsert_live_output(&live_outs, addr, res.outputs)
+      updated += 1
+    }
+  }
+
+  // 2. Destroy orphaned resources no longer declared in stack (reverse tracked order)
+  i := tracked.len
+  for i > 0 {
+    i -= 1
+    st := &tracked[i]
+    if find_resource_spec(stack, st.address) == nil {
+      del := provider_delete(arena, stack, st)
+      if !del.ok {
+        return ApplyResult{
+          plan: plan,
+          created: created,
+          updated: updated,
+          destroyed: destroyed,
+          ok: false,
+          error: strings.format(arena, "destroy orphan '{}': {}", st.address, del.error),
+        }
+      }
+      _ = delete_resource(store, st.address) catch {}
+      destroyed += 1
+    }
+  }
+
+  // 3. Evaluate & persist stack outputs
+  _ = clear_outputs(store) catch {}
+  for out in stack.outputs {
+    ev := eval_value(arena, out.value, in_res.inputs, live_outs.items, store, false, false)
+    if !ev.ok {
+      return ApplyResult{ ok: false, error: strings.format(arena, "output '{}': {}", out.name, ev.error) }
+    }
+    val_for_store := ev.value
+    if ev.has_sensitive {
+      val_for_store = make_string_val(arena, "<sensitive>")
+    }
+    // Format scalar/table value cleanly via a temporary root key
+    tmp := make_table_val(arena)
+    table_add(tmp, out.name, clone_dcf_node(arena, val_for_store))
+    formatted := trim_ascii(dcf.format_value(arena, tmp))
+    _ = put_output(store, out.name, formatted, ev.has_sensitive) catch {}
+  }
+
+  summary := strings.format(arena, "created={}, updated={}, destroyed={}", created, updated, destroyed)
+  run_id := record_run(store, stack.name, "apply", summary) catch 0
+
+  return ApplyResult{
+    plan: plan,
+    created: created,
+    updated: updated,
+    destroyed: destroyed,
+    run_id: run_id,
+    ok: true,
+  }
+}
+
+// Queries every tracked resource's provider and refreshes its live state / drift status.
+pub fn refresh_stack(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec) RefreshResult {
+  tracked := list_resources(arena, store) catch []
+  checked: usize = 0
+  drifted: usize = 0
+  missing: usize = 0
+
+  for st in tracked {
+    checked += 1
+    res := provider_read(arena, stack, &st, nil)
+    if !res.ok {
+      return RefreshResult{ checked: checked, drifted: drifted, missing: missing, ok: false, error: res.error }
+    }
+    updated := st
+    updated.updated_at = now_unix_secs()
+    if !res.exists {
+      missing += 1
+      updated.status = "missing"
+    } else if res.drifted {
+      drifted += 1
+      updated.status = "drifted"
+    } else {
+      updated.status = "ready"
+      updated.outputs_dcf = dcf.format_value(arena, res.outputs)
+    }
+    _ = put_resource(store, &updated) catch {}
+  }
+
+  summary := strings.format(arena, "checked={}, drifted={}, missing={}", checked, drifted, missing)
+  _ = record_run(store, stack.name, "refresh", summary) catch 0
+  return RefreshResult{ checked: checked, drifted: drifted, missing: missing, ok: true }
+}
+
+// Destroys all tracked resources in reverse topological order and clears outputs.
+pub fn destroy_stack(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec) DestroyResult {
+  holder := strings.format(arena, "dam-pid-{}", process.process_id())
+  acquire_lock(store, holder) catch {
+    return DestroyResult{ ok: false, error: "state is locked by another dam process" }
+  }
+  defer release_lock(store)
+
+  graph := build_graph(arena, stack)
+  tracked := list_resources(arena, store) catch []
+  destroyed: usize = 0
+
+  // 1. Destroy resources present in stack in reverse topological order
+  if graph.ok {
+    for addr in graph.destroy_order {
+      st := find_state(tracked, addr)
+      if st == nil { continue }
+      del := provider_delete(arena, stack, st)
+      if !del.ok {
+        return DestroyResult{
+          destroyed: destroyed,
+          ok: false,
+          error: strings.format(arena, "destroy '{}': {}", addr, del.error),
+        }
+      }
+      _ = delete_resource(store, addr) catch {}
+      destroyed += 1
+    }
+  }
+
+  // 2. Destroy any remaining orphaned resources still in state
+  remaining := list_resources(arena, store) catch []
+  i := remaining.len
+  for i > 0 {
+    i -= 1
+    st := &remaining[i]
+    del := provider_delete(arena, stack, st)
+    if !del.ok {
+      return DestroyResult{
+        destroyed: destroyed,
+        ok: false,
+        error: strings.format(arena, "destroy '{}': {}", st.address, del.error),
+      }
+    }
+    _ = delete_resource(store, st.address) catch {}
+    destroyed += 1
+  }
+
+  _ = clear_outputs(store) catch {}
+  run_id := record_run(store, stack.name, "destroy", strings.format(arena, "destroyed={}", destroyed)) catch 0
+  return DestroyResult{ destroyed: destroyed, run_id: run_id, ok: true }
+}

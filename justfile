@@ -23,20 +23,23 @@ check:
 test: schemas
     {{dyn}} test core
 
-# Build the dam binary
+# Build the dam binary and pure-Dyn podman provider plugin
 build:
     mkdir -p build
     {{dyn}} build . --output build/dam
+    {{dyn}} build plugins/podman --output build/dam-provider-podman
 
-# Build optimized release binary
+# Build optimized release binaries
 release:
     mkdir -p build
     {{dyn}} build . --release --output build/dam
+    {{dyn}} build plugins/podman --release --output build/dam-provider-podman
 
 # Format all Dyn sources
 fmt:
-    {{dyn}} fmt main.dyn core cli
+    {{dyn}} fmt main.dyn core cli plugins/podman
 
-# Run full verification suite (schemas, unit tests, build, live smoke test)
+# Run full verification suite (schemas, unit tests, build, live smoke + podman/desk integration)
 verify: test build
     ./scripts/smoke.sh ./build/dam
+    ./scripts/smoke_podman_and_desk.sh ./build/dam ./build/dam-provider-podman ../desk/build/desk

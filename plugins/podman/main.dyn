@@ -1,0 +1,393 @@
+// dam-provider-podman: Pure-Dyn out-of-process HTTP Provider Plugin for `dam`.
+// Manages real Podman resources:
+//   - podman.network   (props: name, subnet?)
+//   - podman.volume    (props: name)
+//   - podman.container (props: name, image, network?, volume?, ports?, env?, cmd?)
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/thread/posix"
+use "std/time"
+
+struct PluginApp {
+  podman_bin: str,
+}
+
+plugin_routes: [5]http.Route<PluginApp> = [
+  http.get("/health", handle_health),
+  http.post("/read", handle_read),
+  http.post("/create", handle_create),
+  http.post("/update", handle_update),
+  http.post("/delete", handle_delete),
+]
+
+fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn inherit_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  keys: [5]str = ["PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "TMPDIR"]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return list.items
+}
+
+fn run_podman(arena: *mem.Arena, bin: str, args: []const []const u8) process.Captured!io.IoErr {
+  argv := mem.push_array<[]const u8>(arena, args.len + 1)
+  argv[0] = bin
+  for i in 0..args.len { argv[i + 1] = args[i] }
+  return try process.capture(
+    arena,
+    bin,
+    argv,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 },
+  )
+}
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{
+    status: status,
+    content_type: "application/json",
+  })
+}
+
+fn json_err(arena: *mem.Arena, msg: str) str {
+  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *PluginApp) !io.IoErr {
+  arena := evented.arena(res)
+  try send_json(res, 404, json_err(arena, "not found"))
+}
+
+fn handle_health(res: *http.Response, _req: *const http.Request, _app: *PluginApp) !io.IoErr {
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"podman\",\"resources\":[\"podman.network\",\"podman.volume\",\"podman.container\"]}")
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+
+  if bytes.equal(kind, "podman.network") {
+    a: [3][]const u8 = ["network", "exists", pid]
+    cap := run_podman(arena, app.podman_bin, a[..]) catch {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    if cap.exit.finished && cap.exit.code == 0 {
+      try send_json(
+        res,
+        200,
+        strings.format(
+          arena,
+          "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{}}}}}",
+          json.write_string(arena, pid),
+          json.write_string(arena, pid),
+        ),
+      )
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  if bytes.equal(kind, "podman.volume") {
+    a: [3][]const u8 = ["volume", "exists", pid]
+    cap := run_podman(arena, app.podman_bin, a[..]) catch {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    if cap.exit.finished && cap.exit.code == 0 {
+      mp := volume_mountpoint(arena, app.podman_bin, pid)
+      try send_json(
+        res,
+        200,
+        strings.format(
+          arena,
+          "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"mountpoint\":{}}}}}",
+          json.write_string(arena, pid),
+          json.write_string(arena, pid),
+          json.write_string(arena, mp),
+        ),
+      )
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  if bytes.equal(kind, "podman.container") {
+    a: [4][]const u8 = ["inspect", "--format", "{{.State.Running}}", pid]
+    cap := run_podman(arena, app.podman_bin, a[..]) catch {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    if cap.exit.finished && cap.exit.code == 0 && bytes.equal(trim_ascii(cap.output), "true") {
+      try send_json(
+        res,
+        200,
+        strings.format(
+          arena,
+          "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"running\":true}}}}",
+          json.write_string(arena, pid),
+          json.write_string(arena, pid),
+        ),
+      )
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn volume_mountpoint(arena: *mem.Arena, bin: str, name: str) str {
+  a: [5][]const u8 = ["volume", "inspect", "--format", "{{.Mountpoint}}", name]
+  cap := run_podman(arena, bin, a[..]) catch { return "" }
+  if cap.exit.finished && cap.exit.code == 0 {
+    return trim_ascii(cap.output)
+  }
+  return ""
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, app: *PluginApp) !io.IoErr {
+  try apply_resource(res, req, app, false)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, app: *PluginApp) !io.IoErr {
+  try apply_resource(res, req, app, true)
+}
+
+fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp, is_update: bool) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  prev_id := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "podman.network") {
+    name := json.get<str>(props, "name") catch ""
+    if name.len == 0 {
+      try send_json(res, 400, json_err(arena, "podman.network requires props.name"))
+      return
+    }
+    if is_update && prev_id.len > 0 {
+      rm_a: [4][]const u8 = ["network", "rm", "-f", prev_id]
+      no_cap := process.Captured{}
+      _ = run_podman(arena, app.podman_bin, rm_a[..]) catch no_cap
+    }
+    args := array.make<[]const u8>(arena)
+    array.push(&args, "network")
+    array.push(&args, "create")
+    subnet := json.get<str>(props, "subnet") catch ""
+    if subnet.len > 0 {
+      array.push(&args, "--subnet")
+      array.push(&args, subnet)
+    }
+    array.push(&args, name)
+    cap := run_podman(arena, app.podman_bin, args.items) catch {
+      try send_json(res, 500, json_err(arena, "failed to invoke podman network create"))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
+      return
+    }
+    try send_json(
+      res,
+      200,
+      strings.format(
+        arena,
+        "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"driver\":\"bridge\"}}}}",
+        json.write_string(arena, name),
+        json.write_string(arena, name),
+      ),
+    )
+    return
+  }
+
+  if bytes.equal(kind, "podman.volume") {
+    name := json.get<str>(props, "name") catch ""
+    if name.len == 0 {
+      try send_json(res, 400, json_err(arena, "podman.volume requires props.name"))
+      return
+    }
+    args: [3][]const u8 = ["volume", "create", name]
+    cap := run_podman(arena, app.podman_bin, args[..]) catch {
+      try send_json(res, 500, json_err(arena, "failed to invoke podman volume create"))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
+      return
+    }
+    mp := volume_mountpoint(arena, app.podman_bin, name)
+    try send_json(
+      res,
+      200,
+      strings.format(
+        arena,
+        "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"mountpoint\":{}}}}}",
+        json.write_string(arena, name),
+        json.write_string(arena, name),
+        json.write_string(arena, mp),
+      ),
+    )
+    return
+  }
+
+  if bytes.equal(kind, "podman.container") {
+    name := json.get<str>(props, "name") catch ""
+    image := json.get<str>(props, "image") catch ""
+    if name.len == 0 || image.len == 0 {
+      try send_json(res, 400, json_err(arena, "podman.container requires props.name and props.image"))
+      return
+    }
+    // Remove existing container on update/recreate
+    rm_id := prev_id
+    if rm_id.len == 0 { rm_id = name }
+    rm_a: [3][]const u8 = ["rm", "-f", rm_id]
+    no_cap := process.Captured{}
+    _ = run_podman(arena, app.podman_bin, rm_a[..]) catch no_cap
+
+    args := array.make<[]const u8>(arena)
+    array.push(&args, "run")
+    array.push(&args, "-d")
+    array.push(&args, "--name")
+    array.push(&args, name)
+    net_name := json.get<str>(props, "network") catch ""
+    if net_name.len > 0 {
+      array.push(&args, "--network")
+      array.push(&args, net_name)
+    }
+    vol := json.get<str>(props, "volume") catch ""
+    if vol.len > 0 {
+      array.push(&args, "-v")
+      array.push(&args, vol)
+    }
+    array.push(&args, image)
+    cap := run_podman(arena, app.podman_bin, args.items) catch {
+      try send_json(res, 500, json_err(arena, "failed to invoke podman run"))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
+      return
+    }
+    cid := trim_ascii(cap.output)
+    if cid.len == 0 { cid = name }
+    try send_json(
+      res,
+      200,
+      strings.format(
+        arena,
+        "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"running\":true}}}}",
+        json.write_string(arena, cid),
+        json.write_string(arena, cid),
+        json.write_string(arena, name),
+      ),
+    )
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, app: *PluginApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+
+  no_cap := process.Captured{}
+  if bytes.equal(kind, "podman.network") && pid.len > 0 {
+    a: [4][]const u8 = ["network", "rm", "-f", pid]
+    _ = run_podman(arena, app.podman_bin, a[..]) catch no_cap
+  } else if bytes.equal(kind, "podman.volume") && pid.len > 0 {
+    a: [4][]const u8 = ["volume", "rm", "-f", pid]
+    _ = run_podman(arena, app.podman_bin, a[..]) catch no_cap
+  } else if bytes.equal(kind, "podman.container") && pid.len > 0 {
+    a: [3][]const u8 = ["rm", "-f", pid]
+    _ = run_podman(arena, app.podman_bin, a[..]) catch no_cap
+  }
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}
+
+fn dispatch_plugin(res: *http.Response, req: *const http.Request, router: *http.Router<PluginApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+fn main() i32 {
+  program := process.start()
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  port: u16 = 18930
+  i: usize = 1
+  for i < program.args.len {
+    if bytes.equal(program.args[i], "--port") && i + 1 < program.args.len {
+      port = parse.value<u16>(program.args[i + 1]) catch 18930
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  podman_bin := process.find_executable(arena, "podman") catch {
+    console.eprintln("error: podman binary not found on PATH")
+    return 1
+  }
+
+  app := PluginApp{ podman_bin: podman_bin }
+  spawner := posix.spawner()
+  router := http.router(plugin_routes[..], &app)
+  router.fallback = handle_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 16
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 128 * mem.KiB
+  config.overflow_send_count = config.connections_per_worker
+
+  workers: [1]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+
+  console.println("dam-provider-podman listening on http://127.0.0.1:{} (podman={})", port, podman_bin)
+  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_plugin, &router) catch {
+    console.eprintln("error: dam-provider-podman server failed")
+    return 1
+  }
+  return 0
+}

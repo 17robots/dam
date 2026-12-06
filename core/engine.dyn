@@ -269,6 +269,78 @@ fn compute_prop_diffs(
 }
 
 // Plans changes for `stack` against `store` (including live drift detection).
+struct ReadTask {
+  stack: *const StackSpec,
+  state: *const ResourceState,
+  desired_props: *const dcf.Value,
+  worker_arena: *mem.Arena,
+  res: ProviderResult,
+  copied_outs_dcf: str,
+  copied_err: str,
+}
+
+fn run_read_task(t: *ReadTask) isize {
+  t.res = provider_read(t.worker_arena, t.stack, t.state, t.desired_props)
+  return 0
+}
+
+fn run_parallel_reads(arena: *mem.Arena, tasks: []ReadTask) {
+  if tasks.len == 0 { return }
+  if tasks.len == 1 {
+    tasks[0].worker_arena = arena
+    _ = run_read_task(&tasks[0])
+    if tasks[0].res.outputs != nil {
+      tasks[0].copied_outs_dcf = dcf.format_value(arena, tasks[0].res.outputs)
+    }
+    tasks[0].copied_err = tasks[0].res.error
+    return
+  }
+  max_batch: usize = 16
+  offset: usize = 0
+  for offset < tasks.len {
+    end := offset + max_batch
+    if end > tasks.len { end = tasks.len }
+    bn := end - offset
+    threads := mem.push_array<*posix.Thread>(arena, bn)
+    for i in 0..bn {
+      tasks[offset + i].worker_arena = mem.arena_alloc(0)
+      no_t: *posix.Thread = nil
+      th := posix.spawn<ReadTask>(arena, 512 * mem.KiB, run_read_task, &tasks[offset + i]) catch no_t
+      threads[i] = th
+      if th == nil {
+        _ = run_read_task(&tasks[offset + i])
+      }
+    }
+    for i in 0..bn {
+      if threads[i] != nil {
+        _ = posix.join(threads[i]) catch {}
+      }
+      t := &tasks[offset + i]
+      mem.arena_transfer(t.worker_arena)
+      if t.res.outputs != nil {
+        t.copied_outs_dcf = dcf.format_value(arena, t.res.outputs)
+      }
+      if t.res.error.len > 0 {
+        t.copied_err = strings.clone(arena, t.res.error)
+      }
+      mem.arena_release(t.worker_arena)
+      t.worker_arena = nil
+    }
+    offset = end
+  }
+}
+
+struct PlanEvalRow {
+  addr: str,
+  spec: *const ResourceSpec,
+  eval_real: EvalResult,
+  prev: *const ResourceState,
+  effective_val: *const dcf.Value,
+  desired_hash: str,
+  forced_replace: bool,
+  read_idx: isize,
+}
+
 pub fn plan_stack(
   arena: *mem.Arena,
   store: *const StateStore,
@@ -340,7 +412,9 @@ pub fn plan_stack_opts(
   live_outs := build_live_outputs_map(arena, tracked)
   for de in ds_res.entries { array.push(&live_outs, de) }
 
-  // 1. Evaluate desired resources in topological order
+  // 1. Pre-evaluate desired resources in topological order and fan out live `provider_read` calls in parallel.
+  eval_rows := array.make<PlanEvalRow>(arena)
+  read_tasks := array.make<ReadTask>(arena)
   for addr in graph.apply_order {
     if opts.targets.len > 0 && !str_in_slice(opts.targets, addr) { continue }
     spec := find_resource_spec(stack, addr)
@@ -356,6 +430,36 @@ pub fn plan_stack_opts(
       effective_val = apply_ignore_changes(arena, eval_real.value, prev.props_dcf, spec.lifecycle.ignore_changes)
     }
     desired_hash := compute_props_hash(arena, spec, effective_val)
+    forced_replace := prev != nil && str_in_slice(opts.replace, addr)
+    ridx: isize = -1
+    if prev != nil && !forced_replace {
+      ridx = #cast(isize, read_tasks.items.len)
+      array.push(&read_tasks, ReadTask{
+        stack: stack,
+        state: prev,
+        desired_props: effective_val,
+      })
+    }
+    array.push(&eval_rows, PlanEvalRow{
+      addr: addr,
+      spec: spec,
+      eval_real: eval_real,
+      prev: prev,
+      effective_val: effective_val,
+      desired_hash: desired_hash,
+      forced_replace: forced_replace,
+      read_idx: ridx,
+    })
+  }
+  run_parallel_reads(arena, read_tasks.items)
+
+  for row in eval_rows.items {
+    addr := row.addr
+    spec := row.spec
+    eval_real := row.eval_real
+    prev := row.prev
+    effective_val := row.effective_val
+    desired_hash := row.desired_hash
 
     if prev == nil {
       creates += 1
@@ -379,8 +483,7 @@ pub fn plan_stack_opts(
       continue
     }
 
-    forced_replace := str_in_slice(opts.replace, addr)
-    if forced_replace {
+    if row.forced_replace {
       if spec.lifecycle.prevent_destroy {
         return StackPlan{
           stack_name: stack.name,
@@ -411,8 +514,8 @@ pub fn plan_stack_opts(
       continue
     }
 
-    // Check live state via provider.read for out-of-band drift.
-    read_res := provider_read(arena, stack, prev, effective_val)
+    // Consume parallel provider.read result for out-of-band drift.
+    read_res := read_tasks.items[#cast(usize, row.read_idx)].res
     if read_res.ok && !read_res.exists {
       drifts += 1
       array.push(&items, ResourcePlanItem{
@@ -934,34 +1037,47 @@ pub fn apply_stack_opts(
   }
 }
 
-// Queries every tracked resource's provider and refreshes its live state / drift status.
+// Queries every tracked resource's provider in parallel and refreshes its live state / drift status.
 pub fn refresh_stack(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec) RefreshResult {
   tracked := list_resources(arena, store) catch []
   checked: usize = 0
   drifted: usize = 0
   missing: usize = 0
 
-  for st in tracked {
-    checked += 1
-    stored_props := parse_stored_dcf(arena, st.props_dcf)
-    res := provider_read(arena, stack, &st, stored_props)
-    if !res.ok {
-      return RefreshResult{ checked: checked, drifted: drifted, missing: missing, ok: false, error: res.error }
+  tasks := mem.push_array<ReadTask>(arena, tracked.len)
+  for i in 0..tracked.len {
+    stored_props := parse_stored_dcf(arena, tracked[i].props_dcf)
+    tasks[i] = ReadTask{
+      stack: stack,
+      state: &tracked[i],
+      desired_props: stored_props,
     }
-    updated := st
+  }
+  run_parallel_reads(arena, tasks)
+
+  if tracked.len > 1 { store_begin(store) }
+  for i in 0..tracked.len {
+    checked += 1
+    t := &tasks[i]
+    if !t.res.ok {
+      if tracked.len > 1 { store_commit(store) }
+      return RefreshResult{ checked: checked, drifted: drifted, missing: missing, ok: false, error: t.copied_err }
+    }
+    updated := tracked[i]
     updated.updated_at = now_unix_secs()
-    if !res.exists {
+    if !t.res.exists {
       missing += 1
       updated.status = "missing"
-    } else if res.drifted {
+    } else if t.res.drifted {
       drifted += 1
       updated.status = "drifted"
     } else {
       updated.status = "ready"
-      updated.outputs_dcf = dcf.format_value(arena, res.outputs)
+      updated.outputs_dcf = t.copied_outs_dcf
     }
     _ = put_resource(store, &updated) catch {}
   }
+  if tracked.len > 1 { store_commit(store) }
 
   summary := strings.format(arena, "checked={}, drifted={}, missing={}", checked, drifted, missing)
   _ = record_run(store, stack.name, "refresh", summary) catch 0

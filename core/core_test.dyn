@@ -455,4 +455,58 @@ fn test_typed_resource_union_validation_and_generic_fallback() {
   bad_src := "name = typed-bad\nresources {\n  vpc {\n    kind = \"aws.vpc\"\n    cidr = \"10.0.0.0/16\"\n  }\n}\n"
   bad := parse_stack_source(arena, bad_src, "bad.dcf")
   testing.expect(!bad.ok && bytes.contains(bad.error, "cidr"), "misspelled aws.vpc field must be rejected by typed schema")
+
+  net_src := "name = aws-net\nresources {\n  vpc { kind = \"aws.vpc\", cidr_block = \"10.0.0.0/16\" }\n  igw { kind = \"aws.internet_gateway\", vpc_id = \"${ref.vpc.vpc_id}\" }\n  rtb { kind = \"aws.route_table\", vpc_id = \"${ref.vpc.vpc_id}\", gateway_id = \"${ref.igw.igw_id}\" }\n  pol { kind = \"aws.iam_role_policy\", role_name = \"app\", policy_name = \"s3\", policy = \"{}\" }\n}\n"
+  net_res := parse_stack_source(arena, net_src, "net.dcf")
+  testing.expect(net_res.ok, net_res.error)
+}
+
+fn test_wildcard_splat_outputs_and_create_destroy_diffs() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all("/tmp/dam-splat-test") catch {}
+  defer {
+    _ = fs.remove("/tmp/dam-splat-test/w-0.txt") catch {}
+    _ = fs.remove("/tmp/dam-splat-test/w-1.txt") catch {}
+    _ = fs.remove("/tmp/dam-splat-test/s-web.txt") catch {}
+    _ = fs.remove("/tmp/dam-splat-test/s-api.txt") catch {}
+    _ = fs.remove("/tmp/dam-splat-test/summary.dcf") catch {}
+    _ = fs.remove_directory("/tmp/dam-splat-test") catch {}
+  }
+
+  src := "name = splat-unit\nlocals {\n  servers {\n    web { size = \"t3.small\" }\n    api { size = \"t3.medium\" }\n  }\n}\nresources {\n  worker {\n    kind = local.file\n    count = 2\n    path = \"/tmp/dam-splat-test/w-${each.index}.txt\"\n    content = \"w-${each.index}\"\n  }\n  server {\n    kind = local.file\n    for_each = $locals.servers\n    path = \"/tmp/dam-splat-test/s-${each.key}.txt\"\n    content = \"${each.size}\"\n  }\n  summary {\n    kind = local.template_dcf\n    path = \"/tmp/dam-splat-test/summary.dcf\"\n    data {\n      workers = \"${ref.worker[*].path}\"\n      servers = \"${ref.server[*].path}\"\n    }\n  }\n}\noutputs {\n  worker_paths = \"${ref.worker[*].path}\"\n  server_paths = \"${ref.server[*].path}\"\n}\n"
+  loaded := parse_stack_source(arena, src, "splat.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  // Plan before apply must emit property-level `+ ` diffs on Create
+  p1 := plan_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(p1.ok && p1.creates == 5, p1.error)
+  p1_txt := format_plan(arena, &p1)
+  testing.expect(bytes.contains(p1_txt, "+ path ="), "create plan should show property-level + diffs")
+
+  ap := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap.ok && ap.created == 5, ap.error)
+
+  empty: []u8
+  sum_dcf := fs.read_all(arena, "/tmp/dam-splat-test/summary.dcf", 4096) catch empty
+  testing.expect(bytes.contains(sum_dcf, "w-0.txt") && bytes.contains(sum_dcf, "w-1.txt"), "count splat produced list")
+  testing.expect(bytes.contains(sum_dcf, "web =") && bytes.contains(sum_dcf, "api ="), "for_each splat produced keyed table")
+
+  // Removing a resource should show `- ` property diffs on Destroy in plan
+  src_shrink := "name = splat-unit\nresources {\n  worker {\n    kind = local.file\n    count = 1\n    path = \"/tmp/dam-splat-test/w-${each.index}.txt\"\n    content = \"w-${each.index}\"\n  }\n}\n"
+  l2 := parse_stack_source(arena, src_shrink, "shrink.dcf")
+  testing.expect(l2.ok, l2.error)
+  p2 := plan_stack(arena, &store, &l2.stack, [], nil)
+  testing.expect(p2.ok && p2.destroys == 4, p2.error)
+  p2_txt := format_plan(arena, &p2)
+  testing.expect(bytes.contains(p2_txt, "- path ="), "destroy plan should show property-level - diffs")
+
+  ds := destroy_stack(arena, &store, &loaded.stack)
+  testing.expect(ds.ok, ds.error)
 }

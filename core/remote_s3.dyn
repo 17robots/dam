@@ -98,6 +98,10 @@ fn s3_path_of(url: str) str {
 }
 
 fn s3_signed_request(arena: *mem.Arena, c: *const S3StateConn, method: str, key: str, body: str) S3Resp {
+  return s3_signed_request_opts(arena, c, method, key, body, false)
+}
+
+fn s3_signed_request_opts(arena: *mem.Arena, c: *const S3StateConn, method: str, key: str, body: str, if_none_match: bool) S3Resp {
   empty_e: []u8
   curl_bin := process.find_executable(arena, "curl") catch empty_e
   if curl_bin.len == 0 { return S3Resp{ status: 0, body: "curl not found in PATH", ok: false } }
@@ -110,8 +114,15 @@ fn s3_signed_request(arena: *mem.Arena, c: *const S3StateConn, method: str, key:
   amz_date := strings.format(arena, "{}T{:02}{:02}{:02}Z", date_stamp, dt.hour, dt.minute, dt.second)
   payload_hash := s3_sha256_hex(arena, body)
 
-  canon_headers := strings.format(arena, "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
-  signed_headers := "host;x-amz-content-sha256;x-amz-date"
+  canon_headers: str = ""
+  signed_headers: str = ""
+  if if_none_match {
+    canon_headers = strings.format(arena, "host:{}\nif-none-match:*\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
+    signed_headers = "host;if-none-match;x-amz-content-sha256;x-amz-date"
+  } else {
+    canon_headers = strings.format(arena, "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+  }
   canon_req := strings.format(arena, "{}\n{}\n\n{}\n{}\n{}", method, path, canon_headers, signed_headers, payload_hash)
   scope := strings.format(arena, "{}/{}/s3/aws4_request", date_stamp, c.region)
   sts := strings.format(arena, "AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, s3_sha256_hex(arena, canon_req))
@@ -141,6 +152,10 @@ fn s3_signed_request(arena: *mem.Arena, c: *const S3StateConn, method: str, key:
   array.push(&args, "\n%{http_code}")
   array.push(&args, "-H")
   array.push(&args, strings.format(arena, "Authorization: {}", auth_hdr))
+  if if_none_match {
+    array.push(&args, "-H")
+    array.push(&args, "If-None-Match: *")
+  }
   array.push(&args, "-H")
   array.push(&args, strings.format(arena, "X-Amz-Date: {}", amz_date))
   array.push(&args, "-H")
@@ -209,11 +224,12 @@ pub fn s3_remote_begin(arena: *mem.Arena, cfg: *const StateS3Config, workspace: 
     secret_key: sk,
   }
 
-  // Check if lock object already exists
+  // Check if lock object already exists, then atomically acquire via conditional PUT (`If-None-Match: *`).
   chk := s3_signed_request(arena, &conn, "GET", conn.lock_key, "")
   if chk.status == 200 && trim_ascii(chk.body).len > 0 { fail .WouldBlock }
   lock_body := strings.format(arena, "{{\"holder\":\"dam-pid-{}\",\"ts\":{}}}", process.process_id(), now_unix_secs())
-  lk := s3_signed_request(arena, &conn, "PUT", conn.lock_key, lock_body)
+  lk := s3_signed_request_opts(arena, &conn, "PUT", conn.lock_key, lock_body, true)
+  if lk.status == 412 { fail .WouldBlock }
   if !lk.ok { fail .InvalidInput }
   conn.locked = true
 
@@ -253,6 +269,37 @@ pub fn s3_remote_commit_and_unlock(arena: *mem.Arena, conn: *S3StateConn, local_
     _ = s3_signed_request(arena, conn, "DELETE", conn.lock_key, "")
     conn.locked = false
   }
+}
+
+// Force-deletes a stale remote S3 `<key>.lock` object (for `dam state force-unlock`).
+pub fn s3_force_unlock(arena: *mem.Arena, cfg: *const StateS3Config, workspace: str) !io.IoErr {
+  if cfg.bucket.len == 0 { fail .InvalidInput }
+  empty_e: []u8
+  ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
+  sk := process.environment(arena, "AWS_SECRET_ACCESS_KEY") catch empty_e
+  if ak.len == 0 || sk.len == 0 { fail .PermissionDenied }
+
+  eff_key := cfg.key
+  if eff_key.len == 0 { eff_key = "dam/state.db" }
+  if workspace.len > 0 && !bytes.equal(workspace, "default") {
+    eff_key = strings.format(arena, "workspaces/{}/{}", workspace, eff_key)
+  }
+  reg := cfg.region
+  if reg.len == 0 { reg = "us-east-1" }
+
+  conn := S3StateConn{
+    enabled: true,
+    locked: false,
+    bucket: cfg.bucket,
+    key: eff_key,
+    lock_key: strings.format(arena, "{}.lock", eff_key),
+    region: reg,
+    endpoint: cfg.endpoint,
+    access_key: ak,
+    secret_key: sk,
+  }
+  del := s3_signed_request(arena, &conn, "DELETE", conn.lock_key, "")
+  if !del.ok && del.status != 404 { fail .InvalidInput }
 }
 
 // --- Workspace management (`.dam/workspace`) ---

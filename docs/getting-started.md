@@ -25,27 +25,21 @@ dam init infra.dcf --cloud podman
 //@schema $dam/stack
 name = local-infra
 
-providers = [
-  { kind = plugin, name = podman, binary = "dam-provider-podman" }
-]
-
 inputs {
-  release { type = string, default = v1 }
+  release = v1
 }
 
 resources {
   app_net {
     kind = podman.network
-    props { name = "myapp_net" }
+    name = myapp_net
   }
   desk_env {
     kind = local.template_dcf
-    props {
-      path = "./generated/app_env.dcf"
-      data {
-        RELEASE = "${input.release}"
-        OCI_NETWORK = "${ref.app_net.name}"
-      }
+    path = "./generated/app_env.dcf"
+    data {
+      RELEASE = "${input.release}"
+      OCI_NETWORK = "${ref.app_net.name}"
     }
   }
 }
@@ -54,6 +48,8 @@ outputs {
   network = "${ref.app_net.name}"
 }
 ```
+
+`dam-provider-podman` is auto-discovered on `PATH` from `kind = podman.network` — no `providers` block required (override with `providers { ... }` whenever you want a custom binary path or remote HTTP endpoint).
 
 Validate, preview the plan, apply, and inspect outputs:
 

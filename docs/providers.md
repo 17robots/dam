@@ -13,17 +13,18 @@ Dam ships with a built-in `local` provider plus 7 pure-Dyn HTTP provider plugins
 
 ## Bundled Pure-Dyn Provider Plugins
 
-Declare plugins in `providers = [...]` — Dam locates the binary in `PATH` (or relative to the stack), starts it on an ephemeral localhost port, waits for `/health`, and shuts it down cleanly on exit:
+Any resource using `<provider>.<type>` (such as `draw.image`, `podman.network`, `aws.ec2_instance`, or `cloudflare.dns_record`) **automatically discovers** `dam-provider-<provider>` on `PATH` (or relative to the stack), starts it on an ephemeral localhost port, waits for `/health`, and shuts it down cleanly on exit.
+
+Need a custom binary path, extra CLI args, or a remote HTTP provider? Declare overrides explicitly in `providers`:
 
 ```dcf
-providers = [
-  { kind = plugin, name = draw, binary = "dam-provider-draw" }
-  { kind = plugin, name = podman, binary = "dam-provider-podman" }
-  { kind = plugin, name = aws, binary = "dam-provider-aws" }
-  { kind = plugin, name = gcp, binary = "dam-provider-gcp" }
-  { kind = plugin, name = cloudflare, binary = "dam-provider-cloudflare" }
-  { kind = plugin, name = ssh, binary = "dam-provider-ssh" }
-]
+providers {
+  // Shorthand binary path or remote HTTP endpoint
+  stripe = "./dam-provider-stripe"
+  internal = "https://providers.internal.example.com"
+  // Full table when you need custom args or auth headers
+  custom { kind = http, endpoint = "http://127.0.0.1:18999", auth_header = "Bearer ..." }
+}
 ```
 
 | Plugin Binary | Resource Kinds |

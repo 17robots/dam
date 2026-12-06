@@ -15,7 +15,7 @@ dam schemas
 
 Add `//@schema` on line 1 (added automatically by `dam init`):
 ```dcf
-//@schema /home/mdray/.dam/schemas/stack.schema.dcf
+//@schema $dam/stack
 ```
 
 ---
@@ -23,28 +23,27 @@ Add `//@schema` on line 1 (added automatically by `dam init`):
 ## 2. Top-Level `infra.dcf` Reference
 
 ```dcf
-//@schema /home/mdray/.dam/schemas/stack.schema.dcf
+//@schema $dam/stack
 name = prod-infra            // required: stack identifier
+state = ".dam/state.db"      // SQLite path or postgres:// URL (or full `state { driver, path, url }`)
 
-state {
-  path = ".dam/state.db"     // SQLite state DB (auto-discovered upward like .git/)
+// Optional: dam-provider-<name> binaries on PATH are auto-discovered.
+// Use `providers { ... }` only for custom paths, args, or remote HTTP providers:
+providers {
+  custom = "http://127.0.0.1:18999"
 }
 
-providers = [                // optional: external provider plugins
-  { kind = plugin, name = podman, binary = "dam-provider-podman" }
-  { kind = plugin, name = aws,    binary = "dam-provider-aws" }
-  { kind = http,   name = custom, endpoint = "http://127.0.0.1:18999" }
-]
-
 inputs {
-  env    { type = string, default = dev }
-  region { type = string, default = us-east-1 }
-  count  { type = int,    default = 2 }
-  token  { type = string, sensitive = true }   // masked in plan/logs
+  // Shorthand scalars infer type automatically; use a full table for required/sensitive/description:
+  env = dev
+  region = us-east-1
+  count = 2
+  token { type = string, sensitive = true }   // masked in plan/logs
 }
 
 resources {
-  // resource_address { kind = ..., depends_on = [...], props { ... } }
+  // Write provider properties flat directly on the resource (or inside explicit `props { ... }`):
+  // uploads { kind = aws.s3_bucket, bucket = "my-bucket", region = "${input.region}" }
 }
 
 outputs {

@@ -24,24 +24,20 @@ Protect stateful resources and control replacement behavior with `lifecycle` and
 resources {
   postgres {
     kind = aws.rds_instance
+    identifier = pulse-prod-pg
+    master_password = "${secret.db_master_password}"
+    sensitive = [master_password]
     lifecycle {
       prevent_destroy = true
       ignore_changes = [instance_class]
     }
-    sensitive = [master_password]
-    props {
-      identifier = "pulse-prod-pg"
-      master_password = "${secret.db_master_password}"
-    }
   }
   worker_a {
     kind = aws.ec2_instance
+    name = pulse-prod-worker-a
+    ami = "${ref.worker_ami.artifact_id}"
     lifecycle {
       create_before_destroy = true
-    }
-    props {
-      name = "pulse-prod-worker-a"
-      ami = "${ref.worker_ami.artifact_id}"
     }
   }
 }

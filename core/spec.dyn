@@ -72,6 +72,7 @@ pub struct StateS3Config {
   key: str,
   region: str,
   endpoint: str,
+  encrypt: bool,
 }
 
 pub struct OutputSpec {
@@ -215,8 +216,9 @@ pub fn parse_stack_source(arena: *mem.Arena, source: []const u8, base_path: str)
   resolved := dcf.resolve(arena, raw_val, stack_schema, &problem) catch {
     return StackLoadResult{ ok: false, error: dcf.describe(arena, &problem) }
   }
-  res := decode_stack_value(arena, resolved)
-  res.stack.base_dir = dir_of(base_path)
+  base_dir := dir_of(base_path)
+  res := decode_stack_value(arena, resolved, base_dir)
+  res.stack.base_dir = base_dir
   return res
 }
 
@@ -336,7 +338,226 @@ fn split_kind(kind: str) [2]str {
   return [kind[..dot], kind[dot + 1..]]
 }
 
-fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult {
+struct ModOutputBinding {
+  mod_name: str,
+  out_name: str,
+  value: *const dcf.Value,
+}
+
+fn mod_find_kv(bindings: []const KvPair, key: str) str {
+  for b in bindings {
+    if bytes.equal(b.key, key) { return b.value }
+  }
+  return ""
+}
+
+fn mod_has_kv(bindings: []const KvPair, key: str) bool {
+  for b in bindings {
+    if bytes.equal(b.key, key) { return true }
+  }
+  return false
+}
+
+fn mod_find_node(nodes: []const *const dcf.Value, keys: []const str, key: str) *const dcf.Value {
+  for i in 0..keys.len {
+    if bytes.equal(keys[i], key) { return nodes[i] }
+  }
+  return nil
+}
+
+// Rewrites `${input.<k>}` using module input bindings and prefixes `${ref.<r>.<attr>}` -> `${ref.<mod>/<r>.<attr>}`.
+fn rewrite_module_str(arena: *mem.Arena, text: str, mod_name: str, input_kvs: []const KvPair) str {
+  if !bytes.contains(text, "${") { return text }
+  out := strings.Builder{}
+  i: usize = 0
+  for i < text.len {
+    if i + 2 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      close := i + 2
+      for close < text.len && text[close] != '}' { close += 1 }
+      if close < text.len {
+        expr := trim_ascii(text[i + 2..close])
+        if bytes.starts_with(expr, "input.") {
+          k := trim_ascii(expr[6..])
+          if mod_has_kv(input_kvs, k) {
+            strings.append(arena, &out, mod_find_kv(input_kvs, k))
+            i = close + 1
+            continue
+          }
+        } else if bytes.starts_with(expr, "ref.") {
+          rest := trim_ascii(expr[4..])
+          if !bytes.contains(rest, "/") {
+            strings.append(arena, &out, strings.format(arena, "${{ref.{}/{}}}", mod_name, rest))
+            i = close + 1
+            continue
+          }
+        }
+      }
+    }
+    ch: [1]u8 = [text[i]]
+    strings.append(arena, &out, ch[..])
+    i += 1
+  }
+  return strings.bytes(&out)
+}
+
+fn rewrite_module_dcf(
+  arena: *mem.Arena,
+  val: *const dcf.Value,
+  mod_name: str,
+  input_keys: []const str,
+  input_nodes: []const *const dcf.Value,
+  input_kvs: []const KvPair,
+) *dcf.Value {
+  if val == nil { return nil }
+  case dcf.kind(val) {
+    .String => {
+      trimmed := trim_ascii(val.text)
+      if bytes.starts_with(trimmed, "${input.") && bytes.ends_with(trimmed, "}") {
+        inner := trim_ascii(trimmed[8..trimmed.len - 1])
+        if !bytes.contains(inner, "}") {
+          node := mod_find_node(input_nodes, input_keys, inner)
+          if node != nil { return clone_dcf_node(arena, node) }
+        }
+      }
+      n := clone_dcf_node(arena, val)
+      n.text = rewrite_module_str(arena, val.text, mod_name, input_kvs)
+      return n
+    }
+    .List => {
+      out := mem.push<dcf.Value>(arena)
+      out.* = dcf.Value{ kind: .List, key: val.key }
+      tail: *dcf.Value = nil
+      it := val.first
+      for it != nil {
+        c := rewrite_module_dcf(arena, it, mod_name, input_keys, input_nodes, input_kvs)
+        if out.first == nil { out.first = c } else { tail.next = c }
+        tail = c
+        it = it.next
+      }
+      return out
+    }
+    .Table => {
+      out := mem.push<dcf.Value>(arena)
+      out.* = dcf.Value{ kind: .Table, key: val.key }
+      tail: *dcf.Value = nil
+      it := val.first
+      for it != nil {
+        c := rewrite_module_dcf(arena, it, mod_name, input_keys, input_nodes, input_kvs)
+        c.key = it.key
+        if out.first == nil { out.first = c } else { tail.next = c }
+        tail = c
+        it = it.next
+      }
+      return out
+    }
+    _ => { return clone_dcf_node(arena, val) }
+  }
+}
+
+fn rewrite_parent_module_refs_str(arena: *mem.Arena, text: str, mod_outs: []const ModOutputBinding) str {
+  if !bytes.contains(text, "${module.") { return text }
+  out := strings.Builder{}
+  i: usize = 0
+  for i < text.len {
+    if i + 9 < text.len && bytes.starts_with(text[i..], "${module.") {
+      close := i + 9
+      for close < text.len && text[close] != '}' { close += 1 }
+      if close < text.len {
+        inner := trim_ascii(text[i + 9..close])
+        dot := inner.len
+        for j in 0..inner.len {
+          if inner[j] == '.' {
+            dot = j
+            break
+          }
+        }
+        if dot > 0 && dot + 1 < inner.len {
+          mn := trim_ascii(inner[..dot])
+          on := trim_ascii(inner[dot + 1..])
+          matched := false
+          for mo in mod_outs {
+            if bytes.equal(mo.mod_name, mn) && bytes.equal(mo.out_name, on) {
+              strings.append(arena, &out, value_to_interp_text(arena, mo.value))
+              matched = true
+              break
+            }
+          }
+          if matched {
+            i = close + 1
+            continue
+          }
+        }
+      }
+    }
+    ch: [1]u8 = [text[i]]
+    strings.append(arena, &out, ch[..])
+    i += 1
+  }
+  return strings.bytes(&out)
+}
+
+fn rewrite_parent_module_refs_dcf(arena: *mem.Arena, val: *const dcf.Value, mod_outs: []const ModOutputBinding) *dcf.Value {
+  if val == nil || mod_outs.len == 0 { return clone_dcf_node(arena, val) }
+  case dcf.kind(val) {
+    .String => {
+      trimmed := trim_ascii(val.text)
+      if bytes.starts_with(trimmed, "${module.") && bytes.ends_with(trimmed, "}") {
+        inner := trim_ascii(trimmed[9..trimmed.len - 1])
+        if !bytes.contains(inner, "}") {
+          dot := inner.len
+          for j in 0..inner.len {
+            if inner[j] == '.' {
+              dot = j
+              break
+            }
+          }
+          if dot > 0 && dot + 1 < inner.len {
+            mn := trim_ascii(inner[..dot])
+            on := trim_ascii(inner[dot + 1..])
+            for mo in mod_outs {
+              if bytes.equal(mo.mod_name, mn) && bytes.equal(mo.out_name, on) {
+                return clone_dcf_node(arena, mo.value)
+              }
+            }
+          }
+        }
+      }
+      n := clone_dcf_node(arena, val)
+      n.text = rewrite_parent_module_refs_str(arena, val.text, mod_outs)
+      return n
+    }
+    .List => {
+      out := mem.push<dcf.Value>(arena)
+      out.* = dcf.Value{ kind: .List, key: val.key }
+      tail: *dcf.Value = nil
+      it := val.first
+      for it != nil {
+        c := rewrite_parent_module_refs_dcf(arena, it, mod_outs)
+        if out.first == nil { out.first = c } else { tail.next = c }
+        tail = c
+        it = it.next
+      }
+      return out
+    }
+    .Table => {
+      out := mem.push<dcf.Value>(arena)
+      out.* = dcf.Value{ kind: .Table, key: val.key }
+      tail: *dcf.Value = nil
+      it := val.first
+      for it != nil {
+        c := rewrite_parent_module_refs_dcf(arena, it, mod_outs)
+        c.key = it.key
+        if out.first == nil { out.first = c } else { tail.next = c }
+        tail = c
+        it = it.next
+      }
+      return out
+    }
+    _ => { return clone_dcf_node(arena, val) }
+  }
+}
+
+fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) StackLoadResult {
   canonical := dcf.format_value(arena, root)
   stack := StackSpec{
     name: val_str(dcf.get(root, "name"), "default"),
@@ -382,6 +603,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
         key: val_str(dcf.get(state_val, "key"), strings.format(arena, "{}/state.db", stack.name)),
         region: val_str(dcf.get(state_val, "region"), "us-east-1"),
         endpoint: val_str(dcf.get(state_val, "endpoint"), ""),
+        encrypt: val_bool(dcf.get(state_val, "encrypt"), false),
       }
       if bytes.equal(stack.state_path, ".dam/state.db") {
         stack.state_path = ".dam/s3-cache.db"
@@ -503,8 +725,108 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
   }
   stack.moved = mv_list.items
 
+  // Expand parameterized reusable sub-stack modules (`modules { <name> { source = "...", ... } }`)
+  mod_outs := array.make<ModOutputBinding>(arena)
+  mod_resources := array.make<ResourceSpec>(arena)
+  mods_node := dcf.get(root, "modules")
+  if dcf.kind(mods_node) == .Table {
+    mchild := mods_node.first
+    for mchild != nil {
+      if dcf.kind(mchild) == .Table && mchild.key.len > 0 {
+        mname := mchild.key
+        src_rel := val_str(dcf.get(mchild, "source"), "")
+        if src_rel.len == 0 {
+          return StackLoadResult{ ok: false, error: strings.format(arena, "module '{}' requires 'source'", mname) }
+        }
+        mod_path := join_path(arena, base_dir, src_rel)
+        mloaded := load_stack_file(arena, mod_path)
+        if !mloaded.ok {
+          return StackLoadResult{ ok: false, error: strings.format(arena, "module '{}' ({}): {}", mname, mod_path, mloaded.error) }
+        }
+        // Collect module input bindings: flat keys + nested `inputs { ... }` + module defaults
+        ik := array.make<str>(arena)
+        inodes := array.make<*const dcf.Value>(arena)
+        ikvs := array.make<KvPair>(arena)
+        mc := mchild.first
+        for mc != nil {
+          if !bytes.equal(mc.key, "source") && !bytes.equal(mc.key, "inputs") && mc.key.len > 0 {
+            array.push(&ik, mc.key)
+            array.push(&inodes, mc)
+            array.push(&ikvs, KvPair{ key: mc.key, value: value_to_interp_text(arena, mc) })
+          }
+          mc = mc.next
+        }
+        min_tbl := dcf.get(mchild, "inputs")
+        if dcf.kind(min_tbl) == .Table {
+          mi := min_tbl.first
+          for mi != nil {
+            if mi.key.len > 0 && !mod_has_kv(ikvs.items, mi.key) {
+              array.push(&ik, mi.key)
+              array.push(&inodes, mi)
+              array.push(&ikvs, KvPair{ key: mi.key, value: value_to_interp_text(arena, mi) })
+            }
+            mi = mi.next
+          }
+        }
+        for def_in in mloaded.stack.inputs {
+          if !mod_has_kv(ikvs.items, def_in.name) && def_in.has_default && def_in.default_val != nil {
+            array.push(&ik, def_in.name)
+            array.push(&inodes, def_in.default_val)
+            array.push(&ikvs, KvPair{ key: def_in.name, value: value_to_interp_text(arena, def_in.default_val) })
+          }
+        }
+        // Merge module providers if not already declared in parent stack
+        for mp in mloaded.stack.providers {
+          exists_p := false
+          for ep in provs.items {
+            if bytes.equal(ep.name, mp.name) {
+              exists_p = true
+              break
+            }
+          }
+          if !exists_p { array.push(&provs, mp) }
+        }
+        // Prefix & rewrite every resource inside the module
+        for mr in mloaded.stack.resources {
+          pref_deps := array.make<str>(arena)
+          for dep in mr.depends_on {
+            if bytes.contains(dep, "/") {
+              array.push(&pref_deps, dep)
+            } else {
+              array.push(&pref_deps, strings.format(arena, "{}/{}", mname, dep))
+            }
+          }
+          array.push(&mod_resources, ResourceSpec{
+            address: strings.format(arena, "{}/{}", mname, mr.address),
+            kind: mr.kind,
+            provider_name: mr.provider_name,
+            resource_type: mr.resource_type,
+            count_val: rewrite_module_dcf(arena, mr.count_val, mname, ik.items, inodes.items, ikvs.items),
+            for_each_val: rewrite_module_dcf(arena, mr.for_each_val, mname, ik.items, inodes.items, ikvs.items),
+            when_val: rewrite_module_dcf(arena, mr.when_val, mname, ik.items, inodes.items, ikvs.items),
+            depends_on: pref_deps.items,
+            props: rewrite_module_dcf(arena, mr.props, mname, ik.items, inodes.items, ikvs.items),
+            triggers: mr.triggers,
+            lifecycle: mr.lifecycle,
+            sensitive: mr.sensitive,
+          })
+        }
+        // Capture rewritten module outputs for `${module.<mname>.<out_name>}` substitution in parent stack
+        for mo in mloaded.stack.outputs {
+          rewritten_val := rewrite_module_dcf(arena, mo.value, mname, ik.items, inodes.items, ikvs.items)
+          array.push(&mod_outs, ModOutputBinding{ mod_name: mname, out_name: mo.name, value: rewritten_val })
+        }
+      }
+      mchild = mchild.next
+    }
+    stack.providers = provs.items
+  }
+
   // Resources (flat properties merged with explicit `props` if present)
   res_list := array.make<ResourceSpec>(arena)
+  for mr in mod_resources.items {
+    array.push(&res_list, mr)
+  }
   r_node := dcf.get(root, "resources")
   if dcf.kind(r_node) == .Table {
     child := r_node.first
@@ -526,6 +848,11 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
       if dcf.is_missing(fe_n) { fe_n = nil }
       wh_n := dcf.get(child, "when")
       if dcf.is_missing(wh_n) { wh_n = nil }
+      raw_props := build_resource_props(arena, child)
+      final_props: *const dcf.Value = raw_props
+      if mod_outs.items.len > 0 {
+        final_props = rewrite_parent_module_refs_dcf(arena, raw_props, mod_outs.items)
+      }
       array.push(&res_list, ResourceSpec{
         address: child.key,
         kind: kind_str,
@@ -535,7 +862,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
         for_each_val: fe_n,
         when_val: wh_n,
         depends_on: decode_string_list(arena, dcf.get(child, "depends_on")),
-        props: build_resource_props(arena, child),
+        props: final_props,
         triggers: decode_kv_map(arena, dcf.get(child, "triggers")),
         lifecycle: lc,
         sensitive: decode_string_list(arena, dcf.get(child, "sensitive")),
@@ -551,9 +878,13 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
   if dcf.kind(o_node) == .Table {
     child := o_node.first
     for child != nil {
+      oval: *const dcf.Value = child
+      if mod_outs.items.len > 0 {
+        oval = rewrite_parent_module_refs_dcf(arena, child, mod_outs.items)
+      }
       array.push(&out_list, OutputSpec{
         name: child.key,
-        value: child,
+        value: oval,
       })
       child = child.next
     }

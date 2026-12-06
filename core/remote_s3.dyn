@@ -2,6 +2,7 @@
 // with pure-Dyn AWS SigV4 signing & `.lock` concurrency lock object + `dam workspace` helpers.
 
 use "core/bytes"
+use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
 use "core/crypto/sha256"
 use "core/io"
@@ -10,6 +11,7 @@ use "heap/container/array"
 use "heap/encoding/base64"
 use "heap/mem"
 use "heap/strings"
+use "std/crypto/random"
 use "std/fs"
 use "std/process"
 use "std/time"
@@ -17,6 +19,8 @@ use "std/time"
 pub struct S3StateConn {
   enabled: bool,
   locked: bool,
+  encrypt: bool,
+  enc_key: [32]u8,
   bucket: str,
   key: str,
   lock_key: str,
@@ -24,6 +28,81 @@ pub struct S3StateConn {
   endpoint: str,
   access_key: str,
   secret_key: str,
+}
+
+// Resolves a 32-byte client-side AEAD key for S3 remote state encryption from `DAM_STATE_KEY`
+// (64-char hex key or passphrase hashed with SHA-256) or falls back to the local `.dam/master.key`.
+pub fn s3_resolve_enc_key(arena: *mem.Arena, local_db_path: str) [32]u8!io.IoErr {
+  empty_e: []u8
+  env_k := process.environment(arena, "DAM_STATE_KEY") catch empty_e
+  if env_k.len > 0 {
+    trimmed := trim_ascii(env_k)
+    if trimmed.len == 64 {
+      dec_ok := true
+      dec := hex_decode(arena, trimmed) catch {
+        dec_ok = false
+        break empty_e
+      }
+      if dec_ok && dec.len == 32 {
+        out: [32]u8
+        for i in 0..32 { out[i] = dec[i] }
+        return out
+      }
+    }
+    derived: [32]u8
+    _ = sha256.sum(derived[..], trimmed)
+    return derived
+  }
+  return try ensure_master_key(arena, parent_dir_of(local_db_path))
+}
+
+pub fn s3_encrypt_state_payload(arena: *mem.Arena, key: *const [32]u8, aad: str, raw: []const u8) str!io.IoErr {
+  nonce: [12]u8
+  random.fill(nonce[..]) catch { fail .InvalidInput }
+  tag: [16]u8
+  cipher := mem.push_bytes(arena, raw.len)
+  aead.seal(cipher, tag[..], raw, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
+  return strings.format(
+    arena,
+    "dam-s3-v1:{}:{}:{}",
+    base64.encode(arena, nonce[..]),
+    base64.encode(arena, tag[..]),
+    base64.encode(arena, cipher),
+  )
+}
+
+fn s3_find_colon(s: []const u8) usize {
+  for i in 0..s.len {
+    if s[i] == ':' { return i }
+  }
+  return s.len
+}
+
+pub fn s3_decrypt_state_payload(arena: *mem.Arena, key: *const [32]u8, aad: str, body: []const u8) []u8!io.IoErr {
+  trimmed := trim_ascii(body)
+  prefix := "dam-s3-v1:"
+  if !bytes.starts_with(trimmed, prefix) {
+    // Backwards-compatible fallback for legacy unencrypted base64 S3 state snapshots.
+    return base64.decode(arena, trimmed) catch { fail .InvalidInput }
+  }
+  rest := trimmed[prefix.len..]
+  c1 := s3_find_colon(rest)
+  if c1 >= rest.len { fail .InvalidInput }
+  n_b64 := rest[..c1]
+  rest2 := rest[c1 + 1..]
+  c2 := s3_find_colon(rest2)
+  if c2 >= rest2.len { fail .InvalidInput }
+  t_b64 := rest2[..c2]
+  c_b64 := rest2[c2 + 1..]
+
+  nonce := base64.decode(arena, n_b64) catch { fail .InvalidInput }
+  tag := base64.decode(arena, t_b64) catch { fail .InvalidInput }
+  cipher := base64.decode(arena, c_b64) catch { fail .InvalidInput }
+  if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
+
+  plain := mem.push_bytes(arena, cipher.len)
+  aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
+  return plain
 }
 
 struct S3Resp {
@@ -212,9 +291,18 @@ pub fn s3_remote_begin(arena: *mem.Arena, cfg: *const StateS3Config, workspace: 
   reg := cfg.region
   if reg.len == 0 { reg = "us-east-1" }
 
+  env_state_key := process.environment(arena, "DAM_STATE_KEY") catch empty_e
+  use_enc := cfg.encrypt || env_state_key.len > 0
+  enc_k: [32]u8
+  if use_enc {
+    enc_k = try s3_resolve_enc_key(arena, local_db_path)
+  }
+
   conn := S3StateConn{
     enabled: true,
     locked: false,
+    encrypt: use_enc,
+    enc_key: enc_k,
     bucket: cfg.bucket,
     key: eff_key,
     lock_key: strings.format(arena, "{}.lock", eff_key),
@@ -233,10 +321,11 @@ pub fn s3_remote_begin(arena: *mem.Arena, cfg: *const StateS3Config, workspace: 
   if !lk.ok { fail .InvalidInput }
   conn.locked = true
 
-  // Pull remote state snapshot (base64-encoded SQLite bytes) if it exists; start fresh on 404!
+  // Pull remote state snapshot (AEAD-encrypted or legacy base64 SQLite bytes) if it exists; start fresh on 404!
   got := s3_signed_request(arena, &conn, "GET", conn.key, "")
   if got.ok && trim_ascii(got.body).len > 0 {
-    raw_db := base64.decode(arena, trim_ascii(got.body)) catch { fail .InvalidInput }
+    aad := strings.format(arena, "s3://{}/{}", conn.bucket, conn.key)
+    raw_db := s3_decrypt_state_payload(arena, &conn.enc_key, aad, got.body) catch { fail .InvalidInput }
     if raw_db.len > 0 {
       pdir := parent_dir_of(local_db_path)
       if pdir.len > 0 && !bytes.equal(pdir, ".") && !bytes.equal(pdir, ":memory:") {
@@ -255,8 +344,14 @@ pub fn s3_remote_commit_and_unlock(arena: *mem.Arena, conn: *S3StateConn, local_
   if !conn.enabled { return }
   if push_changes && fs.exists(local_db_path) {
     raw := try fs.read_all(arena, local_db_path, 32 * mem.MiB)
-    b64 := base64.encode(arena, raw)
-    put := s3_signed_request(arena, conn, "PUT", conn.key, b64)
+    payload: str = ""
+    if conn.encrypt {
+      aad := strings.format(arena, "s3://{}/{}", conn.bucket, conn.key)
+      payload = try s3_encrypt_state_payload(arena, &conn.enc_key, aad, raw)
+    } else {
+      payload = base64.encode(arena, raw)
+    }
+    put := s3_signed_request(arena, conn, "PUT", conn.key, payload)
     if !put.ok {
       if conn.locked {
         _ = s3_signed_request(arena, conn, "DELETE", conn.lock_key, "")

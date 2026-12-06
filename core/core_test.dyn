@@ -552,3 +552,69 @@ fn test_import_generate_dcf_output() {
   rt := parse_stack_source(arena, roundtrip_src, "imp_rt.dcf")
   testing.expect(rt.ok, rt.error)
 }
+
+fn test_s3_state_aead_encryption_and_modules() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. S3 remote state AEAD encryption roundtrip + AAD tamper rejection
+  key := ensure_master_key(arena, ":memory:") catch {
+    testing.expect(false, "ensure_master_key failed")
+    return
+  }
+  raw_db := "SQLite format 3\000fake-state-payload-12345"
+  aad := "s3://infra-state/prod/state.db"
+  enc := s3_encrypt_state_payload(arena, &key, aad, raw_db) catch {
+    testing.expect(false, "s3_encrypt_state_payload failed")
+    return
+  }
+  testing.expect(bytes.starts_with(enc, "dam-s3-v1:"), "AEAD envelope header")
+  dec := s3_decrypt_state_payload(arena, &key, aad, enc) catch {
+    testing.expect(false, "s3_decrypt_state_payload failed")
+    return
+  }
+  testing.expect(bytes.equal(dec, raw_db), "decrypted S3 state matches original")
+  empty_b: []u8
+  bad_ok := true
+  _ = s3_decrypt_state_payload(arena, &key, "s3://infra-state/other/state.db", enc) catch {
+    bad_ok = false
+    break empty_b
+  }
+  testing.expect(!bad_ok, "wrong AAD must reject S3 state decryption")
+
+  // 2. Parameterized reusable `modules { ... }` with multiple instances & `${module.<mod>.<out>}` wiring
+  mod_dir := "/tmp/dam-mod-unit"
+  _ = fs.make_directory_all(mod_dir) catch {}
+  defer {
+    _ = fs.remove("/tmp/dam-mod-unit/file_mod.dcf") catch {}
+    _ = fs.remove("/tmp/dam-mod-unit/parent.dcf") catch {}
+    _ = fs.remove("/tmp/dam-mod-unit/alpha.txt") catch {}
+    _ = fs.remove("/tmp/dam-mod-unit/beta.txt") catch {}
+    _ = fs.remove("/tmp/dam-mod-unit/summary.txt") catch {}
+    _ = fs.remove_directory(mod_dir) catch {}
+  }
+
+  mod_src := "name = file-mod\ninputs {\n  label = default\n  body = hello\n}\nresources {\n  item {\n    kind = local.file\n    path = \"/tmp/dam-mod-unit/${input.label}.txt\"\n    content = \"${input.label}:${input.body}\"\n  }\n}\noutputs {\n  file_path = \"${ref.item.path}\"\n}\n"
+  _ = fs.write_all("/tmp/dam-mod-unit/file_mod.dcf", mod_src) catch {}
+
+  parent_src := "name = mod-parent\nmodules {\n  alpha {\n    source = \"./file_mod.dcf\"\n    label = \"alpha\"\n    body = \"one\"\n  }\n  beta {\n    source = \"./file_mod.dcf\"\n    label = \"beta\"\n    body = \"two\"\n  }\n}\nresources {\n  summary {\n    kind = local.file\n    path = \"/tmp/dam-mod-unit/summary.txt\"\n    content = \"${module.alpha.file_path}+${module.beta.file_path}\"\n  }\n}\noutputs {\n  alpha_p = \"${module.alpha.file_path}\"\n}\n"
+  _ = fs.write_all("/tmp/dam-mod-unit/parent.dcf", parent_src) catch {}
+
+  loaded := load_stack_file(arena, "/tmp/dam-mod-unit/parent.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  testing.expect(loaded.stack.resources.len == 3, "2 module resources + 1 parent resource")
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  ap := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap.ok && ap.created == 3, ap.error)
+  sum_txt := fs.read_all(arena, "/tmp/dam-mod-unit/summary.txt", 4096) catch empty_b
+  testing.expect(bytes.equal(sum_txt, "/tmp/dam-mod-unit/alpha.txt+/tmp/dam-mod-unit/beta.txt"), "module outputs wired into parent resource")
+
+  ds := destroy_stack(arena, &store, &loaded.stack)
+  testing.expect(ds.ok && ds.destroyed == 3, ds.error)
+}

@@ -10,16 +10,15 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `cloudfl
 
 ## Highlights
 
-- **Typed DCF Stacks + `dcf lsp`:** Embedded `.schema.dcf` validation, static `${ref.<res>.<attr>}` output validation at `dam validate`, and provider schemas installed via `dam schemas` for live editor autocomplete.
-- **Auto-Launched Provider Plugins (`kind = plugin`):** Declare `{ kind = plugin, name = aws, binary = "dam-provider-aws" }` and `dam` manages the plugin lifecycle automatically.
-- **Parallel DAG Engine:** Level-by-level Kahn topological waves execute independent creates/destroys concurrently across POSIX threads.
-- **Real Cloud & Container Providers (Pure Dyn):**
-  - **`dam-provider-aws`** (pure-Dyn **AWS Signature V4**): `aws.s3_bucket`, `aws.ec2_instance` (with `cloud-init`), `aws.rds_instance`, `aws.route53_record`.
-  - **`dam-provider-gcp`**: `gcp.storage_bucket`, `gcp.compute_instance` (with `startup-script`), `gcp.sql_instance`.
-  - **`dam-provider-podman`**: `podman.network`, `podman.volume`, `podman.image` (recursive SHA-256 context hashing + `push = true`), `podman.container`.
-  - **`dam-provider-cloudflare`** (`cloudflare.dns_record`) & **`dam-provider-ssh`** (`ssh.exec`, `ssh.desk_agent`).
-  - **`dam-operator-bridge`**: Exposes any `dam` provider as a Crossplane-style `desk` CRD operator.
-- **Team-Ready State & Adoption:** Local SQLite state with git-style upward discovery, optional shared **PostgreSQL remote state + advisory locking** (`--pg-url`), and **`dam import`** to adopt existing live resources without recreation.
+- **Typed Per-Kind DCF Stacks + `dcf lsp`:** Discriminated table union schemas across 8 providers (34+ typed resource kinds + `GenericResource` fallback), dynamic `dam-provider-* --schema` PATH discovery via `dam schemas`, `locals`, rich `for_each`, wildcard `${ref.x[*].attr}` splats, parameterized `modules { ... }`, and static `${ref.<res>.<attr>}` output validation.
+- **Auto-Launched Provider Plugins:** Any `dam-provider-<name>` binary on `PATH` is auto-discovered and managed cleanly (or explicitly pinned in `providers { ... }`).
+- **Parallel DAG Engine & CI Drift Detection:** Level-by-level Kahn topological waves execute independent creates/updates/destroys concurrently with property-level `+`/`~`/`-` plan diffs, saved verified plans (`--out plan.json`), and read-only `dam drift --json` (exit `2` on drift).
+- **Real Cloud, Image & Workload Providers (Pure Dyn):**
+  - **`dam-provider-aws`** (pure-Dyn **AWS Signature V4**, real in-place updates): `aws.vpc`, `aws.subnet`, `aws.security_group`, `aws.internet_gateway`, `aws.nat_gateway`, `aws.route_table`, `aws.iam_role`, `aws.iam_role_policy`, `aws.ecr_repository`, `aws.alb`, `aws.s3_bucket`, `aws.ec2_instance` (with `cloud-init`), `aws.rds_instance`, `aws.route53_record`, and `data` `aws.ami`.
+  - **`dam-provider-gcp`** (in-place PATCH / `setLabels`): `gcp.network`, `gcp.firewall`, `gcp.storage_bucket`, `gcp.compute_instance`, `gcp.sql_instance`.
+  - **`dam-provider-cloudflare`** (in-place PUT): `cloudflare.dns_record`, `cloudflare.r2_bucket`.
+  - **`dam-provider-draw`** (`draw.image`), **`dam-provider-desk`** (`desk.apply`, `desk.secret`), **`dam-provider-podman`** (`podman.*`), **`dam-provider-ssh`** (`ssh.exec`, `ssh.desk_agent`), and **`dam-operator-bridge`**.
+- **Team-Ready Encrypted Remote State & Adoption:** Local SQLite state with workspaces, **S3/R2/MinIO remote state** with conditional `If-None-Match: *` locking + **client-side ChaCha20-Poly1305 AEAD encryption** (`state.encrypt = true` / `DAM_STATE_KEY`), `dam state force-unlock`, PostgreSQL remote state (`--pg-url`), declarative `moved` blocks, and **`dam import --generate`** emitting ready-to-paste typed DCF.
 
 ---
 

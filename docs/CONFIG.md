@@ -118,17 +118,50 @@ Reads `GCP_ACCESS_TOKEN` (and optional `api_base` for emulators/tests).
 
 ## 6. Quick CLI Reference
 
+### Parameterized Modules (`modules { ... }`) & `locals`
+Package reusable sub-stacks (such as a VPC + subnets + NAT + route tables) and reference their outputs via `${module.<name>.<output>}`:
+```dcf
+modules {
+  network {
+    source = "./modules/vpc.dcf"
+    cidr = "10.0.0.0/16"
+  }
+}
+resources {
+  app {
+    kind = desk.apply
+    manifest = "./deploy/prod.dcf"
+  }
+}
+```
+
+### Encrypted S3 Remote State
+```dcf
+state {
+  driver = s3
+  bucket = "my-org-tfstate"
+  key = "prod/infra.db"
+  region = us-east-1
+  encrypt = true   // ChaCha20-Poly1305 AEAD using DAM_STATE_KEY or .dam/master.key
+}
+```
+
+### CLI Reference
+
 ```bash
 dam init [infra.dcf] [--cloud podman|aws|gcp]   # Scaffold stack with //@schema
-dam schemas                                     # Install core + provider schemas for dcf lsp
-dam validate <stack.dcf> [--var k=v]            # Check schemas, inputs, DAG & ${ref.*} attrs
+dam schemas                                     # Install core + discovered PATH provider schemas for dcf lsp
+dam validate <stack.dcf> [--var k=v]            # Check schemas, inputs, modules, DAG & ${ref.*} attrs
 dam graph <stack.dcf> [--dot]                   # Inspect dependency DAG & parallel waves
-dam plan <stack.dcf> [--json] [--var k=v]       # Attribute-level diff & external drift check
-dam apply <stack.dcf> [--var k=v] [--vars-file] # Parallel wave apply
+dam plan <stack.dcf> [--out plan.json] [--json] [--detailed-exitcode] [--target ADDR]
+dam drift <stack.dcf> [--json] [--var k=v]      # Read-only CI drift audit (exits 2 on drift)
+dam apply <stack.dcf|plan.json> [--target ADDR] [--replace ADDR]
 dam refresh <stack.dcf>                         # Refresh state from live providers
-dam destroy <stack.dcf>                         # Reverse-DAG parallel destroy
+dam destroy <stack.dcf> [--target ADDR]         # Reverse-DAG parallel destroy
 dam output [name] [--dcf]                       # Print outputs (or valid .dcf)
-dam state list|show|rm [addr]                   # Inspect or manage state entries
+dam import <stack.dcf> <addr> <id> [--generate] # Adopt live resource (+ emit typed DCF)
+dam state list|show|mv|rm|pull|push|force-unlock
+dam workspace show|list|new|select|delete [name]
 dam history                                     # View past apply/refresh/destroy runs
 dam secret set|get|list|rm ...                  # AEAD-encrypted stack secrets
 ```

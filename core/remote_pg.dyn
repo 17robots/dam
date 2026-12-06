@@ -1,0 +1,304 @@
+// Team-ready Remote PostgreSQL State Backend (with exclusive advisory locking)
+// and `dam import` (adopt existing live cloud/Podman/local resources into state).
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use pgdb "std/db/postgres"
+use "std/fs"
+use "std/net"
+use "std/net/socket"
+use dcf "../deps/dcf"
+
+pub const DamStateLockId: i64 = 7357002
+
+pub struct ImportResult {
+  ok: bool,
+  error: str,
+  provider_id: str,
+  outputs_dcf: str,
+}
+
+// Adopts an already-existing live resource (AWS S3, EC2, GCP, Podman, local) into `dam` state
+// without recreating it, by querying the provider's `/read` endpoint and saving its live outputs.
+pub fn import_existing_resource(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  address: str,
+  provider_id: str,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+) ImportResult {
+  target: *const ResourceSpec = nil
+  for i in 0..stack.resources.len {
+    if bytes.equal(stack.resources[i].address, address) {
+      target = &stack.resources[i]
+      break
+    }
+  }
+  if target == nil {
+    return ImportResult{ ok: false, error: strings.format(arena, "resource '{}' not declared in stack '{}'", address, stack.name) }
+  }
+
+  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
+  if !in_res.ok { return ImportResult{ ok: false, error: in_res.error } }
+
+  // Build evaluation context from existing state so props with `${input.*}` / `${ref.*}` resolve cleanly.
+  existing_states := list_resources(arena, store) catch []
+  live_outs := build_live_outputs_map(arena, existing_states)
+  ev := eval_value(arena, target.props, in_res.inputs, live_outs.items, store, true, false)
+  if !ev.ok { return ImportResult{ ok: false, error: ev.error } }
+
+  props_dcf := dcf.format_value(arena, ev.value)
+  props_hash := compute_props_hash(arena, target, ev.value)
+  probe_state := ResourceState{
+    address: target.address,
+    kind: target.kind,
+    provider: target.provider_name,
+    provider_id: provider_id,
+    props_dcf: props_dcf,
+    props_hash: props_hash,
+    outputs_dcf: "",
+    status: "imported",
+    updated_at: now_unix_secs(),
+  }
+
+  live := provider_read(arena, stack, &probe_state, ev.value)
+  if !live.ok {
+    return ImportResult{ ok: false, error: strings.format(arena, "provider read failed: {}", live.error) }
+  }
+  if !live.exists {
+    return ImportResult{ ok: false, error: strings.format(arena, "live resource '{}' (kind {}, id '{}') was not found", address, target.kind, provider_id) }
+  }
+
+  outs_dcf := ""
+  if live.outputs != nil { outs_dcf = dcf.format_value(arena, live.outputs) }
+  final_id := live.provider_id
+  if final_id.len == 0 { final_id = provider_id }
+
+  rec := ResourceState{
+    address: target.address,
+    kind: target.kind,
+    provider: target.provider_name,
+    provider_id: final_id,
+    props_dcf: props_dcf,
+    props_hash: props_hash,
+    outputs_dcf: outs_dcf,
+    status: "ready",
+    updated_at: now_unix_secs(),
+  }
+  put_resource(store, &rec) catch {
+    return ImportResult{ ok: false, error: "failed to persist imported resource to state store" }
+  }
+  _ = record_run(store, stack.name, "import", strings.format(arena, "imported {} ({})", address, final_id)) catch 0
+  return ImportResult{ ok: true, provider_id: final_id, outputs_dcf: outs_dcf }
+}
+
+// --- Shared PostgreSQL Remote State + Advisory Lock (`--pg-url`) ---
+
+pub struct PgRemoteConn {
+  enabled: bool,
+  connected: bool,
+  locked: bool,
+  stack_key: str,
+  conn: net.Connection,
+  client: pgdb.Client,
+}
+
+struct ParsedPgUrl {
+  user: str,
+  password: str,
+  host: str,
+  port: u16,
+  database: str,
+  ok: bool,
+}
+
+fn parse_dam_pg_url(url: str) ParsedPgUrl {
+  rest: str = ""
+  if bytes.starts_with(url, "postgres://") {
+    rest = url[11..]
+  } else if bytes.starts_with(url, "postgresql://") {
+    rest = url[13..]
+  } else {
+    return ParsedPgUrl{ ok: false }
+  }
+  q := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '?' {
+      q = i
+      break
+    }
+  }
+  rest = rest[..q]
+  at := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '@' {
+      at = i
+      break
+    }
+  }
+  user: str = "postgres"
+  pass: str = ""
+  host_part := rest
+  if at < rest.len {
+    ui := rest[..at]
+    host_part = rest[at + 1..]
+    c := ui.len
+    for i in 0..ui.len {
+      if ui[i] == ':' {
+        c = i
+        break
+      }
+    }
+    user = ui[..c]
+    if c + 1 <= ui.len { pass = ui[c + 1..] }
+  }
+  slash := host_part.len
+  for i in 0..host_part.len {
+    if host_part[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  auth := host_part[..slash]
+  db: str = "postgres"
+  if slash + 1 < host_part.len { db = host_part[slash + 1..] }
+  col := auth.len
+  for i in 0..auth.len {
+    if auth[i] == ':' {
+      col = i
+      break
+    }
+  }
+  host := auth[..col]
+  if host.len == 0 || bytes.equal(host, "localhost") { host = "127.0.0.1" }
+  port: u16 = 5432
+  if col + 1 < auth.len { port = parse.value<u16>(auth[col + 1..]) catch 5432 }
+  return ParsedPgUrl{ user: user, password: pass, host: host, port: port, database: db, ok: true }
+}
+
+// Connects to PostgreSQL, acquires exclusive stack advisory lock (if write_lock=true),
+// and pulls any existing remote SQLite state file to `local_db_path`.
+pub fn remote_pg_pull(
+  arena: *mem.Arena,
+  pg_url: str,
+  stack_key: str,
+  local_db_path: str,
+  write_lock: bool,
+  out_conn: *PgRemoteConn,
+) bool {
+  out_conn.* = PgRemoteConn{ enabled: false }
+  if pg_url.len == 0 { return true }
+
+  parsed := parse_dam_pg_url(pg_url)
+  if !parsed.ok {
+    console.eprintln("error: invalid --pg-url '{}'", pg_url)
+    return false
+  }
+  addr := strings.format(arena, "{}:{}", parsed.host, parsed.port)
+  sa := socket.parse_ipv4(addr) catch {
+    console.eprintln("error: cannot parse Postgres address '{}'", addr)
+    return false
+  }
+  conn := net.connect_tcp_ipv4(&sa) catch {
+    console.eprintln("error: cannot connect to Postgres at {}", addr)
+    return false
+  }
+  out_conn.enabled = true
+  out_conn.stack_key = stack_key
+  out_conn.conn = conn
+  out_conn.client = pgdb.client(net.connection_reader(&out_conn.conn), net.connection_writer(&out_conn.conn))
+  pgdb.startup(&out_conn.client, arena, parsed.user, parsed.database, parsed.password) catch {
+    net.connection_close(&out_conn.conn)
+    console.eprintln("error: PostgreSQL authentication failed")
+    return false
+  }
+  out_conn.connected = true
+
+  _ = pgdb.query(
+    &out_conn.client,
+    arena,
+    "CREATE TABLE IF NOT EXISTS dam_remote_state (stack_key TEXT PRIMARY KEY, db_b64 TEXT NOT NULL, updated_at BIGINT NOT NULL)",
+  ) catch {
+    remote_pg_close(out_conn)
+    return false
+  }
+
+  if write_lock {
+    lres := pgdb.query(&out_conn.client, arena, strings.format(arena, "SELECT pg_try_advisory_lock({})", DamStateLockId)) catch {
+      remote_pg_close(out_conn)
+      return false
+    }
+    if lres.has_error || lres.rows.len == 0 || lres.rows[0].fields.len == 0 {
+      remote_pg_close(out_conn)
+      return false
+    }
+    got := lres.rows[0].fields[0].value
+    if !bytes.equal(got, "t") && !bytes.equal(got, "true") && !bytes.equal(got, "1") {
+      console.eprintln("error: remote PostgreSQL state is locked by another dam run")
+      remote_pg_close(out_conn)
+      return false
+    }
+    out_conn.locked = true
+  }
+
+  params: [1][]const u8 = [stack_key]
+  qres := pgdb.query_params(&out_conn.client, arena, "SELECT db_b64 FROM dam_remote_state WHERE stack_key = $1", params[..]) catch {
+    remote_pg_close(out_conn)
+    return false
+  }
+  if !qres.has_error && qres.rows.len > 0 && qres.rows[0].fields.len > 0 {
+    b64 := qres.rows[0].fields[0].value
+    if b64.len > 0 {
+      raw_db := base64.decode(arena, b64) catch {
+        remote_pg_close(out_conn)
+        return false
+      }
+      pdir := parent_dir_of(local_db_path)
+      if pdir.len > 0 && !bytes.equal(pdir, ".") && !bytes.equal(pdir, ":memory:") {
+        _ = fs.make_directory_all(pdir) catch {}
+      }
+      fs.write_all(local_db_path, raw_db) catch {
+        remote_pg_close(out_conn)
+        return false
+      }
+    }
+  }
+  return true
+}
+
+// Uploads the local SQLite state snapshot back to PostgreSQL after a mutating operation.
+pub fn remote_pg_push(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: str) bool {
+  if !rconn.enabled || !rconn.connected { return true }
+  raw := fs.read_all(arena, local_db_path, 32 * mem.MiB) catch {
+    console.eprintln("error: failed to read local state '{}' for remote push", local_db_path)
+    return false
+  }
+  b64 := base64.encode(arena, raw)
+  params: [3][]const u8 = [rconn.stack_key, b64, strings.format(arena, "{}", now_unix_secs())]
+  res := pgdb.query_params(
+    &rconn.client,
+    arena,
+    "INSERT INTO dam_remote_state (stack_key, db_b64, updated_at) VALUES ($1, $2, $3::bigint) ON CONFLICT (stack_key) DO UPDATE SET db_b64 = EXCLUDED.db_b64, updated_at = EXCLUDED.updated_at",
+    params[..],
+  ) catch {
+    console.eprintln("error: failed to push remote state to PostgreSQL")
+    return false
+  }
+  return !res.has_error
+}
+
+pub fn remote_pg_close(rconn: *PgRemoteConn) {
+  if rconn.connected {
+    _ = pgdb.terminate(&rconn.client) catch {}
+    net.connection_close(&rconn.conn)
+    rconn.connected = false
+    rconn.locked = false
+  }
+}

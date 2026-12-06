@@ -1,0 +1,295 @@
+// dam-operator-bridge: Crossplane-style bridge exposing ANY `dam` HTTP provider plugin
+// (`aws`, `gcp`, `cloudflare`, `podman`, `ssh`) as a native `desk` CRD Operator!
+//
+// Usage:
+//   dam-operator-bridge --port 18990 --provider-url http://127.0.0.1:18933
+//   desk operator register aws.s3_bucket http://127.0.0.1:18990
+//   desk operator register aws.rds_instance http://127.0.0.1:18990
+//
+// Speaks `desk`'s Operator protocol (`GET /schema`, `POST /reconcile`) and delegates
+// resource lifecycle to the target `dam` provider (`POST /read`, `/create`, `/update`),
+// exporting every provider output back to `desk` as encrypted secrets (`<name>-<key>`).
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/sync"
+use "std/thread/posix"
+use dcf "../../deps/dcf"
+
+struct TrackedCr {
+  key: str,
+  provider_id: str,
+}
+
+struct BridgeApp {
+  provider_host: str,
+  provider_port: u16,
+  state_arena: *mem.Arena,
+  tracked: array.Array<TrackedCr>,
+  lock: sync.Mutex,
+}
+
+bridge_routes: [3]http.Route<BridgeApp> = [
+  http.get("/health", handle_health),
+  http.get("/schema", handle_schema),
+  http.post("/reconcile", handle_reconcile),
+]
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{
+    status: status,
+    content_type: "application/json",
+  })
+}
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *BridgeApp) !io.IoErr {
+  try send_json(res, 404, "{\"error\":\"not found\"}")
+}
+
+fn handle_health(res: *http.Response, _req: *const http.Request, _app: *BridgeApp) !io.IoErr {
+  try send_json(res, 200, "{\"status\":\"ok\",\"role\":\"desk-dam-operator-bridge\"}")
+}
+
+fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *BridgeApp) !io.IoErr {
+  schema := "bucket?: string\nregion?: string\nendpoint?: string\napi_base?: string\nname?: string\nami?: string\ninstance_type?: string\nsubnet_id?: string\nkey_name?: string\nuser_data?: string\nidentifier?: string\nengine?: string\ninstance_class?: string\nmaster_username?: string\nmaster_password?: string\nproject?: string\nzone?: string\nlocation?: string\nmachine_type?: string\nimage?: string\ntier?: string\ndatabase_version?: string\nzone_id?: string\ntype?: string\ncontent?: string\nvalue?: string\nproxied?: bool\nttl?: u32\naccess_key?: string\nsecret_key?: string\naccess_token?: string\napi_token?: string\ndesk_server?: string\ndesk_token?: string\ndesk_labels?: string\n"
+  try http.respond(res, schema, http.ResponseOptions{
+    status: 200,
+    content_type: "text/plain",
+  })
+}
+
+fn call_dam_provider(arena: *mem.Arena, host: str, port: u16, path: str, body: str) str!io.IoErr {
+  addr_str := strings.format(arena, "{}:{}", host, port)
+  sock := try socket.parse_ipv4(addr_str)
+  conn := try net.connect_tcp_ipv4(&sock)
+  defer net.connection_close(&conn)
+  resp := try http.client_do_connection(arena, &conn, "POST", path, addr_str, body)
+  if resp.status < 200 || resp.status >= 300 { fail .InvalidInput }
+  return resp.body
+}
+
+fn find_tracked_pid(app: *BridgeApp, key: str) str {
+  for t in app.tracked.items {
+    if bytes.equal(t.key, key) { return t.provider_id }
+  }
+  return ""
+}
+
+fn set_tracked_pid(app: *BridgeApp, key: str, pid: str) {
+  for i in 0..app.tracked.items.len {
+    if bytes.equal(app.tracked.items[i].key, key) {
+      app.tracked.items[i].provider_id = strings.format(app.state_arena, "{}", pid)
+      return
+    }
+  }
+  array.push(&app.tracked, TrackedCr{
+    key: strings.format(app.state_arena, "{}", key),
+    provider_id: strings.format(app.state_arena, "{}", pid),
+  })
+}
+
+fn handle_reconcile(res: *http.Response, req: *const http.Request, app: *BridgeApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, "{\"error\":\"invalid JSON\"}")
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  name := json.get<str>(parsed, "name") catch ""
+  ns := json.get<str>(parsed, "namespace") catch "default"
+  spec_dcf := json.get<str>(parsed, "spec_dcf") catch ""
+
+  // Convert DCF spec block to JSON props for the target `dam` provider.
+  props_json: str = "{}"
+  if spec_dcf.len > 0 {
+    problem: dcf.Problem
+    val := dcf.parse_tree(arena, spec_dcf, &problem) catch {
+      try send_json(res, 400, "{\"error\":\"invalid spec_dcf\"}")
+      return
+    }
+    props_json = dcf.to_json(arena, val, false)
+  }
+
+  cr_key := strings.format(arena, "{}/{}/{}", ns, kind, name)
+  sync.lock(&app.lock)
+  prev_pid := find_tracked_pid(app, cr_key)
+  sync.unlock(&app.lock)
+
+  verb := "/create"
+  if prev_pid.len > 0 {
+    // Check live state via provider /read first
+    read_body := strings.format(
+      arena,
+      "{{\"address\":{},\"kind\":{},\"provider_id\":{},\"props\":{}}}",
+      json.write_string(arena, name),
+      json.write_string(arena, kind),
+      json.write_string(arena, prev_pid),
+      props_json,
+    )
+    read_raw := call_dam_provider(arena, app.provider_host, app.provider_port, "/read", read_body) catch ""
+    if read_raw.len > 0 {
+      parsed_ok := true
+      rp := json.parse(arena, read_raw) catch {
+        parsed_ok = false
+        break nil
+      }
+      if parsed_ok && rp != nil {
+        ex := json.get<bool>(rp, "exists") catch false
+        if ex {
+          verb = "/update"
+        } else {
+          verb = "/create"
+          prev_pid = ""
+        }
+      }
+    }
+  }
+
+  call_body := strings.format(
+    arena,
+    "{{\"address\":{},\"kind\":{},\"provider_id\":{},\"props\":{}}}",
+    json.write_string(arena, name),
+    json.write_string(arena, kind),
+    json.write_string(arena, prev_pid),
+    props_json,
+  )
+  prov_raw := call_dam_provider(arena, app.provider_host, app.provider_port, verb, call_body) catch {
+    try send_json(res, 502, "{\"error\":\"dam provider call failed\"}")
+    return
+  }
+  prov_json := json.parse(arena, prov_raw) catch {
+    try send_json(res, 502, "{\"error\":\"invalid JSON from dam provider\"}")
+    return
+  }
+  new_pid := json.get<str>(prov_json, "provider_id") catch prev_pid
+  if new_pid.len > 0 {
+    sync.lock(&app.lock)
+    set_tracked_pid(app, cr_key, new_pid)
+    sync.unlock(&app.lock)
+  }
+
+  // Export every scalar output from the dam provider as an encrypted desk secret (`<name>-<key>`).
+  sb := strings.Builder{}
+  strings.append(arena, &sb, "[")
+  outs := json.object_get(prov_json, "outputs")
+  first := true
+  if json.is_object(outs) {
+    child := outs.first
+    for child != nil {
+      val_s := ""
+      case json.kind(child) {
+        .String => { val_s = child.text }
+        .Number => { val_s = child.text }
+        .Bool => {
+          if child.boolean { val_s = "true" } else { val_s = "false" }
+        }
+        _ => {}
+      }
+      if val_s.len > 0 {
+        if !first { strings.append(arena, &sb, ",") }
+        sec_name := strings.format(arena, "{}-{}", name, child.key)
+        strings.append(arena, &sb, strings.format(arena, "{{\"name\":{},\"value\":{}}}", json.write_string(arena, sec_name), json.write_string(arena, val_s)))
+        first = false
+      }
+      child = child.next
+    }
+  }
+  strings.append(arena, &sb, "]")
+
+  msg := strings.format(arena, "reconciled {}/{} via dam provider (id={})", kind, name, new_pid)
+  out_body := strings.format(
+    arena,
+    "{{\"phase\":\"Ready\",\"message\":{},\"workloads\":[],\"secrets\":{}}}",
+    json.write_string(arena, msg),
+    strings.bytes(&sb),
+  )
+  try send_json(res, 200, out_body)
+}
+
+fn dispatch_bridge(res: *http.Response, req: *const http.Request, router: *http.Router<BridgeApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+fn parse_host_port(url: str) [2]str {
+  rest := url
+  if bytes.starts_with(rest, "http://") { rest = rest[7..] }
+  for i in 0..rest.len {
+    if rest[i] == '/' {
+      rest = rest[..i]
+      break
+    }
+  }
+  for i in 0..rest.len {
+    if rest[i] == ':' { return [rest[..i], rest[i + 1..]] }
+  }
+  return [rest, "80"]
+}
+
+fn main() i32 {
+  program := process.start()
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  port: u16 = 18990
+  prov_url: str = "http://127.0.0.1:18933"
+  i: usize = 1
+  for i < program.args.len {
+    if bytes.equal(program.args[i], "--port") && i + 1 < program.args.len {
+      port = parse.value<u16>(program.args[i + 1]) catch 18990
+      i += 2
+      continue
+    }
+    if bytes.equal(program.args[i], "--provider-url") && i + 1 < program.args.len {
+      prov_url = program.args[i + 1]
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  hp := parse_host_port(prov_url)
+  pport := parse.value<u16>(hp[1]) catch 18933
+  state_arena := mem.arena_alloc(0)
+  defer mem.arena_release(state_arena)
+
+  app := BridgeApp{
+    provider_host: hp[0],
+    provider_port: pport,
+    state_arena: state_arena,
+    tracked: array.make<TrackedCr>(state_arena),
+  }
+  spawner := posix.spawner()
+  router := http.router(bridge_routes[..], &app)
+  router.fallback = handle_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 32
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 256 * mem.KiB
+  config.overflow_send_count = 8
+
+  workers: [2]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+
+  console.println("dam-operator-bridge listening on http://127.0.0.1:{} -> {}", port, prov_url)
+  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_bridge, &router) catch {
+    console.eprintln("error: dam-operator-bridge failed")
+    return 1
+  }
+  return 0
+}

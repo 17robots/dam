@@ -13,6 +13,8 @@ pub struct GraphEdge {
 pub struct ResourceGraph {
   apply_order: []str,
   destroy_order: []str,
+  apply_layers: [][]str,
+  destroy_layers: [][]str,
   edges: []GraphEdge,
   ok: bool,
   error: str,
@@ -20,9 +22,7 @@ pub struct ResourceGraph {
 
 fn index_of_address(resources: []const ResourceSpec, addr: str) isize {
   for i in 0..resources.len {
-    if bytes.equal(resources[i].address, addr) {
-      return #cast(isize, i)
-    }
+    if bytes.equal(resources[i].address, addr) { return #cast(isize, i) }
   }
   return -1
 }
@@ -36,14 +36,34 @@ fn str_less(a: str, b: str) bool {
   return a.len < b.len
 }
 
+fn known_output_attr_ok(kind: str, attr: str) bool {
+  if bytes.equal(kind, "local.dir") { return bytes.equal(attr, "path") }
+  if bytes.equal(kind, "local.file") || bytes.equal(kind, "local.template_dcf") {
+    return bytes.equal(attr, "path") || bytes.equal(attr, "sha256")
+  }
+  if bytes.equal(kind, "podman.network") { return bytes.equal(attr, "name") || bytes.equal(attr, "driver") }
+  if bytes.equal(kind, "podman.volume") { return bytes.equal(attr, "name") || bytes.equal(attr, "mountpoint") }
+  if bytes.equal(kind, "podman.image") {
+    return bytes.equal(attr, "tag") || bytes.equal(attr, "id") || bytes.equal(attr, "image_id") || bytes.equal(attr, "context_hash") || bytes.equal(attr, "pushed")
+  }
+  if bytes.equal(kind, "podman.container") {
+    return bytes.equal(attr, "name") || bytes.equal(attr, "image") || bytes.equal(attr, "container_id") || bytes.equal(attr, "status")
+  }
+  if bytes.equal(kind, "aws.s3_bucket") { return bytes.equal(attr, "bucket") || bytes.equal(attr, "region") || bytes.equal(attr, "arn") }
+  if bytes.equal(kind, "aws.ec2_instance") { return bytes.equal(attr, "instance_id") || bytes.equal(attr, "name") || bytes.equal(attr, "ip") || bytes.equal(attr, "region") }
+  if bytes.equal(kind, "aws.rds_instance") { return bytes.equal(attr, "identifier") || bytes.equal(attr, "endpoint") || bytes.equal(attr, "port") || bytes.equal(attr, "engine") }
+  if bytes.equal(kind, "gcp.storage_bucket") { return bytes.equal(attr, "bucket") || bytes.equal(attr, "project") || bytes.equal(attr, "url") }
+  if bytes.equal(kind, "gcp.compute_instance") { return bytes.equal(attr, "name") || bytes.equal(attr, "zone") || bytes.equal(attr, "project") || bytes.equal(attr, "ip") }
+  // Custom HTTP/external provider kinds: allow any output attribute
+  return true
+}
+
 // Builds the resource dependency DAG from both implicit `${ref.<res>.<attr>}` refs
 // and explicit `depends_on` lists, checks for unknown refs & cycles, and computes
 // deterministic topological apply & reverse destroy orders.
 pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
   n := stack.resources.len
-  if n == 0 {
-    return ResourceGraph{ ok: true }
-  }
+  if n == 0 { return ResourceGraph{ ok: true } }
 
   // Adjacency matrix `adj[dep * n + target] = true` means `dep` must run before `target`.
   adj := mem.push_array<bool>(arena, n * n)
@@ -99,9 +119,23 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
         array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
       }
     }
+    // Static validation of `${ref.<res>.<attr>}` attribute names for known built-in/provider resource kinds
+    attr_refs := extract_resource_attr_refs(arena, r.props)
+    for ar in attr_refs {
+      tidx := index_of_address(stack.resources, ar.resource)
+      if tidx >= 0 {
+        target_res := &stack.resources[#cast(usize, tidx)]
+        if !known_output_attr_ok(target_res.kind, ar.attr) {
+          return ResourceGraph{
+            ok: false,
+            error: strings.format(arena, "resource '{}' references unknown attribute '{}' on '{}' (kind {})", r.address, ar.attr, ar.resource, target_res.kind),
+          }
+        }
+      }
+    }
   }
 
-  // Validate output references point to real resources too.
+  // Validate output references point to real resources and valid attributes too.
   for out in stack.outputs {
     refs := extract_resource_refs(arena, out.value)
     for dep in refs {
@@ -112,23 +146,36 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
         }
       }
     }
-  }
-
-  // Deterministic Kahn's topological sort (always pick lexicographically smallest ready node).
-  visited := mem.push_array<bool>(arena, n)
-  apply_order := mem.push_array<str>(arena, n)
-  emitted: usize = 0
-
-  for emitted < n {
-    best: isize = -1
-    for i in 0..n {
-      if !visited[i] && indegree[i] == 0 {
-        if best < 0 || str_less(stack.resources[i].address, stack.resources[#cast(usize, best)].address) {
-          best = #cast(isize, i)
+    o_attr_refs := extract_resource_attr_refs(arena, out.value)
+    for ar in o_attr_refs {
+      tidx := index_of_address(stack.resources, ar.resource)
+      if tidx >= 0 {
+        target_res := &stack.resources[#cast(usize, tidx)]
+        if !known_output_attr_ok(target_res.kind, ar.attr) {
+          return ResourceGraph{
+            ok: false,
+            error: strings.format(arena, "output '{}' references unknown attribute '{}' on '{}' (kind {})", out.name, ar.attr, ar.resource, target_res.kind),
+          }
         }
       }
     }
-    if best < 0 {
+  }
+
+  // Deterministic level-by-level Kahn's topological sort so independent resources
+  // in the same wave can execute in parallel while preserving lexicographic order.
+  visited := mem.push_array<bool>(arena, n)
+  apply_order := mem.push_array<str>(arena, n)
+  layers := array.make<[]str>(arena)
+  emitted: usize = 0
+
+  for emitted < n {
+    ready := array.make<usize>(arena)
+    for i in 0..n {
+      if !visited[i] && indegree[i] == 0 {
+        array.push(&ready, i)
+      }
+    }
+    if ready.items.len == 0 {
       // Cycle detected: report involved nodes.
       b := strings.Builder{}
       strings.append(arena, &b, "dependency cycle detected involving: ")
@@ -142,25 +189,53 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
       }
       return ResourceGraph{ ok: false, error: strings.bytes(&b) }
     }
-    u := #cast(usize, best)
-    visited[u] = true
-    apply_order[emitted] = stack.resources[u].address
-    emitted += 1
-    for v in 0..n {
-      if adj[u * n + v] {
-        indegree[v] -= 1
+    // Sort ready indices lexicographically by resource address.
+    for a in 1..ready.items.len {
+      key := ready.items[a]
+      j := a
+      for j > 0 && str_less(stack.resources[key].address, stack.resources[ready.items[j - 1]].address) {
+        ready.items[j] = ready.items[j - 1]
+        j -= 1
+      }
+      ready.items[j] = key
+    }
+    wave := mem.push_array<str>(arena, ready.items.len)
+    for idx in 0..ready.items.len {
+      u := ready.items[idx]
+      visited[u] = true
+      wave[idx] = stack.resources[u].address
+      apply_order[emitted] = stack.resources[u].address
+      emitted += 1
+    }
+    for u in ready.items {
+      for v in 0..n {
+        if adj[u * n + v] {
+          indegree[v] -= 1
+        }
       }
     }
+    array.push(&layers, wave)
   }
 
   destroy_order := mem.push_array<str>(arena, n)
   for i in 0..n {
     destroy_order[i] = apply_order[n - 1 - i]
   }
+  destroy_layers := mem.push_array<[]str>(arena, layers.items.len)
+  for i in 0..layers.items.len {
+    src := layers.items[layers.items.len - 1 - i]
+    rev := mem.push_array<str>(arena, src.len)
+    for k in 0..src.len {
+      rev[k] = src[src.len - 1 - k]
+    }
+    destroy_layers[i] = rev
+  }
 
   return ResourceGraph{
     apply_order: apply_order,
     destroy_order: destroy_order,
+    apply_layers: layers.items,
+    destroy_layers: destroy_layers,
     edges: edges.items,
     ok: true,
   }

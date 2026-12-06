@@ -1,0 +1,307 @@
+// dam-provider-cloudflare: Pure-Dyn HTTP Provider Plugin for `dam`.
+// Manages Cloudflare DNS records via Cloudflare REST API v4 (or a custom `api_base` for local testing):
+//   - cloudflare.dns_record (props: zone_id, name, type, content, ttl?, proxied?, api_token, api_base?)
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/thread/posix"
+use "std/time"
+
+struct CfApp {
+  curl_bin: str,
+}
+
+cf_routes: [5]http.Route<CfApp> = [
+  http.get("/health", handle_health),
+  http.post("/read", handle_read),
+  http.post("/create", handle_create),
+  http.post("/update", handle_update),
+  http.post("/delete", handle_delete),
+]
+
+fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn inherit_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  keys: [4]str = ["PATH", "HOME", "USER", "TMPDIR"]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return list.items
+}
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{
+    status: status,
+    content_type: "application/json",
+  })
+}
+
+fn json_err(arena: *mem.Arena, msg: str) str {
+  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+fn cf_api_call(
+  arena: *mem.Arena,
+  curl_bin: str,
+  method: str,
+  url: str,
+  token: str,
+  body: str,
+) process.Captured!io.IoErr {
+  args := array.make<[]const u8>(arena)
+  array.push(&args, curl_bin)
+  array.push(&args, "-sS")
+  array.push(&args, "-X")
+  array.push(&args, method)
+  array.push(&args, "-H")
+  array.push(&args, strings.format(arena, "Authorization: Bearer {}", token))
+  array.push(&args, "-H")
+  array.push(&args, "Content-Type: application/json")
+  if body.len > 0 {
+    array.push(&args, "--data-raw")
+    array.push(&args, body)
+  }
+  array.push(&args, url)
+  return try process.capture(
+    arena,
+    curl_bin,
+    args.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+  )
+}
+
+fn api_base_of(props: *const json.Value) str {
+  b := json.get<str>(props, "api_base") catch ""
+  if b.len > 0 { return b }
+  return "https://api.cloudflare.com/client/v4"
+}
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *CfApp) !io.IoErr {
+  arena := evented.arena(res)
+  try send_json(res, 404, json_err(arena, "not found"))
+}
+
+fn handle_health(res: *http.Response, _req: *const http.Request, _app: *CfApp) !io.IoErr {
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"cloudflare\",\"resources\":[\"cloudflare.dns_record\"]}")
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, app: *CfApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  if !bytes.equal(kind, "cloudflare.dns_record") {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+    return
+  }
+  zone_id := json.get<str>(props, "zone_id") catch ""
+  token := json.get<str>(props, "api_token") catch ""
+  if zone_id.len == 0 || pid.len == 0 || token.len == 0 {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+  url := strings.format(arena, "{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, pid)
+  cap := cf_api_call(arena, app.curl_bin, "GET", url, token, "") catch {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+  resp_json := json.parse(arena, cap.output) catch {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+  ok_v := json.object_get(resp_json, "success")
+  if !json.is_bool(ok_v) || !ok_v.boolean {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+  result := json.object_get(resp_json, "result")
+  r_name := json.get<str>(result, "name") catch ""
+  r_type := json.get<str>(result, "type") catch ""
+  r_content := json.get<str>(result, "content") catch ""
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"type\":{},\"content\":{}}}}}",
+    json.write_string(arena, pid),
+    json.write_string(arena, pid),
+    json.write_string(arena, r_name),
+    json.write_string(arena, r_type),
+    json.write_string(arena, r_content),
+  ),
+  )
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, app: *CfApp) !io.IoErr {
+  try apply_cf(res, req, app, false)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, app: *CfApp) !io.IoErr {
+  try apply_cf(res, req, app, true)
+}
+
+fn apply_cf(res: *http.Response, req: *const http.Request, app: *CfApp, is_update: bool) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  prev_id := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  if !bytes.equal(kind, "cloudflare.dns_record") {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+    return
+  }
+  zone_id := json.get<str>(props, "zone_id") catch ""
+  name := json.get<str>(props, "name") catch ""
+  rtype := json.get<str>(props, "type") catch "A"
+  content := json.get<str>(props, "content") catch ""
+  token := json.get<str>(props, "api_token") catch ""
+  if zone_id.len == 0 || name.len == 0 || content.len == 0 || token.len == 0 {
+    try send_json(res, 400, json_err(arena, "cloudflare.dns_record requires zone_id, name, content, api_token"))
+    return
+  }
+  proxied := "false"
+  px_v := json.object_get(props, "proxied")
+  if json.is_bool(px_v) && px_v.boolean { proxied = "true" }
+  ttl := "1"
+  ttl_v := json.object_get(props, "ttl")
+  if json.is_number(ttl_v) && ttl_v.text.len > 0 { ttl = ttl_v.text }
+
+  payload := strings.format(
+    arena,
+    "{{\"type\":{},\"name\":{},\"content\":{},\"ttl\":{},\"proxied\":{}}}",
+    json.write_string(arena, rtype),
+    json.write_string(arena, name),
+    json.write_string(arena, content),
+    ttl,
+    proxied,
+  )
+
+  method := "POST"
+  url := strings.format(arena, "{}/zones/{}/dns_records", api_base_of(props), zone_id)
+  if is_update && prev_id.len > 0 {
+    method = "PUT"
+    url = strings.format(arena, "{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, prev_id)
+  }
+
+  cap := cf_api_call(arena, app.curl_bin, method, url, token, payload) catch {
+    try send_json(res, 500, json_err(arena, "failed to call Cloudflare API"))
+    return
+  }
+  resp_json := json.parse(arena, cap.output) catch {
+    try send_json(res, 500, json_err(arena, strings.format(arena, "invalid Cloudflare response: {}", trim_ascii(cap.output))))
+    return
+  }
+  ok_v := json.object_get(resp_json, "success")
+  if !json.is_bool(ok_v) || !ok_v.boolean {
+    try send_json(res, 500, json_err(arena, strings.format(arena, "Cloudflare API error: {}", trim_ascii(cap.output))))
+    return
+  }
+  result := json.object_get(resp_json, "result")
+  rid := json.get<str>(result, "id") catch prev_id
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"type\":{},\"content\":{}}}}}",
+    json.write_string(arena, rid),
+    json.write_string(arena, rid),
+    json.write_string(arena, name),
+    json.write_string(arena, rtype),
+    json.write_string(arena, content),
+  ),
+  )
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, app: *CfApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  zone_id := json.get<str>(props, "zone_id") catch ""
+  token := json.get<str>(props, "api_token") catch ""
+  if zone_id.len > 0 && pid.len > 0 && token.len > 0 {
+    url := strings.format(arena, "{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, pid)
+    no_cap := process.Captured{}
+    _ = cf_api_call(arena, app.curl_bin, "DELETE", url, token, "") catch no_cap
+  }
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}
+
+fn dispatch_cf(res: *http.Response, req: *const http.Request, router: *http.Router<CfApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+fn main() i32 {
+  program := process.start()
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  port: u16 = 18932
+  i: usize = 1
+  for i < program.args.len {
+    if bytes.equal(program.args[i], "--port") && i + 1 < program.args.len {
+      port = parse.value<u16>(program.args[i + 1]) catch 18932
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  empty: []u8
+  found_curl := process.find_executable(arena, "curl") catch empty
+  curl_bin: str = found_curl
+  if curl_bin.len == 0 { curl_bin = "curl" }
+  app := CfApp{ curl_bin: curl_bin }
+  spawner := posix.spawner()
+  router := http.router(cf_routes[..], &app)
+  router.fallback = handle_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 16
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 128 * mem.KiB
+  config.overflow_send_count = config.connections_per_worker
+
+  workers: [1]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+
+  console.println("dam-provider-cloudflare listening on http://127.0.0.1:{}", port)
+  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_cf, &router) catch {
+    console.eprintln("error: dam-provider-cloudflare server failed")
+    return 1
+  }
+  return 0
+}

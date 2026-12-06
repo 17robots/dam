@@ -1,55 +1,67 @@
 # dam
 
-**DCF-native Infrastructure as Code engine** written in pure **Dyn**.
+**DCF-native Infrastructure as Code engine** written in pure [Dyn](https://github.com/17robots/dyn).
 
-`dam` provisions and tracks infrastructure using typed, composable [DCF 0.5](https://17robots.github.io/dcf/) stacks (`use` / `extend` + `.schema.dcf` validation), an automatic dependency DAG, SQLite state locking, live drift detection, and a clean HTTP provider plugin protocol — compiled into a single native binary.
+Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `cloudflare`, `ssh`, and `dam-operator-bridge`) with typed inputs, parallel DAG waves, colored attribute-level plan diffs (`--json` for CI), external drift detection & repair, AEAD-encrypted secrets, resource `import`, shared PostgreSQL remote state locking, and full `dcf lsp` autocomplete.
 
-## Features (Phase 1 MVP)
+> Works **100% standalone** as a Terraform replacement — and integrates cleanly with [`desk`](../desk) via `local.template_dcf` or `dam-operator-bridge` whenever you want both.
 
-- **DCF-first stacks:** Typed `inputs`, `providers`, `resources`, and `outputs` validated against embedded `schemas/*.schema.dcf`, composable across environments with `use` & `extend`.
-- **Typed inputs & interpolation:** Pass inputs via `--vars-file <file.dcf>` or `--var key=value` (validated against `string | int | float | bool | duration | size`), plus `${input.*}`, `${ref.<res>.<attr>}`, and `${secret.*}` resolution.
-- **Automatic DAG & reverse-DAG destroy:** Builds the dependency graph from both implicit `${ref.*}` references and explicit `depends_on`, detects cycles statically, applies in deterministic topological order, and destroys in reverse order.
-- **SQLite state + locking + drift detection:** Exclusive state lock (`state_lock`), `dam refresh`, live out-of-band drift detection in `dam plan`, and ChaCha20-Poly1305 AEAD-encrypted secrets (`dam secret`) never persisted in plaintext in state.
-- **Built-in `local` provider + HTTP provider plugins:**
-  - Built-in: `local.dir`, `local.file`, `local.template_dcf`, `local.exec`.
-  - Out-of-process HTTP provider plugin protocol (`POST /read`, `/create`, `/update`, `/delete`) for cloud providers (AWS, GCP, Hetzner, Cloudflare, etc.).
-- **First-class `desk` handoff:** `dam output --dcf` and `local.template_dcf` emit valid `.dcf` files that [`desk`](/home/mdray/17robots/desk) can import directly via `use`.
+---
 
-## Quick Start
+## Highlights
+
+- **Typed DCF Stacks + `dcf lsp`:** Embedded `.schema.dcf` validation, static `${ref.<res>.<attr>}` output validation at `dam validate`, and provider schemas installed via `dam schemas` for live editor autocomplete.
+- **Auto-Launched Provider Plugins (`kind = plugin`):** Declare `{ kind = plugin, name = aws, binary = "dam-provider-aws" }` and `dam` manages the plugin lifecycle automatically.
+- **Parallel DAG Engine:** Level-by-level Kahn topological waves execute independent creates/destroys concurrently across POSIX threads.
+- **Real Cloud & Container Providers (Pure Dyn):**
+  - **`dam-provider-aws`** (pure-Dyn **AWS Signature V4**): `aws.s3_bucket`, `aws.ec2_instance` (with `cloud-init`), `aws.rds_instance`, `aws.route53_record`.
+  - **`dam-provider-gcp`**: `gcp.storage_bucket`, `gcp.compute_instance` (with `startup-script`), `gcp.sql_instance`.
+  - **`dam-provider-podman`**: `podman.network`, `podman.volume`, `podman.image` (recursive SHA-256 context hashing + `push = true`), `podman.container`.
+  - **`dam-provider-cloudflare`** (`cloudflare.dns_record`) & **`dam-provider-ssh`** (`ssh.exec`, `ssh.desk_agent`).
+  - **`dam-operator-bridge`**: Exposes any `dam` provider as a Crossplane-style `desk` CRD operator.
+- **Team-Ready State & Adoption:** Local SQLite state with git-style upward discovery, optional shared **PostgreSQL remote state + advisory locking** (`--pg-url`), and **`dam import`** to adopt existing live resources without recreation.
+
+---
+
+## Quickstart
 
 ```bash
-# Validate schemas & examples
-just schemas
+# Build & install dam + all 6 plugins to ~/.local/bin (+ install schemas for dcf lsp)
+just install
 
-# Run unit tests & build ./build/dam
-just test
-just build
+# Scaffold a starter stack (podman | aws | gcp)
+dam init infra.dcf --cloud podman
+# or: dam init aws-infra.dcf --cloud aws
 
-# Inspect the dependency DAG
-./build/dam graph examples/local_stack.dcf
+# Validate, inspect parallel DAG, plan, apply & inspect outputs
+dam validate infra.dcf
+dam graph infra.dcf
+dam plan infra.dcf          # or: dam plan infra.dcf --json
+dam apply infra.dcf
+dam output --dcf
 
-# Plan & apply locally
-./build/dam plan examples/local_stack.dcf --var env=dev
-./build/dam apply examples/local_stack.dcf --var env=dev
+# Adopt an existing cloud/Podman resource without recreating it
+dam import infra.dcf app_net existing_net_name
 
-# Export outputs as DCF for desk
-./build/dam output --dcf
+# Team / CI shared state with PostgreSQL advisory locking
+dam apply infra.dcf --pg-url postgres://user:pass@host:5432/damstate
 
-# Destroy cleanly in reverse DAG order
-./build/dam destroy examples/local_stack.dcf
+# Clean reverse-DAG teardown
+dam destroy infra.dcf
 ```
 
-## CLI Reference
+---
 
-| Command | Description |
-| --- | --- |
-| `dam validate <stack.dcf>` | Validate DCF schemas, typed inputs, and DAG acyclicity |
-| `dam graph <stack.dcf> [--dot]` | Print topological apply order or Graphviz DOT graph |
-| `dam plan <stack.dcf>` | Refresh live state, detect drift, and show planned actions |
-| `dam apply <stack.dcf>` | Acquire lock and apply resources in topological order |
-| `dam refresh <stack.dcf>` | Query providers for live state and update drift status |
-| `dam destroy <stack.dcf>` | Destroy all tracked resources in reverse DAG order |
-| `dam output [name] [--dcf]` | Display stack outputs (or valid `.dcf` for `desk`) |
-| `dam state list\|show\|rm` | Inspect or remove state entries |
-| `dam history` | List apply / refresh / destroy run history |
-| `dam secret set\|get\|list\|rm` | Manage ChaCha20-Poly1305 encrypted stack secrets |
+## Documentation
+
+- **Configuration & Provider Reference:** [docs/CONFIG.md](docs/CONFIG.md)
+- **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
+
+## Development
+
+```bash
+just check    # Typecheck all Dyn packages
+just test     # Validate DCF schemas + run all unit tests
+just verify   # Build + live smoke + Podman/desk E2E integration suite
+just install  # Build optimized release binaries and install to ~/.local/bin
+```

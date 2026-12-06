@@ -1,0 +1,326 @@
+// dam-provider-ssh: Pure-Dyn HTTP Provider Plugin for `dam`.
+// Provisions remote hosts & bootstraps remote `desk agent` nodes over SSH:
+//   - ssh.exec       (props: host, user?, port?, key?, create_cmd, read_cmd?, destroy_cmd?)
+//   - ssh.desk_agent (props: host, user?, port?, key?, name, server, token, labels?, desk_bin?)
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/thread/posix"
+use "std/time"
+
+struct SshApp {
+  ssh_bin: str,
+}
+
+ssh_routes: [5]http.Route<SshApp> = [
+  http.get("/health", handle_health),
+  http.post("/read", handle_read),
+  http.post("/create", handle_create),
+  http.post("/update", handle_update),
+  http.post("/delete", handle_delete),
+]
+
+fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn inherit_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  keys: [6]str = ["PATH", "HOME", "USER", "TMPDIR", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR"]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return list.items
+}
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{
+    status: status,
+    content_type: "application/json",
+  })
+}
+
+fn json_err(arena: *mem.Arena, msg: str) str {
+  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+fn run_ssh(
+  arena: *mem.Arena,
+  ssh_bin: str,
+  host: str,
+  user: str,
+  port: str,
+  key: str,
+  remote_cmd: str,
+) process.Captured!io.IoErr {
+  args := array.make<[]const u8>(arena)
+  array.push(&args, ssh_bin)
+  array.push(&args, "-o")
+  array.push(&args, "BatchMode=yes")
+  array.push(&args, "-o")
+  array.push(&args, "StrictHostKeyChecking=accept-new")
+  array.push(&args, "-o")
+  array.push(&args, "ConnectTimeout=10")
+  if port.len > 0 {
+    array.push(&args, "-p")
+    array.push(&args, port)
+  }
+  if key.len > 0 {
+    array.push(&args, "-i")
+    array.push(&args, key)
+  }
+  target := host
+  if user.len > 0 { target = strings.format(arena, "{}@{}", user, host) }
+  array.push(&args, target)
+  array.push(&args, remote_cmd)
+  return try process.capture(
+    arena,
+    ssh_bin,
+    args.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 },
+  )
+}
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *SshApp) !io.IoErr {
+  arena := evented.arena(res)
+  try send_json(res, 404, json_err(arena, "not found"))
+}
+
+fn handle_health(res: *http.Response, _req: *const http.Request, _app: *SshApp) !io.IoErr {
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"ssh\",\"resources\":[\"ssh.exec\",\"ssh.desk_agent\"]}")
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  host := json.get<str>(props, "host") catch ""
+  user := json.get<str>(props, "user") catch ""
+  port := json.get<str>(props, "port") catch ""
+  key := json.get<str>(props, "key") catch ""
+
+  if bytes.equal(kind, "ssh.exec") {
+    read_cmd := json.get<str>(props, "read_cmd") catch ""
+    if read_cmd.len == 0 || host.len == 0 {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, read_cmd) catch {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    if cap.exit.finished && cap.exit.code == 0 {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"stdout\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, trim_ascii(cap.output))))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.desk_agent") {
+    name := json.get<str>(props, "name") catch pid
+    if host.len == 0 || name.len == 0 {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    check_cmd := strings.format(arena, "test -f /tmp/desk-agent-{}.pid && kill -0 $(cat /tmp/desk-agent-{}.pid)", name, name)
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, check_cmd) catch {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    if cap.exit.finished && cap.exit.code == 0 {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"host\":{},\"running\":true}}}}", json.write_string(arena, pid), json.write_string(arena, name), json.write_string(arena, host)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  try apply_ssh(res, req, app)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  try apply_ssh(res, req, app)
+}
+
+fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  props := json.object_get(parsed, "props")
+  host := json.get<str>(props, "host") catch ""
+  user := json.get<str>(props, "user") catch ""
+  port := json.get<str>(props, "port") catch ""
+  key := json.get<str>(props, "key") catch ""
+
+  if host.len == 0 {
+    try send_json(res, 400, json_err(arena, "ssh provider requires props.host"))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.exec") {
+    cmd := json.get<str>(props, "create_cmd") catch ""
+    if cmd.len == 0 {
+      try send_json(res, 400, json_err(arena, "ssh.exec requires props.create_cmd"))
+      return
+    }
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, cmd) catch {
+      try send_json(res, 500, json_err(arena, "failed to execute ssh"))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
+      return
+    }
+    pid := strings.format(arena, "ssh-exec-{}", host)
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"host\":{},\"stdout\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, host), json.write_string(arena, trim_ascii(cap.output))))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.desk_agent") {
+    name := json.get<str>(props, "name") catch ""
+    server := json.get<str>(props, "server") catch ""
+    token := json.get<str>(props, "token") catch ""
+    desk_bin := json.get<str>(props, "desk_bin") catch "desk"
+    labels := json.get<str>(props, "labels") catch ""
+    if name.len == 0 || server.len == 0 || token.len == 0 {
+      try send_json(res, 400, json_err(arena, "ssh.desk_agent requires props.name, props.server, props.token"))
+      return
+    }
+    label_flag := ""
+    if labels.len > 0 { label_flag = strings.format(arena, " --labels '{}'", labels) }
+    remote := strings.format(
+      arena,
+      "if [ -f /tmp/desk-agent-{}.pid ]; then kill $(cat /tmp/desk-agent-{}.pid) 2>/dev/null || true; fi; nohup {} agent --server '{}' --token '{}' --name '{}' --address '{}'{}{} >/tmp/desk-agent-{}.log 2>&1 </dev/null & echo $! > /tmp/desk-agent-{}.pid",
+      name,
+      name,
+      desk_bin,
+      server,
+      token,
+      name,
+      host,
+      label_flag,
+      "",
+      name,
+      name,
+    )
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, remote) catch {
+      try send_json(res, 500, json_err(arena, "failed to launch remote desk agent over ssh"))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"host\":{},\"running\":true}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, host)))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  host := json.get<str>(props, "host") catch ""
+  user := json.get<str>(props, "user") catch ""
+  port := json.get<str>(props, "port") catch ""
+  key := json.get<str>(props, "key") catch ""
+
+  no_cap := process.Captured{}
+  if bytes.equal(kind, "ssh.exec") && host.len > 0 {
+    dcmd := json.get<str>(props, "destroy_cmd") catch ""
+    if dcmd.len > 0 {
+      _ = run_ssh(arena, app.ssh_bin, host, user, port, key, dcmd) catch no_cap
+    }
+  } else if bytes.equal(kind, "ssh.desk_agent") && host.len > 0 {
+    name := json.get<str>(props, "name") catch pid
+    if name.len > 0 {
+      stop_cmd := strings.format(arena, "if [ -f /tmp/desk-agent-{}.pid ]; then kill $(cat /tmp/desk-agent-{}.pid) 2>/dev/null || true; rm -f /tmp/desk-agent-{}.pid; fi", name, name, name)
+      _ = run_ssh(arena, app.ssh_bin, host, user, port, key, stop_cmd) catch no_cap
+    }
+  }
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}
+
+fn dispatch_ssh(res: *http.Response, req: *const http.Request, router: *http.Router<SshApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+fn main() i32 {
+  program := process.start()
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  port: u16 = 18931
+  i: usize = 1
+  for i < program.args.len {
+    if bytes.equal(program.args[i], "--port") && i + 1 < program.args.len {
+      port = parse.value<u16>(program.args[i + 1]) catch 18931
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  empty: []u8
+  found_ssh := process.find_executable(arena, "ssh") catch empty
+  ssh_bin: str = found_ssh
+  if ssh_bin.len == 0 { ssh_bin = "ssh" }
+  app := SshApp{ ssh_bin: ssh_bin }
+  spawner := posix.spawner()
+  router := http.router(ssh_routes[..], &app)
+  router.fallback = handle_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 16
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 128 * mem.KiB
+  config.overflow_send_count = config.connections_per_worker
+
+  workers: [1]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+
+  console.println("dam-provider-ssh listening on http://127.0.0.1:{}", port)
+  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_ssh, &router) catch {
+    console.eprintln("error: dam-provider-ssh server failed")
+    return 1
+  }
+  return 0
+}

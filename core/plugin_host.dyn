@@ -1,0 +1,198 @@
+// Auto-launcher for `kind = "plugin"` providers in dam.
+// Spawns declared provider binaries on free localhost ports, waits for /health,
+// rewrites their in-memory ProviderSpec to `kind = "http"`, and cleanly shuts
+// them down when the dam command exits.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use unix "std/os/unix"
+use "std/process"
+use "std/time"
+
+pub struct ManagedPlugin {
+  name: str,
+  pid: isize,
+  port: u16,
+}
+
+pub struct PluginRuntime {
+  plugins: []ManagedPlugin,
+  ok: bool,
+  error: str,
+}
+
+fn is_port_in_use(port: u16) bool {
+  addr := socket.ipv4(127, 0, 0, 1, port)
+  conn := net.connect_tcp_ipv4(&addr) catch {
+    return false
+  }
+  net.connection_close(&conn)
+  return true
+}
+
+fn pick_free_port(seed: u16) u16 {
+  base := seed
+  if base < 19400 || base > 60000 { base = 19400 }
+  for offset in 0..500 {
+    cand := base + #cast(u16, offset)
+    if !is_port_in_use(cand) { return cand }
+  }
+  return base
+}
+
+fn resolve_plugin_binary(arena: *mem.Arena, base_dir: str, binary: str) str {
+  if binary.len == 0 { return "" }
+  if binary[0] == '/' {
+    if fs.exists(binary) { return binary }
+    return ""
+  }
+  // 1. Relative to stack file directory
+  if base_dir.len > 0 && !bytes.equal(base_dir, ".") {
+    rel := strings.format(arena, "{}/{}", base_dir, binary)
+    if fs.exists(rel) { return rel }
+  }
+  // 2. Relative to current working directory
+  if fs.exists(binary) { return binary }
+  // 3. Relative to ./build/<binary>
+  in_build := strings.format(arena, "build/{}", binary)
+  if fs.exists(in_build) { return in_build }
+  // 4. On PATH
+  empty: []u8
+  found := process.find_executable(arena, binary) catch empty
+  return found
+}
+
+fn wait_plugin_healthy(arena: *mem.Arena, port: u16) bool {
+  addr := socket.ipv4(127, 0, 0, 1, port)
+  host := strings.format(arena, "127.0.0.1:{}", port)
+  deadline := time.deadline_after(3 * time.Second)
+  for !time.deadline_expired(&deadline) {
+    conn := net.connect_tcp_ipv4(&addr) catch {
+      time.sleep(20 * time.Millisecond)
+      continue
+    }
+    resp := http.client_do_connection(arena, &conn, "GET", "/health", host, "") catch {
+      net.connection_close(&conn)
+      time.sleep(20 * time.Millisecond)
+      continue
+    }
+    net.connection_close(&conn)
+    if resp.status >= 200 && resp.status < 300 { return true }
+    time.sleep(20 * time.Millisecond)
+  }
+  return false
+}
+
+fn inherit_plugin_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  keys: [6]str = ["PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "TMPDIR", "SSH_AUTH_SOCK"]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return list.items
+}
+
+pub fn start_stack_plugins(arena: *mem.Arena, stack: *StackSpec) PluginRuntime {
+  started := array.make<ManagedPlugin>(arena)
+  pid_seed := #cast(u16, 19400 + (#cast(u64, process.process_id()) % 1000) * 8)
+
+  for i in 0..stack.providers.len {
+    p := &stack.providers[i]
+    if !bytes.equal(p.kind, "plugin") { continue }
+
+    exe := resolve_plugin_binary(arena, stack.base_dir, p.binary)
+    if exe.len == 0 {
+      rt := PluginRuntime{ plugins: started.items, ok: false, error: strings.format(arena, "plugin provider '{}': binary '{}' not found", p.name, p.binary) }
+      stop_stack_plugins(&rt)
+      return rt
+    }
+
+    port := pick_free_port(pid_seed + #cast(u16, i * 2))
+    argv := array.make<[]const u8>(arena)
+    array.push(&argv, exe)
+    array.push(&argv, "--port")
+    array.push(&argv, strings.format(arena, "{}", port))
+    for a in p.args {
+      array.push(&argv, a)
+    }
+
+    dev_null := fs.open("/dev/null") catch {
+      rt := PluginRuntime{ plugins: started.items, ok: false, error: "failed to open /dev/null for plugin" }
+      stop_stack_plugins(&rt)
+      return rt
+    }
+    child := process.spawn(arena, exe, argv.items, process.Options{
+      input: process.redirect(dev_null.descriptor),
+      output: process.redirect(dev_null.descriptor),
+      error: process.redirect(dev_null.descriptor),
+      environment: inherit_plugin_env(arena),
+      group: true,
+    }) catch {
+      fs.close(&dev_null)
+      rt := PluginRuntime{ plugins: started.items, ok: false, error: strings.format(arena, "plugin provider '{}': failed to spawn '{}'", p.name, exe) }
+      stop_stack_plugins(&rt)
+      return rt
+    }
+    fs.close(&dev_null)
+
+    array.push(&started, ManagedPlugin{
+      name: p.name,
+      pid: #cast(isize, child.handle),
+      port: port,
+    })
+
+    if !wait_plugin_healthy(arena, port) {
+      rt := PluginRuntime{
+        plugins: started.items,
+        ok: false,
+        error: strings.format(arena, "plugin provider '{}' ({}) did not become healthy on :{}", p.name, exe, port),
+      }
+      stop_stack_plugins(&rt)
+      return rt
+    }
+
+    // Rewrite provider spec in memory so engine dispatches over HTTP seamlessly.
+    p.kind = "http"
+    p.endpoint = strings.format(arena, "http://127.0.0.1:{}", port)
+  }
+
+  return PluginRuntime{ plugins: started.items, ok: true }
+}
+
+pub fn stop_stack_plugins(rt: *PluginRuntime) {
+  for p in rt.plugins {
+    if p.pid <= 0 { continue }
+    unix.send_signal(0 - p.pid, 15) catch {}
+    unix.send_signal(p.pid, 15) catch {}
+    deadline := time.deadline_after(1 * time.Second)
+    exited := false
+    for !time.deadline_expired(&deadline) {
+      no_wait := unix.Waited{}
+      w := unix.wait(p.pid, true) catch no_wait
+      if w.process == p.pid {
+        exited = true
+        break
+      }
+      unix.send_signal(p.pid, 0) catch {
+        exited = true
+        break
+      }
+      time.sleep(15 * time.Millisecond)
+    }
+    if !exited {
+      unix.send_signal(0 - p.pid, 9) catch {}
+      unix.send_signal(p.pid, 9) catch {}
+      no_wait := unix.Waited{}
+      _ = unix.wait(p.pid, true) catch no_wait
+    }
+  }
+  rt.plugins = []
+}

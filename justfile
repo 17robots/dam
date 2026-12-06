@@ -23,21 +23,51 @@ check:
 test: schemas
     {{dyn}} test core
 
-# Build the dam binary and pure-Dyn podman provider plugin
+# Build the dam binary and pure-Dyn provider plugins
 build:
     mkdir -p build
     {{dyn}} build . --output build/dam
     {{dyn}} build plugins/podman --output build/dam-provider-podman
+    {{dyn}} build plugins/ssh --output build/dam-provider-ssh
+    {{dyn}} build plugins/cloudflare --output build/dam-provider-cloudflare
+    {{dyn}} build plugins/aws --output build/dam-provider-aws
+    {{dyn}} build plugins/gcp --output build/dam-provider-gcp
+    {{dyn}} build plugins/desk_operator --output build/dam-operator-bridge
 
 # Build optimized release binaries
 release:
     mkdir -p build
     {{dyn}} build . --release --output build/dam
     {{dyn}} build plugins/podman --release --output build/dam-provider-podman
+    {{dyn}} build plugins/ssh --release --output build/dam-provider-ssh
+    {{dyn}} build plugins/cloudflare --release --output build/dam-provider-cloudflare
+    {{dyn}} build plugins/aws --release --output build/dam-provider-aws
+    {{dyn}} build plugins/gcp --release --output build/dam-provider-gcp
+    {{dyn}} build plugins/desk_operator --release --output build/dam-operator-bridge
+
+# Install release binaries & DCF schemas for dcf lsp into ~/.local/bin and ~/.dam/schemas
+install: release
+    mkdir -p ~/.local/bin
+    install -m 755 build/dam ~/.local/bin/dam
+    install -m 755 build/dam-provider-podman ~/.local/bin/dam-provider-podman
+    install -m 755 build/dam-provider-ssh ~/.local/bin/dam-provider-ssh
+    install -m 755 build/dam-provider-cloudflare ~/.local/bin/dam-provider-cloudflare
+    install -m 755 build/dam-provider-aws ~/.local/bin/dam-provider-aws
+    install -m 755 build/dam-provider-gcp ~/.local/bin/dam-provider-gcp
+    install -m 755 build/dam-operator-bridge ~/.local/bin/dam-operator-bridge
+    ~/.local/bin/dam schemas
 
 # Format all Dyn sources
 fmt:
-    {{dyn}} fmt main.dyn core cli plugins/podman
+    {{dyn}} fmt main.dyn
+    {{dyn}} fmt core
+    {{dyn}} fmt cli
+    {{dyn}} fmt plugins/podman
+    {{dyn}} fmt plugins/ssh
+    {{dyn}} fmt plugins/cloudflare
+    {{dyn}} fmt plugins/aws
+    {{dyn}} fmt plugins/gcp
+    {{dyn}} fmt plugins/desk_operator
 
 # Run full verification suite (schemas, unit tests, build, live smoke + podman/desk integration)
 verify: test build

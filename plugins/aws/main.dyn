@@ -1,0 +1,596 @@
+// dam-provider-aws: Pure-Dyn HTTP Provider Plugin for `dam` with native AWS Signature Version 4.
+// Manages AWS cloud resources (real AWS APIs or custom `endpoint` for LocalStack/mock testing):
+//   - aws.s3_bucket      (props: bucket, region?, endpoint?)
+//   - aws.ec2_instance   (props: name, ami, instance_type?, subnet_id?, key_name?, user_data?,
+//                                desk_server?, desk_token?, desk_labels?, region?, endpoint?)
+//   - aws.rds_instance   (props: identifier, engine?, instance_class?, allocated_storage?,
+//                                master_username?, master_password?, region?, endpoint?)
+//   - aws.route53_record (props: zone_id, name, type?, value, ttl?, endpoint?)
+
+use "core/bytes"
+use "core/crypto/hmac"
+use "core/crypto/sha256"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/thread/posix"
+use "std/time"
+
+struct AwsApp {
+  curl_bin: str,
+}
+
+aws_routes: [5]http.Route<AwsApp> = [
+  http.get("/health", handle_health),
+  http.post("/read", handle_read),
+  http.post("/create", handle_create),
+  http.post("/update", handle_update),
+  http.post("/delete", handle_delete),
+]
+
+const HexChars: []const u8 = "0123456789abcdef"
+
+fn hex_encode(arena: *mem.Arena, data: []const u8) str {
+  buf := mem.push_array<u8>(arena, data.len * 2)
+  for i in 0..data.len {
+    b := data[i]
+    buf[i * 2] = HexChars[#cast(usize, (b >> 4) & 0x0F)]
+    buf[i * 2 + 1] = HexChars[#cast(usize, b & 0x0F)]
+  }
+  return buf
+}
+
+fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
+  d: [32]u8
+  _ = sha256.sum(d[..], data)
+  return hex_encode(arena, d[..])
+}
+
+fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn url_encode(arena: *mem.Arena, s: []const u8) str {
+  b := strings.Builder{}
+  for ch in s {
+    unreserved := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~'
+    if unreserved {
+      one: [1]u8 = [ch]
+      strings.append(arena, &b, one[..])
+    } else {
+      esc: [3]u8 = ['%', HexChars[#cast(usize, (ch >> 4) & 0x0F)], HexChars[#cast(usize, ch & 0x0F)]]
+      strings.append(arena, &b, esc[..])
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn inherit_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  keys: [4]str = ["PATH", "HOME", "USER", "TMPDIR"]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return list.items
+}
+
+fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
+  empty: []u8
+  v := process.environment(arena, key) catch empty
+  if v.len > 0 { return v }
+  return fallback
+}
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{
+    status: status,
+    content_type: "application/json",
+  })
+}
+
+fn json_err(arena: *mem.Arena, msg: str) str {
+  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+struct AwsCreds {
+  access_key: str,
+  secret_key: str,
+  session_token: str,
+  region: str,
+}
+
+fn resolve_creds(arena: *mem.Arena, props: *const json.Value) AwsCreds {
+  ak := json.get<str>(props, "access_key") catch ""
+  if ak.len == 0 { ak = env_or(arena, "AWS_ACCESS_KEY_ID", "test") }
+  sk := json.get<str>(props, "secret_key") catch ""
+  if sk.len == 0 { sk = env_or(arena, "AWS_SECRET_ACCESS_KEY", "test") }
+  st := json.get<str>(props, "session_token") catch ""
+  if st.len == 0 { st = env_or(arena, "AWS_SESSION_TOKEN", "") }
+  reg := json.get<str>(props, "region") catch ""
+  if reg.len == 0 { reg = env_or(arena, "AWS_REGION", "us-east-1") }
+  return AwsCreds{ access_key: ak, secret_key: sk, session_token: st, region: reg }
+}
+
+fn pad2(arena: *mem.Arena, v: i64) str {
+  if v < 10 { return strings.format(arena, "0{}", v) }
+  return strings.format(arena, "{}", v)
+}
+
+fn pad4(arena: *mem.Arena, v: i64) str {
+  if v < 10 { return strings.format(arena, "000{}", v) }
+  if v < 100 { return strings.format(arena, "00{}", v) }
+  if v < 1000 { return strings.format(arena, "0{}", v) }
+  return strings.format(arena, "{}", v)
+}
+
+fn extract_host_from_url(url: str) str {
+  rest := url
+  if bytes.starts_with(rest, "https://") {
+    rest = rest[8..]
+  } else if bytes.starts_with(rest, "http://") {
+    rest = rest[7..]
+  }
+  for i in 0..rest.len {
+    if rest[i] == '/' { return rest[..i] }
+  }
+  return rest
+}
+
+fn extract_path_from_url(url: str) str {
+  rest := url
+  if bytes.starts_with(rest, "https://") {
+    rest = rest[8..]
+  } else if bytes.starts_with(rest, "http://") {
+    rest = rest[7..]
+  }
+  for i in 0..rest.len {
+    if rest[i] == '/' {
+      p := rest[i..]
+      for k in 0..p.len {
+        if p[k] == '?' { return p[..k] }
+      }
+      return p
+    }
+  }
+  return "/"
+}
+
+fn extract_query_from_url(url: str) str {
+  for i in 0..url.len {
+    if url[i] == '?' { return url[i + 1..] }
+  }
+  return ""
+}
+
+struct AwsHttpResp {
+  status: i64,
+  body: str,
+  ok: bool,
+}
+
+// Signs an HTTP request using pure-Dyn AWS Signature Version 4 (HMAC-SHA256) and executes via curl.
+fn aws_signed_request(
+  arena: *mem.Arena,
+  curl_bin: str,
+  creds: *const AwsCreds,
+  service: str,
+  method: str,
+  url: str,
+  content_type: str,
+  body: str,
+) AwsHttpResp {
+  dt := time.date_time(time.realtime_now(), 0)
+  date_stamp := strings.format(arena, "{}{}{}", pad4(arena, #cast(i64, dt.year)), pad2(arena, #cast(i64, dt.month)), pad2(arena, #cast(i64, dt.day)))
+  amz_date := strings.format(arena, "{}T{}{}{}Z", date_stamp, pad2(arena, #cast(i64, dt.hour)), pad2(arena, #cast(i64, dt.minute)), pad2(arena, #cast(i64, dt.second)))
+
+  host := extract_host_from_url(url)
+  canon_uri := extract_path_from_url(url)
+  canon_query := extract_query_from_url(url)
+  payload_hash := sha256_hex(arena, body)
+
+  canon_headers := strings.format(arena, "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
+  signed_headers := "host;x-amz-content-sha256;x-amz-date"
+
+  canon_req := strings.format(arena, "{}\n{}\n{}\n{}\n{}\n{}", method, canon_uri, canon_query, canon_headers, signed_headers, payload_hash)
+  canon_req_hash := sha256_hex(arena, canon_req)
+
+  scope := strings.format(arena, "{}/{}/{}/aws4_request", date_stamp, creds.region, service)
+  string_to_sign := strings.format(arena, "AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, canon_req_hash)
+
+  // 4-step AWS SigV4 signing key derivation
+  k_secret := strings.format(arena, "AWS4{}", creds.secret_key)
+  k_date: [32]u8
+  k_region: [32]u8
+  k_service: [32]u8
+  k_signing: [32]u8
+  sig_bytes: [32]u8
+  _ = hmac.sha256(k_date[..], k_secret, date_stamp)
+  _ = hmac.sha256(k_region[..], k_date[..], creds.region)
+  _ = hmac.sha256(k_service[..], k_region[..], service)
+  _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
+  _ = hmac.sha256(sig_bytes[..], k_signing[..], string_to_sign)
+  sig_hex := hex_encode(arena, sig_bytes[..])
+
+  auth_hdr := strings.format(
+    arena,
+    "Authorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+    creds.access_key,
+    scope,
+    signed_headers,
+    sig_hex,
+  )
+
+  args := array.make<[]const u8>(arena)
+  array.push(&args, curl_bin)
+  array.push(&args, "-sS")
+  array.push(&args, "-w")
+  array.push(&args, "\n__HTTP_STATUS__:%{http_code}")
+  array.push(&args, "-X")
+  array.push(&args, method)
+  array.push(&args, "-H")
+  array.push(&args, auth_hdr)
+  array.push(&args, "-H")
+  array.push(&args, strings.format(arena, "x-amz-date: {}", amz_date))
+  array.push(&args, "-H")
+  array.push(&args, strings.format(arena, "x-amz-content-sha256: {}", payload_hash))
+  if creds.session_token.len > 0 {
+    array.push(&args, "-H")
+    array.push(&args, strings.format(arena, "x-amz-security-token: {}", creds.session_token))
+  }
+  if content_type.len > 0 {
+    array.push(&args, "-H")
+    array.push(&args, strings.format(arena, "Content-Type: {}", content_type))
+  }
+  if body.len > 0 {
+    array.push(&args, "--data-raw")
+    array.push(&args, body)
+  }
+  array.push(&args, url)
+
+  cap := process.capture(
+    arena,
+    curl_bin,
+    args.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 512 * 1024, error_limit: 64 * 1024 },
+  ) catch {
+    return AwsHttpResp{ ok: false, status: 0, body: "curl invocation failed" }
+  }
+  out := cap.output
+  marker := "\n__HTTP_STATUS__:"
+  upos := bytes.find(out, marker) catch {
+    return AwsHttpResp{ ok: false, status: 0, body: trim_ascii(out) }
+  }
+  resp_body := out[..upos]
+  code_str := trim_ascii(out[upos + marker.len..])
+  code := parse.value<i64>(code_str) catch 0
+  return AwsHttpResp{ ok: code >= 200 && code < 300, status: code, body: resp_body }
+}
+
+fn extract_xml_tag(xml: []const u8, open_tag: str, close_tag: str) str {
+  a := bytes.find(xml, open_tag) catch { return "" }
+  start := a + open_tag.len
+  b := bytes.find(xml[start..], close_tag) catch { return "" }
+  return trim_ascii(xml[start..start + b])
+}
+
+fn generate_desk_cloud_init(arena: *mem.Arena, name: str, desk_server: str, desk_token: str, desk_labels: str) str {
+  lbl_arg := ""
+  if desk_labels.len > 0 { lbl_arg = strings.format(arena, " --labels '{}'", desk_labels) }
+  return strings.format(
+    arena,
+    "#!/bin/sh\nset -e\nDESK_BIN=$(command -v desk || echo /usr/local/bin/desk)\nnohup \"$DESK_BIN\" agent --server '{}' --token '{}' --name '{}'{}{} >/var/log/desk-agent.log 2>&1 &\n",
+    desk_server,
+    desk_token,
+    name,
+    lbl_arg,
+    "",
+  )
+}
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *AwsApp) !io.IoErr {
+  arena := evented.arena(res)
+  try send_json(res, 404, json_err(arena, "not found"))
+}
+
+fn handle_health(res: *http.Response, _req: *const http.Request, _app: *AwsApp) !io.IoErr {
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"aws\",\"sigv4\":true,\"resources\":[\"aws.s3_bucket\",\"aws.ec2_instance\",\"aws.rds_instance\",\"aws.route53_record\"]}")
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  creds := resolve_creds(arena, props)
+  ep := json.get<str>(props, "endpoint") catch ""
+
+  if bytes.equal(kind, "aws.s3_bucket") {
+    bucket := pid
+    if bucket.len == 0 { bucket = json.get<str>(props, "bucket") catch "" }
+    url := strings.format(arena, "https://{}.s3.{}.amazonaws.com/", bucket, creds.region)
+    if ep.len > 0 { url = strings.format(arena, "{}/{}", ep, bucket) }
+    r := aws_signed_request(arena, app.curl_bin, &creds, "s3", "HEAD", url, "", "")
+    if r.ok {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"region\":{}}}}}", json.write_string(arena, bucket), json.write_string(arena, bucket), json.write_string(arena, creds.region)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  if bytes.equal(kind, "aws.ec2_instance") {
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := strings.format(arena, "Action=DescribeInstances&InstanceId.1={}&Version=2016-11-15", url_encode(arena, pid))
+    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok && bytes.contains(r.body, pid) && !bytes.contains(r.body, "<name>terminated</name>") {
+      ip := extract_xml_tag(r.body, "<ipAddress>", "</ipAddress>")
+      if ip.len == 0 { ip = extract_xml_tag(r.body, "<privateIpAddress>", "</privateIpAddress>") }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"ip\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid), json.write_string(arena, ip)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  if bytes.equal(kind, "aws.rds_instance") {
+    url: str = strings.format(arena, "https://rds.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := strings.format(arena, "Action=DescribeDBInstances&DBInstanceIdentifier={}&Version=2014-10-31", url_encode(arena, pid))
+    r := aws_signed_request(arena, app.curl_bin, &creds, "rds", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok && bytes.contains(r.body, pid) {
+      addr := extract_xml_tag(r.body, "<Address>", "</Address>")
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"endpoint\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid), json.write_string(arena, addr)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  if bytes.equal(kind, "aws.route53_record") {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid)))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
+  try apply_aws(res, req, app)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
+  try apply_aws(res, req, app)
+}
+
+fn apply_aws(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  props := json.object_get(parsed, "props")
+  creds := resolve_creds(arena, props)
+  ep := json.get<str>(props, "endpoint") catch ""
+
+  if bytes.equal(kind, "aws.s3_bucket") {
+    bucket := json.get<str>(props, "bucket") catch ""
+    if bucket.len == 0 {
+      try send_json(res, 400, json_err(arena, "aws.s3_bucket requires props.bucket"))
+      return
+    }
+    url := strings.format(arena, "https://{}.s3.{}.amazonaws.com/", bucket, creds.region)
+    if ep.len > 0 { url = strings.format(arena, "{}/{}", ep, bucket) }
+    r := aws_signed_request(arena, app.curl_bin, &creds, "s3", "PUT", url, "", "")
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "S3 PUT bucket failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"region\":{},\"arn\":{}}}}}", json.write_string(arena, bucket), json.write_string(arena, bucket), json.write_string(arena, creds.region), json.write_string(arena, strings.format(arena, "arn:aws:s3:::{}", bucket))))
+    return
+  }
+
+  if bytes.equal(kind, "aws.ec2_instance") {
+    name := json.get<str>(props, "name") catch "desk-node"
+    ami := json.get<str>(props, "ami") catch ""
+    itype := json.get<str>(props, "instance_type") catch "t3.small"
+    if ami.len == 0 {
+      try send_json(res, 400, json_err(arena, "aws.ec2_instance requires props.ami"))
+      return
+    }
+    ud := json.get<str>(props, "user_data") catch ""
+    d_srv := json.get<str>(props, "desk_server") catch ""
+    d_tok := json.get<str>(props, "desk_token") catch ""
+    d_lbl := json.get<str>(props, "desk_labels") catch ""
+    if ud.len == 0 && d_srv.len > 0 && d_tok.len > 0 {
+      ud = generate_desk_cloud_init(arena, name, d_srv, d_tok, d_lbl)
+    }
+
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+
+    fb := strings.Builder{}
+    strings.append(arena, &fb, strings.format(arena, "Action=RunInstances&ImageId={}&InstanceType={}&MinCount=1&MaxCount=1&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=Name&TagSpecification.1.Tag.1.Value={}&Version=2016-11-15", url_encode(arena, ami), url_encode(arena, itype), url_encode(arena, name)))
+    subnet := json.get<str>(props, "subnet_id") catch ""
+    if subnet.len > 0 { strings.append(arena, &fb, strings.format(arena, "&SubnetId={}", url_encode(arena, subnet))) }
+    key_name := json.get<str>(props, "key_name") catch ""
+    if key_name.len > 0 { strings.append(arena, &fb, strings.format(arena, "&KeyName={}", url_encode(arena, key_name))) }
+    if ud.len > 0 {
+      ud_b64 := base64.encode(arena, ud)
+      strings.append(arena, &fb, strings.format(arena, "&UserData={}", url_encode(arena, ud_b64)))
+    }
+
+    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.bytes(&fb))
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "EC2 RunInstances failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      return
+    }
+    iid := extract_xml_tag(r.body, "<instanceId>", "</instanceId>")
+    if iid.len == 0 { iid = strings.format(arena, "i-{}", name) }
+    ip := extract_xml_tag(r.body, "<ipAddress>", "</ipAddress>")
+    if ip.len == 0 { ip = extract_xml_tag(r.body, "<privateIpAddress>", "</privateIpAddress>") }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"ip\":{},\"instance_type\":{}}}}}", json.write_string(arena, iid), json.write_string(arena, iid), json.write_string(arena, name), json.write_string(arena, ip), json.write_string(arena, itype)))
+    return
+  }
+
+  if bytes.equal(kind, "aws.rds_instance") {
+    ident := json.get<str>(props, "identifier") catch ""
+    engine := json.get<str>(props, "engine") catch "postgres"
+    cls := json.get<str>(props, "instance_class") catch "db.t4g.micro"
+    user := json.get<str>(props, "master_username") catch "desk"
+    pass := json.get<str>(props, "master_password") catch ""
+    if ident.len == 0 || pass.len == 0 {
+      try send_json(res, 400, json_err(arena, "aws.rds_instance requires props.identifier and props.master_password"))
+      return
+    }
+    url: str = strings.format(arena, "https://rds.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := strings.format(
+      arena,
+      "Action=CreateDBInstance&DBInstanceIdentifier={}&DBInstanceClass={}&Engine={}&AllocatedStorage=20&MasterUsername={}&MasterUserPassword={}&Version=2014-10-31",
+      url_encode(arena, ident),
+      url_encode(arena, cls),
+      url_encode(arena, engine),
+      url_encode(arena, user),
+      url_encode(arena, pass),
+    )
+    r := aws_signed_request(arena, app.curl_bin, &creds, "rds", "POST", url, "application/x-www-form-urlencoded", form)
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "RDS CreateDBInstance failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      return
+    }
+    addr := extract_xml_tag(r.body, "<Address>", "</Address>")
+    if addr.len == 0 { addr = strings.format(arena, "{}.{}.rds.amazonaws.com", ident, creds.region) }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"endpoint\":{},\"engine\":{}}}}}", json.write_string(arena, ident), json.write_string(arena, ident), json.write_string(arena, addr), json.write_string(arena, engine)))
+    return
+  }
+
+  if bytes.equal(kind, "aws.route53_record") {
+    zone := json.get<str>(props, "zone_id") catch ""
+    rname := json.get<str>(props, "name") catch ""
+    rtype := json.get<str>(props, "type") catch "A"
+    val := json.get<str>(props, "value") catch ""
+    if zone.len == 0 || rname.len == 0 || val.len == 0 {
+      try send_json(res, 400, json_err(arena, "aws.route53_record requires zone_id, name, value"))
+      return
+    }
+    url := strings.format(arena, "https://route53.amazonaws.com/2013-04-01/hostedzone/{}/rrset/", zone)
+    if ep.len > 0 { url = strings.format(arena, "{}/2013-04-01/hostedzone/{}/rrset/", ep, zone) }
+    xml := strings.format(
+      arena,
+      "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>UPSERT</Action><ResourceRecordSet><Name>{}</Name><Type>{}</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>{}</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>",
+      rname,
+      rtype,
+      val,
+    )
+    r := aws_signed_request(arena, app.curl_bin, &creds, "route53", "POST", url, "application/xml", xml)
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "Route53 UPSERT failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      return
+    }
+    pid := strings.format(arena, "{}:{}:{}", zone, rname, rtype)
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"value\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid), json.write_string(arena, rname), json.write_string(arena, val)))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  creds := resolve_creds(arena, props)
+  ep := json.get<str>(props, "endpoint") catch ""
+
+  if bytes.equal(kind, "aws.s3_bucket") && pid.len > 0 {
+    url := strings.format(arena, "https://{}.s3.{}.amazonaws.com/", pid, creds.region)
+    if ep.len > 0 { url = strings.format(arena, "{}/{}", ep, pid) }
+    _ = aws_signed_request(arena, app.curl_bin, &creds, "s3", "DELETE", url, "", "")
+  } else if bytes.equal(kind, "aws.ec2_instance") && pid.len > 0 {
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := strings.format(arena, "Action=TerminateInstances&InstanceId.1={}&Version=2016-11-15", url_encode(arena, pid))
+    _ = aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+  } else if bytes.equal(kind, "aws.rds_instance") && pid.len > 0 {
+    url: str = strings.format(arena, "https://rds.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := strings.format(arena, "Action=DeleteDBInstance&DBInstanceIdentifier={}&SkipFinalSnapshot=true&Version=2014-10-31", url_encode(arena, pid))
+    _ = aws_signed_request(arena, app.curl_bin, &creds, "rds", "POST", url, "application/x-www-form-urlencoded", form)
+  }
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}
+
+fn dispatch_aws(res: *http.Response, req: *const http.Request, router: *http.Router<AwsApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+fn main() i32 {
+  program := process.start()
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  port: u16 = 18933
+  i: usize = 1
+  for i < program.args.len {
+    if bytes.equal(program.args[i], "--port") && i + 1 < program.args.len {
+      port = parse.value<u16>(program.args[i + 1]) catch 18933
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  empty: []u8
+  found_curl := process.find_executable(arena, "curl") catch empty
+  curl_bin: str = found_curl
+  if curl_bin.len == 0 { curl_bin = "curl" }
+
+  app := AwsApp{ curl_bin: curl_bin }
+  spawner := posix.spawner()
+  router := http.router(aws_routes[..], &app)
+  router.fallback = handle_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 16
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 256 * mem.KiB
+  config.overflow_send_count = 8
+
+  workers: [1]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+
+  console.println("dam-provider-aws (SigV4) listening on http://127.0.0.1:{}", port)
+  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_aws, &router) catch {
+    console.eprintln("error: dam-provider-aws server failed")
+    return 1
+  }
+  return 0
+}

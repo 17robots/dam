@@ -5,10 +5,13 @@ use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
+use "std/fs"
+use "std/process"
 use core "../core"
 use dcf "../deps/dcf"
+use schemas "../schemas"
 
-pub const Version: str = "0.1.0"
+pub const Version: str = "0.2.0"
 const DefaultStatePath: str = ".dam/state.db"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -37,6 +40,9 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "state") { return cmd_state(arena, rest) }
   if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
   if bytes.equal(cmd, "secret") { return cmd_secret(arena, rest) }
+  if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
+  if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
+  if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
 
   console.eprintln("error: unknown command '{}'", cmd)
   print_usage()
@@ -57,6 +63,9 @@ fn print_usage() {
   console.println("  dam state    list|show|rm [addr] [--state PATH]           Inspect or manage state entries")
   console.println("  dam history  [--state PATH]                               Show apply/refresh/destroy runs")
   console.println("  dam secret   set|get|list|rm ...                          Manage AEAD-encrypted stack secrets")
+  console.println("  dam schemas  [install]                                    Install DCF schemas for dcf lsp")
+  console.println("  dam import   <stack.dcf> <addr> <provider_id>             Adopt an existing resource into state")
+  console.println("  dam init     [infra.dcf] [--cloud podman|aws|gcp]         Scaffold a starter infra.dcf stack")
   console.println("  dam version                                               Print version")
 }
 
@@ -70,16 +79,14 @@ fn has_flag(args: [][]const u8, name: str) bool {
 fn find_flag(args: [][]const u8, name: str, fallback: str) str {
   i: usize = 0
   for i < args.len {
-    if bytes.equal(args[i], name) && i + 1 < args.len {
-      return args[i + 1]
-    }
+    if bytes.equal(args[i], name) && i + 1 < args.len { return args[i + 1] }
     i += 1
   }
   return fallback
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--state") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file")
+  return bytes.equal(arg, "--state") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url")
 }
 
 fn first_positional(args: [][]const u8) str {
@@ -137,11 +144,22 @@ fn load_optional_vars_file(arena: *mem.Arena, args: [][]const u8, ok_out: *bool)
   return v
 }
 
-fn resolve_state_path(args: [][]const u8, stack_state_path: str) str {
+fn discover_dam_state_path(arena: *mem.Arena) str {
+  if fs.exists(DefaultStatePath) { return DefaultStatePath }
+  prefix: str = "../"
+  for _ in 0..6 {
+    cand := strings.format(arena, "{}{}", prefix, DefaultStatePath)
+    if fs.exists(cand) { return cand }
+    prefix = strings.format(arena, "../{}", prefix)
+  }
+  return DefaultStatePath
+}
+
+fn resolve_state_path(arena: *mem.Arena, args: [][]const u8, stack_state_path: str) str {
   flag := find_flag(args, "--state", "")
   if flag.len > 0 { return flag }
   if stack_state_path.len > 0 { return stack_state_path }
-  return DefaultStatePath
+  return discover_dam_state_path(arena)
 }
 
 fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -221,19 +239,98 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   if !vars_ok { return 1 }
   cli_vars := collect_cli_vars(arena, args)
 
-  db_path := resolve_state_path(args, loaded.stack.state_path)
+  db_path := resolve_state_path(arena, args, loaded.stack.state_path)
+  pg_url := find_flag(args, "--pg-url", "")
+  rconn := core.PgRemoteConn{}
+  if !core.remote_pg_pull(arena, pg_url, loaded.stack.name, db_path, false, &rconn) { return 1 }
+  defer core.remote_pg_close(&rconn)
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
     return 1
   }
   defer core.close_store(&store)
 
+  plugins := core.start_stack_plugins(arena, &loaded.stack)
+  if !plugins.ok {
+    console.eprintln("plugin error: {}", plugins.error)
+    return 1
+  }
+  defer core.stop_stack_plugins(&plugins)
+
   plan := core.plan_stack(arena, &store, &loaded.stack, cli_vars, vars_file)
   if !plan.ok {
     console.eprintln("plan failed: {}", plan.error)
     return 1
   }
+  if has_flag(args, "--json") {
+    console.println(
+      "{{\"stack\":\"{}\",\"create\":{},\"update\":{},\"drift\":{},\"destroy\":{},\"unchanged\":{},\"has_changes\":{}}}",
+      plan.stack_name,
+      plan.creates,
+      plan.updates,
+      plan.drifts,
+      plan.destroys,
+      plan.unchanged,
+      plan.has_changes,
+    )
+    return 0
+  }
   console.print("{}", core.format_plan(arena, &plan))
+  return 0
+}
+
+fn install_dam_schemas(arena: *mem.Arena) str {
+  empty_h: []u8
+  home := process.environment(arena, "HOME") catch empty_h
+  dir := ".dam/schemas"
+  if home.len > 0 {
+    dir = strings.format(arena, "{}/.dam/schemas", home)
+  }
+  _ = fs.make_directory_all(dir) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/input.schema.dcf", dir), schemas.InputSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/provider.schema.dcf", dir), schemas.ProviderSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/resource.schema.dcf", dir), schemas.ResourceSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/stack.schema.dcf", dir), schemas.StackSchemaSrc) catch {}
+  pdir := strings.format(arena, "{}/providers", dir)
+  _ = fs.make_directory_all(pdir) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/podman.schema.dcf", pdir), "// Typed props schema for dam-provider-podman resources\ntype PodmanNetwork = { name: string min 1, subnet?: string }\ntype PodmanVolume = { name: string min 1 }\ntype PodmanImage = { tag: string min 1, context: string min 1, dockerfile?: string, build_args?: map { string }, push: bool = false, tls_verify: bool = true }\ntype PodmanContainer = { name: string min 1, image: string min 1, network?: string, ports?: [string], env?: map { string }, volumes?: [string], cmd?: [string] }\n") catch {}
+  _ = fs.write_all(strings.format(arena, "{}/aws.schema.dcf", pdir), "// Typed props schema for dam-provider-aws (SigV4) resources\ntype AwsS3Bucket = { bucket: string min 1, region: string = us-east-1, endpoint?: string }\ntype AwsEc2Instance = { name: string min 1, ami: string min 1, instance_type: string = t3.small, region: string = us-east-1, subnet_id?: string, key_name?: string, desk_server?: string, desk_token?: string, desk_labels?: string, endpoint?: string }\ntype AwsRdsInstance = { identifier: string min 1, engine: string = postgres, instance_class: string = db.t3.micro, master_username?: string, master_password?: string, region: string = us-east-1, endpoint?: string }\ntype AwsRoute53Record = { zone_id: string min 1, name: string min 1, type: string = A, value: string min 1, ttl: u32 = 300, endpoint?: string }\n") catch {}
+  _ = fs.write_all(strings.format(arena, "{}/gcp.schema.dcf", pdir), "// Typed props schema for dam-provider-gcp resources\ntype GcpStorageBucket = { project: string min 1, bucket: string min 1, location: string = US, api_base?: string }\ntype GcpComputeInstance = { project: string min 1, zone: string = us-central1-a, name: string min 1, machine_type: string = e2-small, image?: string, desk_server?: string, desk_token?: string, desk_labels?: string, api_base?: string }\ntype GcpSqlInstance = { project: string min 1, name: string min 1, region: string = us-central1, database_version: string = POSTGRES_16, tier: string = db-f1-micro, api_base?: string }\n") catch {}
+  _ = fs.write_all(strings.format(arena, "{}/cloudflare.schema.dcf", pdir), "// Typed props schema for dam-provider-cloudflare resources\ntype CloudflareDnsRecord = { zone_id: string min 1, name: string min 1, type: string = A, content: string min 1, proxied: bool = false, ttl: u32 = 1 }\n") catch {}
+  _ = fs.write_all(strings.format(arena, "{}/ssh.schema.dcf", pdir), "// Typed props schema for dam-provider-ssh resources\ntype SshExec = { host: string min 1, user: string = root, cmd: string min 1, key?: string }\ntype SshDeskAgent = { host: string min 1, user: string = root, node_name: string min 1, desk_server: string min 1, desk_token: string min 1, key?: string }\n") catch {}
+  return strings.format(arena, "{}/stack.schema.dcf", dir)
+}
+
+fn cmd_schemas(arena: *mem.Arena, _args: [][]const u8) i32 {
+  stack_schema := install_dam_schemas(arena)
+  console.println("installed DCF schemas for dcf lsp -> {}", stack_schema)
+  console.println("add at top of infra.dcf: //@schema {}", stack_schema)
+  return 0
+}
+
+fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
+  out_path := first_positional(args)
+  if out_path.len == 0 { out_path = "infra.dcf" }
+  if fs.exists(out_path) {
+    console.eprintln("error: '{}' already exists", out_path)
+    return 1
+  }
+  schema_path := install_dam_schemas(arena)
+  cloud := find_flag(args, "--cloud", "podman")
+  body: str = ""
+  if bytes.equal(cloud, "aws") {
+    body = "// Starter AWS dam stack (auto-launches dam-provider-aws with SigV4)\nname = aws-infra\n\nproviders = [\n  { kind = plugin, name = aws, binary = \"dam-provider-aws\" }\n]\n\ninputs {\n  region { type = string, default = us-east-1 }\n  ami { type = string, default = ami-0c55b159cbfafe1f0 }\n}\n\nresources {\n  uploads {\n    kind = aws.s3_bucket\n    props {\n      bucket = \"my-desk-uploads\"\n      region = \"${input.region}\"\n    }\n  }\n  control_plane {\n    kind = aws.ec2_instance\n    props {\n      name = \"desk-cp\"\n      ami = \"${input.ami}\"\n      instance_type = \"t3.small\"\n      region = \"${input.region}\"\n    }\n  }\n}\n\noutputs {\n  bucket = \"${ref.uploads.bucket}\"\n  cp_ip = \"${ref.control_plane.ip}\"\n}\n"
+  } else if bytes.equal(cloud, "gcp") {
+    body = "// Starter GCP dam stack (auto-launches dam-provider-gcp)\nname = gcp-infra\n\nproviders = [\n  { kind = plugin, name = gcp, binary = \"dam-provider-gcp\" }\n]\n\ninputs {\n  project { type = string }\n  zone { type = string, default = us-central1-a }\n}\n\nresources {\n  uploads {\n    kind = gcp.storage_bucket\n    props {\n      project = \"${input.project}\"\n      bucket = \"my-desk-uploads\"\n    }\n  }\n  control_plane {\n    kind = gcp.compute_instance\n    props {\n      project = \"${input.project}\"\n      zone = \"${input.zone}\"\n      name = \"desk-cp\"\n      machine_type = \"e2-small\"\n    }\n  }\n}\n\noutputs {\n  bucket = \"${ref.uploads.bucket}\"\n  cp_name = \"${ref.control_plane.name}\"\n}\n"
+  } else {
+    body = "// Starter Podman dam stack (auto-launches dam-provider-podman)\nname = local-infra\n\nproviders = [\n  { kind = plugin, name = podman, binary = \"dam-provider-podman\" }\n]\n\ninputs {\n  release { type = string, default = v1 }\n}\n\nresources {\n  app_net {\n    kind = podman.network\n    props { name = \"myapp_net\" }\n  }\n  app_vol {\n    kind = podman.volume\n    props { name = \"myapp_vol\" }\n  }\n  desk_env {\n    kind = local.template_dcf\n    props {\n      path = \"./generated/app_env.dcf\"\n      data {\n        RELEASE = \"${input.release}\"\n        VOL_NAME = \"${ref.app_vol.name}\"\n      }\n    }\n  }\n}\n\noutputs {\n  network = \"${ref.app_net.name}\"\n  volume = \"${ref.app_vol.name}\"\n}\n"
+  }
+  content := strings.format(arena, "//@schema {}\n{}", schema_path, body)
+  fs.write_all(out_path, content) catch {
+    console.eprintln("error: failed to write '{}'", out_path)
+    return 1
+  }
+  console.println("created '{}' (cloud={}, schemas installed for dcf lsp; run: dam validate {} && dam plan {})", out_path, cloud, out_path, out_path)
   return 0
 }
 
@@ -253,18 +350,32 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
   if !vars_ok { return 1 }
   cli_vars := collect_cli_vars(arena, args)
 
-  db_path := resolve_state_path(args, loaded.stack.state_path)
+  db_path := resolve_state_path(arena, args, loaded.stack.state_path)
+  pg_url := find_flag(args, "--pg-url", "")
+  rconn := core.PgRemoteConn{}
+  if !core.remote_pg_pull(arena, pg_url, loaded.stack.name, db_path, true, &rconn) { return 1 }
+  defer core.remote_pg_close(&rconn)
+
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
     return 1
   }
-  defer core.close_store(&store)
+
+  plugins := core.start_stack_plugins(arena, &loaded.stack)
+  if !plugins.ok {
+    core.close_store(&store)
+    console.eprintln("plugin error: {}", plugins.error)
+    return 1
+  }
+  defer core.stop_stack_plugins(&plugins)
 
   res := core.apply_stack(arena, &store, &loaded.stack, cli_vars, vars_file)
+  core.close_store(&store)
   if !res.ok {
     console.eprintln("apply failed: {}", res.error)
     return 1
   }
+  if !core.remote_pg_push(arena, &rconn, db_path) { return 1 }
   console.print("{}", core.format_plan(arena, &res.plan))
   console.println(
     "applied run {} (created {}, updated {}, destroyed {})",
@@ -273,6 +384,72 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
     res.updated,
     res.destroyed,
   )
+  return 0
+}
+
+fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
+  pos0: str = ""
+  pos1: str = ""
+  pos2: str = ""
+  i: usize = 0
+  for i < args.len {
+    if is_value_flag(args[i]) {
+      i += 2
+      continue
+    }
+    if bytes.starts_with(args[i], "--") {
+      i += 1
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = args[i]
+    } else if pos1.len == 0 {
+      pos1 = args[i]
+    } else if pos2.len == 0 {
+      pos2 = args[i]
+    }
+    i += 1
+  }
+  if pos0.len == 0 || pos1.len == 0 || pos2.len == 0 {
+    console.eprintln("usage: dam import <stack.dcf> <resource_addr> <provider_id> [--var k=v] [--state PATH] [--pg-url URL]")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, pos0)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  vars_ok := true
+  vars_file := load_optional_vars_file(arena, args, &vars_ok)
+  if !vars_ok { return 1 }
+  cli_vars := collect_cli_vars(arena, args)
+
+  db_path := resolve_state_path(arena, args, loaded.stack.state_path)
+  pg_url := find_flag(args, "--pg-url", "")
+  rconn := core.PgRemoteConn{}
+  if !core.remote_pg_pull(arena, pg_url, loaded.stack.name, db_path, true, &rconn) { return 1 }
+  defer core.remote_pg_close(&rconn)
+
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  plugins := core.start_stack_plugins(arena, &loaded.stack)
+  if !plugins.ok {
+    core.close_store(&store)
+    console.eprintln("plugin error: {}", plugins.error)
+    return 1
+  }
+  defer core.stop_stack_plugins(&plugins)
+
+  res := core.import_existing_resource(arena, &store, &loaded.stack, pos1, pos2, cli_vars, vars_file)
+  core.close_store(&store)
+  if !res.ok {
+    console.eprintln("import failed: {}", res.error)
+    return 1
+  }
+  if !core.remote_pg_push(arena, &rconn, db_path) { return 1 }
+  console.println("imported '{}' (id={}) into state", pos1, res.provider_id)
   return 0
 }
 
@@ -287,12 +464,19 @@ fn cmd_refresh(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  db_path := resolve_state_path(args, loaded.stack.state_path)
+  db_path := resolve_state_path(arena, args, loaded.stack.state_path)
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
     return 1
   }
   defer core.close_store(&store)
+
+  plugins := core.start_stack_plugins(arena, &loaded.stack)
+  if !plugins.ok {
+    console.eprintln("plugin error: {}", plugins.error)
+    return 1
+  }
+  defer core.stop_stack_plugins(&plugins)
 
   res := core.refresh_stack(arena, &store, &loaded.stack)
   if !res.ok {
@@ -314,24 +498,38 @@ fn cmd_destroy(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  db_path := resolve_state_path(args, loaded.stack.state_path)
+  db_path := resolve_state_path(arena, args, loaded.stack.state_path)
+  pg_url := find_flag(args, "--pg-url", "")
+  rconn := core.PgRemoteConn{}
+  if !core.remote_pg_pull(arena, pg_url, loaded.stack.name, db_path, true, &rconn) { return 1 }
+  defer core.remote_pg_close(&rconn)
+
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
     return 1
   }
-  defer core.close_store(&store)
+
+  plugins := core.start_stack_plugins(arena, &loaded.stack)
+  if !plugins.ok {
+    core.close_store(&store)
+    console.eprintln("plugin error: {}", plugins.error)
+    return 1
+  }
+  defer core.stop_stack_plugins(&plugins)
 
   res := core.destroy_stack(arena, &store, &loaded.stack)
+  core.close_store(&store)
   if !res.ok {
     console.eprintln("destroy failed: {}", res.error)
     return 1
   }
+  if !core.remote_pg_push(arena, &rconn, db_path) { return 1 }
   console.println("destroyed {} resource(s) (run {})", res.destroyed, res.run_id)
   return 0
 }
 
 fn cmd_output(arena: *mem.Arena, args: [][]const u8) i32 {
-  db_path := resolve_state_path(args, "")
+  db_path := resolve_state_path(arena, args, "")
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
     return 1
@@ -376,7 +574,7 @@ fn cmd_state(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   sub := args[0]
   rest := args[1..]
-  db_path := resolve_state_path(rest, "")
+  db_path := resolve_state_path(arena, rest, "")
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
     return 1
@@ -435,7 +633,7 @@ fn cmd_state(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_history(arena: *mem.Arena, args: [][]const u8) i32 {
-  db_path := resolve_state_path(args, "")
+  db_path := resolve_state_path(arena, args, "")
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
     return 1
@@ -460,7 +658,7 @@ fn cmd_secret(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   sub := args[0]
   rest := args[1..]
-  db_path := resolve_state_path(rest, "")
+  db_path := resolve_state_path(arena, rest, "")
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
     return 1

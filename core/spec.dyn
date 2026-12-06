@@ -189,6 +189,11 @@ fn val_bool(v: *const dcf.Value, fallback: bool) bool {
 }
 
 fn decode_string_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) == .String {
+    list := array.make<str>(arena)
+    array.push(&list, v.text)
+    return list.items
+  }
   if dcf.kind(v) != .List { return [] }
   list := array.make<str>(arena)
   item := v.first
@@ -197,6 +202,58 @@ fn decode_string_list(arena: *mem.Arena, v: *const dcf.Value) []str {
     item = item.next
   }
   return list.items
+}
+
+fn is_reserved_resource_key(k: []const u8) bool {
+  return bytes.equal(k, "kind") || bytes.equal(k, "depends_on") || bytes.equal(k, "props") ||
+    bytes.equal(k, "triggers") || bytes.equal(k, "lifecycle") || bytes.equal(k, "sensitive")
+}
+
+fn clone_shallow_member(arena: *mem.Arena, src: *const dcf.Value) *dcf.Value {
+  copy := mem.push<dcf.Value>(arena)
+  copy.* = src.*
+  copy.next = nil
+  return copy
+}
+
+fn build_resource_props(arena: *mem.Arena, res_node: *const dcf.Value) *const dcf.Value {
+  tbl := mem.push<dcf.Value>(arena)
+  tbl.kind = .Table
+  tbl.line = res_node.line
+  tbl.column = res_node.column
+  explicit := dcf.get(res_node, "props")
+  if dcf.kind(explicit) == .Table {
+    m := explicit.first
+    for m != nil {
+      copy := clone_shallow_member(arena, m)
+      if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
+      tbl.last = copy
+      tbl.count += 1
+      m = m.next
+    }
+  }
+  c := res_node.first
+  for c != nil {
+    if c.key.len > 0 && !is_reserved_resource_key(c.key) {
+      copy := clone_shallow_member(arena, c)
+      if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
+      tbl.last = copy
+      tbl.count += 1
+    }
+    c = c.next
+  }
+  return tbl
+}
+
+fn infer_input_type(v: *const dcf.Value) str {
+  case dcf.kind(v) {
+    .Integer => { return "int" }
+    .Float => { return "float" }
+    .Bool => { return "bool" }
+    .Duration => { return "duration" }
+    .Size => { return "size" }
+    _ => { return "string" }
+  }
 }
 
 fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
@@ -235,12 +292,24 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
   }
 
   state_val := dcf.get(root, "state")
-  if dcf.kind(state_val) == .Table {
+  if dcf.kind(state_val) == .String && state_val.text.len > 0 {
+    if bytes.starts_with(state_val.text, "postgres://") || bytes.starts_with(state_val.text, "postgresql://") {
+      stack.state_driver = "postgres"
+      stack.state_path = state_val.text
+    } else {
+      stack.state_driver = "sqlite"
+      stack.state_path = state_val.text
+    }
+  } else if dcf.kind(state_val) == .Table {
     stack.state_driver = val_str(dcf.get(state_val, "driver"), "sqlite")
     stack.state_path = val_str(dcf.get(state_val, "path"), ".dam/state.db")
+    u := val_str(dcf.get(state_val, "url"), "")
+    if bytes.equal(stack.state_driver, "postgres") && u.len > 0 {
+      stack.state_path = u
+    }
   }
 
-  // Providers (builtin `local` is always implicitly available)
+  // Providers (builtin `local` and `dam-provider-<name>` binaries on PATH are auto-discovered).
   provs := array.make<ProviderSpec>(arena)
   p_node := dcf.get(root, "providers")
   if dcf.kind(p_node) == .List {
@@ -256,30 +325,64 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
       })
       item = item.next
     }
+  } else if dcf.kind(p_node) == .Table {
+    child := p_node.first
+    for child != nil {
+      if child.key.len > 0 {
+        if dcf.kind(child) == .String {
+          if bytes.starts_with(child.text, "http://") || bytes.starts_with(child.text, "https://") {
+            array.push(&provs, ProviderSpec{ kind: "http", name: child.key, endpoint: child.text })
+          } else {
+            array.push(&provs, ProviderSpec{ kind: "plugin", name: child.key, binary: child.text })
+          }
+        } else if dcf.kind(child) == .Table {
+          array.push(&provs, ProviderSpec{
+            kind: val_str(dcf.get(child, "kind"), "plugin"),
+            name: child.key,
+            endpoint: val_str(dcf.get(child, "endpoint"), ""),
+            auth_header: val_str(dcf.get(child, "auth_header"), ""),
+            binary: val_str(dcf.get(child, "binary"), ""),
+            args: decode_string_list(arena, dcf.get(child, "args")),
+          })
+        }
+      }
+      child = child.next
+    }
   }
   stack.providers = provs.items
 
-  // Inputs
+  // Inputs (shorthand scalar defaults or full `InputDecl` tables)
   inputs := array.make<InputSpec>(arena)
   in_node := dcf.get(root, "inputs")
   if dcf.kind(in_node) == .Table {
     child := in_node.first
     for child != nil {
-      def := dcf.get(child, "default")
-      array.push(&inputs, InputSpec{
-        name: child.key,
-        type_name: val_str(dcf.get(child, "type"), "string"),
-        has_default: !dcf.is_missing(def),
-        default_val: def,
-        description: val_str(dcf.get(child, "description"), ""),
-        sensitive: val_bool(dcf.get(child, "sensitive"), false),
-      })
+      if dcf.kind(child) == .Table {
+        def := dcf.get(child, "default")
+        array.push(&inputs, InputSpec{
+          name: child.key,
+          type_name: val_str(dcf.get(child, "type"), "string"),
+          has_default: !dcf.is_missing(def),
+          default_val: def,
+          description: val_str(dcf.get(child, "description"), ""),
+          sensitive: val_bool(dcf.get(child, "sensitive"), false),
+        })
+      } else {
+        array.push(&inputs, InputSpec{
+          name: child.key,
+          type_name: infer_input_type(child),
+          has_default: true,
+          default_val: child,
+          description: "",
+          sensitive: false,
+        })
+      }
       child = child.next
     }
   }
   stack.inputs = inputs.items
 
-  // Resources
+  // Resources (flat properties merged with explicit `props` if present)
   res_list := array.make<ResourceSpec>(arena)
   r_node := dcf.get(root, "resources")
   if dcf.kind(r_node) == .Table {
@@ -302,7 +405,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
         provider_name: parts[0],
         resource_type: parts[1],
         depends_on: decode_string_list(arena, dcf.get(child, "depends_on")),
-        props: dcf.get(child, "props"),
+        props: build_resource_props(arena, child),
         triggers: decode_kv_map(arena, dcf.get(child, "triggers")),
         lifecycle: lc,
         sensitive: decode_string_list(arena, dcf.get(child, "sensitive")),

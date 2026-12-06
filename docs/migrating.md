@@ -11,8 +11,8 @@ If you already know Terraform or OpenTofu, every core command and lifecycle prim
 | Terraform / OpenTofu | Dam |
 | --- | --- |
 | `main.tf` / HCL | `infra.dcf` (`//@schema $dam/stack`) |
-| `variable "region" { ... }` | `inputs { region { type = string, default = us-east-1 } }` |
-| `resource "aws_s3_bucket" "uploads" { ... }` | `resources { uploads { kind = aws.s3_bucket, props { ... } } }` |
+| `variable "region" { ... }` | `inputs { region = us-east-1 }` (or full `{ type = string, sensitive = true, description = "..." }`) |
+| `resource "aws_s3_bucket" "uploads" { ... }` | `resources { uploads { kind = aws.s3_bucket, bucket = "..." } }` (flat props, or explicit `props { ... }`) |
 | `${aws_s3_bucket.uploads.bucket}` | `${ref.uploads.bucket}` (implicit DAG edge) |
 | `var.region` | `${input.region}` |
 | `output "bucket" { ... }` | `outputs { bucket = "${ref.uploads.bucket}" }` |
@@ -62,34 +62,28 @@ output "worker_ip" {
 //@schema $dam/stack
 name = pulse-prod-infra
 
-providers = [
-  { kind = plugin, name = draw, binary = "dam-provider-draw" }
-  { kind = plugin, name = aws, binary = "dam-provider-aws" }
-]
-
 inputs {
-  region { type = string, default = us-east-1 }
+  region = us-east-1
 }
 
 resources {
   worker_ami {
     kind = draw.image
-    props { recipe = "../draw/envs/prod/worker_ami.dcf" }
+    recipe = "../draw/envs/prod/worker_ami.dcf"
   }
   uploads {
     kind = aws.s3_bucket
+    bucket = "acme-pulse-prod-uploads"
+    region = "${input.region}"
     lifecycle { prevent_destroy = true }
-    props { bucket = "acme-pulse-prod-uploads", region = "${input.region}" }
   }
   worker {
     kind = aws.ec2_instance
+    name = "pulse-prod-worker"
+    ami = "${ref.worker_ami.artifact_id}"
+    instance_type = "t3.medium"
+    region = "${input.region}"
     lifecycle { create_before_destroy = true }
-    props {
-      name = "pulse-prod-worker"
-      ami = "${ref.worker_ami.artifact_id}"
-      instance_type = "t3.medium"
-      region = "${input.region}"
-    }
   }
 }
 
@@ -98,9 +92,10 @@ outputs {
 }
 ```
 
-Notice two major simplifications over Terraform:
-1. **No separate Packer step**: `worker_ami` (`draw.image`) lives right inside the same DAG as `worker` (`aws.ec2_instance`).
-2. **No plaintext secrets in `terraform.tfstate`**: `dam secret set` stores secrets AEAD-encrypted and injects `${secret.<name>}` only in memory at apply time.
+Notice three simplifications over Terraform:
+1. **Zero provider boilerplate by default**: `dam-provider-draw` and `dam-provider-aws` are auto-discovered on `PATH` from resource kinds (`draw.*`, `aws.*`). Need a custom binary path, args, or remote HTTP endpoint? Add `providers { aws = "./custom-aws" }` or `{ kind = http, endpoint = "..." }`.
+2. **No separate Packer step**: `worker_ami` (`draw.image`) lives right inside the same DAG as `worker` (`aws.ec2_instance`).
+3. **No plaintext secrets in `terraform.tfstate`**: `dam secret set` stores secrets AEAD-encrypted and injects `${secret.<name>}` only in memory at apply time.
 
 ## From Terragrunt & Workspaces
 

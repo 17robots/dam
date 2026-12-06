@@ -38,6 +38,7 @@ pub struct Rule {
   item: *Rule,
   value: *Rule,
   key_rule: *Rule,
+  rest: *Rule,
   variants: *Rule,
   tag_key: []const u8,
   alias_name: []const u8,
@@ -166,7 +167,7 @@ fn parse_schema_internal(arena: *mem.Arena, source: []const u8, current_path: []
   aliases_tail: *Alias = nil
   uses_head: *UseDecl = nil
   uses_tail: *UseDecl = nil
-  result.root.fields = type_members(&state, &checker, 0, &aliases_head, &aliases_tail, &uses_head, &uses_tail, imp, current_path) catch err {
+  result.root.fields = type_members(&state, &checker, 0, &aliases_head, &aliases_tail, &uses_head, &uses_tail, &result.root.rest, imp, current_path) catch err {
     if current_path.len > 0 { imp.depth -= 1 }
     fail err
   }
@@ -259,6 +260,8 @@ pub fn merge_schemas(arena: *mem.Arena, base: *const Schema, extra: *const Schem
     fields_tail = copy
     f = f.next
   }
+  result.root.rest = base.root.rest
+  if extra.root.rest != nil { result.root.rest = extra.root.rest }
   result.root.fields = fields_head
   return result
 }
@@ -318,9 +321,28 @@ fn fill_value(arena: *mem.Arena, value: *Value, rule: *const Rule) {
       if member != nil { fill_value(arena, member, field) }
       field = field.next
     }
-  } else if rule.accepts == Type.Union && value.kind == Kind.Table {
-    matched := match_union_variant(value, rule)
-    if matched != nil { fill_value(arena, value, matched) }
+    if rule.rest != nil {
+      m := value.first
+      for m != nil {
+        if find_rule(rule, m.key) == nil {
+          fill_value(arena, m, rule.rest)
+        }
+        m = m.next
+      }
+    }
+  } else if rule.accepts == Type.Union {
+    if value.kind == Kind.Table {
+      matched: *const Rule = nil
+      if rule.tag_key.len > 0 {
+        matched = match_union_variant(value, rule)
+      } else {
+        matched = find_union_variant_for_kind(rule, Kind.Table)
+      }
+      if matched != nil { fill_value(arena, value, matched) }
+    } else if value.kind == Kind.List {
+      matched := find_union_variant_for_kind(rule, Kind.List)
+      if matched != nil { fill_value(arena, value, matched) }
+    }
   } else if rule.accepts == Type.List && value.kind == Kind.List && rule.item != nil {
     item := value.first
     for item != nil {
@@ -629,9 +651,7 @@ fn parse_use_path(state: *Parser) []const u8!Err {
     if path.len == 0 { try failure(state, "expected a schema path after \"use\"") }
     return path
   }
-  if word_start(state) {
-    return try word(state, '|')
-  }
+  if word_start(state) { return try word(state, '|') }
   try failure(state, "expected a schema path after \"use\"")
   return ""
 }
@@ -698,7 +718,7 @@ fn find_alias_mut(aliases: *Alias, name: []const u8) *Alias {
   return nil
 }
 
-fn parse_use_splice(state: *Parser, checker: *Checker, closing: u8, first: **Rule, last: **Rule, uses_head: **UseDecl, uses_tail: **UseDecl, aliases_head: **Alias, aliases_tail: **Alias, doc: *const Doc, imp: *ImportContext, current_path: []const u8, is_extend: bool) !Err {
+fn parse_use_splice(state: *Parser, checker: *Checker, closing: u8, first: **Rule, last: **Rule, uses_head: **UseDecl, uses_tail: **UseDecl, aliases_head: **Alias, aliases_tail: **Alias, rest_out: **Rule, doc: *const Doc, imp: *ImportContext, current_path: []const u8, is_extend: bool) !Err {
   if doc.present { try misplaced_doc(state, doc) }
   use_line := state.line
   use_column := column_of(state, state.at)
@@ -767,6 +787,14 @@ fn parse_use_splice(state: *Parser, checker: *Checker, closing: u8, first: **Rul
       last.* = copy
     }
     f = f.next
+  }
+  if imported.root.rest != nil {
+    rcopy := clone_rule_node(state.arena, imported.root.rest)
+    rcopy.from_use = true
+    rcopy.overridable = is_extend
+    if rest_out.* == nil || rest_out.*.overridable {
+      rest_out.* = rcopy
+    }
   }
 }
 
@@ -841,8 +869,8 @@ fn parse_type_alias(state: *Parser, checker: *Checker, aliases_head: **Alias, al
   }
 }
 
-// Members (and top-level type aliases when closing == 0, plus `use`/`extend` imports) up to closing.
-fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **Alias, aliases_tail: **Alias, uses_head: **UseDecl, uses_tail: **UseDecl, imp: *ImportContext, current_path: []const u8) *Rule!Err {
+// Members (and top-level type aliases when closing == 0, plus `use`/`extend` imports and `...:` open-table rules) up to closing.
+fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **Alias, aliases_tail: **Alias, uses_head: **UseDecl, uses_tail: **UseDecl, rest_out: **Rule, imp: *ImportContext, current_path: []const u8) *Rule!Err {
   first: *Rule = nil
   last: *Rule = nil
   doc := try docs(state)
@@ -860,9 +888,44 @@ fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **
     }
     if peek(state) == ',' { try failure(state, "expected a key") }
     if is_use_start(state) {
-      try parse_use_splice(state, checker, closing, &first, &last, uses_head, uses_tail, aliases_head, aliases_tail, &doc, imp, current_path, false)
+      try parse_use_splice(state, checker, closing, &first, &last, uses_head, uses_tail, aliases_head, aliases_tail, rest_out, &doc, imp, current_path, false)
     } else if is_extend_start(state) {
-      try parse_use_splice(state, checker, closing, &first, &last, uses_head, uses_tail, aliases_head, aliases_tail, &doc, imp, current_path, true)
+      try parse_use_splice(state, checker, closing, &first, &last, uses_head, uses_tail, aliases_head, aliases_tail, rest_out, &doc, imp, current_path, true)
+    } else if bytes.starts_with(state.source[state.at..], "...") {
+      rest_line := state.line
+      rest_column := column_of(state, state.at)
+      if rest_out.* != nil && !rest_out.*.overridable {
+        try failure_at(state, rest_line, rest_column, "open table rule \"...\" appears twice")
+      }
+      state.at += 3
+      try schema_space(state)
+      if peek(state) != ':' { try failure(state, "expected \":\" after \"...\"") }
+      state.at += 1
+      try schema_space(state)
+      r := try parse_type(state, checker, aliases_head.*, imp, current_path)
+      r.name = "..."
+      r.line = rest_line
+      r.column = rest_column
+      r.source_path = current_path
+      r.doc = doc.text
+      for {
+        try schema_space(state)
+        if !bare_key_start(peek(state)) { break }
+        wline := state.line
+        wcol := column_of(state, state.at)
+        wstart := state.at
+        for bare_key_byte(peek(state)) { state.at += 1 }
+        mname := state.source[wstart..state.at]
+        if bytes.equal(mname, "min") || bytes.equal(mname, "max") {
+          try parse_limit(state, checker, r, mname, wline, wcol)
+        } else if bytes.equal(mname, "format") {
+          try parse_format(state, checker, r, wline, wcol)
+        } else {
+          try failure_at(state, wline, wcol, strings.format(state.arena, "unknown modifier \"{}\": expected min, max, or format", mname))
+        }
+      }
+      try validate(checker, r)
+      rest_out.* = r
     } else if closing == 0 && is_type_alias_start(state) {
       try parse_type_alias(state, checker, aliases_head, aliases_tail, &doc, imp, current_path)
     } else {
@@ -1074,12 +1137,185 @@ fn parse_container(state: *Parser, checker: *Checker, aliases: *Alias, is_map: b
   return inner
 }
 
-fn parse_single_table_variant(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportContext, current_path: []const u8) *Rule!Err {
+fn variant_kind_bucket(accepts: Type) u8 {
+  case accepts {
+    Type.String => { return 1 }
+    Type.Bool => { return 2 }
+    Type.F32, Type.F64 => { return 4 }
+    Type.Duration => { return 5 }
+    Type.Size => { return 6 }
+    Type.List => { return 7 }
+    Type.Table => { return 8 }
+    Type.Map => { return 9 }
+    Type.Any => { return 10 }
+    Type.Union => { return 11 }
+    _ => { return 3 }
+  }
+}
+
+fn value_matches_variant_kind(vkind: Kind, accepts: Type) bool {
+  case accepts {
+    Type.String => { return vkind == Kind.String }
+    Type.Bool => { return vkind == Kind.Bool }
+    Type.F32, Type.F64 => { return vkind == Kind.Float || vkind == Kind.Integer }
+    Type.Duration => { return vkind == Kind.Duration }
+    Type.Size => { return vkind == Kind.Size }
+    Type.List => { return vkind == Kind.List }
+    Type.Table, Type.Map => { return vkind == Kind.Table }
+    Type.Any => { return true }
+    Type.Union => { return false }
+    _ => { return vkind == Kind.Integer }
+  }
+}
+
+fn find_union_variant_for_kind(rule: *const Rule, vkind: Kind) *const Rule {
+  // Prefer exact integer match over float match when vkind == Kind.Integer.
+  if vkind == Kind.Integer {
+    v := rule.variants
+    for v != nil {
+      if variant_kind_bucket(v.accepts) == 3 { return v }
+      v = v.next
+    }
+  }
+  v := rule.variants
+  for v != nil {
+    if value_matches_variant_kind(vkind, v.accepts) { return v }
+    v = v.next
+  }
+  return nil
+}
+
+fn copy_alias_into_rule(rule: *Rule, alias: *const Alias) {
+  rule.accepts = alias.rule.accepts
+  rule.format = alias.rule.format
+  rule.min = alias.rule.min
+  rule.max = alias.rule.max
+  rule.one_of = alias.rule.one_of
+  rule.fields = alias.rule.fields
+  rule.item = alias.rule.item
+  rule.value = alias.rule.value
+  rule.key_rule = alias.rule.key_rule
+  rule.rest = alias.rule.rest
+  rule.variants = alias.rule.variants
+  rule.tag_key = alias.rule.tag_key
+  rule.alias_name = alias.name
+  rule.alias_line = alias.line
+  rule.alias_column = alias.column
+}
+
+fn skip_space_pos(source: []const u8, pos: usize) usize {
+  p := pos
+  for p < source.len && (source[p] == ' ' || source[p] == '\t') {
+    p += 1
+  }
+  return p
+}
+
+fn skip_blank_pos(source: []const u8, pos: usize) usize {
+  p := pos
+  for p < source.len {
+    if source[p] == ' ' || source[p] == '\t' || source[p] == '\n' || source[p] == '\r' {
+      p += 1
+    } else if source[p] == '/' && p + 1 < source.len && source[p + 1] == '/' {
+      p += 2
+      for p < source.len && source[p] != '\n' && source[p] != '\r' { p += 1 }
+    } else {
+      break
+    }
+  }
+  return p
+}
+
+fn peek_pipe_after_modifiers(source: []const u8, pos: usize, saw_mod: *bool) bool {
+  saw_mod.* = false
+  p := pos
+  for {
+    p = skip_space_pos(source, p)
+    if p >= source.len { return false }
+    if source[p] == '|' { return true }
+    if !bare_key_start(source[p]) { return false }
+    wstart := p
+    for p < source.len && bare_key_byte(source[p]) { p += 1 }
+    w := source[wstart..p]
+    if !bytes.equal(w, "min") && !bytes.equal(w, "max") && !bytes.equal(w, "format") { return false }
+    p = skip_space_pos(source, p)
+    if p >= source.len { return false }
+    arg_start := p
+    for p < source.len && source[p] != ' ' && source[p] != '\t' && source[p] != '\n' && source[p] != '\r' &&
+      source[p] != '|' && source[p] != ',' && source[p] != '}' && source[p] != ']' && source[p] != ')' {
+      p += 1
+    }
+    if p == arg_start { return false }
+    saw_mod.* = true
+  }
+}
+
+fn union_tail_has_type_arm(source: []const u8, pos: usize, aliases: *const Alias) bool {
+  p := pos
+  for p < source.len && source[p] == '|' {
+    p += 1
+    p = skip_blank_pos(source, p)
+    if p >= source.len { return false }
+    ch := source[p]
+    if ch == '{' || ch == '[' { return true }
+    if !bare_key_start(ch) { return false }
+    wstart := p
+    for p < source.len && bare_key_byte(source[p]) { p += 1 }
+    w := source[wstart..p]
+    p_after := skip_space_pos(source, p)
+    if bytes.equal(w, "map") && p_after < source.len && (source[p_after] == '{' || source[p_after] == '(') {
+      return true
+    }
+    if bytes.equal(w, "use") && p_after < source.len &&
+      (source[p_after] == '"' || (source[p_after] != '|' && source[p_after] != ',' && source[p_after] != '\n' && source[p_after] != '\r' && source[p_after] != '}' && source[p_after] != ']')) {
+      return true
+    }
+    if find_alias(aliases, w) != nil { return true }
+    found := false
+    _ = type_named(w, &found)
+    if !found { return false }
+    p = p_after
+    if p < source.len && bare_key_start(source[p]) {
+      mstart := p
+      for p < source.len && bare_key_byte(source[p]) { p += 1 }
+      mw := source[mstart..p]
+      if bytes.equal(mw, "min") || bytes.equal(mw, "max") || bytes.equal(mw, "format") {
+        return true
+      }
+      return false
+    }
+    if p >= source.len || source[p] != '|' { break }
+  }
+  return false
+}
+
+fn parse_inline_modifiers(state: *Parser, checker: *Checker, rule: *Rule) !Err {
+  for {
+    try schema_space(state)
+    if !bare_key_start(peek(state)) { break }
+    save := state.at
+    wline := state.line
+    wcol := column_of(state, state.at)
+    for bare_key_byte(peek(state)) { state.at += 1 }
+    mname := state.source[save..state.at]
+    if bytes.equal(mname, "min") || bytes.equal(mname, "max") {
+      try parse_limit(state, checker, rule, mname, wline, wcol)
+    } else if bytes.equal(mname, "format") {
+      try parse_format(state, checker, rule, wline, wcol)
+    } else {
+      state.at = save
+      break
+    }
+  }
+}
+
+fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportContext, current_path: []const u8) *Rule!Err {
   v := mem.push<Rule>(state.arena)
   v.line = state.line
   v.column = column_of(state, state.at)
   v.source_path = current_path
-  if peek(state) == '{' {
+  byte := peek(state)
+  if byte == '{' {
     state.at += 1
     try enter(state)
     v.accepts = Type.Table
@@ -1087,9 +1323,28 @@ fn parse_single_table_variant(state: *Parser, checker: *Checker, aliases: *Alias
     tail: *Alias = nil
     uses_head: *UseDecl = nil
     uses_tail: *UseDecl = nil
-    v.fields = try type_members(state, checker, '}', &head, &tail, &uses_head, &uses_tail, imp, current_path)
+    v.fields = try type_members(state, checker, '}', &head, &tail, &uses_head, &uses_tail, &v.rest, imp, current_path)
     v.uses = uses_head
     state.depth -= 1
+    return v
+  }
+  if byte == '[' {
+    v.accepts = Type.List
+    v.item = try parse_container(state, checker, aliases, false, imp, current_path)
+    try parse_inline_modifiers(state, checker, v)
+    try validate(checker, v)
+    return v
+  }
+  if bytes.starts_with(state.source[state.at..], "map{") || bytes.starts_with(state.source[state.at..], "map(") {
+    state.at += 3
+    v.accepts = Type.Map
+    if peek(state) == '(' {
+      v.key_rule = try parse_map_key(state, checker, aliases, imp, current_path)
+      try schema_space(state)
+    }
+    v.value = try parse_container(state, checker, aliases, true, imp, current_path)
+    try parse_inline_modifiers(state, checker, v)
+    try validate(checker, v)
     return v
   }
   if word_start(state) {
@@ -1102,54 +1357,134 @@ fn parse_single_table_variant(state: *Parser, checker: *Checker, aliases: *Alias
         imported := try load_imported_schema(state, checker, v.line, v.column, import_path, current_path, &resolved, imp)
         v.accepts = Type.Table
         v.fields = imported.root.fields
+        v.rest = imported.root.rest
         v.use_path = import_path
         v.use_resolved = resolved
         return v
       }
     }
+    if bytes.equal(name, "map") {
+      try schema_space(state)
+      v.accepts = Type.Map
+      if peek(state) == '(' {
+        v.key_rule = try parse_map_key(state, checker, aliases, imp, current_path)
+        try schema_space(state)
+      }
+      v.value = try parse_container(state, checker, aliases, true, imp, current_path)
+      try parse_inline_modifiers(state, checker, v)
+      try validate(checker, v)
+      return v
+    }
+    found := false
+    v.accepts = type_named(name, &found)
+    if found {
+      try parse_inline_modifiers(state, checker, v)
+      try validate(checker, v)
+      return v
+    }
     alias := find_alias(aliases, name)
-    if alias != nil && alias.rule.accepts == Type.Table {
-      v.accepts = Type.Table
-      v.fields = alias.rule.fields
-      v.alias_name = alias.name
-      v.alias_line = alias.line
-      v.alias_column = alias.column
+    if alias != nil {
+      copy_alias_into_rule(v, alias)
       return v
     }
   }
-  try complain(checker, v.line, v.column, "each variant of a table union must be a table schema")
+  try complain(checker, v.line, v.column, "each variant of a type union must be a valid type or table schema")
   return v
 }
 
+fn append_union_variant(arena: *mem.Arena, head: **Rule, tail: **Rule, v: *Rule) {
+  if v.accepts == Type.Union && v.variants != nil {
+    sub := v.variants
+    for sub != nil {
+      copy := clone_rule_node(arena, sub)
+      if tail.* == nil { head.* = copy } else { tail.*.next = copy }
+      tail.* = copy
+      sub = sub.next
+    }
+    return
+  }
+  v.next = nil
+  if tail.* == nil { head.* = v } else { tail.*.next = v }
+  tail.* = v
+}
+
 fn finalize_union(checker: *Checker, u: *Rule) !Err {
-  first := u.variants
-  cand := first.fields
+  // 1. Count table variants and check for duplicate non-table kinds (or map+table collision).
+  table_count: usize = 0
+  has_map := false
+  seen_buckets: [16]bool
+  v := u.variants
+  for v != nil {
+    if v.accepts == Type.Table {
+      table_count += 1
+    } else if v.accepts == Type.Map {
+      if has_map {
+        try complain(checker, v.line, v.column, "union has duplicate map variant")
+        return
+      }
+      has_map = true
+    } else {
+      b := variant_kind_bucket(v.accepts)
+      if seen_buckets[b] {
+        try complain(checker, v.line, v.column, strings.format(checker.arena, "union has duplicate variant for type \"{}\"", type_name(v.accepts)))
+        return
+      }
+      seen_buckets[b] = true
+    }
+    v = v.next
+  }
+  if has_map && table_count > 0 {
+    try complain(checker, u.line, u.column, "a union cannot combine map and table variants")
+    return
+  }
+  // 2. If 0 or 1 table variants, DCF value kind discriminates every variant unambiguously!
+  if table_count <= 1 {
+    u.tag_key = ""
+    return
+  }
+  // 3. If 2+ table variants, require a shared required choice field with distinct values across all table variants.
+  first_tbl: *Rule = nil
+  v = u.variants
+  for v != nil {
+    if v.accepts == Type.Table {
+      first_tbl = v
+      break
+    }
+    v = v.next
+  }
+  cand := first_tbl.fields
   for cand != nil {
     if cand.required && cand.one_of != nil && cand.one_of.first != nil {
       tag_kind := cand.one_of.first.kind
       ok := true
-      v := first.next
-      for v != nil && ok {
-        vf := find_rule(v, cand.name)
+      tv := first_tbl.next
+      for tv != nil && ok {
+        if tv.accepts != Type.Table {
+          tv = tv.next
+          continue
+        }
+        vf := find_rule(tv, cand.name)
         if vf == nil || !vf.required || vf.one_of == nil || vf.one_of.first == nil || vf.one_of.first.kind != tag_kind {
           ok = false
           break
         }
-        prev := first
-        for prev != v && ok {
-          pf := find_rule(prev, cand.name)
-          a := pf.one_of.first
-          for a != nil && ok {
-            b := vf.one_of.first
-            for b != nil && ok {
-              if same(a, b) { ok = false }
-              b = b.next
+        prev := first_tbl
+        for prev != tv && ok {
+          if prev.accepts == Type.Table {
+            pf := find_rule(prev, cand.name)
+            a := pf.one_of.first
+            for a != nil && ok {
+              b := vf.one_of.first
+              for b != nil && ok {
+                if same(a, b) { ok = false }
+                b = b.next
+              }
+              a = a.next
             }
-            a = a.next
           }
           prev = prev.next
         }
-        v = v.next
+        tv = tv.next
       }
       if ok {
         u.tag_key = cand.name
@@ -1162,30 +1497,29 @@ fn finalize_union(checker: *Checker, u: *Rule) !Err {
     "a table union needs a shared required choice field with distinct values across variants")
 }
 
-fn finish_table_union(state: *Parser, checker: *Checker, aliases: *Alias, first_variant: *Rule, imp: *ImportContext, current_path: []const u8) *Rule!Err {
+fn finish_type_union(state: *Parser, checker: *Checker, aliases: *Alias, first_variant: *Rule, imp: *ImportContext, current_path: []const u8) *Rule!Err {
   u := mem.push<Rule>(state.arena)
   u.accepts = Type.Union
   u.line = first_variant.line
   u.column = first_variant.column
   u.source_path = current_path
-  first_variant.next = nil
-  u.variants = first_variant
-  tail := first_variant
+  head: *Rule = nil
+  tail: *Rule = nil
+  append_union_variant(state.arena, &head, &tail, first_variant)
   for peek(state) == '|' {
     state.at += 1
     try schema_blank(state)
-    v := try parse_single_table_variant(state, checker, aliases, imp, current_path)
-    v.next = nil
-    tail.next = v
-    tail = v
+    v := try parse_single_union_variant(state, checker, aliases, imp, current_path)
+    append_union_variant(state.arena, &head, &tail, v)
     try schema_space(state)
   }
+  u.variants = head
   try finalize_union(checker, u)
   return u
 }
 
-// TYPE: a scalar or alias name, use PATH, { members }, { ... } | { ... }, [TYPE limits],
-// map [(KEY)] { TYPE limits }, or a choice v1 | v2.
+// TYPE: a scalar or alias name, use PATH, { members }, [TYPE limits],
+// map [(KEY)] { TYPE limits }, a general type union T1 | T2, or a literal choice v1 | v2.
 fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportContext, current_path: []const u8) *Rule!Err {
   rule := mem.push<Rule>(state.arena)
   rule.line = state.line
@@ -1200,16 +1534,25 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
     tail: *Alias = nil
     uses_head: *UseDecl = nil
     uses_tail: *UseDecl = nil
-    rule.fields = try type_members(state, checker, '}', &head, &tail, &uses_head, &uses_tail, imp, current_path)
+    rule.fields = try type_members(state, checker, '}', &head, &tail, &uses_head, &uses_tail, &rule.rest, imp, current_path)
     rule.uses = uses_head
     state.depth -= 1
     try schema_space(state)
-    if peek(state) == '|' { return try finish_table_union(state, checker, aliases, rule, imp, current_path) }
+    if peek(state) == '|' { return try finish_type_union(state, checker, aliases, rule, imp, current_path) }
     return rule
   }
   if byte == '[' {
     rule.accepts = Type.List
     rule.item = try parse_container(state, checker, aliases, false, imp, current_path)
+    saw_mod := false
+    if peek_pipe_after_modifiers(state.source, state.at, &saw_mod) {
+      if saw_mod {
+        try parse_inline_modifiers(state, checker, rule)
+        try validate(checker, rule)
+      }
+      try schema_space(state)
+      return try finish_type_union(state, checker, aliases, rule, imp, current_path)
+    }
     return rule
   }
   if bytes.starts_with(state.source[state.at..], "map{") || bytes.starts_with(state.source[state.at..], "map(") {
@@ -1220,6 +1563,15 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
       try schema_space(state)
     }
     rule.value = try parse_container(state, checker, aliases, true, imp, current_path)
+    saw_mod := false
+    if peek_pipe_after_modifiers(state.source, state.at, &saw_mod) {
+      if saw_mod {
+        try parse_inline_modifiers(state, checker, rule)
+        try validate(checker, rule)
+      }
+      try schema_space(state)
+      return try finish_type_union(state, checker, aliases, rule, imp, current_path)
+    }
     return rule
   }
   if bytes.starts_with(state.source[state.at..], "map[") {
@@ -1237,10 +1589,11 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
         imported := try load_imported_schema(state, checker, rule.line, rule.column, import_path, current_path, &resolved, imp)
         rule.accepts = Type.Table
         rule.fields = imported.root.fields
+        rule.rest = imported.root.rest
         rule.use_path = import_path
         rule.use_resolved = resolved
         try schema_space(state)
-        if peek(state) == '|' { return try finish_table_union(state, checker, aliases, rule, imp, current_path) }
+        if peek(state) == '|' { return try finish_type_union(state, checker, aliases, rule, imp, current_path) }
         return rule
       }
       if bytes.equal(name, "map") {
@@ -1250,39 +1603,49 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
           try schema_space(state)
         }
         rule.value = try parse_container(state, checker, aliases, true, imp, current_path)
+        saw_mod := false
+        if peek_pipe_after_modifiers(state.source, state.at, &saw_mod) {
+          if saw_mod {
+            try parse_inline_modifiers(state, checker, rule)
+            try validate(checker, rule)
+          }
+          try schema_space(state)
+          return try finish_type_union(state, checker, aliases, rule, imp, current_path)
+        }
         return rule
       }
       found := false
       rule.accepts = type_named(name, &found)
-      if found { return rule }
+      if found {
+        saw_mod := false
+        if peek_pipe_after_modifiers(state.source, state.at, &saw_mod) && saw_mod {
+          try parse_inline_modifiers(state, checker, rule)
+          try validate(checker, rule)
+          try schema_space(state)
+          return try finish_type_union(state, checker, aliases, rule, imp, current_path)
+        }
+        return rule
+      }
       alias := find_alias(aliases, name)
       if alias != nil {
-        rule.accepts = alias.rule.accepts
-        rule.format = alias.rule.format
-        rule.min = alias.rule.min
-        rule.max = alias.rule.max
-        rule.one_of = alias.rule.one_of
-        rule.fields = alias.rule.fields
-        rule.item = alias.rule.item
-        rule.value = alias.rule.value
-        rule.key_rule = alias.rule.key_rule
-        rule.variants = alias.rule.variants
-        rule.tag_key = alias.rule.tag_key
-        rule.alias_name = alias.name
-        rule.alias_line = alias.line
-        rule.alias_column = alias.column
+        copy_alias_into_rule(rule, alias)
         return rule
       }
       try complain(checker, rule.line, rule.column, strings.format(checker.arena, "unknown type \"{}\"", name))
     }
-    table_alias := find_alias(aliases, name)
-    if table_alias != nil && table_alias.rule.accepts == Type.Table {
-      rule.accepts = Type.Table
-      rule.fields = table_alias.rule.fields
-      rule.alias_name = table_alias.name
-      rule.alias_line = table_alias.line
-      rule.alias_column = table_alias.column
-      return try finish_table_union(state, checker, aliases, rule, imp, current_path)
+    // `word | ...`: if `word` is a defined alias, OR a built-in type whose union tail has at least
+    // one structured/aliased/constrained type arm, parse as a general type union; otherwise keep
+    // pure bare-word `a | b` (including `string | bool | map`) as a literal choice.
+    type_alias := find_alias(aliases, name)
+    if type_alias != nil {
+      copy_alias_into_rule(rule, type_alias)
+      return try finish_type_union(state, checker, aliases, rule, imp, current_path)
+    }
+    found_u := false
+    ut := type_named(name, &found_u)
+    if found_u && union_tail_has_type_arm(state.source, state.at, aliases) {
+      rule.accepts = ut
+      return try finish_type_union(state, checker, aliases, rule, imp, current_path)
     }
     state.at = start
   } else if byte != '"' && byte != '`' && byte != '-' && !digit_byte(byte) && byte != '.' {
@@ -1443,17 +1806,37 @@ fn match_union_variant(table: *const Value, rule: *const Rule) *const Rule {
   if tag.kind == Kind.Missing { return nil }
   v := rule.variants
   for v != nil {
-    tf := find_rule(v, rule.tag_key)
-    if tf != nil && tf.one_of != nil {
-      choice := tf.one_of.first
-      for choice != nil {
-        if same(tag, choice) { return v }
-        choice = choice.next
+    if v.accepts == Type.Table {
+      tf := find_rule(v, rule.tag_key)
+      if tf != nil && tf.one_of != nil {
+        choice := tf.one_of.first
+        for choice != nil {
+          if same(tag, choice) { return v }
+          choice = choice.next
+        }
       }
     }
     v = v.next
   }
   return nil
+}
+
+fn mismatch_union(checker: *Checker, value: *const Value, rule: *const Rule) !Err {
+  expected: builder.Builder
+  v := rule.variants
+  first_v := true
+  for v != nil {
+    if !first_v { builder.append(checker.arena, &expected, " or ") }
+    first_v = false
+    if v.alias_name.len > 0 {
+      builder.append(checker.arena, &expected, v.alias_name)
+    } else {
+      builder.append(checker.arena, &expected, type_name(v.accepts))
+    }
+    v = v.next
+  }
+  try complain(checker, value.line, value.column,
+    strings.format(checker.arena, "expected {}, found {}", builder.bytes(&expected), kind_name(value.kind)))
 }
 
 fn check_union(checker: *Checker, table: *const Value, rule: *const Rule) !Err {
@@ -1477,22 +1860,24 @@ fn check_union(checker: *Checker, table: *const Value, rule: *const Rule) !Err {
   first_item := true
   v := rule.variants
   for v != nil {
-    tf := find_rule(v, rule.tag_key)
-    if tf != nil && tf.one_of != nil {
-      choice := tf.one_of.first
-      for choice != nil {
-        if !first_item { builder.append(checker.arena, &allowed, ", ") }
-        first_item = false
-        if choice.kind == Kind.String {
-          builder.append(checker.arena, &allowed, strings.format(checker.arena, "\"{}\"", choice.text))
-        } else if choice.kind == Kind.Bool {
-          words: []const u8 = "false"
-          if choice.boolean { words = "true" }
-          builder.append(checker.arena, &allowed, words)
-        } else {
-          builder.append(checker.arena, &allowed, choice.text)
+    if v.accepts == Type.Table {
+      tf := find_rule(v, rule.tag_key)
+      if tf != nil && tf.one_of != nil {
+        choice := tf.one_of.first
+        for choice != nil {
+          if !first_item { builder.append(checker.arena, &allowed, ", ") }
+          first_item = false
+          if choice.kind == Kind.String {
+            builder.append(checker.arena, &allowed, strings.format(checker.arena, "\"{}\"", choice.text))
+          } else if choice.kind == Kind.Bool {
+            words: []const u8 = "false"
+            if choice.boolean { words = "true" }
+            builder.append(checker.arena, &allowed, words)
+          } else {
+            builder.append(checker.arena, &allowed, choice.text)
+          }
+          choice = choice.next
         }
-        choice = choice.next
       }
     }
     v = v.next
@@ -1576,11 +1961,20 @@ fn check_value(checker: *Checker, value: *const Value, rule: *const Rule) !Err {
       try check_table(checker, value, rule)
     }
     Type.Union => {
-      if value.kind != Kind.Table {
-        try mismatch(checker, value, rule)
+      if value.kind == Kind.Table && rule.tag_key.len > 0 {
+        try check_union(checker, value, rule)
         return
       }
-      try check_union(checker, value, rule)
+      matched := find_union_variant_for_kind(rule, value.kind)
+      if matched == nil {
+        if rule.tag_key.len > 0 {
+          try mismatch(checker, value, rule)
+        } else {
+          try mismatch_union(checker, value, rule)
+        }
+        return
+      }
+      try check_value(checker, value, matched)
     }
     Type.Map => {
       if value.kind != Kind.Table {
@@ -1653,7 +2047,11 @@ fn check_table(checker: *Checker, table: *const Value, rule: *const Rule) !Err {
     field := find_rule(rule, member.key)
     push_segment(checker, member.key, 0, false)
     if field == nil {
-      try complain(checker, member.key_line, member.key_column, strings.format(checker.arena, "no rule for key \"{}\"", member.key))
+      if rule.rest != nil {
+        try check_value(checker, member, rule.rest)
+      } else {
+        try complain(checker, member.key_line, member.key_column, strings.format(checker.arena, "no rule for key \"{}\"", member.key))
+      }
       pop_segment(checker)
       member = member.next
       continue

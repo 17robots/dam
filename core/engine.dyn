@@ -65,6 +65,79 @@ pub struct RefreshResult {
   error: str,
 }
 
+pub struct EngineOptions {
+  targets: []str,
+  replace: []str,
+}
+
+fn str_in_slice(list: []const str, needle: str) bool {
+  for s in list {
+    if bytes.equal(s, needle) { return true }
+  }
+  return false
+}
+
+fn ascii_lower_contains(hay: []const u8, needle: []const u8) bool {
+  if needle.len == 0 || hay.len < needle.len { return false }
+  for i in 0..(hay.len - needle.len + 1) {
+    matched := true
+    for j in 0..needle.len {
+      c := hay[i + j]
+      if c >= 'A' && c <= 'Z' { c += 32 }
+      if c != needle[j] {
+        matched = false
+        break
+      }
+    }
+    if matched { return true }
+  }
+  return false
+}
+
+fn is_sensitive_key(key: []const u8, extra_sensitive: []const str) bool {
+  if str_in_slice(extra_sensitive, key) { return true }
+  if ascii_lower_contains(key, "password") || ascii_lower_contains(key, "secret") || ascii_lower_contains(key, "token") || ascii_lower_contains(key, "api_key") || ascii_lower_contains(key, "private_key") {
+    return true
+  }
+  return false
+}
+
+fn apply_ignore_changes(
+  arena: *mem.Arena,
+  desired: *const dcf.Value,
+  prev_props_dcf: str,
+  ignore_keys: []const str,
+) *const dcf.Value {
+  if ignore_keys.len == 0 || dcf.kind(desired) != .Table || prev_props_dcf.len == 0 {
+    return desired
+  }
+  prev_v := parse_stored_dcf(arena, prev_props_dcf)
+  if dcf.kind(prev_v) != .Table { return desired }
+  merged := make_table_val(arena)
+  // Copy all desired keys, substituting previous values for ignored keys.
+  dc := desired.first
+  for dc != nil {
+    if str_in_slice(ignore_keys, dc.key) {
+      pv := dcf.get(prev_v, dc.key)
+      if !dcf.is_missing(pv) {
+        table_add(merged, dc.key, clone_dcf_node(arena, pv))
+      }
+    } else {
+      table_add(merged, dc.key, clone_dcf_node(arena, dc))
+    }
+    dc = dc.next
+  }
+  // Preserve ignored keys that existed in previous state even if omitted now.
+  pc := prev_v.first
+  for pc != nil {
+    if str_in_slice(ignore_keys, pc.key) && dcf.is_missing(dcf.get(desired, pc.key)) {
+      table_add(merged, pc.key, clone_dcf_node(arena, pc))
+    }
+    pc = pc.next
+  }
+  return merged
+}
+
 pub struct DestroyResult {
   destroyed: usize,
   run_id: i64,
@@ -126,6 +199,7 @@ fn diff_dcf_values(
   old_v: *const dcf.Value,
   new_v: *const dcf.Value,
   prefix: str,
+  sensitive_keys: []const str,
   out: *array.Array<str>,
 ) {
   if dcf.kind(old_v) == .Table && dcf.kind(new_v) == .Table {
@@ -135,10 +209,21 @@ fn diff_dcf_values(
       kpath := nc.key
       if prefix.len > 0 { kpath = strings.format(arena, "{}.{}", prefix, nc.key) }
       oc := dcf.get(old_v, nc.key)
+      sens := is_sensitive_key(nc.key, sensitive_keys) || is_sensitive_key(kpath, sensitive_keys)
       if dcf.is_missing(oc) {
-        array.push(out, strings.format(arena, "+ {} = {}", kpath, format_inline_val(arena, nc)))
+        if sens {
+          array.push(out, strings.format(arena, "+ {} = <sensitive>", kpath))
+        } else {
+          array.push(out, strings.format(arena, "+ {} = {}", kpath, format_inline_val(arena, nc)))
+        }
+      } else if sens {
+        old_s := format_inline_val(arena, oc)
+        new_s := format_inline_val(arena, nc)
+        if !bytes.equal(old_s, new_s) {
+          array.push(out, strings.format(arena, "~ {}: <sensitive> -> <sensitive>", kpath))
+        }
       } else {
-        diff_dcf_values(arena, oc, nc, kpath, out)
+        diff_dcf_values(arena, oc, nc, kpath, sensitive_keys, out)
       }
       nc = nc.next
     }
@@ -148,7 +233,11 @@ fn diff_dcf_values(
       if dcf.is_missing(dcf.get(new_v, oc.key)) {
         kpath := oc.key
         if prefix.len > 0 { kpath = strings.format(arena, "{}.{}", prefix, oc.key) }
-        array.push(out, strings.format(arena, "- {} = {}", kpath, format_inline_val(arena, oc)))
+        if is_sensitive_key(oc.key, sensitive_keys) || is_sensitive_key(kpath, sensitive_keys) {
+          array.push(out, strings.format(arena, "- {} = <sensitive>", kpath))
+        } else {
+          array.push(out, strings.format(arena, "- {} = {}", kpath, format_inline_val(arena, oc)))
+        }
       }
       oc = oc.next
     }
@@ -157,7 +246,11 @@ fn diff_dcf_values(
   old_s := format_inline_val(arena, old_v)
   new_s := format_inline_val(arena, new_v)
   if !bytes.equal(old_s, new_s) {
-    array.push(out, strings.format(arena, "~ {}: {} -> {}", prefix, old_s, new_s))
+    if is_sensitive_key(prefix, sensitive_keys) {
+      array.push(out, strings.format(arena, "~ {}: <sensitive> -> <sensitive>", prefix))
+    } else {
+      array.push(out, strings.format(arena, "~ {}: {} -> {}", prefix, old_s, new_s))
+    }
   }
 }
 
@@ -165,10 +258,11 @@ fn compute_prop_diffs(
   arena: *mem.Arena,
   prev_props_dcf: str,
   new_props: *const dcf.Value,
+  sensitive_keys: []const str,
 ) []str {
   old_val := parse_stored_dcf(arena, prev_props_dcf)
   out := array.make<str>(arena)
-  diff_dcf_values(arena, old_val, new_props, "", &out)
+  diff_dcf_values(arena, old_val, new_props, "", sensitive_keys, &out)
   return out.items
 }
 
@@ -179,6 +273,18 @@ pub fn plan_stack(
   stack: *const StackSpec,
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
+) StackPlan {
+  empty_opts := EngineOptions{}
+  return plan_stack_opts(arena, store, stack, cli_vars, vars_file, &empty_opts)
+}
+
+pub fn plan_stack_opts(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  opts: *const EngineOptions,
 ) StackPlan {
   in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
   if !in_res.ok { return StackPlan{ stack_name: stack.name, ok: false, error: in_res.error } }
@@ -197,6 +303,7 @@ pub fn plan_stack(
 
   // 1. Evaluate desired resources in topological order
   for addr in graph.apply_order {
+    if opts.targets.len > 0 && !str_in_slice(opts.targets, addr) { continue }
     spec := find_resource_spec(stack, addr)
     if spec == nil { continue }
 
@@ -204,8 +311,12 @@ pub fn plan_stack(
     if !eval_real.ok {
       return StackPlan{ stack_name: stack.name, ok: false, error: strings.format(arena, "resource '{}': {}", addr, eval_real.error) }
     }
-    desired_hash := compute_props_hash(arena, spec, eval_real.value)
     prev := find_state(tracked, addr)
+    effective_val := eval_real.value
+    if prev != nil && spec.lifecycle.ignore_changes.len > 0 {
+      effective_val = apply_ignore_changes(arena, eval_real.value, prev.props_dcf, spec.lifecycle.ignore_changes)
+    }
+    desired_hash := compute_props_hash(arena, spec, effective_val)
 
     if prev == nil {
       creates += 1
@@ -221,8 +332,33 @@ pub fn plan_stack(
       continue
     }
 
+    forced_replace := str_in_slice(opts.replace, addr)
+    if forced_replace {
+      if spec.lifecycle.prevent_destroy {
+        return StackPlan{
+          stack_name: stack.name,
+          ok: false,
+          error: strings.format(arena, "refusing to replace '{}': lifecycle.prevent_destroy is true", addr),
+        }
+      }
+      updates += 1
+      rep_note: str = "forced via --replace"
+      if spec.lifecycle.create_before_destroy { rep_note = "create_before_destroy via --replace" }
+      array.push(&items, ResourcePlanItem{
+        kind: .Update,
+        address: addr,
+        resource_kind: spec.kind,
+        summary: strings.format(arena, "replace {} ({})", spec.kind, rep_note),
+        old_hash: prev.props_hash,
+        new_hash: desired_hash,
+        has_unknown: eval_real.has_unknown,
+        has_sensitive: eval_real.has_sensitive,
+      })
+      continue
+    }
+
     // Check live state via provider.read for out-of-band drift.
-    read_res := provider_read(arena, stack, prev, eval_real.value)
+    read_res := provider_read(arena, stack, prev, effective_val)
     if read_res.ok && !read_res.exists {
       drifts += 1
       array.push(&items, ResourcePlanItem{
@@ -235,7 +371,7 @@ pub fn plan_stack(
         has_unknown: eval_real.has_unknown,
         has_sensitive: eval_real.has_sensitive,
       })
-    } else if read_res.ok && read_res.drifted {
+    } else if read_res.ok && read_res.drifted && spec.lifecycle.ignore_changes.len == 0 {
       drifts += 1
       array.push(&items, ResourcePlanItem{
         kind: .DriftRepair,
@@ -249,12 +385,12 @@ pub fn plan_stack(
       })
     } else if eval_real.has_unknown || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
       updates += 1
-      props_for_diff := eval_real.value
+      props_for_diff := effective_val
       if eval_real.has_sensitive {
         masked := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, true, true)
         if masked.ok { props_for_diff = masked.value }
       }
-      diffs := compute_prop_diffs(arena, prev.props_dcf, props_for_diff)
+      diffs := compute_prop_diffs(arena, prev.props_dcf, props_for_diff, spec.sensitive)
       array.push(&items, ResourcePlanItem{
         kind: .Update,
         address: addr,
@@ -280,17 +416,19 @@ pub fn plan_stack(
     }
   }
 
-  // 2. Find orphaned resources in state that are no longer declared in stack
-  for st in tracked {
-    if find_resource_spec(stack, st.address) == nil {
-      destroys += 1
-      array.push(&items, ResourcePlanItem{
-        kind: .Destroy,
-        address: st.address,
-        resource_kind: st.kind,
-        summary: strings.format(arena, "destroy {} (removed from stack)", st.kind),
-        old_hash: st.props_hash,
-      })
+  // 2. Find orphaned resources in state that are no longer declared in stack (skipped when --target is active)
+  if opts.targets.len == 0 {
+    for st in tracked {
+      if find_resource_spec(stack, st.address) == nil {
+        destroys += 1
+        array.push(&items, ResourcePlanItem{
+          kind: .Destroy,
+          address: st.address,
+          resource_kind: st.kind,
+          summary: strings.format(arena, "destroy {} (removed from stack)", st.kind),
+          old_hash: st.props_hash,
+        })
+      }
     }
   }
 
@@ -389,6 +527,9 @@ struct ApplyTask {
   spec: *const ResourceSpec,
   address: str,
   is_create: bool,
+  is_replace: bool,
+  create_before_destroy: bool,
+  prev_state: *const ResourceState,
   prev_provider_id: str,
   desired_props: *const dcf.Value,
   props_for_state_dcf: str,
@@ -398,6 +539,23 @@ struct ApplyTask {
 }
 
 fn run_apply_task(t: *ApplyTask) isize {
+  if t.is_replace && t.prev_state != nil {
+    if t.create_before_destroy {
+      cr := provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
+      if cr.ok && !bytes.equal(cr.provider_id, t.prev_state.provider_id) {
+        _ = provider_delete(t.worker_arena, t.stack, t.prev_state)
+      }
+      t.res = cr
+    } else {
+      del := provider_delete(t.worker_arena, t.stack, t.prev_state)
+      if !del.ok {
+        t.res = del
+        return 0
+      }
+      t.res = provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
+    }
+    return 0
+  }
   if t.is_create {
     t.res = provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
   } else {
@@ -427,6 +585,18 @@ pub fn apply_stack(
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
 ) ApplyResult {
+  empty_opts := EngineOptions{}
+  return apply_stack_opts(arena, store, stack, cli_vars, vars_file, &empty_opts)
+}
+
+pub fn apply_stack_opts(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  opts: *const EngineOptions,
+) ApplyResult {
   holder := strings.format(arena, "dam-pid-{}", process.process_id())
   acquire_lock(store, holder) catch {
     return ApplyResult{ ok: false, error: "state is locked by another dam process" }
@@ -438,7 +608,7 @@ pub fn apply_stack(
   graph := build_graph(arena, stack)
   if !graph.ok { return ApplyResult{ ok: false, error: graph.error } }
 
-  plan := plan_stack(arena, store, stack, cli_vars, vars_file)
+  plan := plan_stack_opts(arena, store, stack, cli_vars, vars_file, opts)
   if !plan.ok { return ApplyResult{ ok: false, error: plan.error } }
 
   tracked := list_resources(arena, store) catch []
@@ -452,6 +622,7 @@ pub fn apply_stack(
   for layer in graph.apply_layers {
     tasks := array.make<ApplyTask>(arena)
     for addr in layer {
+      if opts.targets.len > 0 && !str_in_slice(opts.targets, addr) { continue }
       spec := find_resource_spec(stack, addr)
       if spec == nil { continue }
 
@@ -467,37 +638,50 @@ pub fn apply_stack(
         }
       }
 
+      prev := find_state(tracked, addr)
+      effective_val := eval_res.value
+      if prev != nil && spec.lifecycle.ignore_changes.len > 0 {
+        effective_val = apply_ignore_changes(arena, eval_res.value, prev.props_dcf, spec.lifecycle.ignore_changes)
+      }
+
       // Redacted snapshot stored in SQLite when sensitive values were used so plaintext secrets stay out of state.
-      props_for_state := eval_res.value
+      props_for_state := effective_val
       if eval_res.has_sensitive {
         masked := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, false, true)
         if masked.ok { props_for_state = masked.value }
       }
-      desired_hash := compute_props_hash(arena, spec, eval_res.value)
-      prev := find_state(tracked, addr)
+      desired_hash := compute_props_hash(arena, spec, effective_val)
 
       need_create := prev == nil
       need_update := false
+      need_replace := false
       prev_pid: str = ""
 
       if prev != nil {
         prev_pid = prev.provider_id
-        read_res := provider_read(arena, stack, prev, eval_res.value)
-        if read_res.ok && !read_res.exists {
-          need_create = true
-        } else if (read_res.ok && read_res.drifted) || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
-          need_update = true
+        if str_in_slice(opts.replace, addr) {
+          need_replace = true
+        } else {
+          read_res := provider_read(arena, stack, prev, effective_val)
+          if read_res.ok && !read_res.exists {
+            need_create = true
+          } else if (read_res.ok && read_res.drifted && spec.lifecycle.ignore_changes.len == 0) || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
+            need_update = true
+          }
         }
       }
 
-      if need_create || need_update {
+      if need_create || need_update || need_replace {
         array.push(&tasks, ApplyTask{
           stack: stack,
           spec: spec,
           address: addr,
           is_create: need_create,
+          is_replace: need_replace,
+          create_before_destroy: spec.lifecycle.create_before_destroy,
+          prev_state: prev,
           prev_provider_id: prev_pid,
-          desired_props: eval_res.value,
+          desired_props: effective_val,
           props_for_state_dcf: dcf.format_value(arena, props_for_state),
           desired_hash: desired_hash,
           worker_arena: mem.arena_alloc(0),
@@ -578,25 +762,27 @@ pub fn apply_stack(
     }
   }
 
-  // 2. Destroy orphaned resources no longer declared in stack (reverse tracked order)
-  i := tracked.len
-  for i > 0 {
-    i -= 1
-    st := &tracked[i]
-    if find_resource_spec(stack, st.address) == nil {
-      del := provider_delete(arena, stack, st)
-      if !del.ok {
-        return ApplyResult{
-          plan: plan,
-          created: created,
-          updated: updated,
-          destroyed: destroyed,
-          ok: false,
-          error: strings.format(arena, "destroy orphan '{}': {}", st.address, del.error),
+  // 2. Destroy orphaned resources no longer declared in stack (skipped when --target is active)
+  if opts.targets.len == 0 {
+    i := tracked.len
+    for i > 0 {
+      i -= 1
+      st := &tracked[i]
+      if find_resource_spec(stack, st.address) == nil {
+        del := provider_delete(arena, stack, st)
+        if !del.ok {
+          return ApplyResult{
+            plan: plan,
+            created: created,
+            updated: updated,
+            destroyed: destroyed,
+            ok: false,
+            error: strings.format(arena, "destroy orphan '{}': {}", st.address, del.error),
+          }
         }
+        _ = delete_resource(store, st.address) catch {}
+        destroyed += 1
       }
-      _ = delete_resource(store, st.address) catch {}
-      destroyed += 1
     }
   }
 
@@ -667,6 +853,11 @@ pub fn refresh_stack(arena: *mem.Arena, store: *const StateStore, stack: *const 
 
 // Destroys all tracked resources in reverse topological order and clears outputs.
 pub fn destroy_stack(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec) DestroyResult {
+  empty_opts := EngineOptions{}
+  return destroy_stack_opts(arena, store, stack, &empty_opts)
+}
+
+pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec, opts: *const EngineOptions) DestroyResult {
   holder := strings.format(arena, "dam-pid-{}", process.process_id())
   acquire_lock(store, holder) catch {
     return DestroyResult{ ok: false, error: "state is locked by another dam process" }
@@ -675,6 +866,19 @@ pub fn destroy_stack(arena: *mem.Arena, store: *const StateStore, stack: *const 
 
   graph := build_graph(arena, stack)
   tracked := list_resources(arena, store) catch []
+
+  // Enforce lifecycle.prevent_destroy BEFORE deleting any resource.
+  for st in tracked {
+    if opts.targets.len > 0 && !str_in_slice(opts.targets, st.address) { continue }
+    sp := find_resource_spec(stack, st.address)
+    if sp != nil && sp.lifecycle.prevent_destroy {
+      return DestroyResult{
+        ok: false,
+        error: strings.format(arena, "refusing to destroy '{}': lifecycle.prevent_destroy is true", st.address),
+      }
+    }
+  }
+
   destroyed: usize = 0
 
   // 1. Destroy resources wave-by-wave in reverse topological order (parallel within each wave)
@@ -682,6 +886,7 @@ pub fn destroy_stack(arena: *mem.Arena, store: *const StateStore, stack: *const 
     for layer in graph.destroy_layers {
       tasks := array.make<DestroyTask>(arena)
       for addr in layer {
+        if opts.targets.len > 0 && !str_in_slice(opts.targets, addr) { continue }
         st := find_state(tracked, addr)
         if st == nil { continue }
         array.push(&tasks, DestroyTask{
@@ -732,25 +937,26 @@ pub fn destroy_stack(arena: *mem.Arena, store: *const StateStore, stack: *const 
     }
   }
 
-  // 2. Destroy any remaining orphaned resources still in state
-  remaining := list_resources(arena, store) catch []
-  i := remaining.len
-  for i > 0 {
-    i -= 1
-    st := &remaining[i]
-    del := provider_delete(arena, stack, st)
-    if !del.ok {
-      return DestroyResult{
-        destroyed: destroyed,
-        ok: false,
-        error: strings.format(arena, "destroy '{}': {}", st.address, del.error),
+  // 2. Destroy any remaining orphaned resources still in state (skipped when --target is active)
+  if opts.targets.len == 0 {
+    remaining := list_resources(arena, store) catch []
+    i := remaining.len
+    for i > 0 {
+      i -= 1
+      st := &remaining[i]
+      del := provider_delete(arena, stack, st)
+      if !del.ok {
+        return DestroyResult{
+          destroyed: destroyed,
+          ok: false,
+          error: strings.format(arena, "destroy '{}': {}", st.address, del.error),
+        }
       }
+      _ = delete_resource(store, st.address) catch {}
+      destroyed += 1
     }
-    _ = delete_resource(store, st.address) catch {}
-    destroyed += 1
+    _ = clear_outputs(store) catch {}
   }
-
-  _ = clear_outputs(store) catch {}
   run_id := record_run(store, stack.name, "destroy", strings.format(arena, "destroyed={}", destroyed)) catch 0
   return DestroyResult{ destroyed: destroyed, run_id: run_id, ok: true }
 }

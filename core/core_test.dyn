@@ -175,3 +175,59 @@ fn test_apply_drift_and_destroy_lifecycle() {
   testing.expect(ds.ok && ds.destroyed == 2, ds.error)
   testing.expect(!fs.exists(base), "dir cleanly removed after file")
 }
+
+fn test_lifecycle_guards_state_mv_targeting_and_redaction() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open in-memory store")
+    return
+  }
+  defer close_store(&store)
+
+  src1 := "name = lc-test\nresources {\n  db_dir {\n    kind = local.dir\n    lifecycle { prevent_destroy = true }\n    props { path = \"/tmp/dam-lc-test\" }\n  }\n  cfg {\n    kind = local.file\n    depends_on = [db_dir]\n    lifecycle { ignore_changes = [content], create_before_destroy = true }\n    sensitive = [custom_key]\n    props { path = \"/tmp/dam-lc-test/a.txt\", content = \"v1\", db_password = \"s3cr3t1\", custom_key = \"val1\" }\n  }\n}\n"
+  l1 := parse_stack_source(arena, src1, "lc.dcf")
+  testing.expect(l1.ok, l1.error)
+
+  ap1 := apply_stack(arena, &store, &l1.stack, [], nil)
+  testing.expect(ap1.ok && ap1.created == 2, ap1.error)
+
+  // 1. prevent_destroy MUST block full destroy
+  ds_blocked := destroy_stack(arena, &store, &l1.stack)
+  testing.expect(!ds_blocked.ok && bytes.contains(ds_blocked.error, "prevent_destroy"), "prevent_destroy blocks destroy")
+
+  // 2. ignore_changes ignores changes to `content`, while sensitive redacts `db_password` & `custom_key`
+  src2 := "name = lc-test\nresources {\n  db_dir {\n    kind = local.dir\n    lifecycle { prevent_destroy = true }\n    props { path = \"/tmp/dam-lc-test\" }\n  }\n  cfg {\n    kind = local.file\n    depends_on = [db_dir]\n    lifecycle { ignore_changes = [content], create_before_destroy = true }\n    sensitive = [custom_key]\n    props { path = \"/tmp/dam-lc-test/a.txt\", content = \"v2-ignored\", db_password = \"s3cr3t2\", custom_key = \"val2\" }\n  }\n}\n"
+  l2 := parse_stack_source(arena, src2, "lc.dcf")
+  testing.expect(l2.ok, l2.error)
+  p2 := plan_stack(arena, &store, &l2.stack, [], nil)
+  testing.expect(p2.ok && p2.updates == 1, "password/custom_key change triggers update")
+  plan_txt := format_plan(arena, &p2)
+  testing.expect(!bytes.contains(plan_txt, "s3cr3t2") && !bytes.contains(plan_txt, "val2"), "sensitive values redacted in plan output")
+  testing.expect(bytes.contains(plan_txt, "<sensitive>"), "plan displays <sensitive>")
+  testing.expect(!bytes.contains(plan_txt, "v2-ignored"), "ignored key not in diff")
+
+  // 3. Targeted destroy only removes `cfg` (leaving prevented `db_dir` intact)
+  t_cfg: [1]str = ["cfg"]
+  opts_t := EngineOptions{ targets: t_cfg[..] }
+  ds_cfg := destroy_stack_opts(arena, &store, &l1.stack, &opts_t)
+  testing.expect(ds_cfg.ok && ds_cfg.destroyed == 1, ds_cfg.error)
+
+  // 4. state mv renames `db_dir` -> `db_root` cleanly
+  mv_ok := true
+  move_resource(arena, &store, "db_dir", "db_root") catch { mv_ok = false }
+  testing.expect(mv_ok, "move_resource renamed db_dir -> db_root")
+  moved := get_resource(arena, &store, "db_root") catch {
+    testing.expect(false, "db_root missing after move")
+    return
+  }
+  testing.expect(bytes.equal(moved.address, "db_root"), "moved address matches")
+
+  // Clean up /tmp/dam-lc-test
+  src_clean := "name = lc-test\nresources {\n  db_root {\n    kind = local.dir\n    props { path = \"/tmp/dam-lc-test\" }\n  }\n}\n"
+  lc := parse_stack_source(arena, src_clean, "clean.dcf")
+  testing.expect(lc.ok, lc.error)
+  ds_clean := destroy_stack(arena, &store, &lc.stack)
+  testing.expect(ds_clean.ok, ds_clean.error)
+}

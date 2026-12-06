@@ -10,6 +10,7 @@ use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/process"
+use "std/sync"
 use "std/terminal"
 use "std/thread/posix"
 use dcf "../deps/dcf"
@@ -274,13 +275,20 @@ struct ReadTask {
   state: *const ResourceState,
   desired_props: *const dcf.Value,
   worker_arena: *mem.Arena,
+  ready_lock: sync.Mutex,
   res: ProviderResult,
   copied_outs_dcf: str,
   copied_err: str,
 }
 
 fn run_read_task(t: *ReadTask) isize {
-  t.res = provider_read(t.worker_arena, t.stack, t.state, t.desired_props)
+  sync.lock(&t.ready_lock)
+  sync.unlock(&t.ready_lock)
+  mem.arena_transfer(t.worker_arena)
+  r := provider_read(t.worker_arena, t.stack, t.state, t.desired_props)
+  sync.lock(&t.ready_lock)
+  t.res = r
+  sync.unlock(&t.ready_lock)
   return 0
 }
 
@@ -288,6 +296,7 @@ fn run_parallel_reads(arena: *mem.Arena, tasks: []ReadTask) {
   if tasks.len == 0 { return }
   if tasks.len == 1 {
     tasks[0].worker_arena = arena
+    tasks[0].ready_lock = sync.mutex()
     _ = run_read_task(&tasks[0])
     if tasks[0].res.outputs != nil {
       tasks[0].copied_outs_dcf = dcf.format_value(arena, tasks[0].res.outputs)
@@ -304,9 +313,14 @@ fn run_parallel_reads(arena: *mem.Arena, tasks: []ReadTask) {
     threads := mem.push_array<*posix.Thread>(arena, bn)
     for i in 0..bn {
       tasks[offset + i].worker_arena = mem.arena_alloc(0)
+      tasks[offset + i].ready_lock = sync.mutex()
+      sync.lock(&tasks[offset + i].ready_lock)
+    }
+    for i in 0..bn {
       no_t: *posix.Thread = nil
       th := posix.spawn<ReadTask>(arena, 512 * mem.KiB, run_read_task, &tasks[offset + i]) catch no_t
       threads[i] = th
+      sync.unlock(&tasks[offset + i].ready_lock)
       if th == nil {
         _ = run_read_task(&tasks[offset + i])
       }
@@ -316,6 +330,8 @@ fn run_parallel_reads(arena: *mem.Arena, tasks: []ReadTask) {
         _ = posix.join(threads[i]) catch {}
       }
       t := &tasks[offset + i]
+      sync.lock(&t.ready_lock)
+      sync.unlock(&t.ready_lock)
       mem.arena_transfer(t.worker_arena)
       if t.res.outputs != nil {
         t.copied_outs_dcf = dcf.format_value(arena, t.res.outputs)
@@ -720,33 +736,38 @@ struct ApplyTask {
   props_for_state_dcf: str,
   desired_hash: str,
   worker_arena: *mem.Arena,
+  ready_lock: sync.Mutex,
   res: ProviderResult,
 }
 
 fn run_apply_task(t: *ApplyTask) isize {
+  sync.lock(&t.ready_lock)
+  sync.unlock(&t.ready_lock)
   mem.arena_transfer(t.worker_arena)
+  r := ProviderResult{}
   if t.is_replace && t.prev_state != nil {
     if t.create_before_destroy {
       cr := provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
       if cr.ok && !bytes.equal(cr.provider_id, t.prev_state.provider_id) {
         _ = provider_delete(t.worker_arena, t.stack, t.prev_state)
       }
-      t.res = cr
+      r = cr
     } else {
       del := provider_delete(t.worker_arena, t.stack, t.prev_state)
       if !del.ok {
-        t.res = del
-        return 0
+        r = del
+      } else {
+        r = provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
       }
-      t.res = provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
     }
-    return 0
-  }
-  if t.is_create {
-    t.res = provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
+  } else if t.is_create {
+    r = provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
   } else {
-    t.res = provider_update(t.worker_arena, t.stack, t.spec, t.prev_provider_id, t.desired_props)
+    r = provider_update(t.worker_arena, t.stack, t.spec, t.prev_provider_id, t.desired_props)
   }
+  sync.lock(&t.ready_lock)
+  t.res = r
+  sync.unlock(&t.ready_lock)
   return 0
 }
 
@@ -754,12 +775,18 @@ struct DestroyTask {
   stack: *const StackSpec,
   state: *const ResourceState,
   worker_arena: *mem.Arena,
+  ready_lock: sync.Mutex,
   res: ProviderResult,
 }
 
 fn run_destroy_task(t: *DestroyTask) isize {
+  sync.lock(&t.ready_lock)
+  sync.unlock(&t.ready_lock)
   mem.arena_transfer(t.worker_arena)
-  t.res = provider_delete(t.worker_arena, t.stack, t.state)
+  r := provider_delete(t.worker_arena, t.stack, t.state)
+  sync.lock(&t.ready_lock)
+  t.res = r
+  sync.unlock(&t.ready_lock)
   return 0
 }
 
@@ -902,6 +929,7 @@ pub fn apply_stack_opts(
           props_for_state_dcf: dcf.format_value(arena, props_for_state),
           desired_hash: desired_hash,
           worker_arena: mem.arena_alloc(0),
+          ready_lock: sync.mutex(),
         })
       }
     }
@@ -911,9 +939,11 @@ pub fn apply_stack_opts(
     } else if tasks.items.len > 1 {
       threads := mem.push_array<*posix.Thread>(arena, tasks.items.len)
       for i in 0..tasks.items.len {
+        sync.lock(&tasks.items[i].ready_lock)
         no_t: *posix.Thread = nil
         th := posix.spawn<ApplyTask>(arena, 512 * mem.KiB, run_apply_task, &tasks.items[i]) catch no_t
         threads[i] = th
+        sync.unlock(&tasks.items[i].ready_lock)
         if th == nil {
           _ = run_apply_task(&tasks.items[i])
         }
@@ -930,6 +960,8 @@ pub fn apply_stack_opts(
     if tasks.items.len > 1 { store_begin(store) }
     for i in 0..tasks.items.len {
       t := &tasks.items[i]
+      sync.lock(&t.ready_lock)
+      sync.unlock(&t.ready_lock)
       mem.arena_transfer(t.worker_arena)
       if !t.res.ok {
         if layer_err.len == 0 {
@@ -1152,6 +1184,7 @@ pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *c
           stack: stack,
           state: st,
           worker_arena: mem.arena_alloc(0),
+          ready_lock: sync.mutex(),
         })
       }
       if tasks.items.len == 1 {
@@ -1159,9 +1192,11 @@ pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *c
       } else if tasks.items.len > 1 {
         threads := mem.push_array<*posix.Thread>(arena, tasks.items.len)
         for i in 0..tasks.items.len {
+          sync.lock(&tasks.items[i].ready_lock)
           no_t: *posix.Thread = nil
           th := posix.spawn<DestroyTask>(arena, 512 * mem.KiB, run_destroy_task, &tasks.items[i]) catch no_t
           threads[i] = th
+          sync.unlock(&tasks.items[i].ready_lock)
           if th == nil {
             _ = run_destroy_task(&tasks.items[i])
           }
@@ -1176,6 +1211,8 @@ pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *c
       if tasks.items.len > 1 { store_begin(store) }
       for i in 0..tasks.items.len {
         t := &tasks.items[i]
+        sync.lock(&t.ready_lock)
+        sync.unlock(&t.ready_lock)
         mem.arena_transfer(t.worker_arena)
         if !t.res.ok {
           if layer_err.len == 0 {

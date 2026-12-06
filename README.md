@@ -51,8 +51,16 @@ dam destroy infra.dcf
 
 ---
 
+## Enterprise Capabilities (v0.14–v0.15)
+
+- **Terraform / OpenTofu Provider Bridge (`dam-provider-tf`)**: use any of the 4,000+ Terraform/OpenTofu Registry providers (`kind = tf.<resource_type>`) and auto-generate typed DCF schemas via `dam tf-schema <provider>`.
+- **Policy-as-Code (`dam policy check`, `--policy`)**: declarative deny/warn compliance guardrails enforced before `dam plan` / `dam apply`.
+- **External KMS Envelope Encryption (`DAM_KMS_KEY`)**: HashiCorp Vault Transit, AWS KMS, and GCP Cloud KMS + zero-downtime `dam secret rewrap`.
+- **Quick Install**: `curl -fsSL https://raw.githubusercontent.com/17robots/dam/main/scripts/install.sh | bash`
+
 ## Documentation
 
+- **Migrating from Terraform / OpenTofu:** [docs/MIGRATING_FROM_TERRAFORM.md](docs/MIGRATING_FROM_TERRAFORM.md)
 - **Configuration & Provider Reference:** [docs/CONFIG.md](docs/CONFIG.md)
 - **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
 

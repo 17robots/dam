@@ -1,0 +1,467 @@
+// dam-provider-draw: Pure-Dyn HTTP Provider Plugin for `dam`.
+// Invokes the standalone `draw` CLI to build OCI containers or golden VM images (AWS AMI / GCP / QEMU)
+// as first-class DAG resources inside `dam` stacks:
+//   - draw.image (props: recipe, push?, no_cache?, args?, secrets?, emit_dcf?, remove_on_destroy?)
+//   - outputs: image, image_digest, artifact_id, target, recipe_hash, context_hash, pushed
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/thread/posix"
+use "std/time"
+
+struct DrawApp {
+  draw_bin: str,
+}
+
+draw_routes: [5]http.Route<DrawApp> = [
+  http.get("/health", handle_health),
+  http.post("/read", handle_read),
+  http.post("/create", handle_create),
+  http.post("/update", handle_update),
+  http.post("/delete", handle_delete),
+]
+
+fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn inherit_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  keys: [12]str = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "CONTAINER_HOST",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "GCP_ACCESS_TOKEN",
+  ]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return list.items
+}
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{
+    status: status,
+    content_type: "application/json",
+  })
+}
+
+fn json_err(arena: *mem.Arena, msg: str) str {
+  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+fn extract_after_prefix(text: []const u8, prefix: []const u8) []const u8 {
+  pos: usize = 0
+  for pos < text.len {
+    nl := pos
+    for nl < text.len && text[nl] != '\n' { nl += 1 }
+    line := trim_ascii(text[pos..nl])
+    pos = nl + 1
+    if bytes.starts_with(line, prefix) { return trim_ascii(line[prefix.len..]) }
+  }
+  return ""
+}
+
+fn extract_dcf_quoted(text: []const u8, key: []const u8) []const u8 {
+  pos: usize = 0
+  for pos < text.len {
+    nl := pos
+    for nl < text.len && text[nl] != '\n' { nl += 1 }
+    line := trim_ascii(text[pos..nl])
+    pos = nl + 1
+    if !bytes.starts_with(line, key) { continue }
+    rest := trim_ascii(line[key.len..])
+    if rest.len == 0 || rest[0] != '=' { continue }
+    val := trim_ascii(rest[1..])
+    if val.len >= 2 && val[0] == '"' {
+      end: usize = 1
+      for end < val.len && val[end] != '"' { end += 1 }
+      if end < val.len { return val[1..end] }
+    }
+  }
+  return ""
+}
+
+fn extract_paren_kv(line: []const u8, key_eq: []const u8) []const u8 {
+  idx := bytes.find(line, key_eq) catch { return "" }
+  start := idx + key_eq.len
+  end := start
+  for end < line.len && line[end] != ',' && line[end] != ')' && line[end] != ' ' { end += 1 }
+  return line[start..end]
+}
+
+struct ParsedPid {
+  ok: bool,
+  target: str,
+  image: str,
+  artifact_id: str,
+  recipe_hash: str,
+  context_hash: str,
+}
+
+fn parse_provider_id(pid: str) ParsedPid {
+  parts: [5]str = ["", "", "", "", ""]
+  idx: usize = 0
+  start: usize = 0
+  for i in 0..pid.len {
+    if pid[i] == '|' && idx < 4 {
+      parts[idx] = pid[start..i]
+      idx += 1
+      start = i + 1
+    }
+  }
+  parts[idx] = pid[start..]
+  if idx < 4 { return ParsedPid{ ok: false } }
+  return ParsedPid{
+    ok: true,
+    target: parts[0],
+    image: parts[1],
+    artifact_id: parts[2],
+    recipe_hash: parts[3],
+    context_hash: parts[4],
+  }
+}
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DrawApp) !io.IoErr {
+  arena := evented.arena(res)
+  try send_json(res, 404, json_err(arena, "not found"))
+}
+
+fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DrawApp) !io.IoErr {
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"draw\",\"resources\":[\"draw.image\"]}")
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, app: *DrawApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  if !bytes.equal(kind, "draw.image") {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+    return
+  }
+  recipe := json.get<str>(props, "recipe") catch ""
+  if recipe.len == 0 || !fs.exists(recipe) {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  iargs: [3][]const u8 = [app.draw_bin, "inspect", recipe]
+  cap := process.capture(
+    arena,
+    app.draw_bin,
+    iargs[..],
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+  ) catch {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+
+  cur_target := extract_after_prefix(cap.output, "Target:")
+  cur_tag := extract_after_prefix(cap.output, "Primary Tag:")
+  cur_rhash := extract_after_prefix(cap.output, "Recipe Hash:")
+  cur_chash := extract_after_prefix(cap.output, "Context Hash:")
+  cache_st := extract_after_prefix(cap.output, "Cache Status:")
+
+  prev := parse_provider_id(pid)
+  drifted := !prev.ok || !bytes.equal(prev.recipe_hash, cur_rhash) || !bytes.equal(prev.context_hash, cur_chash)
+  exists := true
+  if bytes.equal(cur_target, "oci") && bytes.starts_with(cache_st, "MISS") {
+    drifted = true
+  }
+
+  art_id := prev.artifact_id
+  if bytes.starts_with(cache_st, "HIT (") && cache_st.len > 6 && cache_st[cache_st.len - 1] == ')' {
+    art_id = cache_st[5..cache_st.len - 1]
+  }
+  drifted_s: str = "false"
+  if drifted { drifted_s = "true" }
+  exists_s: str = "true"
+  if !exists { exists_s = "false" }
+
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"exists\":{},\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"image\":{},\"image_digest\":{},\"artifact_id\":{},\"target\":{},\"recipe_hash\":{},\"context_hash\":{}}}}}",
+    exists_s,
+    drifted_s,
+    json.write_string(arena, pid),
+    json.write_string(arena, cur_tag),
+    json.write_string(arena, cur_tag),
+    json.write_string(arena, art_id),
+    json.write_string(arena, cur_target),
+    json.write_string(arena, cur_rhash),
+    json.write_string(arena, cur_chash),
+  ),
+  )
+}
+
+fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, app: *DrawApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  props := json.object_get(parsed, "props")
+  if !bytes.equal(kind, "draw.image") {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+    return
+  }
+  recipe := json.get<str>(props, "recipe") catch ""
+  if recipe.len == 0 {
+    try send_json(res, 400, json_err(arena, "draw.image requires props.recipe"))
+    return
+  }
+
+  args := array.make<[]const u8>(arena)
+  array.push(&args, app.draw_bin)
+  array.push(&args, "build")
+  array.push(&args, recipe)
+  if json.get<bool>(props, "push") catch false {
+    array.push(&args, "--push")
+  }
+  if json.get<bool>(props, "no_cache") catch false {
+    array.push(&args, "--no-cache")
+  }
+  emit_dcf := json.get<str>(props, "emit_dcf") catch ""
+  if emit_dcf.len > 0 {
+    array.push(&args, "--emit-dcf")
+    array.push(&args, emit_dcf)
+  }
+  bargs := json.object_get(props, "args")
+  if json.is_object(bargs) {
+    it := bargs.first
+    for it != nil {
+      if it.key.len > 0 && json.is_string(it) {
+        array.push(&args, "--arg")
+        array.push(&args, strings.format(arena, "{}={}", it.key, it.text))
+      }
+      it = it.next
+    }
+  }
+  secs := json.object_get(props, "secrets")
+  if json.is_array(secs) {
+    it := secs.first
+    for it != nil {
+      if json.is_string(it) && it.text.len > 0 {
+        array.push(&args, "--secret")
+        array.push(&args, it.text)
+      }
+      it = it.next
+    }
+  }
+
+  cap := process.capture(
+    arena,
+    app.draw_bin,
+    args.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 2 * mem.MiB, error_limit: 1 * mem.MiB },
+  ) catch {
+    try send_json(res, 500, json_err(arena, strings.format(arena, "failed to invoke `{}`", app.draw_bin)))
+    return
+  }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = trim_ascii(cap.output) }
+    try send_json(res, 500, json_err(arena, strings.format(arena, "draw build failed: {}", err)))
+    return
+  }
+
+  // Parse emitted artifact DCF if present, plus draw build stdout summary line.
+  emitted_path := extract_after_prefix(cap.output, "emitted artifact DCF ->")
+  image: str = ""
+  image_digest: str = ""
+  artifact_id: str = ""
+  target: str = ""
+  recipe_hash: str = ""
+  context_hash: str = ""
+  pushed_s: str = "false"
+
+  if emitted_path.len > 0 && fs.exists(emitted_path) {
+    empty_b: []u8
+    dcf_raw := fs.read_all(arena, emitted_path, 256 * 1024) catch empty_b
+    image = extract_dcf_quoted(dcf_raw, "IMAGE")
+    image_digest = extract_dcf_quoted(dcf_raw, "IMAGE_DIGEST")
+    artifact_id = extract_dcf_quoted(dcf_raw, "ARTIFACT_ID")
+    target = extract_dcf_quoted(dcf_raw, "TARGET")
+    recipe_hash = extract_dcf_quoted(dcf_raw, "RECIPE_HASH")
+    context_hash = extract_dcf_quoted(dcf_raw, "CONTEXT_HASH")
+    ps := extract_dcf_quoted(dcf_raw, "PUSHED")
+    if ps.len > 0 { pushed_s = ps }
+  }
+
+  // Fallback parse from first stdout line:
+  // "built: <tag> [<target>] -> <artifact_id> (recipe=<rh>, ctx=<ch>, pushed=<bool>)"
+  nl := cap.output.len
+  for i in 0..cap.output.len {
+    if cap.output[i] == '\n' {
+      nl = i
+      break
+    }
+  }
+  first_line := trim_ascii(cap.output[..nl])
+  if recipe_hash.len == 0 { recipe_hash = extract_paren_kv(first_line, "recipe=") }
+  if context_hash.len == 0 { context_hash = extract_paren_kv(first_line, "ctx=") }
+  p_raw := extract_paren_kv(first_line, "pushed=")
+  if p_raw.len > 0 { pushed_s = p_raw }
+
+  if image.len == 0 || artifact_id.len == 0 || target.len == 0 {
+    col := bytes.find(first_line, ": ") catch first_line.len
+    if col + 2 < first_line.len {
+      rest := first_line[col + 2..]
+      lb := bytes.find(rest, " [") catch rest.len
+      if lb < rest.len && image.len == 0 { image = trim_ascii(rest[..lb]) }
+      rb := bytes.find(rest, "] -> ") catch rest.len
+      if lb + 2 < rb && rb < rest.len && target.len == 0 { target = trim_ascii(rest[lb + 2..rb]) }
+      if rb + 5 < rest.len && artifact_id.len == 0 {
+        after_arr := rest[rb + 5..]
+        sp := bytes.find(after_arr, " (") catch after_arr.len
+        artifact_id = trim_ascii(after_arr[..sp])
+      }
+    }
+  }
+  if image_digest.len == 0 { image_digest = image }
+
+  pid := strings.format(arena, "{}|{}|{}|{}|{}", target, image, artifact_id, recipe_hash, context_hash)
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"image\":{},\"image_digest\":{},\"artifact_id\":{},\"target\":{},\"recipe_hash\":{},\"context_hash\":{},\"pushed\":{}}}}}",
+    json.write_string(arena, pid),
+    json.write_string(arena, image),
+    json.write_string(arena, image_digest),
+    json.write_string(arena, artifact_id),
+    json.write_string(arena, target),
+    json.write_string(arena, recipe_hash),
+    json.write_string(arena, context_hash),
+    json.write_string(arena, pushed_s),
+  ),
+  )
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, app: *DrawApp) !io.IoErr {
+  try run_draw_build_rpc(res, req, app)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, app: *DrawApp) !io.IoErr {
+  try run_draw_build_rpc(res, req, app)
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DrawApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+    return
+  }
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  remove_img := json.get<bool>(props, "remove_on_destroy") catch false
+  if remove_img {
+    prev := parse_provider_id(pid)
+    if prev.ok && bytes.equal(prev.target, "oci") && prev.image.len > 0 {
+      empty: []u8
+      cli := process.find_executable(arena, "podman") catch empty
+      if cli.len == 0 { cli = process.find_executable(arena, "docker") catch empty }
+      if cli.len > 0 {
+        rargs: [4][]const u8 = [cli, "rmi", "-f", prev.image]
+        no_cap := process.Captured{}
+        _ = process.capture(
+          arena,
+          cli,
+          rargs[..],
+          process.Options{ environment: inherit_env(arena), group: true },
+          process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+        ) catch no_cap
+      }
+    }
+  }
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}
+
+fn dispatch_draw(res: *http.Response, req: *const http.Request, router: *http.Router<DrawApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+fn main() i32 {
+  program := process.start()
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  port: u16 = 18936
+  i: usize = 1
+  for i < program.args.len {
+    if bytes.equal(program.args[i], "--port") && i + 1 < program.args.len {
+      port = parse.value<u16>(program.args[i + 1]) catch 18936
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  empty: []u8
+  found_draw := process.find_executable(arena, "draw") catch empty
+  draw_bin: str = found_draw
+  if draw_bin.len == 0 { draw_bin = "draw" }
+  app := DrawApp{ draw_bin: draw_bin }
+
+  spawner := posix.spawner()
+  router := http.router(draw_routes[..], &app)
+  router.fallback = handle_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 16
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 256 * mem.KiB
+  config.overflow_send_count = config.connections_per_worker
+
+  workers: [1]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+
+  console.println("dam-provider-draw listening on http://127.0.0.1:{}", port)
+  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_draw, &router) catch {
+    console.eprintln("error: dam-provider-draw server failed")
+    return 1
+  }
+  return 0
+}

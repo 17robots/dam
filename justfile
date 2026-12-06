@@ -32,6 +32,7 @@ build:
     {{dyn}} build plugins/cloudflare --output build/dam-provider-cloudflare
     {{dyn}} build plugins/aws --output build/dam-provider-aws
     {{dyn}} build plugins/gcp --output build/dam-provider-gcp
+    {{dyn}} build plugins/draw --output build/dam-provider-draw
     {{dyn}} build plugins/desk_operator --output build/dam-operator-bridge
 
 # Build optimized release binaries
@@ -43,6 +44,7 @@ release:
     {{dyn}} build plugins/cloudflare --release --output build/dam-provider-cloudflare
     {{dyn}} build plugins/aws --release --output build/dam-provider-aws
     {{dyn}} build plugins/gcp --release --output build/dam-provider-gcp
+    {{dyn}} build plugins/draw --release --output build/dam-provider-draw
     {{dyn}} build plugins/desk_operator --release --output build/dam-operator-bridge
 
 # Install release binaries & DCF schemas for dcf lsp into ~/.local/bin and ~/.dam/schemas
@@ -54,6 +56,7 @@ install: release
     install -m 755 build/dam-provider-cloudflare ~/.local/bin/dam-provider-cloudflare
     install -m 755 build/dam-provider-aws ~/.local/bin/dam-provider-aws
     install -m 755 build/dam-provider-gcp ~/.local/bin/dam-provider-gcp
+    install -m 755 build/dam-provider-draw ~/.local/bin/dam-provider-draw
     install -m 755 build/dam-operator-bridge ~/.local/bin/dam-operator-bridge
     ~/.local/bin/dam schemas
 
@@ -67,6 +70,7 @@ fmt:
     {{dyn}} fmt plugins/cloudflare
     {{dyn}} fmt plugins/aws
     {{dyn}} fmt plugins/gcp
+    {{dyn}} fmt plugins/draw
     {{dyn}} fmt plugins/desk_operator
 
 # Run full verification suite (schemas, unit tests, build, live smoke + podman/desk integration)

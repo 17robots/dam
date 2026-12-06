@@ -168,15 +168,37 @@ pub struct PgRemoteConn {
   stack_key: str,
   conn: net.Connection,
   client: pgdb.Client,
+  tls_sess: *PgTlsSession,
 }
 
 struct ParsedPgUrl {
   user: str,
   password: str,
   host: str,
+  sni_host: str,
   port: u16,
   database: str,
+  sslmode: str,
   ok: bool,
+}
+
+fn parse_pg_query_param(query: str, key: str) str {
+  pos: usize = 0
+  for pos < query.len {
+    amp := pos
+    for amp < query.len && query[amp] != '&' { amp += 1 }
+    pair := query[pos..amp]
+    eq := pair.len
+    for i in 0..pair.len {
+      if pair[i] == '=' {
+        eq = i
+        break
+      }
+    }
+    if eq < pair.len && bytes.equal(pair[..eq], key) { return pair[eq + 1..] }
+    pos = amp + 1
+  }
+  return ""
 }
 
 fn parse_dam_pg_url(url: str) ParsedPgUrl {
@@ -194,6 +216,10 @@ fn parse_dam_pg_url(url: str) ParsedPgUrl {
       q = i
       break
     }
+  }
+  sslmode: str = ""
+  if q + 1 < rest.len {
+    sslmode = parse_pg_query_param(rest[q + 1..], "sslmode")
   }
   rest = rest[..q]
   at := rest.len
@@ -236,11 +262,21 @@ fn parse_dam_pg_url(url: str) ParsedPgUrl {
       break
     }
   }
-  host := auth[..col]
+  sni_host := auth[..col]
+  host := sni_host
   if host.len == 0 || bytes.equal(host, "localhost") { host = "127.0.0.1" }
+  if sni_host.len == 0 { sni_host = "localhost" }
   port: u16 = 5432
   if col + 1 < auth.len { port = parse.value<u16>(auth[col + 1..]) catch 5432 }
-  return ParsedPgUrl{ user: user, password: pass, host: host, port: port, database: db, ok: true }
+  return ParsedPgUrl{ user: user, password: pass, host: host, sni_host: sni_host, port: port, database: db, sslmode: sslmode, ok: true }
+}
+
+fn pg_wants_tls(sslmode: str) bool {
+  return bytes.equal(sslmode, "require") || bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full") || bytes.equal(sslmode, "prefer")
+}
+
+fn pg_verify_tls_cert(sslmode: str) bool {
+  return bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full")
 }
 
 // Connects to PostgreSQL, acquires exclusive stack advisory lock (if write_lock=true),
@@ -281,8 +317,23 @@ pub fn remote_pg_pull(
   out_conn.enabled = true
   out_conn.stack_key = stack_key
   out_conn.conn = conn
-  out_conn.client = pgdb.client(net.connection_reader(&out_conn.conn), net.connection_writer(&out_conn.conn))
+  out_conn.tls_sess = nil
+  if pg_wants_tls(parsed.sslmode) {
+    sess := pg_tls_connect(&out_conn.conn, parsed.sni_host, pg_verify_tls_cert(parsed.sslmode)) catch {
+      net.connection_close(&out_conn.conn)
+      console.eprintln("error: PostgreSQL TLS upgrade (sslmode={}) failed", parsed.sslmode)
+      return false
+    }
+    out_conn.tls_sess = sess
+    out_conn.client = pgdb.client(pg_tls_reader(sess), pg_tls_writer(sess))
+  } else {
+    out_conn.client = pgdb.client(net.connection_reader(&out_conn.conn), net.connection_writer(&out_conn.conn))
+  }
   pgdb.startup(&out_conn.client, arena, parsed.user, parsed.database, parsed.password) catch {
+    if out_conn.tls_sess != nil {
+      pg_tls_close(out_conn.tls_sess)
+      out_conn.tls_sess = nil
+    }
     net.connection_close(&out_conn.conn)
     console.eprintln("error: PostgreSQL authentication failed")
     return false
@@ -366,6 +417,10 @@ pub fn remote_pg_push(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: st
 pub fn remote_pg_close(rconn: *PgRemoteConn) {
   if rconn.connected {
     _ = pgdb.terminate(&rconn.client) catch {}
+    if rconn.tls_sess != nil {
+      pg_tls_close(rconn.tls_sess)
+      rconn.tls_sess = nil
+    }
     net.connection_close(&rconn.conn)
     rconn.connected = false
     rconn.locked = false

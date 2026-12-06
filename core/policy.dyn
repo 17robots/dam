@@ -1,0 +1,429 @@
+// Declarative Policy-as-Code engine for dam (`dam policy check`, `--policy <file.dcf>`).
+// Evaluates deny/warn compliance rules against expanded stack resources before plan/apply.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+
+pub struct PolicyRule {
+  name: str,
+  kinds: []str,
+  severity: str, // "deny" | "warn"
+  require_props: []str,
+  forbid_props: []str,
+  require_values: []KvPair,
+  forbid_values: []KvPair,
+  message: str,
+}
+
+pub struct PolicySet {
+  rules: []PolicyRule,
+  ok: bool,
+  error: str,
+}
+
+pub struct PolicyViolation {
+  rule: str,
+  severity: str,
+  address: str,
+  kind: str,
+  message: str,
+}
+
+pub struct PolicyReport {
+  checked_resources: usize,
+  checked_rules: usize,
+  denies: usize,
+  warns: usize,
+  violations: []PolicyViolation,
+  ok: bool,
+}
+
+fn pol_kind_matches(pattern: str, kind: str) bool {
+  if pattern.len == 0 || bytes.equal(pattern, "*") { return true }
+  if bytes.ends_with(pattern, "*") {
+    prefix := pattern[..pattern.len - 1]
+    return bytes.starts_with(kind, prefix)
+  }
+  return bytes.equal(pattern, kind)
+}
+
+fn pol_rule_matches_kind(rule: *const PolicyRule, kind: str) bool {
+  if rule.kinds.len == 0 { return true }
+  for p in rule.kinds {
+    if pol_kind_matches(p, kind) { return true }
+  }
+  return false
+}
+
+fn pol_collect_str_list(arena: *mem.Arena, node: *const dcf.Value) []str {
+  out := array.make<str>(arena)
+  if node == nil || dcf.is_missing(node) { return out.items }
+  k := dcf.kind(node)
+  if k == .String {
+    if node.text.len > 0 { array.push(&out, node.text) }
+    return out.items
+  }
+  if k == .List {
+    c := node.first
+    for c != nil {
+      if dcf.kind(c) == .String && c.text.len > 0 {
+        array.push(&out, c.text)
+      }
+      c = c.next
+    }
+  }
+  return out.items
+}
+
+fn pol_val_to_str(arena: *mem.Arena, v: *const dcf.Value) str {
+  if v == nil || dcf.is_missing(v) { return "" }
+  return value_to_interp_text(arena, v)
+}
+
+fn pol_collect_kv_table(arena: *mem.Arena, node: *const dcf.Value) []KvPair {
+  out := array.make<KvPair>(arena)
+  if node == nil || dcf.is_missing(node) || dcf.kind(node) != .Table { return out.items }
+  c := node.first
+  for c != nil {
+    if c.key.len > 0 {
+      array.push(&out, KvPair{ key: c.key, value: pol_val_to_str(arena, c) })
+    }
+    c = c.next
+  }
+  return out.items
+}
+
+fn pol_lookup_prop(props: *const dcf.Value, key_path: str) *const dcf.Value {
+  if props == nil || dcf.is_missing(props) || dcf.kind(props) != .Table { return nil }
+  // Direct key check first (supports keys containing dots)
+  direct := dcf.get(props, key_path)
+  if !dcf.is_missing(direct) { return direct }
+  // Nested dot-path traversal (e.g. "tags.env")
+  cur := props
+  start: usize = 0
+  for start < key_path.len {
+    dot := start
+    for dot < key_path.len && key_path[dot] != '.' { dot += 1 }
+    seg := key_path[start..dot]
+    if seg.len == 0 || dcf.kind(cur) != .Table { return nil }
+    next := dcf.get(cur, seg)
+    if dcf.is_missing(next) { return nil }
+    cur = next
+    if dot >= key_path.len { break }
+    start = dot + 1
+  }
+  return cur
+}
+
+fn pol_value_matches(actual: str, expected: str) bool {
+  if bytes.starts_with(expected, "contains:") {
+    needle := expected[9..]
+    return needle.len > 0 && bytes.contains(actual, needle)
+  }
+  if bytes.starts_with(expected, "prefix:") {
+    pref := expected[7..]
+    return bytes.starts_with(actual, pref)
+  }
+  return bytes.equal(actual, expected)
+}
+
+pub fn parse_policy_source(arena: *mem.Arena, src: []const u8, source_name: str) PolicySet {
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(arena, src, &problem) catch {
+    return PolicySet{ ok: false, error: strings.format(arena, "invalid DCF in policy '{}'", source_name) }
+  }
+  if root == nil || dcf.kind(root) != .Table {
+    return PolicySet{ ok: false, error: strings.format(arena, "policy '{}' root must be a table", source_name) }
+  }
+
+  rules := array.make<PolicyRule>(arena)
+  rules_tbl := dcf.get(root, "rules")
+  if !dcf.is_missing(rules_tbl) {
+    if dcf.kind(rules_tbl) != .Table {
+      return PolicySet{ ok: false, error: strings.format(arena, "policy '{}' 'rules' must be a table", source_name) }
+    }
+    r := rules_tbl.first
+    for r != nil {
+      if dcf.kind(r) != .Table {
+        r = r.next
+        continue
+      }
+      kinds := pol_collect_str_list(arena, dcf.get(r, "kind"))
+      if kinds.len == 0 {
+        kinds = pol_collect_str_list(arena, dcf.get(r, "kinds"))
+      }
+      sev_v := dcf.get(r, "severity")
+      sev: str = "deny"
+      if !dcf.is_missing(sev_v) && dcf.kind(sev_v) == .String {
+        if bytes.equal(sev_v.text, "warn") || bytes.equal(sev_v.text, "warning") {
+          sev = "warn"
+        } else if bytes.equal(sev_v.text, "deny") || bytes.equal(sev_v.text, "error") {
+          sev = "deny"
+        } else {
+          return PolicySet{ ok: false, error: strings.format(arena, "policy rule '{}' has invalid severity '{}' (expected deny or warn)", r.key, sev_v.text) }
+        }
+      }
+      msg_v := dcf.get(r, "message")
+      msg: str = ""
+      if !dcf.is_missing(msg_v) && dcf.kind(msg_v) == .String { msg = msg_v.text }
+
+      array.push(
+        &rules,
+        PolicyRule{
+          name: r.key,
+          kinds: kinds,
+          severity: sev,
+          require_props: pol_collect_str_list(arena, dcf.get(r, "require_props")),
+          forbid_props: pol_collect_str_list(arena, dcf.get(r, "forbid_props")),
+          require_values: pol_collect_kv_table(arena, dcf.get(r, "require_values")),
+          forbid_values: pol_collect_kv_table(arena, dcf.get(r, "forbid_values")),
+          message: msg,
+        },
+      )
+      r = r.next
+    }
+  }
+
+  // Optional shorthand: top-level `forbid_kinds = ["local.exec", ...]`
+  fk := pol_collect_str_list(arena, dcf.get(root, "forbid_kinds"))
+  for k in fk {
+    klist := array.make<str>(arena)
+    array.push(&klist, k)
+    array.push(
+      &rules,
+      PolicyRule{
+        name: strings.format(arena, "forbid_kind:{}", k),
+        kinds: klist.items,
+        severity: "deny",
+        message: strings.format(arena, "resource kind '{}' is forbidden by policy", k),
+      },
+    )
+  }
+
+  return PolicySet{ rules: rules.items, ok: true }
+}
+
+pub fn load_policy_files(arena: *mem.Arena, paths: []const str) PolicySet {
+  all_rules := array.make<PolicyRule>(arena)
+  for p in paths {
+    if p.len == 0 { continue }
+    raw := fs.read_all(arena, p, 4 * mem.MiB) catch {
+      return PolicySet{ ok: false, error: strings.format(arena, "cannot read policy file '{}'", p) }
+    }
+    ps := parse_policy_source(arena, raw, p)
+    if !ps.ok { return ps }
+    for rule in ps.rules {
+      array.push(&all_rules, rule)
+    }
+  }
+  return PolicySet{ rules: all_rules.items, ok: true }
+}
+
+fn push_violation(
+  arena: *mem.Arena,
+  list: *array.Array<PolicyViolation>,
+  rule: *const PolicyRule,
+  res: *const ResourceSpec,
+  detail: str,
+  denies: *usize,
+  warns: *usize,
+) {
+  msg := detail
+  if rule.message.len > 0 {
+    msg = strings.format(arena, "{} ({})", rule.message, detail)
+  }
+  array.push(
+    list,
+    PolicyViolation{
+      rule: rule.name,
+      severity: rule.severity,
+      address: res.address,
+      kind: res.kind,
+      message: msg,
+    },
+  )
+  if bytes.equal(rule.severity, "warn") {
+    warns.* += 1
+  } else {
+    denies.* += 1
+  }
+}
+
+pub fn evaluate_policy(arena: *mem.Arena, stack: *const StackSpec, policy: *const PolicySet) PolicyReport {
+  vlist := array.make<PolicyViolation>(arena)
+  denies: usize = 0
+  warns: usize = 0
+
+  for ri in 0..stack.resources.len {
+    res := &stack.resources[ri]
+    for rui in 0..policy.rules.len {
+      rule := &policy.rules[rui]
+      if !pol_rule_matches_kind(rule, res.kind) { continue }
+
+      // Kind-only deny rule (no property predicates -> forbids the resource kind itself)
+      has_preds := rule.require_props.len > 0 || rule.forbid_props.len > 0 || rule.require_values.len > 0 || rule.forbid_values.len > 0
+      if !has_preds {
+        push_violation(arena, &vlist, rule, res, strings.format(arena, "resource kind '{}' matched deny rule", res.kind), &denies, &warns)
+        continue
+      }
+
+      for req_k in rule.require_props {
+        found := pol_lookup_prop(res.props, req_k)
+        if found == nil {
+          push_violation(arena, &vlist, rule, res, strings.format(arena, "missing required property '{}'", req_k), &denies, &warns)
+        }
+      }
+
+      for fb_k in rule.forbid_props {
+        found := pol_lookup_prop(res.props, fb_k)
+        if found != nil {
+          // If it's a boolean set to false, allow it; otherwise forbid presence.
+          if !(dcf.kind(found) == .Bool && !found.boolean) {
+            push_violation(arena, &vlist, rule, res, strings.format(arena, "forbidden property '{}' is set", fb_k), &denies, &warns)
+          }
+        }
+      }
+
+      for rv in rule.require_values {
+        found := pol_lookup_prop(res.props, rv.key)
+        if found == nil {
+          push_violation(arena, &vlist, rule, res, strings.format(arena, "property '{}' must equal '{}' (currently unset)", rv.key, rv.value), &denies, &warns)
+        } else {
+          actual := pol_val_to_str(arena, found)
+          if !pol_value_matches(actual, rv.value) {
+            push_violation(arena, &vlist, rule, res, strings.format(arena, "property '{}' is '{}' (must match '{}')", rv.key, actual, rv.value), &denies, &warns)
+          }
+        }
+      }
+
+      for fv in rule.forbid_values {
+        found := pol_lookup_prop(res.props, fv.key)
+        if found != nil {
+          actual := pol_val_to_str(arena, found)
+          if pol_value_matches(actual, fv.value) {
+            push_violation(arena, &vlist, rule, res, strings.format(arena, "property '{}' has forbidden value '{}'", fv.key, actual), &denies, &warns)
+          }
+        }
+      }
+    }
+  }
+
+  return PolicyReport{
+    checked_resources: stack.resources.len,
+    checked_rules: policy.rules.len,
+    denies: denies,
+    warns: warns,
+    violations: vlist.items,
+    ok: denies == 0,
+  }
+}
+
+// Resolves inputs, expands dynamic `count`/`for_each`/`when` resources, evaluates `${input.*}` props,
+// and evaluates the full policy set against the resolved stack.
+pub fn evaluate_policy_for_stack(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  policy: *const PolicySet,
+) PolicyReport {
+  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
+  if !in_res.ok {
+    vlist := array.make<PolicyViolation>(arena)
+    array.push(
+      &vlist,
+      PolicyViolation{
+        rule: "input_resolution",
+        severity: "deny",
+        address: stack.name,
+        kind: "stack",
+        message: in_res.error,
+      },
+    )
+    return PolicyReport{ denies: 1, violations: vlist.items, ok: false }
+  }
+  no_live: []ResourceOutputsEntry
+  exp := expand_stack_dynamic(arena, stack, in_res.inputs, no_live, nil)
+  work_stack := stack.*
+  if exp.ok { work_stack = exp.stack }
+  resolved := array.make<ResourceSpec>(arena)
+  for r in work_stack.resources {
+    rr := r
+    if r.props != nil {
+      ev := eval_value(arena, r.props, in_res.inputs, no_live, nil, true, false)
+      if ev.ok && ev.value != nil { rr.props = ev.value }
+    }
+    array.push(&resolved, rr)
+  }
+  work_stack.resources = resolved.items
+  return evaluate_policy(arena, &work_stack, policy)
+}
+
+pub fn format_policy_report(arena: *mem.Arena, rep: *const PolicyReport) str {
+  b := strings.Builder{}
+  for v in rep.violations {
+    tag: str = "DENY"
+    if bytes.equal(v.severity, "warn") { tag = "WARN" }
+    strings.append(arena, &b, strings.format(arena, "[{}] {} ({} @ {}): {}\n", tag, v.rule, v.kind, v.address, v.message))
+  }
+  status: str = "PASSED"
+  if !rep.ok { status = "FAILED" }
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+    arena,
+    "policy check {}: {} resource(s), {} rule(s), {} deny, {} warn\n",
+    status,
+    rep.checked_resources,
+    rep.checked_rules,
+    rep.denies,
+    rep.warns,
+  ),
+  )
+  return strings.bytes(&b)
+}
+
+pub fn format_policy_report_json(arena: *mem.Arena, rep: *const PolicyReport) str {
+  b := strings.Builder{}
+  ok_s: str = "true"
+  if !rep.ok { ok_s = "false" }
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+    arena,
+    "{{\"ok\":{},\"checked_resources\":{},\"checked_rules\":{},\"denies\":{},\"warns\":{},\"violations\":[",
+    ok_s,
+    rep.checked_resources,
+    rep.checked_rules,
+    rep.denies,
+    rep.warns,
+  ),
+  )
+  for i in 0..rep.violations.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    v := &rep.violations[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"rule\":{},\"severity\":{},\"address\":{},\"kind\":{},\"message\":{}}}",
+      json.write_string(arena, v.rule),
+      json.write_string(arena, v.severity),
+      json.write_string(arena, v.address),
+      json.write_string(arena, v.kind),
+      json.write_string(arena, v.message),
+    ),
+    )
+  }
+  strings.append(arena, &b, "]}\n")
+  return strings.bytes(&b)
+}

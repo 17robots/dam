@@ -1,0 +1,365 @@
+// External KMS Envelope Key Wrapping for dam (`DAM_KMS_KEY`).
+// Supports:
+//   - HashiCorp Vault Transit: vault://<host[:port]>/v1/transit/keys/<name>  (or vault+http://, vault+https://)
+//   - AWS KMS:                 aws-kms://<key-id-or-arn>                     (SigV4 TrentService.Encrypt/Decrypt)
+//   - GCP Cloud KMS:           gcp-kms://<projects/.../cryptoKeys/...>       (OAuth2 Bearer Cloud KMS REST)
+
+use "core/bytes"
+use "core/crypto/hmac"
+use "core/crypto/sha256"
+use "core/io"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+fn kms_env(arena: *mem.Arena, name: str) str {
+  empty_e: []u8
+  return trim_ascii(process.environment(arena, name) catch empty_e)
+}
+
+fn kms_http_post(arena: *mem.Arena, url: str, headers: []const str, body: str) str!io.IoErr {
+  empty_e: []u8
+  curl_bin := process.find_executable(arena, "curl") catch empty_e
+  if curl_bin.len == 0 { fail .NotFound }
+
+  argv := array.make<[]const u8>(arena)
+  array.push(&argv, curl_bin)
+  array.push(&argv, "-sSf")
+  array.push(&argv, "-X")
+  array.push(&argv, "POST")
+  array.push(&argv, "--max-time")
+  array.push(&argv, "20")
+  for h in headers {
+    array.push(&argv, "-H")
+    array.push(&argv, h)
+  }
+  array.push(&argv, "--data-raw")
+  array.push(&argv, body)
+  array.push(&argv, url)
+
+  cap := try process.capture(
+    arena,
+    curl_bin,
+    argv.items,
+    process.Options{ environment: s3_inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 25 * time.Second, output_limit: 2 * mem.MiB, error_limit: 64 * 1024 },
+  )
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    fail .PermissionDenied
+  }
+  return cap.output
+}
+
+// Parses `vault://host[:port]/v1/<mount>/keys/<key_name>` (or `vault+http://...`, `vault+https://...`)
+// into (base_url, mount_path, key_name).
+struct VaultKmsSpec {
+  base_url: str,
+  mount: str,
+  key_name: str,
+  ok: bool,
+}
+
+fn parse_vault_kms_uri(arena: *mem.Arena, uri: str) VaultKmsSpec {
+  scheme: str = "https"
+  rest: str = ""
+  if bytes.starts_with(uri, "vault+http://") {
+    scheme = "http"
+    rest = uri[13..]
+  } else if bytes.starts_with(uri, "vault+https://") {
+    scheme = "https"
+    rest = uri[14..]
+  } else if bytes.starts_with(uri, "vault://") {
+    rest = uri[8..]
+    if bytes.starts_with(rest, "127.0.0.1") || bytes.starts_with(rest, "localhost") || bytes.starts_with(rest, "[::1]") {
+      scheme = "http"
+    }
+  } else {
+    return VaultKmsSpec{ ok: false }
+  }
+  slash := find_byte(rest, '/')
+  if slash == 0 || slash >= rest.len { return VaultKmsSpec{ ok: false } }
+  host := rest[..slash]
+  path := rest[slash..]
+  // Strip trailing slashes
+  for path.len > 1 && path[path.len - 1] == '/' { path = path[..path.len - 1] }
+  // Expect `/v1/<mount>/keys/<key_name>` or `/v1/<mount>/<key_name>`
+  if !bytes.starts_with(path, "/v1/") { return VaultKmsSpec{ ok: false } }
+  after_v1 := path[4..]
+  mslash := find_byte(after_v1, '/')
+  if mslash == 0 || mslash >= after_v1.len { return VaultKmsSpec{ ok: false } }
+  mount := after_v1[..mslash]
+  krest := after_v1[mslash + 1..]
+  if bytes.starts_with(krest, "keys/") { krest = krest[5..] }
+  if krest.len == 0 { return VaultKmsSpec{ ok: false } }
+  return VaultKmsSpec{
+    base_url: strings.format(arena, "{}://{}", scheme, host),
+    mount: mount,
+    key_name: krest,
+    ok: true,
+  }
+}
+
+fn aws_kms_signed_post(arena: *mem.Arena, target_op: str, body: str) str!io.IoErr {
+  region := kms_env(arena, "AWS_REGION")
+  if region.len == 0 { region = kms_env(arena, "AWS_DEFAULT_REGION") }
+  if region.len == 0 { region = "us-east-1" }
+  access_key := kms_env(arena, "AWS_ACCESS_KEY_ID")
+  secret_key := kms_env(arena, "AWS_SECRET_ACCESS_KEY")
+  session_tok := kms_env(arena, "AWS_SESSION_TOKEN")
+  endpoint := kms_env(arena, "AWS_KMS_ENDPOINT")
+  url := strings.format(arena, "https://kms.{}.amazonaws.com/", region)
+  if endpoint.len > 0 {
+    ep := endpoint
+    for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
+    url = strings.format(arena, "{}/", ep)
+  }
+  host := s3_host_of(url)
+  path := s3_path_of(url)
+  dt := time.date_time(time.realtime_now(), 0)
+  date_stamp := strings.format(arena, "{:04}{:02}{:02}", dt.year, dt.month, dt.day)
+  amz_date := strings.format(arena, "{}T{:02}{:02}{:02}Z", date_stamp, dt.hour, dt.minute, dt.second)
+  payload_hash := s3_sha256_hex(arena, body)
+
+  ct := "application/x-amz-json-1.1"
+  canon_headers := strings.format(
+    arena,
+    "content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-target:{}\n",
+    ct,
+    host,
+    amz_date,
+    target_op,
+  )
+  signed_headers := "content-type;host;x-amz-date;x-amz-target"
+  canon_req := strings.format(arena, "POST\n{}\n\n{}\n{}\n{}", path, canon_headers, signed_headers, payload_hash)
+  scope := strings.format(arena, "{}/{}/kms/aws4_request", date_stamp, region)
+  sts := strings.format(arena, "AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, s3_sha256_hex(arena, canon_req))
+
+  k_secret := strings.format(arena, "AWS4{}", secret_key)
+  k_date: [32]u8
+  _ = hmac.sha256(k_date[..], k_secret, date_stamp)
+  k_region: [32]u8
+  _ = hmac.sha256(k_region[..], k_date[..], region)
+  k_service: [32]u8
+  _ = hmac.sha256(k_service[..], k_region[..], "kms")
+  k_signing: [32]u8
+  _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
+  sig_raw: [32]u8
+  _ = hmac.sha256(sig_raw[..], k_signing[..], sts)
+  sig_hex := s3_hex(arena, sig_raw[..])
+
+  auth_hdr := strings.format(
+    arena,
+    "Authorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+    access_key,
+    scope,
+    signed_headers,
+    sig_hex,
+  )
+  hdrs := array.make<str>(arena)
+  array.push(&hdrs, strings.format(arena, "Content-Type: {}", ct))
+  array.push(&hdrs, strings.format(arena, "X-Amz-Date: {}", amz_date))
+  array.push(&hdrs, strings.format(arena, "X-Amz-Target: {}", target_op))
+  if access_key.len > 0 && secret_key.len > 0 {
+    array.push(&hdrs, auth_hdr)
+  }
+  if session_tok.len > 0 {
+    array.push(&hdrs, strings.format(arena, "X-Amz-Security-Token: {}", session_tok))
+  }
+  return try kms_http_post(arena, url, hdrs.items, body)
+}
+
+// Wraps a 32-byte key using the external KMS identified by `kms_uri` (`vault://`, `aws-kms://`, `gcp-kms://`).
+pub fn kms_wrap_key(arena: *mem.Arena, kms_uri: str, plaintext_key: *const [32]u8) str!io.IoErr {
+  pt_b64 := base64.encode(arena, plaintext_key.*[..])
+
+  if bytes.starts_with(kms_uri, "vault://") || bytes.starts_with(kms_uri, "vault+http://") || bytes.starts_with(kms_uri, "vault+https://") {
+    vs := parse_vault_kms_uri(arena, kms_uri)
+    if !vs.ok { fail .InvalidInput }
+    tok := kms_env(arena, "VAULT_TOKEN")
+    url := strings.format(arena, "{}/v1/{}/encrypt/{}", vs.base_url, vs.mount, vs.key_name)
+    hdrs := array.make<str>(arena)
+    array.push(&hdrs, "Content-Type: application/json")
+    if tok.len > 0 { array.push(&hdrs, strings.format(arena, "X-Vault-Token: {}", tok)) }
+    ns := kms_env(arena, "VAULT_NAMESPACE")
+    if ns.len > 0 { array.push(&hdrs, strings.format(arena, "X-Vault-Namespace: {}", ns)) }
+    body := strings.format(arena, "{{\"plaintext\":{}}}", json.write_string(arena, pt_b64))
+    resp := try kms_http_post(arena, url, hdrs.items, body)
+    parsed := json.parse(arena, resp) catch { fail .InvalidInput }
+    data := json.object_get(parsed, "data")
+    if !json.is_object(data) { fail .InvalidInput }
+    ct := json.get<str>(data, "ciphertext") catch ""
+    if ct.len == 0 { fail .InvalidInput }
+    return ct
+  }
+
+  if bytes.starts_with(kms_uri, "aws-kms://") {
+    key_id := kms_uri[10..]
+    if key_id.len == 0 { fail .InvalidInput }
+    body := strings.format(
+      arena,
+      "{{\"KeyId\":{},\"Plaintext\":{}}}",
+      json.write_string(arena, key_id),
+      json.write_string(arena, pt_b64),
+    )
+    resp := try aws_kms_signed_post(arena, "TrentService.Encrypt", body)
+    parsed := json.parse(arena, resp) catch { fail .InvalidInput }
+    ct := json.get<str>(parsed, "CiphertextBlob") catch ""
+    if ct.len == 0 { fail .InvalidInput }
+    return ct
+  }
+
+  if bytes.starts_with(kms_uri, "gcp-kms://") {
+    res_name := kms_uri[10..]
+    if res_name.len == 0 { fail .InvalidInput }
+    for res_name.len > 0 && res_name[0] == '/' { res_name = res_name[1..] }
+    ep := kms_env(arena, "GCP_KMS_ENDPOINT")
+    if ep.len == 0 { ep = "https://cloudkms.googleapis.com" }
+    for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
+    url := strings.format(arena, "{}/v1/{}:encrypt", ep, res_name)
+    tok := kms_env(arena, "GCP_ACCESS_TOKEN")
+    if tok.len == 0 { tok = kms_env(arena, "GOOGLE_OAUTH_ACCESS_TOKEN") }
+    hdrs := array.make<str>(arena)
+    array.push(&hdrs, "Content-Type: application/json")
+    if tok.len > 0 { array.push(&hdrs, strings.format(arena, "Authorization: Bearer {}", tok)) }
+    body := strings.format(arena, "{{\"plaintext\":{}}}", json.write_string(arena, pt_b64))
+    resp := try kms_http_post(arena, url, hdrs.items, body)
+    parsed := json.parse(arena, resp) catch { fail .InvalidInput }
+    ct := json.get<str>(parsed, "ciphertext") catch ""
+    if ct.len == 0 { fail .InvalidInput }
+    return ct
+  }
+
+  fail .InvalidInput
+}
+
+// Unwraps a 32-byte key using the external KMS identified by `kms_uri`.
+pub fn kms_unwrap_key(arena: *mem.Arena, kms_uri: str, ciphertext: str) [32]u8!io.IoErr {
+  pt_b64: str = ""
+
+  if bytes.starts_with(kms_uri, "vault://") || bytes.starts_with(kms_uri, "vault+http://") || bytes.starts_with(kms_uri, "vault+https://") {
+    vs := parse_vault_kms_uri(arena, kms_uri)
+    if !vs.ok { fail .InvalidInput }
+    tok := kms_env(arena, "VAULT_TOKEN")
+    url := strings.format(arena, "{}/v1/{}/decrypt/{}", vs.base_url, vs.mount, vs.key_name)
+    hdrs := array.make<str>(arena)
+    array.push(&hdrs, "Content-Type: application/json")
+    if tok.len > 0 { array.push(&hdrs, strings.format(arena, "X-Vault-Token: {}", tok)) }
+    ns := kms_env(arena, "VAULT_NAMESPACE")
+    if ns.len > 0 { array.push(&hdrs, strings.format(arena, "X-Vault-Namespace: {}", ns)) }
+    body := strings.format(arena, "{{\"ciphertext\":{}}}", json.write_string(arena, ciphertext))
+    resp := try kms_http_post(arena, url, hdrs.items, body)
+    parsed := json.parse(arena, resp) catch { fail .InvalidInput }
+    data := json.object_get(parsed, "data")
+    if !json.is_object(data) { fail .InvalidInput }
+    pt_b64 = json.get<str>(data, "plaintext") catch ""
+  } else if bytes.starts_with(kms_uri, "aws-kms://") {
+    body := strings.format(arena, "{{\"CiphertextBlob\":{}}}", json.write_string(arena, ciphertext))
+    resp := try aws_kms_signed_post(arena, "TrentService.Decrypt", body)
+    parsed := json.parse(arena, resp) catch { fail .InvalidInput }
+    pt_b64 = json.get<str>(parsed, "Plaintext") catch ""
+  } else if bytes.starts_with(kms_uri, "gcp-kms://") {
+    res_name := kms_uri[10..]
+    if res_name.len == 0 { fail .InvalidInput }
+    for res_name.len > 0 && res_name[0] == '/' { res_name = res_name[1..] }
+    ep := kms_env(arena, "GCP_KMS_ENDPOINT")
+    if ep.len == 0 { ep = "https://cloudkms.googleapis.com" }
+    for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
+    url := strings.format(arena, "{}/v1/{}:decrypt", ep, res_name)
+    tok := kms_env(arena, "GCP_ACCESS_TOKEN")
+    if tok.len == 0 { tok = kms_env(arena, "GOOGLE_OAUTH_ACCESS_TOKEN") }
+    hdrs := array.make<str>(arena)
+    array.push(&hdrs, "Content-Type: application/json")
+    if tok.len > 0 { array.push(&hdrs, strings.format(arena, "Authorization: Bearer {}", tok)) }
+    body := strings.format(arena, "{{\"ciphertext\":{}}}", json.write_string(arena, ciphertext))
+    resp := try kms_http_post(arena, url, hdrs.items, body)
+    parsed := json.parse(arena, resp) catch { fail .InvalidInput }
+    pt_b64 = json.get<str>(parsed, "plaintext") catch ""
+  } else {
+    fail .InvalidInput
+  }
+
+  if pt_b64.len == 0 { fail .PermissionDenied }
+  raw := base64.decode(arena, pt_b64) catch { fail .InvalidInput }
+  if raw.len != KeyLen { fail .InvalidInput }
+  key: [32]u8
+  for i in 0..KeyLen { key[i] = raw[i] }
+  return key
+}
+
+// Loads or creates `<state_dir>/master.key.kms` wrapped with `kms_uri` (plaintext key never written to disk).
+pub fn kms_ensure_master_key(arena: *mem.Arena, state_dir: str, kms_uri: str) [32]u8!io.IoErr {
+  try fs.make_directory_all(state_dir)
+  kms_path := strings.format(arena, "{}/master.key.kms", state_dir)
+  if fs.exists(kms_path) {
+    raw := try fs.read_all(arena, kms_path, 65536)
+    doc := json.parse(arena, raw) catch { fail .InvalidInput }
+    ct := json.get<str>(doc, "ciphertext") catch ""
+    if ct.len == 0 { fail .InvalidInput }
+    return try kms_unwrap_key(arena, kms_uri, ct)
+  }
+  key := try generate_key()
+  ct := try kms_wrap_key(arena, kms_uri, &key)
+  envelope := strings.format(
+    arena,
+    "{{\"version\":1,\"kms_uri\":{},\"ciphertext\":{}}}\n",
+    json.write_string(arena, kms_uri),
+    json.write_string(arena, ct),
+  )
+  f := try fs.create_private(kms_path)
+  defer fs.close(&f)
+  try fs.write(&f, envelope)
+  return key
+}
+
+// Re-wraps the state master key under `new_kms_uri` (supporting migration from plaintext `master.key`
+// or rotation from an older `master.key.kms` key URI) without decrypting/re-encrypting every secret row.
+pub fn kms_rewrap_master_key(arena: *mem.Arena, state_dir: str, old_kms_uri: str, new_kms_uri: str) str!io.IoErr {
+  if new_kms_uri.len == 0 { fail .InvalidInput }
+  try fs.make_directory_all(state_dir)
+  kms_path := strings.format(arena, "{}/master.key.kms", state_dir)
+  plain_path := strings.format(arena, "{}/master.key", state_dir)
+  key: [32]u8
+  has_key := false
+  if fs.exists(kms_path) {
+    raw := try fs.read_all(arena, kms_path, 65536)
+    doc := json.parse(arena, raw) catch { fail .InvalidInput }
+    ct := json.get<str>(doc, "ciphertext") catch ""
+    src_uri := old_kms_uri
+    if src_uri.len == 0 { src_uri = json.get<str>(doc, "kms_uri") catch "" }
+    if ct.len == 0 || src_uri.len == 0 { fail .InvalidInput }
+    key = try kms_unwrap_key(arena, src_uri, ct)
+    has_key = true
+  } else if fs.exists(plain_path) {
+    raw := try fs.read_all(arena, plain_path, 256)
+    decoded := try hex_decode(arena, trim_ascii(raw))
+    if decoded.len != KeyLen { fail .InvalidInput }
+    for i in 0..KeyLen { key[i] = decoded[i] }
+    has_key = true
+  }
+  if !has_key {
+    key = try generate_key()
+  }
+  new_ct := try kms_wrap_key(arena, new_kms_uri, &key)
+  envelope := strings.format(
+    arena,
+    "{{\"version\":1,\"kms_uri\":{},\"ciphertext\":{}}}\n",
+    json.write_string(arena, new_kms_uri),
+    json.write_string(arena, new_ct),
+  )
+  tmp_path := strings.format(arena, "{}.tmp", kms_path)
+  _ = fs.remove(tmp_path) catch {}
+  f := try fs.create_private(tmp_path)
+  fs.write(&f, envelope) catch {
+    fs.close(&f)
+    _ = fs.remove(tmp_path) catch {}
+    fail .InvalidInput
+  }
+  fs.close(&f)
+  try fs.rename(tmp_path, kms_path)
+  return kms_path
+}

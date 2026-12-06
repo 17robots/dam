@@ -12,7 +12,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.13.1"
+pub const Version: str = "0.14.0"
 const DefaultStatePath: str = ".dam/state.db"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -33,6 +33,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   ensure_dam_schemas(arena)
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
+  if bytes.equal(cmd, "policy") { return cmd_policy(arena, rest) }
   if bytes.equal(cmd, "graph") { return cmd_graph(arena, rest) }
   if bytes.equal(cmd, "plan") { return cmd_plan(arena, rest) }
   if bytes.equal(cmd, "drift") { return cmd_drift(arena, rest) }
@@ -59,17 +60,18 @@ fn print_usage() {
   console.println("")
   console.println("Usage:")
   console.println("  dam validate  <stack.dcf> [--var k=v] [--vars-file f.dcf]   Validate schemas, inputs & DAG")
+  console.println("  dam policy    check <stack.dcf> --policy <p.dcf> [--json]   Evaluate Policy-as-Code compliance rules")
   console.println("  dam graph     <stack.dcf> [--dot]                           Print resource dependency DAG")
-  console.println("  dam plan      <stack.dcf> [--out plan.json] [--detailed-exitcode] [--target ADDR]")
+  console.println("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR]")
   console.println("  dam drift     <stack.dcf> [--json] [--var k=v] [--state PATH]  Read-only CI drift audit (exit 2 on drift)")
-  console.println("  dam apply     <stack.dcf|plan.json> [--target ADDR] [--replace ADDR]")
+  console.println("  dam apply     <stack.dcf|plan.json> [--policy p.dcf] [--target ADDR] [--replace ADDR]")
   console.println("  dam refresh   <stack.dcf> [--state PATH]                    Refresh live state from providers")
   console.println("  dam destroy   <stack.dcf> [--target ADDR] [--state PATH]    Destroy in reverse DAG order")
   console.println("  dam output    [name] [--dcf] [--state PATH]                 Print stack outputs (or valid .dcf)")
   console.println("  dam state     list|show|mv|rm|pull|push [args]              Inspect or manage state entries")
   console.println("  dam workspace show|list|new|select|delete [name]            Isolate state per environment workspace")
   console.println("  dam history   [--state PATH]                                Show apply/refresh/destroy runs")
-  console.println("  dam secret    set|get|list|rm ...                           Manage AEAD-encrypted stack secrets")
+  console.println("  dam secret    set|get|list|rm|rewrap ...                    Manage AEAD/KMS-encrypted stack secrets")
   console.println("  dam plugin    init <name> [dir]                             Scaffold a custom Dyn HTTP provider plugin")
   console.println("  dam schemas   [install]                                     Install DCF schemas for dcf lsp")
   console.println("  dam import    <stack.dcf> <addr> <provider_id> [--generate] Adopt an existing resource into state")
@@ -94,7 +96,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--state") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out")
+  return bytes.equal(arg, "--state") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key")
 }
 
 fn collect_repeated_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
@@ -254,6 +256,84 @@ fn cmd_graph(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
+fn collect_policy_files(arena: *mem.Arena, args: [][]const u8) []str {
+  list := array.make<str>(arena)
+  for p in collect_repeated_flag(arena, args, "--policy") {
+    array.push(&list, p)
+  }
+  empty_e: []u8
+  env_p := core.trim_ascii(process.environment(arena, "DAM_POLICY_FILE") catch empty_e)
+  if env_p.len > 0 {
+    array.push(&list, env_p)
+  }
+  return list.items
+}
+
+fn run_policy_gate(
+  arena: *mem.Arena,
+  stack: *const core.StackSpec,
+  cli_vars: []const core.KvPair,
+  vars_file: *const dcf.Value,
+  policy_paths: []const str,
+  json_out: bool,
+) i32 {
+  if policy_paths.len == 0 { return 0 }
+  ps := core.load_policy_files(arena, policy_paths)
+  if !ps.ok {
+    console.eprintln("policy error: {}", ps.error)
+    return 1
+  }
+  rep := core.evaluate_policy_for_stack(arena, stack, cli_vars, vars_file, &ps)
+  if json_out {
+    console.print("{}", core.format_policy_report_json(arena, &rep))
+  } else if !rep.ok || rep.warns > 0 {
+    console.eprint("{}", core.format_policy_report(arena, &rep))
+  }
+  if !rep.ok { return 3 }
+  return 0
+}
+
+fn cmd_policy(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 {
+    console.eprintln("usage: dam policy check <stack.dcf> --policy <policy.dcf> [--var k=v] [--vars-file f.dcf] [--json]")
+    return 2
+  }
+  sub := args[0]
+  rest := args[1..]
+  if !bytes.equal(sub, "check") {
+    console.eprintln("usage: dam policy check <stack.dcf> --policy <policy.dcf> [--json]")
+    return 2
+  }
+  path := first_positional(rest)
+  policy_paths := collect_policy_files(arena, rest)
+  if path.len == 0 || policy_paths.len == 0 {
+    console.eprintln("usage: dam policy check <stack.dcf> --policy <policy.dcf> [--var k=v] [--vars-file f.dcf] [--json]")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  vars_ok := true
+  vars_file := load_optional_vars_file(arena, rest, &vars_ok)
+  if !vars_ok { return 1 }
+  cli_vars := collect_cli_vars(arena, rest)
+  ps := core.load_policy_files(arena, policy_paths)
+  if !ps.ok {
+    console.eprintln("policy error: {}", ps.error)
+    return 1
+  }
+  rep := core.evaluate_policy_for_stack(arena, &loaded.stack, cli_vars, vars_file, &ps)
+  if has_flag(rest, "--json") || has_flag(rest, "--policy-json") {
+    console.print("{}", core.format_policy_report_json(arena, &rep))
+  } else {
+    console.print("{}", core.format_policy_report(arena, &rep))
+  }
+  if !rep.ok { return 3 }
+  return 0
+}
+
 fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   path := first_positional(args)
   if path.len == 0 {
@@ -269,6 +349,12 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   vars_file := load_optional_vars_file(arena, args, &vars_ok)
   if !vars_ok { return 1 }
   cli_vars := collect_cli_vars(arena, args)
+
+  pol_paths := collect_policy_files(arena, args)
+  if pol_paths.len > 0 {
+    pol_rc := run_policy_gate(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"))
+    if pol_rc != 0 { return pol_rc }
+  }
 
   db_path := resolve_state_path(arena, args, loaded.stack.state_path)
   pg_url := find_flag(args, "--pg-url", "")
@@ -838,6 +924,12 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
     eng_opts = core.EngineOptions{ targets: saved_plan.targets, replace: saved_plan.replace }
   }
 
+  pol_paths := collect_policy_files(arena, args)
+  if pol_paths.len > 0 {
+    pol_rc := run_policy_gate(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"))
+    if pol_rc != 0 { return pol_rc }
+  }
+
   db_path := resolve_state_path(arena, args, loaded.stack.state_path)
   pg_url := find_flag(args, "--pg-url", "")
   rconn := core.PgRemoteConn{}
@@ -939,6 +1031,12 @@ fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
   vars_file := load_optional_vars_file(arena, args, &vars_ok)
   if !vars_ok { return 1 }
   cli_vars := collect_cli_vars(arena, args)
+
+  pol_paths := collect_policy_files(arena, args)
+  if pol_paths.len > 0 {
+    pol_rc := run_policy_gate(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"))
+    if pol_rc != 0 { return pol_rc }
+  }
 
   db_path := resolve_state_path(arena, args, loaded.stack.state_path)
   pg_url := find_flag(args, "--pg-url", "")
@@ -1301,12 +1399,30 @@ fn cmd_history(arena: *mem.Arena, args: [][]const u8) i32 {
 
 fn cmd_secret(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len == 0 {
-    console.eprintln("usage: dam secret <set|get|list|rm> ...")
+    console.eprintln("usage: dam secret <set|get|list|rm|rewrap> ...")
     return 2
   }
   sub := args[0]
   rest := args[1..]
   db_path := resolve_state_path(arena, rest, "")
+
+  if bytes.equal(sub, "rewrap") {
+    empty_e: []u8
+    new_kms := find_flag(rest, "--kms-key", core.trim_ascii(process.environment(arena, "DAM_KMS_KEY") catch empty_e))
+    old_kms := find_flag(rest, "--old-kms-key", "")
+    if new_kms.len == 0 {
+      console.eprintln("usage: dam secret rewrap --kms-key <vault://...|aws-kms://...|gcp-kms://...> [--old-kms-key URI] [--state PATH]")
+      return 2
+    }
+    state_dir := core.parent_dir_of(db_path)
+    out_p := core.kms_rewrap_master_key(arena, state_dir, old_kms, new_kms) catch {
+      console.eprintln("error: failed to rewrap master key via KMS '{}'", new_kms)
+      return 1
+    }
+    console.println("rewrapped state master key -> {} (kms={})", out_p, new_kms)
+    return 0
+  }
+
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
     return 1

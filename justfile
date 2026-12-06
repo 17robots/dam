@@ -73,6 +73,12 @@ fmt:
     {{dyn}} fmt plugins/draw
     {{dyn}} fmt plugins/desk_operator
 
+# Build the static documentation site into build/site
+site:
+    mkdir -p build
+    {{dyn}} build site --release --output build/dam-site
+    ./build/dam-site . build/site
+
 # Run full verification suite (schemas, unit tests, build, live smoke + podman/desk integration)
 verify: test build
     ./scripts/smoke.sh ./build/dam

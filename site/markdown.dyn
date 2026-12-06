@@ -1,0 +1,376 @@
+// Markdown blocks, the subset the guides use: # headings, paragraphs,
+// fenced code, - and 1. lists (nested by indentation, with code inside),
+// pipe tables and > quotes. A list item's lines are cut out, indentation
+// removed, and rendered as blocks of their own.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/strings"
+
+struct Marker {
+  found: bool,
+  ordered: bool,
+  number: usize,
+  width: usize,
+}
+
+fn indentation(line: []const u8) usize {
+  count: usize = 0
+  for count < line.len && line[count] == ' ' {
+    count += 1
+  }
+  return count
+}
+
+fn is_blank(line: []const u8) bool {
+  return bytes.trim(line).len == 0
+}
+
+fn list_marker(line: []const u8) Marker {
+  if line.len >= 2 && (line[0] == '-' || line[0] == '*' || line[0] == '+') && line[1] == ' ' {
+    return Marker{ found: true, width: 2 }
+  }
+  digits: usize = 0
+  value: usize = 0
+  for digits < line.len && digits < 9 && bytes.ascii_is_digit(line[digits]) {
+    value = value * 10 + (line[digits] - '0')
+    digits += 1
+  }
+  if digits > 0 && digits + 1 < line.len && (line[digits] == '.' || line[digits] == ')') && line[digits + 1] == ' ' {
+    return Marker{ found: true, ordered: true, number: value, width: digits + 2 }
+  }
+  return Marker{}
+}
+
+fn heading_level(line: []const u8) usize {
+  level: usize = 0
+  for level < line.len && line[level] == '#' {
+    level += 1
+  }
+  if level == 0 || level > 6 || level >= line.len || line[level] != ' ' { return 0 }
+  return level
+}
+
+fn is_fence(line: []const u8) bool {
+  return bytes.starts_with(line, "```")
+}
+
+fn is_table_separator(line: []const u8) bool {
+  t := bytes.trim(line)
+  if t.len < 3 || t[0] != '|' { return false }
+  dashes := false
+  for byte in t {
+    if byte == '-' {
+      dashes = true
+    } else if byte != '|' && byte != ':' && byte != ' ' { return false }
+  }
+  return dashes
+}
+
+fn starts_table(lines: []const []const u8, at: usize) bool {
+  return bytes.starts_with(bytes.trim_left(lines[at]), "|") && at + 1 < lines.len && is_table_separator(lines[at + 1])
+}
+
+// Whether a line ends the paragraph before it.
+fn interrupts(line: []const u8) bool {
+  t := bytes.trim_left(line)
+  return is_fence(t) || heading_level(t) != 0 || list_marker(t).found || bytes.starts_with(t, "> ") ||
+    bytes.starts_with(t, "|")
+}
+
+// The cells of a table row: split at | outside code spans and escapes.
+fn table_cells(r: *Render, row: []const u8) [][]const u8 {
+  t := bytes.trim(row)
+  if bytes.starts_with(t, "|") { t = t[1..] }
+  if bytes.ends_with(t, "|") && !bytes.ends_with(t, "\\|") { t = t[..t.len - 1] }
+  cells := array.make<[]const u8>(r.scratch)
+  start: usize = 0
+  i: usize = 0
+  for i < t.len {
+    byte := t[i]
+    if byte == '\\' {
+      i += 2
+    } else if byte == '`' {
+      run := backtick_run(t, i)
+      close := code_close(t, i + run, run)
+      if close < t.len {
+        i = close + run
+      } else {
+        i += run
+      }
+    } else if byte == '|' {
+      array.push(&cells, bytes.trim(t[start..i]))
+      i += 1
+      start = i
+    } else {
+      i += 1
+    }
+  }
+  array.push(&cells, bytes.trim(t[start..]))
+  return cells.items
+}
+
+fn alignment(cell: []const u8) []const u8 {
+  left := bytes.starts_with(cell, ":")
+  right := bytes.ends_with(cell, ":")
+  if left && right { return " class=\"center\"" }
+  if right { return " class=\"right\"" }
+  return ""
+}
+
+// Renders the table starting at lines[at]; the line after it.
+fn table(r: *Render, o: *Out, lines: []const []const u8, at: usize) usize {
+  header := table_cells(r, lines[at])
+  aligns := table_cells(r, lines[at + 1])
+  raw(o, "<div class=\"table\"><table>\n<thead><tr>")
+  for column in 0..header.len {
+    raw(o, "<th")
+    if column < aligns.len { raw(o, alignment(aligns[column])) }
+    raw(o, ">")
+    inline(r, o, header[column], false)
+    raw(o, "</th>")
+  }
+  raw(o, "</tr></thead>\n<tbody>\n")
+  i := at + 2
+  for i < lines.len && bytes.starts_with(bytes.trim_left(lines[i]), "|") {
+    cells := table_cells(r, lines[i])
+    raw(o, "<tr>")
+    for column in 0..cells.len {
+      raw(o, "<td")
+      if column < aligns.len { raw(o, alignment(aligns[column])) }
+      raw(o, ">")
+      inline(r, o, cells[column], false)
+      raw(o, "</td>")
+    }
+    raw(o, "</tr>\n")
+    i += 1
+  }
+  raw(o, "</tbody></table></div>\n")
+  return i
+}
+
+// A fenced code block; the line after its closing fence. Its lines lose the
+// fence's own indentation.
+fn fenced(r: *Render, o: *Out, lines: []const []const u8, at: usize) usize {
+  fence := lines[at]
+  indent := indentation(fence)
+  info := bytes.trim(fence[indent + 3..])
+  language := info[..(bytes.find_byte(info, ' ') catch info.len)]
+  body := array.make<[]const u8>(r.scratch)
+  i := at + 1
+  for i < lines.len && !is_fence(bytes.trim_left(lines[i])) {
+    line := lines[i]
+    cut := indentation(line)
+    if cut > indent { cut = indent }
+    array.push(&body, line[cut..])
+    i += 1
+  }
+  code_block(r, o, language, strings.join(r.scratch, body.items, "\n"))
+  if i < lines.len { i += 1 }
+  return i
+}
+
+fn code_block(r: *Render, o: *Out, language: []const u8, code: []const u8) {
+  raw(o, "<div class=\"code\"")
+  if language.len != 0 && !bytes.equal(language, "text") {
+    raw(o, " data-lang=\"")
+    text(o, language)
+    raw(o, "\"")
+  }
+  raw(o, "><pre><code>")
+  highlight(o, language, code)
+  raw(o, "</code></pre></div>\n")
+}
+
+// A heading: an id, a link to itself, a place in the page's contents and
+// in the search index. Level 1 is the page title.
+fn heading(r: *Render, o: *Out, level: usize, source: []const u8, literal: bool) {
+  title := source
+  if !literal { title = plain_text(r, source) }
+  if level == 1 {
+    raw(o, "<h1>")
+    piece_or_inline(r, o, source, literal)
+    raw(o, "</h1>\n")
+    return
+  }
+  id := heading_id(r, title)
+  tag := strings.format(r.scratch, "h{}", level)
+  raw(o, "<")
+  raw(o, tag)
+  raw(o, " id=\"")
+  text(o, id)
+  raw(o, "\">")
+  piece_or_inline(r, o, source, literal)
+  raw(o, "<a class=\"anchor\" href=\"#")
+  text(o, id)
+  raw(o, "\" aria-label=\"Link to this section\"></a></")
+  raw(o, tag)
+  raw(o, ">\n")
+  array.push(&r.headings, Heading{ level: level, id: id, title: title })
+  if level <= 3 {
+    add_entry(r, id, title)
+  }
+}
+
+fn piece_or_inline(r: *Render, o: *Out, source: []const u8, literal: bool) {
+  if literal {
+    text(o, source)
+  } else {
+    inline(r, o, source, false)
+  }
+}
+
+// Paragraph lines from lines[at]; the line after them.
+fn paragraph(r: *Render, o: *Out, lines: []const []const u8, at: usize, tight: bool) usize {
+  parts := array.make<[]const u8>(r.scratch)
+  i := at
+  for i < lines.len && !is_blank(lines[i]) && (i == at || !interrupts(lines[i])) {
+    array.push(&parts, bytes.trim(lines[i]))
+    i += 1
+  }
+  joined := strings.join(r.scratch, parts.items, "\n")
+  if !tight { raw(o, "<p>") }
+  inline(r, o, joined, false)
+  if !tight { raw(o, "</p>") }
+  raw(o, "\n")
+  plain := plain_text(r, joined)
+  paragraph_words(r, plain)
+  return i
+}
+
+// Lines that start with >, without it, rendered inside a quote.
+fn quote(r: *Render, o: *Out, lines: []const []const u8, at: usize) usize {
+  inner := array.make<[]const u8>(r.scratch)
+  i := at
+  for i < lines.len && bytes.starts_with(bytes.trim_left(lines[i]), ">") {
+    t := bytes.trim_left(lines[i])[1..]
+    if bytes.starts_with(t, " ") { t = t[1..] }
+    array.push(&inner, t)
+    i += 1
+  }
+  raw(o, "<blockquote>\n")
+  blocks(r, o, inner.items, false)
+  raw(o, "</blockquote>\n")
+  return i
+}
+
+fn next_filled(lines: []const []const u8, at: usize) usize {
+  i := at
+  for i < lines.len && is_blank(lines[i]) {
+    i += 1
+  }
+  return i
+}
+
+// The list starting at lines[at]; the line after it.
+fn list(r: *Render, o: *Out, lines: []const []const u8, at: usize) usize {
+  base := indentation(lines[at])
+  first := list_marker(lines[at][base..])
+  if first.ordered {
+    raw(o, "<ol")
+    if first.number != 1 {
+      raw(o, " start=\"")
+      number(o, first.number)
+      raw(o, "\"")
+    }
+    raw(o, ">\n")
+  } else {
+    raw(o, "<ul>\n")
+  }
+  i := at
+  for i < lines.len {
+    line := lines[i]
+    indent := indentation(line)
+    marker := list_marker(line[indent..])
+    if indent != base || !marker.found || marker.ordered != first.ordered { break }
+    content := indent + marker.width
+    item := array.make<[]const u8>(r.scratch)
+    array.push(&item, line[content..])
+    loose := false
+    i += 1
+    for i < lines.len {
+      next := lines[i]
+      if is_blank(next) {
+        filled := next_filled(lines, i)
+        if filled < lines.len && indentation(lines[filled]) >= content {
+          for _ in i..filled {
+            array.push(&item, "")
+          }
+          loose = true
+          i = filled
+          continue
+        }
+        break
+      }
+      depth := indentation(next)
+      if depth >= content {
+        array.push(&item, next[content..])
+      } else if interrupts(next) || is_blank(item.items[item.items.len - 1]) {
+        break
+      } else {
+        array.push(&item, next[depth..])
+      }
+      i += 1
+    }
+    raw(o, "<li>")
+    blocks(r, o, item.items, !loose)
+    raw(o, "</li>\n")
+    // Blank lines between items keep the list going.
+    filled := next_filled(lines, i)
+    if filled < lines.len && filled > i {
+      after := lines[filled]
+      after_marker := list_marker(after[indentation(after)..])
+      if indentation(after) == base && after_marker.found && after_marker.ordered == first.ordered {
+        i = filled
+      }
+    }
+  }
+  if first.ordered {
+    raw(o, "</ol>\n")
+  } else {
+    raw(o, "</ul>\n")
+  }
+  return i
+}
+
+// Renders lines as blocks. tight leaves paragraphs bare, as in a list item
+// without blank lines.
+fn blocks(r: *Render, o: *Out, lines: []const []const u8, tight: bool) {
+  i: usize = 0
+  for i < lines.len {
+    line := lines[i]
+    if is_blank(line) {
+      i += 1
+      continue
+    }
+    t := bytes.trim_left(line)
+    level := heading_level(t)
+    if is_fence(t) {
+      i = fenced(r, o, lines, i)
+    } else if level != 0 {
+      heading(r, o, level, bytes.trim(t[level + 1..]), false)
+      i += 1
+    } else if starts_table(lines, i) {
+      i = table(r, o, lines, i)
+    } else if list_marker(t).found {
+      i = list(r, o, lines, i)
+    } else if bytes.starts_with(t, ">") {
+      i = quote(r, o, lines, i)
+    } else {
+      i = paragraph(r, o, lines, i, tight)
+    }
+  }
+}
+
+fn split_lines(r: *Render, source: []const u8) [][]const u8 {
+  lines := strings.split(r.scratch, source, "\n")
+  for i in 0..lines.len {
+    lines[i] = bytes.strip_suffix(lines[i], "\r")
+  }
+  return lines
+}
+
+// A Markdown page.
+fn markdown(r: *Render, o: *Out, source: []const u8) {
+  blocks(r, o, split_lines(r, source), false)
+}

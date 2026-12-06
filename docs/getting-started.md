@@ -1,0 +1,70 @@
+# Getting Started
+
+Dam is a DCF-native Infrastructure as Code engine written in Dyn. It replaces Terraform and HCL with typed [DCF](https://17robots.github.io/dcf/) stacks, implicit DAG dependency ordering, live drift detection, AEAD-encrypted secrets, and bundled pure-Dyn provider plugins.
+
+## Install
+
+Install Dam (along with all 7 bundled provider plugins) via [mise](https://mise.jdx.dev/):
+
+```bash
+mise use -g github:17robots/dcf@latest github:17robots/dam@latest
+dam --version
+```
+
+On first run (and automatically after every upgrade), Dam installs its DCF schemas into `~/.dam/schemas` and registers the `$dam` prefix in `~/.config/dcf/prefixes.dcf` for `dcf check` and `dcf lsp`.
+
+## Quickstart
+
+Scaffold a starter stack (supports `--cloud podman|aws|gcp`):
+
+```bash
+dam init infra.dcf --cloud podman
+```
+
+```dcf
+//@schema $dam/stack
+name = local-infra
+
+providers = [
+  { kind = plugin, name = podman, binary = "dam-provider-podman" }
+]
+
+inputs {
+  release { type = string, default = v1 }
+}
+
+resources {
+  app_net {
+    kind = podman.network
+    props { name = "myapp_net" }
+  }
+  desk_env {
+    kind = local.template_dcf
+    props {
+      path = "./generated/app_env.dcf"
+      data {
+        RELEASE = "${input.release}"
+        OCI_NETWORK = "${ref.app_net.name}"
+      }
+    }
+  }
+}
+
+outputs {
+  network = "${ref.app_net.name}"
+}
+```
+
+Validate, preview the plan, apply, and inspect outputs:
+
+```bash
+dam validate infra.dcf
+dam graph infra.dcf
+dam plan infra.dcf --detailed-exitcode
+dam apply infra.dcf
+dam output --dcf
+```
+
+## Handing Off to Desk
+
+Any `local.template_dcf` resource (or `dam output --dcf`) emits plain typed DCF that [Desk](https://17robots.github.io/desk/) imports directly via `use "../generated/app_env.dcf"`. When `cluster.dcf` sets `infra = "../infra/dev.dcf"`, `desk apply deploy/dev.dcf --with-infra` runs `dam apply` automatically before reconciling workloads.

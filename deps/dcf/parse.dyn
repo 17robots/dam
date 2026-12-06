@@ -47,7 +47,9 @@ pub fn parse_tree(arena: *mem.Arena, source: []const u8, problem: *Problem) *con
 // Low-level parser: parses source into a table, resolving `use <path>` data imports via loader.
 pub fn parse_tree_with_loader(arena: *mem.Arena, source: []const u8, base_path: []const u8, loader: *const SchemaLoader, problem: *Problem) *const Value!Err {
   imp := ImportContext{ loader: loader }
-  return try parse_data_internal(arena, source, base_path, &imp, problem)
+  root := try parse_data_internal(arena, source, base_path, &imp, problem)
+  try resolve_all_refs(arena, root, problem)
+  return root
 }
 
 fn parse_data_internal(arena: *mem.Arena, source: []const u8, current_path: []const u8, imp: *ImportContext, problem: *Problem) *Value!Err {
@@ -201,7 +203,8 @@ fn at_data_keyword_member(state: *const Parser, kw: []const u8) bool {
   if j >= state.source.len { return false }
   ch := state.source[j]
   if ch == '/' && j + 1 < state.source.len && state.source[j + 1] == '/' { return false }
-  return ch != '=' && ch != '{' && ch != '.' && ch != '\n' && ch != '\r' && ch != ',' && ch != '}'
+  if ch == '.' { return j + 1 >= state.source.len || !digit_byte(state.source[j + 1]) }
+  return ch != '=' && ch != '{' && ch != '\n' && ch != '\r' && ch != ',' && ch != '}'
 }
 
 fn at_data_use_member(state: *const Parser) bool {
@@ -690,6 +693,16 @@ fn scalar(state: *Parser, extra: u8) *Value!Err {
     state.at += 1
     return value
   }
+  if byte == '$' {
+    if peek_at(state, 1) == '"' {
+      value := node(state, Kind.String)
+      state.at += 1
+      value.text = try quoted(state)
+      value.is_interp = true
+      return value
+    }
+    return try parse_ref_value(state, extra)
+  }
   if byte == '-' || digit_byte(byte) { return try number(state) }
   if word_start(state) {
     value := node(state, Kind.String)
@@ -1117,4 +1130,201 @@ fn finish_integer(state: *Parser, value: *Value, magnitude: u64, start: usize) *
     value.text = strings.format(state.arena, "{}", magnitude)
   }
   return value
+}
+
+fn parse_ref_value(state: *Parser, extra: u8) *Value!Err {
+  value := node(state, Kind.String)
+  state.at += 1
+  start := state.at
+  if !bare_key_start(peek(state)) {
+    try failure(state, "expected a key path after \"$\"")
+  }
+  for {
+    for bare_key_byte(peek(state)) { state.at += 1 }
+    if peek(state) == '.' {
+      state.at += 1
+      if !bare_key_start(peek(state)) {
+        try failure(state, "expected a key segment after \".\" in reference")
+      }
+      continue
+    }
+    break
+  }
+  stop := peek(state)
+  if !ended(state) && stop != ' ' && stop != '\t' && stop != '\n' && stop != '\r' && stop != ',' && stop != ']' && stop != '}' && stop != extra && !(stop == '/' && peek_at(state, 1) == '/') {
+    try failure(state, "unexpected character in reference path")
+  }
+  value.text = strings.clone(state.arena, state.source[start..state.at])
+  value.is_ref = true
+  return value
+}
+
+struct RefResolver {
+  arena: *mem.Arena,
+  root: *Value,
+  problem: *Problem,
+  stack: [MaxDepth]*Value,
+  depth: usize,
+}
+
+fn ref_fail(r: *RefResolver, line: usize, col: usize, msg: []const u8) !Err {
+  r.problem.* = Problem{ line: line, column: col, message: msg }
+  fail Err.Syntax
+}
+
+fn lookup_ref_path(root: *Value, path: []const u8) *Value {
+  cur := root
+  i: usize = 0
+  for i < path.len {
+    if cur == nil || cur.kind != Kind.Table { return nil }
+    start := i
+    for i < path.len && path[i] != '.' { i += 1 }
+    seg := path[start..i]
+    if seg.len == 0 { return nil }
+    cur = member_named(cur, seg)
+    if cur == nil { return nil }
+    if i < path.len && path[i] == '.' {
+      i += 1
+      if i == path.len { return nil }
+    }
+  }
+  return cur
+}
+
+fn valid_ref_path(path: []const u8) bool {
+  if path.len == 0 { return false }
+  i: usize = 0
+  for i < path.len {
+    if !bare_key_start(path[i]) { return false }
+    i += 1
+    for i < path.len && bare_key_byte(path[i]) { i += 1 }
+    if i < path.len {
+      if path[i] != '.' { return false }
+      i += 1
+      if i == path.len { return false }
+    }
+  }
+  return true
+}
+
+fn scalar_ref_text(v: *const Value) []const u8 {
+  if v.kind == Kind.Bool {
+    if v.boolean { return "true" }
+    return "false"
+  }
+  return v.text
+}
+
+fn resolve_node_refs(r: *RefResolver, v: *Value) !Err {
+  if v == nil { return }
+  if v.is_ref {
+    for k in 0..r.depth {
+      if r.stack[k] == v {
+        try ref_fail(r, v.line, v.column, strings.format(r.arena, "reference \"${}\" creates a cycle", v.text))
+      }
+    }
+    if r.depth >= MaxDepth {
+      try ref_fail(r, v.line, v.column, "references are nested too deeply")
+    }
+    target := lookup_ref_path(r.root, v.text)
+    if target == nil {
+      try ref_fail(r, v.line, v.column, strings.format(r.arena, "unresolved reference \"${}\"", v.text))
+    }
+    r.stack[r.depth] = v
+    r.depth += 1
+    resolve_node_refs(r, target) catch err {
+      r.depth -= 1
+      fail err
+    }
+    r.depth -= 1
+    cloned := clone_value(r.arena, target)
+    saved_key := v.key
+    saved_next := v.next
+    saved_kl := v.key_line
+    saved_kc := v.key_column
+    saved_l := v.line
+    saved_c := v.column
+    v.* = cloned.*
+    v.key = saved_key
+    v.next = saved_next
+    v.key_line = saved_kl
+    v.key_column = saved_kc
+    v.line = saved_l
+    v.column = saved_c
+    v.is_ref = false
+    v.is_interp = false
+    return
+  }
+
+  if v.is_interp {
+    for k in 0..r.depth {
+      if r.stack[k] == v {
+        try ref_fail(r, v.line, v.column, "interpolated string creates a reference cycle")
+      }
+    }
+    if r.depth >= MaxDepth {
+      try ref_fail(r, v.line, v.column, "references are nested too deeply")
+    }
+    r.stack[r.depth] = v
+    r.depth += 1
+    out := strings.Builder{}
+    src := v.text
+    i: usize = 0
+    for i < src.len {
+      if src[i] == '$' && i + 1 < src.len && src[i + 1] == '$' {
+        strings.append(r.arena, &out, "$")
+        i += 2
+        continue
+      }
+      if src[i] == '$' && i + 1 < src.len && src[i + 1] == '{' {
+        j := i + 2
+        for j < src.len && src[j] != '}' { j += 1 }
+        if j >= src.len {
+          r.depth -= 1
+          try ref_fail(r, v.line, v.column, "unterminated \"${...}\" in interpolated string")
+        }
+        path := src[i + 2..j]
+        if !valid_ref_path(path) {
+          r.depth -= 1
+          try ref_fail(r, v.line, v.column, strings.format(r.arena, "invalid reference path \"${{{}}}\" in interpolated string", path))
+        }
+        target := lookup_ref_path(r.root, path)
+        if target == nil {
+          r.depth -= 1
+          try ref_fail(r, v.line, v.column, strings.format(r.arena, "unresolved reference \"${}\"", path))
+        }
+        resolve_node_refs(r, target) catch err {
+          r.depth -= 1
+          fail err
+        }
+        if target.kind == Kind.Table || target.kind == Kind.List {
+          r.depth -= 1
+          try ref_fail(r, v.line, v.column, strings.format(r.arena, "cannot interpolate non-scalar reference \"${}\"", path))
+        }
+        strings.append(r.arena, &out, scalar_ref_text(target))
+        i = j + 1
+        continue
+      }
+      single: [1]u8 = [src[i]]
+      strings.append(r.arena, &out, single[..])
+      i += 1
+    }
+    r.depth -= 1
+    v.text = strings.bytes(&out)
+    v.is_interp = false
+    return
+  }
+
+  if v.kind == Kind.Table || v.kind == Kind.List {
+    child := v.first
+    for child != nil {
+      try resolve_node_refs(r, child)
+      child = child.next
+    }
+  }
+}
+
+fn resolve_all_refs(arena: *mem.Arena, root: *Value, problem: *Problem) !Err {
+  r := RefResolver{ arena: arena, root: root, problem: problem }
+  try resolve_node_refs(&r, root)
 }

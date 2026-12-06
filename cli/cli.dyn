@@ -11,7 +11,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.4.0"
+pub const Version: str = "0.5.0"
 const DefaultStatePath: str = ".dam/state.db"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -40,6 +40,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "state") { return cmd_state(arena, rest) }
   if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
   if bytes.equal(cmd, "secret") { return cmd_secret(arena, rest) }
+  if bytes.equal(cmd, "plugin") { return cmd_plugin(arena, rest) }
   if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
   if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
@@ -63,6 +64,7 @@ fn print_usage() {
   console.println("  dam state    list|show|mv|rm [args] [--state PATH]        Inspect or manage state entries")
   console.println("  dam history  [--state PATH]                               Show apply/refresh/destroy runs")
   console.println("  dam secret   set|get|list|rm ...                          Manage AEAD-encrypted stack secrets")
+  console.println("  dam plugin   init <name> [dir]                            Scaffold a custom Dyn HTTP provider plugin")
   console.println("  dam schemas  [install]                                    Install DCF schemas for dcf lsp")
   console.println("  dam import   <stack.dcf> <addr> <provider_id>             Adopt an existing resource into state")
   console.println("  dam init     [infra.dcf] [--cloud podman|aws|gcp]         Scaffold a starter infra.dcf stack")
@@ -321,6 +323,7 @@ fn install_dam_schemas(arena: *mem.Arena) str {
   _ = fs.write_all(strings.format(arena, "{}/cloudflare.schema.dcf", pdir), "// Typed props schema for dam-provider-cloudflare resources\ntype CloudflareDnsRecord = { zone_id: string min 1, name: string min 1, type: string = A, content: string min 1, proxied: bool = false, ttl: u32 = 1 }\n") catch {}
   _ = fs.write_all(strings.format(arena, "{}/ssh.schema.dcf", pdir), "// Typed props schema for dam-provider-ssh resources\ntype SshExec = { host: string min 1, user: string = root, cmd: string min 1, key?: string }\ntype SshDeskAgent = { host: string min 1, user: string = root, node_name: string min 1, desk_server: string min 1, desk_token: string min 1, key?: string }\n") catch {}
   _ = fs.write_all(strings.format(arena, "{}/draw.schema.dcf", pdir), "// Typed props schema for dam-provider-draw resources\ntype DrawImage = { recipe: string min 1, push: bool = false, no_cache: bool = false, args?: map { string }, secrets?: [string], emit_dcf?: string, remove_on_destroy: bool = false }\n") catch {}
+  if home.len > 0 { return "~/.dam/schemas/stack.schema.dcf" }
   return strings.format(arena, "{}/stack.schema.dcf", dir)
 }
 
@@ -795,4 +798,78 @@ fn cmd_secret(arena: *mem.Arena, args: [][]const u8) i32 {
 
   console.eprintln("unknown secret subcommand '{}'", sub)
   return 2
+}
+
+fn cmd_plugin(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 || !bytes.equal(args[0], "init") {
+    console.eprintln("usage: dam plugin init <name> [dir]")
+    return 2
+  }
+  rest := args[1..]
+  pos0: str = ""
+  pos1: str = ""
+  i: usize = 0
+  for i < rest.len {
+    if bytes.starts_with(rest[i], "--") {
+      i += 2
+      continue
+    }
+    if pos0.len == 0 {
+      pos0 = rest[i]
+    } else if pos1.len == 0 {
+      pos1 = rest[i]
+    }
+    i += 1
+  }
+  if pos0.len == 0 {
+    console.eprintln("usage: dam plugin init <name> [dir]")
+    return 2
+  }
+  pname := pos0
+  out_dir := pos1
+  if out_dir.len == 0 {
+    out_dir = strings.format(arena, "dam-provider-{}", pname)
+  }
+  if fs.exists(out_dir) {
+    console.eprintln("error: '{}' already exists", out_dir)
+    return 1
+  }
+  fs.make_directory_all(out_dir) catch {
+    console.eprintln("error: cannot create directory '{}'", out_dir)
+    return 1
+  }
+  dyn_dcf := strings.format(arena, "name = dam-provider-{}\n", pname)
+  fs.write_all(strings.format(arena, "{}/dyn.dcf", out_dir), dyn_dcf) catch {
+    console.eprintln("error: failed to write dyn.dcf")
+    return 1
+  }
+  main_dyn := strings.format(
+    arena,
+    "// dam-provider-{}: Pure-Dyn HTTP Provider Plugin for `dam`.\n// Build: dyn build . --output dam-provider-{}\n// Use in infra.dcf:\n//   providers = [{{ kind = plugin, name = {}, binary = \"./dam-provider-{}\" }}]\n\nuse \"core/bytes\"\nuse \"core/io\"\nuse \"core/parse\"\nuse json \"heap/encoding/json\"\nuse \"heap/mem\"\nuse \"heap/strings\"\nuse \"std/console\"\nuse \"std/net/http\"\nuse \"std/net/http/evented\"\nuse \"std/net/socket\"\nuse \"std/process\"\nuse \"std/thread/posix\"\n\nstruct ProviderApp {{\n  name: str,\n}}\n\nroutes: [5]http.Route<ProviderApp> = [\n  http.get(\"/health\", handle_health),\n  http.post(\"/read\", handle_read),\n  http.post(\"/create\", handle_create),\n  http.post(\"/update\", handle_update),\n  http.post(\"/delete\", handle_delete),\n]\n\nfn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {{\n  try http.respond(res, body, http.ResponseOptions{{ status: status, content_type: \"application/json\" }})\n}}\n\nfn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  try send_json(res, 404, \"{{\\\"error\\\":\\\"not found\\\"}}\")\n}}\n\nfn handle_health(res: *http.Response, _req: *const http.Request, app: *ProviderApp) !io.IoErr {{\n  arena := evented.arena(res)\n  body := strings.format(arena, \"{{{{\\\"status\\\":\\\"ok\\\",\\\"provider\\\":{{}},\\\"resources\\\":[\\\"{{}}.item\\\"]}}}}\", json.write_string(arena, app.name), app.name)\n  try send_json(res, 200, body)\n}}\n\nfn handle_read(res: *http.Response, req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  arena := evented.arena(res)\n  parsed := json.parse(arena, req.body) catch {{\n    try send_json(res, 400, \"{{\\\"error\\\":\\\"invalid JSON\\\"}}\")\n    return\n  }}\n  pid := json.get<str>(parsed, \"provider_id\") catch \"\"\n  body := strings.format(arena, \"{{{{\\\"exists\\\":true,\\\"drifted\\\":false,\\\"provider_id\\\":{{}},\\\"outputs\\\":{{{{\\\"id\\\":{{}}}}}}}}}}\", json.write_string(arena, pid), json.write_string(arena, pid))\n  try send_json(res, 200, body)\n}}\n\nfn handle_create(res: *http.Response, req: *const http.Request, app: *ProviderApp) !io.IoErr {{\n  arena := evented.arena(res)\n  parsed := json.parse(arena, req.body) catch {{\n    try send_json(res, 400, \"{{\\\"error\\\":\\\"invalid JSON\\\"}}\")\n    return\n  }}\n  props := json.object_get(parsed, \"props\")\n  rname := json.get<str>(props, \"name\") catch \"default\"\n  pid := strings.format(arena, \"{{}}-{{}}\", app.name, rname)\n  body := strings.format(arena, \"{{{{\\\"exists\\\":true,\\\"drifted\\\":false,\\\"provider_id\\\":{{}},\\\"outputs\\\":{{{{\\\"id\\\":{{}},\\\"name\\\":{{}}}}}}}}}}\", json.write_string(arena, pid), json.write_string(arena, pid), json.write_string(arena, rname))\n  try send_json(res, 200, body)\n}}\n\nfn handle_update(res: *http.Response, req: *const http.Request, app: *ProviderApp) !io.IoErr {{\n  try handle_create(res, req, app)\n}}\n\nfn handle_delete(res: *http.Response, _req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  try send_json(res, 200, \"{{\\\"exists\\\":false,\\\"outputs\\\":{{}}}}\")\n}}\n\nfn dispatch(res: *http.Response, req: *const http.Request, router: *http.Router<ProviderApp>) !io.IoErr {{\n  try http.dispatch(router, res, req)\n}}\n\nfn main() i32 {{\n  program := process.start()\n  port: u16 = 18940\n  i: usize = 1\n  for i < program.args.len {{\n    if bytes.equal(program.args[i], \"--port\") && i + 1 < program.args.len {{\n      port = parse.value<u16>(program.args[i + 1]) catch 18940\n      i += 2\n      continue\n    }}\n    i += 1\n  }}\n\n  app := ProviderApp{{ name: \"{}\" }}\n  spawner := posix.spawner()\n  router := http.router(routes[..], &app)\n  router.fallback = handle_fallback\n\n  config := evented.default_config()\n  config.spawner = &spawner\n  config.connections_per_worker = 16\n  config.send_size = 16 * mem.KiB\n  config.overflow_send_size = 256 * mem.KiB\n  config.overflow_send_count = config.connections_per_worker\n\n  workers: [1]evented.Worker\n  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)\n  defer mem.arena_release(srv_arena)\n\n  console.println(\"dam-provider-{} listening on http://127.0.0.1:{{}}\", port)\n  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch, &router) catch {{\n    console.eprintln(\"error: dam-provider-{} server failed\")\n    return 1\n  }}\n  return 0\n}}\n",
+    pname,
+    pname,
+    pname,
+    pname,
+    pname,
+    pname,
+    pname,
+  )
+  fs.write_all(strings.format(arena, "{}/main.dyn", out_dir), main_dyn) catch {
+    console.eprintln("error: failed to write main.dyn")
+    return 1
+  }
+  readme := strings.format(
+    arena,
+    "# dam-provider-{}\n\nCustom HTTP provider plugin for `dam`.\n\n## Build\n\n```bash\ncd {}\ndyn build . --output dam-provider-{}\n```\n\n## Use in `infra.dcf`\n\n```dcf\nproviders = [\n  {{ kind = plugin, name = {}, binary = \"./{}/dam-provider-{}\" }}\n]\n\nresources {{\n  example {{\n    kind = {}.item\n    props {{ name = \"hello\" }}\n  }}\n}}\n```\n",
+    pname,
+    out_dir,
+    pname,
+    pname,
+    out_dir,
+    pname,
+    pname,
+  )
+  fs.write_all(strings.format(arena, "{}/README.md", out_dir), readme) catch {}
+  console.println("scaffolded dam provider plugin '{}' in '{}' (run: cd {} && dyn build . --output dam-provider-{})", pname, out_dir, out_dir, pname)
+  return 0
 }

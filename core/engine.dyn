@@ -17,6 +17,7 @@ use dcf "../deps/dcf"
 pub enum PlanActionKind {
   Create,
   Update,
+  Move,
   DriftRepair,
   Destroy,
   Unchanged,
@@ -39,6 +40,7 @@ pub struct StackPlan {
   items: []ResourcePlanItem,
   creates: usize,
   updates: usize,
+  moves: usize,
   drifts: usize,
   destroys: usize,
   unchanged: usize,
@@ -281,25 +283,62 @@ pub fn plan_stack(
 pub fn plan_stack_opts(
   arena: *mem.Arena,
   store: *const StateStore,
-  stack: *const StackSpec,
+  stack_in: *const StackSpec,
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
 ) StackPlan {
-  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
-  if !in_res.ok { return StackPlan{ stack_name: stack.name, ok: false, error: in_res.error } }
+  in_res := resolve_inputs(arena, stack_in, cli_vars, vars_file)
+  if !in_res.ok { return StackPlan{ stack_name: stack_in.name, ok: false, error: in_res.error } }
+
+  // 0a. Evaluate read-only `data` sources so `${data.<name>.<attr>}` is available everywhere.
+  ds_res := evaluate_data_sources(arena, stack_in, in_res.inputs, store)
+  if !ds_res.ok { return StackPlan{ stack_name: stack_in.name, ok: false, error: ds_res.error } }
+
+  // 0b. Expand dynamic `when`, `count`, and `for_each` resources.
+  exp_res := expand_stack_dynamic(arena, stack_in, in_res.inputs, ds_res.entries, store)
+  if !exp_res.ok { return StackPlan{ stack_name: stack_in.name, ok: false, error: exp_res.error } }
+  stack := mem.push<StackSpec>(arena)
+  stack.* = exp_res.stack
+
   graph := build_graph(arena, stack)
   if !graph.ok { return StackPlan{ stack_name: stack.name, ok: false, error: graph.error } }
 
-  tracked := list_resources(arena, store) catch []
-  live_outs := build_live_outputs_map(arena, tracked)
+  raw_tracked := list_resources(arena, store) catch []
+  // Simulate declarative `moved` blocks in-memory for planning (zero destroy+recreate!).
+  tracked_arr := array.make<ResourceState>(arena)
+  for rt in raw_tracked { array.push(&tracked_arr, rt) }
 
   items := array.make<ResourcePlanItem>(arena)
   creates: usize = 0
   updates: usize = 0
+  moves: usize = 0
   drifts: usize = 0
   destroys: usize = 0
   unchanged: usize = 0
+
+  for m in stack.moved {
+    from_idx := tracked_arr.items.len
+    to_exists := false
+    for i in 0..tracked_arr.items.len {
+      if bytes.equal(tracked_arr.items[i].address, m.from_addr) { from_idx = i }
+      if bytes.equal(tracked_arr.items[i].address, m.to_addr) { to_exists = true }
+    }
+    if from_idx < tracked_arr.items.len && !to_exists {
+      rk := tracked_arr.items[from_idx].kind
+      tracked_arr.items[from_idx].address = m.to_addr
+      moves += 1
+      array.push(&items, ResourcePlanItem{
+        kind: .Move,
+        address: m.to_addr,
+        resource_kind: rk,
+        summary: strings.format(arena, "moved from '{}' -> '{}' (in-place state migration)", m.from_addr, m.to_addr),
+      })
+    }
+  }
+  tracked := tracked_arr.items
+  live_outs := build_live_outputs_map(arena, tracked)
+  for de in ds_res.entries { array.push(&live_outs, de) }
 
   // 1. Evaluate desired resources in topological order
   for addr in graph.apply_order {
@@ -437,10 +476,11 @@ pub fn plan_stack_opts(
     items: items.items,
     creates: creates,
     updates: updates,
+    moves: moves,
     drifts: drifts,
     destroys: destroys,
     unchanged: unchanged,
-    has_changes: (creates + updates + drifts + destroys) > 0,
+    has_changes: (creates + updates + moves + drifts + destroys) > 0,
     ok: true,
   }
 }
@@ -485,6 +525,10 @@ pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
         sym = "~"
         col = c_yellow
       }
+      .Move => {
+        sym = ">"
+        col = c_yellow
+      }
       .DriftRepair => {
         sym = "!"
         col = c_magenta
@@ -506,19 +550,36 @@ pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
       strings.append(arena, &b, strings.format(arena, "      {}{}{}\n", dcol, d, c_reset))
     }
   }
-  strings.append(
-    arena,
-    &b,
-    strings.format(
-    arena,
-    "Plan: {} create, {} update, {} drift, {} destroy, {} unchanged\n",
-    plan.creates,
-    plan.updates,
-    plan.drifts,
-    plan.destroys,
-    plan.unchanged,
-  ),
-  )
+  if plan.moves > 0 {
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "Plan: {} create, {} update, {} move, {} drift, {} destroy, {} unchanged\n",
+      plan.creates,
+      plan.updates,
+      plan.moves,
+      plan.drifts,
+      plan.destroys,
+      plan.unchanged,
+    ),
+    )
+  } else {
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "Plan: {} create, {} update, {} drift, {} destroy, {} unchanged\n",
+      plan.creates,
+      plan.updates,
+      plan.drifts,
+      plan.destroys,
+      plan.unchanged,
+    ),
+    )
+  }
   return strings.bytes(&b)
 }
 
@@ -592,7 +653,7 @@ pub fn apply_stack(
 pub fn apply_stack_opts(
   arena: *mem.Arena,
   store: *const StateStore,
-  stack: *const StackSpec,
+  stack_in: *const StackSpec,
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
@@ -603,16 +664,46 @@ pub fn apply_stack_opts(
   }
   defer release_lock(store)
 
-  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
-  if !in_res.ok { return ApplyResult{ ok: false, error: in_res.error } }
-  graph := build_graph(arena, stack)
-  if !graph.ok { return ApplyResult{ ok: false, error: graph.error } }
-
-  plan := plan_stack_opts(arena, store, stack, cli_vars, vars_file, opts)
+  plan := plan_stack_opts(arena, store, stack_in, cli_vars, vars_file, opts)
   if !plan.ok { return ApplyResult{ ok: false, error: plan.error } }
+
+  in_res := resolve_inputs(arena, stack_in, cli_vars, vars_file)
+  if !in_res.ok { return ApplyResult{ ok: false, error: in_res.error } }
+
+  // 0a. Execute declarative `moved` blocks atomically in state before reconciling resources!
+  empty_rs := ResourceState{}
+  for m in stack_in.moved {
+    has_from := true
+    _ = get_resource(arena, store, m.from_addr) catch {
+      has_from = false
+      break empty_rs
+    }
+    has_to := true
+    _ = get_resource(arena, store, m.to_addr) catch {
+      has_to = false
+      break empty_rs
+    }
+    if has_from && !has_to {
+      move_resource(arena, store, m.from_addr, m.to_addr) catch {
+        return ApplyResult{ plan: plan, ok: false, error: strings.format(arena, "failed to migrate moved resource '{}' -> '{}'", m.from_addr, m.to_addr) }
+      }
+    }
+  }
+
+  // 0b. Evaluate read-only `data` sources & expand `when`/`count`/`for_each`.
+  ds_res := evaluate_data_sources(arena, stack_in, in_res.inputs, store)
+  if !ds_res.ok { return ApplyResult{ plan: plan, ok: false, error: ds_res.error } }
+  exp_res := expand_stack_dynamic(arena, stack_in, in_res.inputs, ds_res.entries, store)
+  if !exp_res.ok { return ApplyResult{ plan: plan, ok: false, error: exp_res.error } }
+  stack := mem.push<StackSpec>(arena)
+  stack.* = exp_res.stack
+
+  graph := build_graph(arena, stack)
+  if !graph.ok { return ApplyResult{ plan: plan, ok: false, error: graph.error } }
 
   tracked := list_resources(arena, store) catch []
   live_outs := build_live_outputs_map(arena, tracked)
+  for de in ds_res.entries { array.push(&live_outs, de) }
 
   created: usize = 0
   updated: usize = 0
@@ -867,10 +958,14 @@ pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *c
   graph := build_graph(arena, stack)
   tracked := list_resources(arena, store) catch []
 
-  // Enforce lifecycle.prevent_destroy BEFORE deleting any resource.
+  // Enforce lifecycle.prevent_destroy BEFORE deleting any resource (including expanded `addr[idx]` instances).
   for st in tracked {
     if opts.targets.len > 0 && !str_in_slice(opts.targets, st.address) { continue }
     sp := find_resource_spec(stack, st.address)
+    if sp == nil {
+      br := bytes.find(st.address, "[") catch st.address.len
+      if br < st.address.len { sp = find_resource_spec(stack, st.address[..br]) }
+    }
     if sp != nil && sp.lifecycle.prevent_destroy {
       return DestroyResult{
         ok: false,
@@ -880,6 +975,28 @@ pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *c
   }
 
   destroyed: usize = 0
+
+  // 0. Destroy dynamically-expanded (`addr[key]`) or orphaned resources in reverse order FIRST
+  // so children created via `count`/`for_each` are cleaned up before their parent resources!
+  if opts.targets.len == 0 {
+    i := tracked.len
+    for i > 0 {
+      i -= 1
+      st := &tracked[i]
+      if find_resource_spec(stack, st.address) != nil { continue }
+      del := provider_delete(arena, stack, st)
+      if !del.ok {
+        return DestroyResult{
+          destroyed: destroyed,
+          ok: false,
+          error: strings.format(arena, "destroy '{}': {}", st.address, del.error),
+        }
+      }
+      _ = delete_resource(store, st.address) catch {}
+      destroyed += 1
+    }
+    tracked = list_resources(arena, store) catch []
+  }
 
   // 1. Destroy resources wave-by-wave in reverse topological order (parallel within each wave)
   if graph.ok {

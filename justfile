@@ -79,7 +79,8 @@ site:
     {{dyn}} build site --release --output build/dam-site
     ./build/dam-site . build/site
 
-# Run full verification suite (schemas, unit tests, build, live smoke + podman/desk integration)
+# Run full verification suite (schemas, unit tests, build, live smoke + v0.8 + podman/desk integration)
 verify: test build
     ./scripts/smoke.sh ./build/dam
+    ./scripts/smoke_v08.sh ./build/dam ./build/dam-provider-aws
     ./scripts/smoke_podman_and_desk.sh ./build/dam ./build/dam-provider-podman ../desk/build/desk

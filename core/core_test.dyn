@@ -263,3 +263,148 @@ fn test_concise_inputs_flat_props_and_provider_map() {
   ds := destroy_stack(arena, &store, &loaded.stack)
   testing.expect(ds.ok, ds.error)
 }
+
+fn test_count_for_each_and_when_expansion() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = dyn-expand\ninputs {\n  workers = 2\n  enable_extra = false\n}\nresources {\n  base_dir {\n    kind = local.dir\n    path = \"/tmp/dam-dyn-expand\"\n  }\n  worker {\n    kind = local.file\n    count = \"${input.workers}\"\n    depends_on = base_dir\n    path = \"/tmp/dam-dyn-expand/worker-${each.index}.txt\"\n    content = \"idx=${each.index}\"\n  }\n  zone_cfg {\n    kind = local.file\n    for_each { us = \"10.0.1.0/24\", eu = \"10.0.2.0/24\" }\n    depends_on = base_dir\n    path = \"/tmp/dam-dyn-expand/zone-${each.key}.txt\"\n    content = \"${each.key}=${each.value}\"\n  }\n  optional_flag {\n    kind = local.file\n    when = \"${input.enable_extra}\"\n    depends_on = base_dir\n    path = \"/tmp/dam-dyn-expand/extra.txt\"\n    content = \"extra\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "expand.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  ap := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap.ok, ap.error)
+  testing.expect(ap.created == 5, "1 dir + 2 count workers + 2 for_each zones (when=false omitted)")
+
+  empty_b: []u8
+  w1 := fs.read_all(arena, "/tmp/dam-dyn-expand/worker-1.txt", 1024) catch empty_b
+  testing.expect(bytes.equal(w1, "idx=1"), "count each.index substituted")
+  eu := fs.read_all(arena, "/tmp/dam-dyn-expand/zone-eu.txt", 1024) catch empty_b
+  testing.expect(bytes.equal(eu, "eu=10.0.2.0/24"), "for_each key+value substituted")
+  testing.expect(!fs.exists("/tmp/dam-dyn-expand/extra.txt"), "when=false resource skipped")
+
+  // Scale count down to 1 & enable optional_flag via --var
+  vars: [2]KvPair = [
+    KvPair{ key: "workers", value: "1" },
+    KvPair{ key: "enable_extra", value: "true" },
+  ]
+  ap2 := apply_stack(arena, &store, &loaded.stack, vars[..], nil)
+  testing.expect(ap2.ok, ap2.error)
+  testing.expect(ap2.created == 1 && ap2.destroyed == 1, "created optional_flag and destroyed orphaned worker[1]")
+  testing.expect(fs.exists("/tmp/dam-dyn-expand/extra.txt"), "when=true resource created")
+  testing.expect(!fs.exists("/tmp/dam-dyn-expand/worker-1.txt"), "scaled-down worker[1] destroyed")
+
+  ds := destroy_stack(arena, &store, &loaded.stack)
+  testing.expect(ds.ok, ds.error)
+}
+
+fn test_readonly_data_sources() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  _ = fs.make_directory_all("/tmp/dam-data-test") catch {}
+  _ = fs.write_all("/tmp/dam-data-test/seed.txt", "hello-from-data") catch {}
+  defer {
+    _ = fs.remove("/tmp/dam-data-test/seed.txt") catch {}
+    _ = fs.remove("/tmp/dam-data-test/out.txt") catch {}
+    _ = fs.remove_directory("/tmp/dam-data-test") catch {}
+  }
+
+  src := "name = data-unit\ndata {\n  seed {\n    kind = local.file\n    path = \"/tmp/dam-data-test/seed.txt\"\n  }\n  cmd {\n    kind = local.exec\n    cmd = \"echo data-exec-ok\"\n  }\n}\nresources {\n  out {\n    kind = local.file\n    path = \"/tmp/dam-data-test/out.txt\"\n    content = \"${data.seed.content}|${data.cmd.stdout}\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "data.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  ap := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap.ok, ap.error)
+  empty_b: []u8
+  got := fs.read_all(arena, "/tmp/dam-data-test/out.txt", 1024) catch empty_b
+  testing.expect(bytes.equal(got, "hello-from-data|data-exec-ok"), "data.file + data.exec interpolated cleanly")
+  // Verify only the managed resource is tracked in state (data sources are read-only!)
+  tracked := list_resources(arena, &store) catch []
+  testing.expect(tracked.len == 1 && bytes.equal(tracked[0].address, "out"), "data sources not owned in state")
+}
+
+fn test_declarative_moved_blocks_no_recreate() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  _ = fs.make_directory_all("/tmp/dam-moved-test") catch {}
+  defer {
+    _ = fs.remove("/tmp/dam-moved-test/f.txt") catch {}
+    _ = fs.remove_directory("/tmp/dam-moved-test") catch {}
+  }
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src_v1 := "name = mv-unit\nresources {\n  old_file {\n    kind = local.file\n    path = \"/tmp/dam-moved-test/f.txt\"\n    content = \"stable\"\n  }\n}\n"
+  l1 := parse_stack_source(arena, src_v1, "v1.dcf")
+  testing.expect(l1.ok, l1.error)
+  a1 := apply_stack(arena, &store, &l1.stack, [], nil)
+  testing.expect(a1.ok && a1.created == 1, a1.error)
+
+  // Refactor resource address from old_file -> new_file using declarative `moved`!
+  src_v2 := "name = mv-unit\nmoved = [\n  { from = old_file, to = new_file }\n]\nresources {\n  new_file {\n    kind = local.file\n    path = \"/tmp/dam-moved-test/f.txt\"\n    content = \"stable\"\n  }\n}\n"
+  l2 := parse_stack_source(arena, src_v2, "v2.dcf")
+  testing.expect(l2.ok, l2.error)
+  p2 := plan_stack(arena, &store, &l2.stack, [], nil)
+  testing.expect(p2.ok, p2.error)
+  testing.expect(p2.moves == 1 && p2.creates == 0 && p2.destroys == 0, "moved block plans zero destroy/recreate")
+
+  a2 := apply_stack(arena, &store, &l2.stack, [], nil)
+  testing.expect(a2.ok && a2.created == 0 && a2.destroyed == 0, "moved block applied cleanly in-place")
+  tracked := list_resources(arena, &store) catch []
+  testing.expect(tracked.len == 1 && bytes.equal(tracked[0].address, "new_file"), "state now tracks new_file")
+}
+
+fn test_saved_plan_file_and_drift_rejection() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  _ = fs.make_directory_all("/tmp/dam-planfile-test") catch {}
+  defer {
+    _ = fs.remove("/tmp/dam-planfile-test/plan.json") catch {}
+    _ = fs.remove("/tmp/dam-planfile-test/f.txt") catch {}
+    _ = fs.remove_directory("/tmp/dam-planfile-test") catch {}
+  }
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src := "name = pf-unit\nresources {\n  f {\n    kind = local.file\n    path = \"/tmp/dam-planfile-test/f.txt\"\n    content = \"v1\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "pf.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  plan := plan_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(plan.ok, plan.error)
+
+  empty_opts := EngineOptions{}
+  save_ok := true
+  save_plan_file(arena, "/tmp/dam-planfile-test/plan.json", "pf.dcf", &loaded.stack, &store, [], &empty_opts, &plan) catch { save_ok = false }
+  testing.expect(save_ok, "save_plan_file succeeded")
+
+  pf := load_plan_file(arena, "/tmp/dam-planfile-test/plan.json")
+  testing.expect(pf.ok && pf.creates == 1, pf.error)
+  testing.expect(verify_saved_plan(arena, &pf, &loaded.stack, &store).len == 0, "fresh saved plan verifies cleanly")
+
+  // Apply mutates state -> saved plan must now be REJECTED as stale!
+  ap := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap.ok, ap.error)
+  stale_err := verify_saved_plan(arena, &pf, &loaded.stack, &store)
+  testing.expect(stale_err.len > 0 && bytes.contains(stale_err, "stale plan file"), "stale saved plan rejected after state drift")
+}

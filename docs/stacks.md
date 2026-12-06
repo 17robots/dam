@@ -8,7 +8,49 @@ Reference inputs, secrets, and upstream resource outputs directly inside string 
 
 - `${input.<name>}` — typed stack input (overridable via `--var k=v` or `--vars-file f.dcf`)
 - `${secret.<name>}` — decrypted AEAD secret from state (never written in plaintext to state snapshots)
+- `${data.<name>.<attr>}` — attribute from a read-only `data` source (queried live, never owned or destroyed)
 - `${ref.<resource>.<attr>}` — output attribute from another resource (automatically adds a DAG edge!)
+- `${each.index}`, `${each.key}`, `${each.value}` — dynamic expansion variables inside `count` / `for_each` resources
+
+## Dynamic Resources (`count`, `for_each`, `when`), `data` Sources & `moved` Blocks
+
+```dcf
+data {
+  ubuntu { kind = aws.ami, name_filter = "ubuntu-24.04" }
+}
+
+moved = [
+  { from = old_vpc, to = main_vpc }
+]
+
+resources {
+  main_vpc { kind = aws.vpc, cidr_block = "10.0.0.0/16" }
+
+  subnet {
+    kind = aws.subnet
+    for_each { a = "10.0.1.0/24", b = "10.0.2.0/24" }
+    vpc_id = "${ref.main_vpc.vpc_id}"
+    cidr_block = "${each.value}"
+    az = "us-east-1${each.key}"
+  }
+
+  worker {
+    kind = aws.ec2_instance
+    count = "${input.worker_count}"
+    when = "${input.enable_workers}"
+    name = "worker-${each.index}"
+    ami = "${data.ubuntu.image_id}"
+  }
+}
+```
+
+## Saved Checksummed Plans (GitOps / PR Safety)
+
+```bash
+dam plan infra/prod.dcf --out prod.plan.json
+# After PR review, apply that exact plan (aborts if stack or live state drifted!):
+dam apply prod.plan.json
+```
 
 Dam validates the dependency graph at plan time, rejects cycles, applies in topological order, and destroys in reverse topological order. Inspect the graph with `dam graph infra.dcf` (or `--dot` for Graphviz).
 

@@ -1,0 +1,353 @@
+// Dynamic resource expansion (`count`, `for_each`, `when`) and read-only `data` source evaluation for dam.
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+use dcf "../deps/dcf"
+
+pub struct ExpandStackResult {
+  stack: StackSpec,
+  ok: bool,
+  error: str,
+}
+
+fn subst_each_str(arena: *mem.Arena, text: str, each_key: str, each_val: str, each_idx: str) str {
+  if !bytes.contains(text, "${each.") { return text }
+  out := strings.Builder{}
+  i: usize = 0
+  for i < text.len {
+    if i + 7 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      close := i + 2
+      for close < text.len && text[close] != '}' { close += 1 }
+      if close < text.len {
+        tok := trim_ascii(text[i + 2..close])
+        if bytes.equal(tok, "each.key") {
+          strings.append(arena, &out, each_key)
+          i = close + 1
+          continue
+        }
+        if bytes.equal(tok, "each.value") {
+          strings.append(arena, &out, each_val)
+          i = close + 1
+          continue
+        }
+        if bytes.equal(tok, "each.index") {
+          strings.append(arena, &out, each_idx)
+          i = close + 1
+          continue
+        }
+      }
+    }
+    ch: [1]u8 = [text[i]]
+    strings.append(arena, &out, ch[..])
+    i += 1
+  }
+  return strings.bytes(&out)
+}
+
+fn subst_each_dcf(arena: *mem.Arena, val: *const dcf.Value, each_key: str, each_val_node: *const dcf.Value, each_val_txt: str, each_idx: str) *dcf.Value {
+  if val == nil { return nil }
+  case dcf.kind(val) {
+    .String => {
+      // Exact `${each.value}` token preserves typed DCF values (int/bool/table/list)!
+      if bytes.equal(trim_ascii(val.text), "${each.value}") && each_val_node != nil {
+        return clone_dcf_node(arena, each_val_node)
+      }
+      return make_string_val(arena, subst_each_str(arena, val.text, each_key, each_val_txt, each_idx))
+    }
+    .List => {
+      out := make_list_val(arena)
+      it := val.first
+      for it != nil {
+        list_add(out, subst_each_dcf(arena, it, each_key, each_val_node, each_val_txt, each_idx))
+        it = it.next
+      }
+      return out
+    }
+    .Table => {
+      out := make_table_val(arena)
+      ch := val.first
+      for ch != nil {
+        table_add(out, ch.key, subst_each_dcf(arena, ch, each_key, each_val_node, each_val_txt, each_idx))
+        ch = ch.next
+      }
+      return out
+    }
+    _ => return clone_dcf_node(arena, val)
+  }
+}
+
+fn eval_bool_cond(v: *const dcf.Value) bool {
+  case dcf.kind(v) {
+    .Bool => return v.boolean
+    .Integer => return v.magnitude != 0
+    .String => {
+      t := trim_ascii(v.text)
+      if t.len == 0 || bytes.equal(t, "false") || bytes.equal(t, "0") || bytes.equal(t, "no") { return false }
+      return true
+    }
+    _ => return true
+  }
+}
+
+// Expands `when`, `count`, and `for_each` across `stack.resources`, returning a concrete flat `StackSpec`.
+pub fn expand_stack_dynamic(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  inputs: []const InputValue,
+  live_data: []const ResourceOutputsEntry,
+  store: *const StateStore,
+) ExpandStackResult {
+  out := stack.*
+  expanded := array.make<ResourceSpec>(arena)
+
+  for r in stack.resources {
+    // 1. Evaluate conditional `when`
+    if r.when_val != nil {
+      ev_w := eval_value(arena, r.when_val, inputs, live_data, store, false, false)
+      if !ev_w.ok {
+        return ExpandStackResult{ ok: false, error: strings.format(arena, "resource '{}' `when` error: {}", r.address, ev_w.error) }
+      }
+      if !eval_bool_cond(ev_w.value) { continue }
+    }
+
+    if r.count_val != nil && r.for_each_val != nil {
+      return ExpandStackResult{
+        ok: false,
+        error: strings.format(arena, "resource '{}' cannot set both `count` and `for_each`", r.address),
+      }
+    }
+
+    // 2. Expand `count`
+    if r.count_val != nil {
+      ev_c := eval_value(arena, r.count_val, inputs, live_data, store, false, false)
+      if !ev_c.ok {
+        return ExpandStackResult{ ok: false, error: strings.format(arena, "resource '{}' `count` error: {}", r.address, ev_c.error) }
+      }
+      cnt: u64 = 0
+      if dcf.kind(ev_c.value) == .Integer && !ev_c.value.negative {
+        cnt = ev_c.value.magnitude
+      } else if dcf.kind(ev_c.value) == .String {
+        cnt = parse.value<u64>(trim_ascii(ev_c.value.text)) catch {
+          return ExpandStackResult{ ok: false, error: strings.format(arena, "resource '{}' `count` must evaluate to a non-negative integer, got '{}'", r.address, ev_c.value.text) }
+        }
+      } else {
+        return ExpandStackResult{ ok: false, error: strings.format(arena, "resource '{}' `count` must be a non-negative integer", r.address) }
+      }
+      for idx in 0..#cast(usize, cnt) {
+        idx_s := strings.format(arena, "{}", idx)
+        inst := r
+        inst.address = strings.format(arena, "{}[{}]", r.address, idx_s)
+        inst.count_val = nil
+        inst.for_each_val = nil
+        inst.when_val = nil
+        inst.props = subst_each_dcf(arena, r.props, idx_s, nil, idx_s, idx_s)
+        if r.depends_on.len > 0 {
+          deps := array.make<str>(arena)
+          for d in r.depends_on { array.push(&deps, subst_each_str(arena, d, idx_s, idx_s, idx_s)) }
+          inst.depends_on = deps.items
+        }
+        if r.triggers.len > 0 {
+          tr := array.make<KvPair>(arena)
+          for kv in r.triggers {
+            array.push(&tr, KvPair{ key: kv.key, value: subst_each_str(arena, kv.value, idx_s, idx_s, idx_s) })
+          }
+          inst.triggers = tr.items
+        }
+        array.push(&expanded, inst)
+      }
+      continue
+    }
+
+    // 3. Expand `for_each` (list of strings or key-value map)
+    if r.for_each_val != nil {
+      ev_fe := eval_value(arena, r.for_each_val, inputs, live_data, store, false, false)
+      if !ev_fe.ok {
+        return ExpandStackResult{ ok: false, error: strings.format(arena, "resource '{}' `for_each` error: {}", r.address, ev_fe.error) }
+      }
+      fe := ev_fe.value
+      if dcf.kind(fe) == .List {
+        idx: usize = 0
+        it := fe.first
+        for it != nil {
+          k := value_to_interp_text(arena, it)
+          idx_s := strings.format(arena, "{}", idx)
+          inst := r
+          inst.address = strings.format(arena, "{}[{}]", r.address, k)
+          inst.count_val = nil
+          inst.for_each_val = nil
+          inst.when_val = nil
+          inst.props = subst_each_dcf(arena, r.props, k, it, k, idx_s)
+          if r.depends_on.len > 0 {
+            deps := array.make<str>(arena)
+            for d in r.depends_on { array.push(&deps, subst_each_str(arena, d, k, k, idx_s)) }
+            inst.depends_on = deps.items
+          }
+          if r.triggers.len > 0 {
+            tr := array.make<KvPair>(arena)
+            for kv in r.triggers {
+              array.push(&tr, KvPair{ key: kv.key, value: subst_each_str(arena, kv.value, k, k, idx_s) })
+            }
+            inst.triggers = tr.items
+          }
+          array.push(&expanded, inst)
+          idx += 1
+          it = it.next
+        }
+        continue
+      } else if dcf.kind(fe) == .Table {
+        idx: usize = 0
+        ch := fe.first
+        for ch != nil {
+          k := ch.key
+          v_txt := value_to_interp_text(arena, ch)
+          idx_s := strings.format(arena, "{}", idx)
+          inst := r
+          inst.address = strings.format(arena, "{}[{}]", r.address, k)
+          inst.count_val = nil
+          inst.for_each_val = nil
+          inst.when_val = nil
+          inst.props = subst_each_dcf(arena, r.props, k, ch, v_txt, idx_s)
+          if r.depends_on.len > 0 {
+            deps := array.make<str>(arena)
+            for d in r.depends_on { array.push(&deps, subst_each_str(arena, d, k, v_txt, idx_s)) }
+            inst.depends_on = deps.items
+          }
+          if r.triggers.len > 0 {
+            tr := array.make<KvPair>(arena)
+            for kv in r.triggers {
+              array.push(&tr, KvPair{ key: kv.key, value: subst_each_str(arena, kv.value, k, v_txt, idx_s) })
+            }
+            inst.triggers = tr.items
+          }
+          array.push(&expanded, inst)
+          idx += 1
+          ch = ch.next
+        }
+        continue
+      } else {
+        return ExpandStackResult{
+          ok: false,
+          error: strings.format(arena, "resource '{}' `for_each` must evaluate to a list or table", r.address),
+        }
+      }
+    }
+
+    array.push(&expanded, r)
+  }
+
+  out.resources = expanded.items
+  return ExpandStackResult{ stack: out, ok: true }
+}
+
+pub struct DataEvalResult {
+  entries: []ResourceOutputsEntry,
+  ok: bool,
+  error: str,
+}
+
+// Evaluates all read-only `data` sources without creating, modifying, or storing managed state.
+pub fn evaluate_data_sources(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  inputs: []const InputValue,
+  store: *const StateStore,
+) DataEvalResult {
+  outs := array.make<ResourceOutputsEntry>(arena)
+  for ds in stack.data_sources {
+    ev := eval_value(arena, ds.props, inputs, outs.items, store, false, false)
+    if !ev.ok {
+      return DataEvalResult{ ok: false, error: strings.format(arena, "data '{}': {}", ds.name, ev.error) }
+    }
+    res := provider_read_data(arena, stack, &ds, ev.value)
+    if !res.ok {
+      return DataEvalResult{ ok: false, error: strings.format(arena, "data '{}' ({}): {}", ds.name, ds.kind, res.error) }
+    }
+    array.push(&outs, ResourceOutputsEntry{
+      address: strings.format(arena, "data.{}", ds.name),
+      outputs: res.outputs,
+    })
+  }
+  return DataEvalResult{ entries: outs.items, ok: true }
+}
+
+// Built-in local + HTTP provider read-only data source dispatcher.
+pub fn provider_read_data(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  ds: *const DataSourceSpec,
+  props: *const dcf.Value,
+) ProviderResult {
+  if bytes.equal(ds.provider_name, "local") {
+    if bytes.equal(ds.resource_type, "file") {
+      raw_path := val_str(dcf.get(props, "path"), "")
+      if raw_path.len == 0 { return ProviderResult{ ok: false, error: "data local.file requires `path`" } }
+      full := resolve_stack_path(arena, stack.base_dir, raw_path)
+      tbl := make_table_val(arena)
+      table_add(tbl, "path", make_string_val(arena, full))
+      if !fs.exists(full) {
+        table_add(tbl, "exists", make_string_val(arena, "false"))
+        table_add(tbl, "content", make_string_val(arena, ""))
+        return ProviderResult{ ok: true, exists: false, outputs: tbl }
+      }
+      data := fs.read_all(arena, full, 4 * mem.MiB) catch {
+        return ProviderResult{ ok: false, error: strings.format(arena, "cannot read file '{}'", full) }
+      }
+      table_add(tbl, "exists", make_string_val(arena, "true"))
+      table_add(tbl, "content", make_string_val(arena, data))
+      table_add(tbl, "sha256", make_string_val(arena, short_hash(arena, data)))
+      return ProviderResult{ ok: true, exists: true, provider_id: full, outputs: tbl }
+    }
+    if bytes.equal(ds.resource_type, "env") {
+      ename := val_str(dcf.get(props, "name"), "")
+      if ename.len == 0 { return ProviderResult{ ok: false, error: "data local.env requires `name`" } }
+      fallback := val_str(dcf.get(props, "default"), "")
+      empty_e: []u8
+      got := process.environment(arena, ename) catch empty_e
+      found := got.len > 0
+      val: str = got
+      if !found { val = fallback }
+      tbl := make_table_val(arena)
+      table_add(tbl, "name", make_string_val(arena, ename))
+      table_add(tbl, "value", make_string_val(arena, val))
+      ex_s: str = "false"
+      if found { ex_s = "true" }
+      table_add(tbl, "exists", make_string_val(arena, ex_s))
+      return ProviderResult{ ok: true, exists: found, provider_id: ename, outputs: tbl }
+    }
+    if bytes.equal(ds.resource_type, "exec") {
+      cmd := val_str(dcf.get(props, "cmd"), "")
+      if cmd.len == 0 { return ProviderResult{ ok: false, error: "data local.exec requires `cmd`" } }
+      argv: [3][]const u8 = ["/bin/sh", "-c", cmd]
+      cap := process.capture(
+        arena,
+        "/bin/sh",
+        argv[..],
+        process.Options{ directory: stack.base_dir, group: true },
+        process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 512 * 1024, error_limit: 64 * 1024 },
+      ) catch {
+        return ProviderResult{ ok: false, error: "data local.exec failed to run command" }
+      }
+      if !cap.exit.finished || cap.exit.code != 0 {
+        return ProviderResult{ ok: false, error: strings.format(arena, "data local.exec exited {}: {}", cap.exit.code, trim_ascii(cap.errors)) }
+      }
+      tbl := make_table_val(arena)
+      table_add(tbl, "stdout", make_string_val(arena, trim_ascii(cap.output)))
+      table_add(tbl, "exit_code", make_string_val(arena, "0"))
+      return ProviderResult{ ok: true, exists: true, provider_id: cmd, outputs: tbl }
+    }
+    return ProviderResult{ ok: false, error: strings.format(arena, "unsupported local data source '{}'", ds.kind) }
+  }
+
+  // Delegate cloud/plugin data lookups to provider's read-only `/read` endpoint
+  prov := find_provider_spec(stack, ds.provider_name)
+  if prov == nil || !bytes.equal(prov.kind, "http") {
+    return ProviderResult{ ok: false, error: strings.format(arena, "unknown provider '{}' for data source '{}'", ds.provider_name, ds.name) }
+  }
+  return http_provider_call(arena, prov, "/read", stack.base_dir, strings.format(arena, "data.{}", ds.name), ds.kind, "", props)
+}

@@ -1,0 +1,284 @@
+// S3-Compatible Object-Store Remote State Backend (AWS S3, Cloudflare R2, MinIO, LocalStack)
+// with pure-Dyn AWS SigV4 signing & `.lock` concurrency lock object + `dam workspace` helpers.
+
+use "core/bytes"
+use "core/crypto/hmac"
+use "core/crypto/sha256"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+pub struct S3StateConn {
+  enabled: bool,
+  locked: bool,
+  bucket: str,
+  key: str,
+  lock_key: str,
+  region: str,
+  endpoint: str,
+  access_key: str,
+  secret_key: str,
+}
+
+struct S3Resp {
+  status: u16,
+  body: str,
+  ok: bool,
+}
+
+fn s3_hex(arena: *mem.Arena, data: []const u8) str {
+  digits := "0123456789abcdef"
+  buf := mem.push_array<u8>(arena, data.len * 2)
+  for i in 0..data.len {
+    b := data[i]
+    buf[i * 2] = digits[#cast(usize, (b >> 4) & 0x0f)]
+    buf[i * 2 + 1] = digits[#cast(usize, b & 0x0f)]
+  }
+  return buf
+}
+
+fn s3_sha256_hex(arena: *mem.Arena, data: []const u8) str {
+  d: [32]u8
+  _ = sha256.sum(d[..], data)
+  return s3_hex(arena, d[..])
+}
+
+fn s3_inherit_env(arena: *mem.Arena) [][]const u8 {
+  env := array.make<[]const u8>(arena)
+  keys: [6]str = ["PATH", "HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY"]
+  empty_e: []u8
+  for k in keys {
+    v := process.environment(arena, k) catch empty_e
+    if v.len > 0 { array.push(&env, strings.format(arena, "{}={}", k, v)) }
+  }
+  return env.items
+}
+
+fn s3_object_url(arena: *mem.Arena, c: *const S3StateConn, key: str) str {
+  clean_key := key
+  for clean_key.len > 0 && clean_key[0] == '/' { clean_key = clean_key[1..] }
+  if c.endpoint.len > 0 {
+    ep := c.endpoint
+    for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
+    return strings.format(arena, "{}/{}/{}", ep, c.bucket, clean_key)
+  }
+  return strings.format(arena, "https://{}.s3.{}.amazonaws.com/{}", c.bucket, c.region, clean_key)
+}
+
+fn s3_host_of(url: str) str {
+  rest := url
+  if bytes.starts_with(rest, "https://") {
+    rest = rest[8..]
+  } else if bytes.starts_with(rest, "http://") {
+    rest = rest[7..]
+  }
+  for i in 0..rest.len {
+    if rest[i] == '/' { return rest[..i] }
+  }
+  return rest
+}
+
+fn s3_path_of(url: str) str {
+  rest := url
+  if bytes.starts_with(rest, "https://") {
+    rest = rest[8..]
+  } else if bytes.starts_with(rest, "http://") {
+    rest = rest[7..]
+  }
+  for i in 0..rest.len {
+    if rest[i] == '/' { return rest[i..] }
+  }
+  return "/"
+}
+
+fn s3_signed_request(arena: *mem.Arena, c: *const S3StateConn, method: str, key: str, body: str) S3Resp {
+  empty_e: []u8
+  curl_bin := process.find_executable(arena, "curl") catch empty_e
+  if curl_bin.len == 0 { return S3Resp{ status: 0, body: "curl not found in PATH", ok: false } }
+
+  url := s3_object_url(arena, c, key)
+  host := s3_host_of(url)
+  path := s3_path_of(url)
+  dt := time.date_time(time.realtime_now(), 0)
+  date_stamp := strings.format(arena, "{:04}{:02}{:02}", dt.year, dt.month, dt.day)
+  amz_date := strings.format(arena, "{}T{:02}{:02}{:02}Z", date_stamp, dt.hour, dt.minute, dt.second)
+  payload_hash := s3_sha256_hex(arena, body)
+
+  canon_headers := strings.format(arena, "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
+  signed_headers := "host;x-amz-content-sha256;x-amz-date"
+  canon_req := strings.format(arena, "{}\n{}\n\n{}\n{}\n{}", method, path, canon_headers, signed_headers, payload_hash)
+  scope := strings.format(arena, "{}/{}/s3/aws4_request", date_stamp, c.region)
+  sts := strings.format(arena, "AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, s3_sha256_hex(arena, canon_req))
+
+  k_secret := strings.format(arena, "AWS4{}", c.secret_key)
+  k_date: [32]u8
+  _ = hmac.sha256(k_date[..], k_secret, date_stamp)
+  k_region: [32]u8
+  _ = hmac.sha256(k_region[..], k_date[..], c.region)
+  k_service: [32]u8
+  _ = hmac.sha256(k_service[..], k_region[..], "s3")
+  k_signing: [32]u8
+  _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
+  sig_raw: [32]u8
+  _ = hmac.sha256(sig_raw[..], k_signing[..], sts)
+  sig_hex := s3_hex(arena, sig_raw[..])
+  auth_hdr := strings.format(arena, "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", c.access_key, scope, signed_headers, sig_hex)
+
+  args := array.make<[]const u8>(arena)
+  array.push(&args, curl_bin)
+  array.push(&args, "-sS")
+  array.push(&args, "-X")
+  array.push(&args, method)
+  array.push(&args, "--max-time")
+  array.push(&args, "30")
+  array.push(&args, "-w")
+  array.push(&args, "\n%{http_code}")
+  array.push(&args, "-H")
+  array.push(&args, strings.format(arena, "Authorization: {}", auth_hdr))
+  array.push(&args, "-H")
+  array.push(&args, strings.format(arena, "X-Amz-Date: {}", amz_date))
+  array.push(&args, "-H")
+  array.push(&args, strings.format(arena, "X-Amz-Content-Sha256: {}", payload_hash))
+  if body.len > 0 {
+    array.push(&args, "--data-raw")
+    array.push(&args, body)
+  }
+  array.push(&args, url)
+
+  cap := process.capture(
+    arena,
+    curl_bin,
+    args.items,
+    process.Options{ environment: s3_inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 35 * time.Second, output_limit: 8 * mem.MiB, error_limit: 64 * 1024 },
+  ) catch {
+    return S3Resp{ status: 0, body: "failed to invoke curl", ok: false }
+  }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    return S3Resp{ status: 0, body: trim_ascii(cap.errors), ok: false }
+  }
+  out := cap.output
+  last_nl := out.len
+  i := out.len
+  for i > 0 {
+    i -= 1
+    if out[i] == '\n' {
+      last_nl = i
+      break
+    }
+  }
+  if last_nl == out.len {
+    st := parse.value<u16>(trim_ascii(out)) catch 0
+    return S3Resp{ status: st, body: "", ok: st >= 200 && st < 300 }
+  }
+  st := parse.value<u16>(trim_ascii(out[last_nl + 1..])) catch 0
+  return S3Resp{ status: st, body: out[..last_nl], ok: st >= 200 && st < 300 }
+}
+
+// Acquires lock object `<key>.lock` and downloads remote S3 state snapshot into `local_db_path`.
+pub fn s3_remote_begin(arena: *mem.Arena, cfg: *const StateS3Config, workspace: str, local_db_path: str) S3StateConn!io.IoErr {
+  if cfg.bucket.len == 0 { return S3StateConn{ enabled: false } }
+  empty_e: []u8
+  ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
+  sk := process.environment(arena, "AWS_SECRET_ACCESS_KEY") catch empty_e
+  if ak.len == 0 || sk.len == 0 { fail .PermissionDenied }
+
+  eff_key := cfg.key
+  if eff_key.len == 0 { eff_key = "dam/state.db" }
+  if workspace.len > 0 && !bytes.equal(workspace, "default") {
+    eff_key = strings.format(arena, "workspaces/{}/{}", workspace, eff_key)
+  }
+  reg := cfg.region
+  if reg.len == 0 { reg = "us-east-1" }
+
+  conn := S3StateConn{
+    enabled: true,
+    locked: false,
+    bucket: cfg.bucket,
+    key: eff_key,
+    lock_key: strings.format(arena, "{}.lock", eff_key),
+    region: reg,
+    endpoint: cfg.endpoint,
+    access_key: ak,
+    secret_key: sk,
+  }
+
+  // Check if lock object already exists
+  chk := s3_signed_request(arena, &conn, "GET", conn.lock_key, "")
+  if chk.status == 200 && trim_ascii(chk.body).len > 0 { fail .WouldBlock }
+  lock_body := strings.format(arena, "{{\"holder\":\"dam-pid-{}\",\"ts\":{}}}", process.process_id(), now_unix_secs())
+  lk := s3_signed_request(arena, &conn, "PUT", conn.lock_key, lock_body)
+  if !lk.ok { fail .InvalidInput }
+  conn.locked = true
+
+  // Pull remote state snapshot (base64-encoded SQLite bytes) if it exists; start fresh on 404!
+  got := s3_signed_request(arena, &conn, "GET", conn.key, "")
+  if got.ok && trim_ascii(got.body).len > 0 {
+    raw_db := base64.decode(arena, trim_ascii(got.body)) catch { fail .InvalidInput }
+    if raw_db.len > 0 {
+      pdir := parent_dir_of(local_db_path)
+      if pdir.len > 0 && !bytes.equal(pdir, ".") && !bytes.equal(pdir, ":memory:") {
+        _ = fs.make_directory_all(pdir) catch {}
+      }
+      try fs.write_all(local_db_path, raw_db)
+    }
+  } else if got.status == 404 && fs.exists(local_db_path) {
+    _ = fs.remove(local_db_path) catch {}
+  }
+  return conn
+}
+
+// Uploads updated local SQLite state snapshot to S3 and releases `<key>.lock`.
+pub fn s3_remote_commit_and_unlock(arena: *mem.Arena, conn: *S3StateConn, local_db_path: str, push_changes: bool) !io.IoErr {
+  if !conn.enabled { return }
+  if push_changes && fs.exists(local_db_path) {
+    raw := try fs.read_all(arena, local_db_path, 32 * mem.MiB)
+    b64 := base64.encode(arena, raw)
+    put := s3_signed_request(arena, conn, "PUT", conn.key, b64)
+    if !put.ok {
+      if conn.locked {
+        _ = s3_signed_request(arena, conn, "DELETE", conn.lock_key, "")
+        conn.locked = false
+      }
+      fail .InvalidInput
+    }
+  }
+  if conn.locked {
+    _ = s3_signed_request(arena, conn, "DELETE", conn.lock_key, "")
+    conn.locked = false
+  }
+}
+
+// --- Workspace management (`.dam/workspace`) ---
+
+pub fn current_workspace(arena: *mem.Arena) str {
+  empty_e: []u8
+  env_ws := process.environment(arena, "DAM_WORKSPACE") catch empty_e
+  if env_ws.len > 0 { return trim_ascii(env_ws) }
+  raw := fs.read_all(arena, ".dam/workspace", 256) catch empty_e
+  ws := trim_ascii(raw)
+  if ws.len == 0 { return "default" }
+  return ws
+}
+
+pub fn set_current_workspace(arena: *mem.Arena, name: str) !io.IoErr {
+  if name.len == 0 { fail .InvalidInput }
+  try fs.make_directory_all(".dam")
+  try fs.write_all(".dam/workspace", strings.format(arena, "{}\n", name))
+}
+
+pub fn workspace_state_path(arena: *mem.Arena, base_path: str, workspace: str) str {
+  if workspace.len == 0 || bytes.equal(workspace, "default") || bytes.equal(base_path, ":memory:") {
+    return base_path
+  }
+  if bytes.contains(base_path, "s3-cache") {
+    return strings.format(arena, ".dam/s3-cache-{}.db", workspace)
+  }
+  return strings.format(arena, ".dam/workspaces/{}/state.db", workspace)
+}

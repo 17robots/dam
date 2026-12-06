@@ -7,17 +7,18 @@
 | `dam init [infra.dcf] [--cloud podman\|aws\|gcp]` | Scaffold a starter stack (`//@schema $dam/stack`). |
 | `dam validate <stack.dcf> [--var k=v] [--vars-file f.dcf]` | Validate DCF schemas, typed inputs, and DAG (rejects cycles). |
 | `dam graph <stack.dcf> [--dot]` | Print topological dependency DAG (plain text or Graphviz DOT). |
-| `dam plan <stack.dcf> [--detailed-exitcode] [--json]` | Detect drift and preview creates/updates/destroys (`--detailed-exitcode`: `0` clean, `2` changes, `1` error). |
-| `dam apply <stack.dcf> [--target ADDR] [--replace ADDR]` | Provision and repair resources in topological DAG order. |
+| `dam plan <stack.dcf> [--out plan.json] [--detailed-exitcode] [--json]` | Detect drift, preview creates/updates/moves/destroys, and optionally save a verified plan file. |
+| `dam apply <stack.dcf\|plan.json> [--target ADDR] [--replace ADDR]` | Provision and repair resources in topological DAG order (or apply an exact saved `plan.json` with drift verification). |
 | `dam refresh <stack.dcf>` | Query live providers to update state and report drift. |
 | `dam destroy <stack.dcf> [--target ADDR]` | Tear down resources in reverse DAG order (honoring `prevent_destroy`). |
 | `dam output [name] [--dcf]` | Print stack outputs (or valid `.dcf` consumable by `desk`). |
 
-## State, Imports, Secrets & Plugins
+## State, Workspaces, Imports, Secrets & Plugins
 
 | Command | Description |
 | --- | --- |
-| `dam state list\|show\|mv\|rm [args]` | Inspect, rename/refactor (`mv`), or drop state entries. |
+| `dam state list\|show\|mv\|rm\|pull\|push [args]` | Inspect, rename/refactor (`mv`), sync, or drop state entries. |
+| `dam workspace show\|list\|new\|select\|delete [name]` | Isolate state cleanly per environment workspace (`default`, `staging`, `prod`). |
 | `dam import <stack.dcf> <addr> <provider_id>` | Adopt an existing live resource into Dam state. |
 | `dam history` | Show recent apply/refresh/destroy runs. |
 | `dam secret set\|get\|list\|rm ...` | Manage AEAD-encrypted stack secrets. |

@@ -1,0 +1,227 @@
+// Saved checksummed plan files (`dam plan --out plan.json` -> `dam apply plan.json`).
+// Guarantees GitOps / PR review safety by verifying that neither the live state nor
+// the stack manifest changed between planning and applying.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+
+pub struct SavedPlanFile {
+  ok: bool,
+  error: str,
+  stack_path: str,
+  stack_name: str,
+  stack_hash: str,
+  state_hash: str,
+  vars: []KvPair,
+  targets: []str,
+  replace: []str,
+  creates: i64,
+  updates: i64,
+  moves: i64,
+  drifts: i64,
+  destroys: i64,
+}
+
+// Computes a deterministic fingerprint over all tracked resource states in `store`.
+pub fn compute_state_fingerprint(arena: *mem.Arena, store: *const StateStore) str {
+  tracked := list_resources(arena, store) catch []
+  if tracked.len == 0 { return short_hash(arena, "empty-state-v1") }
+  // Sort by address for deterministic hashing
+  sorted := array.make<ResourceState>(arena)
+  for r in tracked { array.push(&sorted, r) }
+  for i in 1..sorted.items.len {
+    key := sorted.items[i]
+    j := i
+    for j > 0 {
+      prev := sorted.items[j - 1]
+      less := false
+      n := key.address.len
+      if prev.address.len < n { n = prev.address.len }
+      decided := false
+      for k in 0..n {
+        if key.address[k] != prev.address[k] {
+          less = key.address[k] < prev.address[k]
+          decided = true
+          break
+        }
+      }
+      if !decided { less = key.address.len < prev.address.len }
+      if !less { break }
+      sorted.items[j] = prev
+      j -= 1
+    }
+    sorted.items[j] = key
+  }
+
+  b := strings.Builder{}
+  for r in sorted.items {
+    strings.append(arena, &b, strings.format(arena, "{}|{}|{}|{}\n", r.address, r.kind, r.provider_id, r.props_hash))
+  }
+  return short_hash(arena, strings.bytes(&b))
+}
+
+fn plan_action_name(k: PlanActionKind) str {
+  case k {
+    .Create => return "create"
+    .Update => return "update"
+    .Move => return "move"
+    .DriftRepair => return "drift_repair"
+    .Destroy => return "destroy"
+    .Unchanged => return "unchanged"
+  }
+}
+
+// Writes a checksummed JSON plan file consumable by `dam apply <plan.json>`.
+pub fn save_plan_file(
+  arena: *mem.Arena,
+  out_path: str,
+  stack_path: str,
+  stack: *const StackSpec,
+  store: *const StateStore,
+  cli_vars: []const KvPair,
+  opts: *const EngineOptions,
+  plan: *const StackPlan,
+) !io.IoErr {
+  state_fp := compute_state_fingerprint(arena, store)
+  b := strings.Builder{}
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+    arena,
+    "{{\"format\":\"dam-plan/v1\",\"stack_path\":{},\"stack_name\":{},\"stack_hash\":{},\"state_hash\":{},\"created_at\":{},\"summary\":{{\"creates\":{},\"updates\":{},\"moves\":{},\"drifts\":{},\"destroys\":{},\"unchanged\":{}}},\"vars\":[",
+    json.write_string(arena, stack_path),
+    json.write_string(arena, stack.name),
+    json.write_string(arena, stack.stack_hash),
+    json.write_string(arena, state_fp),
+    now_unix_secs(),
+    plan.creates,
+    plan.updates,
+    plan.moves,
+    plan.drifts,
+    plan.destroys,
+    plan.unchanged,
+  ),
+  )
+  for i in 0..cli_vars.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(
+      arena,
+      &b,
+      strings.format(arena, "{{\"key\":{},\"value\":{}}}", json.write_string(arena, cli_vars[i].key), json.write_string(arena, cli_vars[i].value)),
+    )
+  }
+  strings.append(arena, &b, "],\"targets\":[")
+  for i in 0..opts.targets.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, json.write_string(arena, opts.targets[i]))
+  }
+  strings.append(arena, &b, "],\"replace\":[")
+  for i in 0..opts.replace.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, json.write_string(arena, opts.replace[i]))
+  }
+  strings.append(arena, &b, "],\"actions\":[")
+  for i in 0..plan.items.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    it := &plan.items[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"action\":{},\"address\":{},\"kind\":{},\"old_hash\":{},\"new_hash\":{},\"summary\":{}}}",
+      json.write_string(arena, plan_action_name(it.kind)),
+      json.write_string(arena, it.address),
+      json.write_string(arena, it.resource_kind),
+      json.write_string(arena, it.old_hash),
+      json.write_string(arena, it.new_hash),
+      json.write_string(arena, it.summary),
+    ),
+    )
+  }
+  strings.append(arena, &b, "]}\n")
+  pdir := parent_dir_of(out_path)
+  if pdir.len > 0 && !bytes.equal(pdir, ".") && !bytes.equal(pdir, ":memory:") {
+    try fs.make_directory_all(pdir)
+  }
+  try fs.write_all(out_path, strings.bytes(&b))
+}
+
+// Loads a saved plan file from disk without verifying live state yet.
+pub fn load_plan_file(arena: *mem.Arena, path: str) SavedPlanFile {
+  raw := fs.read_all(arena, path, 8 * mem.MiB) catch {
+    return SavedPlanFile{ ok: false, error: strings.format(arena, "cannot read plan file '{}'", path) }
+  }
+  parsed := json.parse(arena, raw) catch {
+    return SavedPlanFile{ ok: false, error: strings.format(arena, "invalid JSON in plan file '{}'", path) }
+  }
+  fmt := json.get<str>(parsed, "format") catch ""
+  if !bytes.equal(fmt, "dam-plan/v1") {
+    return SavedPlanFile{ ok: false, error: strings.format(arena, "unrecognized plan file format '{}' (expected dam-plan/v1)", fmt) }
+  }
+  vars := array.make<KvPair>(arena)
+  va := json.object_get(parsed, "vars")
+  if json.is_array(va) {
+    it := va.first
+    for it != nil {
+      if json.is_object(it) {
+        k := json.get<str>(it, "key") catch ""
+        v := json.get<str>(it, "value") catch ""
+        if k.len > 0 { array.push(&vars, KvPair{ key: k, value: v }) }
+      }
+      it = it.next
+    }
+  }
+  targets := array.make<str>(arena)
+  ta := json.object_get(parsed, "targets")
+  if json.is_array(ta) {
+    it := ta.first
+    for it != nil {
+      if json.is_string(it) { array.push(&targets, it.text) }
+      it = it.next
+    }
+  }
+  replaces := array.make<str>(arena)
+  ra := json.object_get(parsed, "replace")
+  if json.is_array(ra) {
+    it := ra.first
+    for it != nil {
+      if json.is_string(it) { array.push(&replaces, it.text) }
+      it = it.next
+    }
+  }
+  sum := json.object_get(parsed, "summary")
+  return SavedPlanFile{
+    ok: true,
+    stack_path: json.get<str>(parsed, "stack_path") catch "",
+    stack_name: json.get<str>(parsed, "stack_name") catch "",
+    stack_hash: json.get<str>(parsed, "stack_hash") catch "",
+    state_hash: json.get<str>(parsed, "state_hash") catch "",
+    vars: vars.items,
+    targets: targets.items,
+    replace: replaces.items,
+    creates: json.get<i64>(sum, "creates") catch 0,
+    updates: json.get<i64>(sum, "updates") catch 0,
+    moves: json.get<i64>(sum, "moves") catch 0,
+    drifts: json.get<i64>(sum, "drifts") catch 0,
+    destroys: json.get<i64>(sum, "destroys") catch 0,
+  }
+}
+
+// Verifies that the saved plan matches BOTH the current stack manifest hash AND the live state fingerprint.
+pub fn verify_saved_plan(arena: *mem.Arena, pf: *const SavedPlanFile, stack: *const StackSpec, store: *const StateStore) str {
+  if !bytes.equal(pf.stack_hash, stack.stack_hash) {
+    return strings.format(arena, "stale plan file: stack '{}' changed since plan (expected hash {}, current {})", pf.stack_path, pf.stack_hash, stack.stack_hash)
+  }
+  cur_fp := compute_state_fingerprint(arena, store)
+  if !bytes.equal(pf.state_hash, cur_fp) {
+    return strings.format(arena, "stale plan file: live state drifted since plan (expected {}, current {}) — re-run `dam plan`", pf.state_hash, cur_fp)
+  }
+  return ""
+}

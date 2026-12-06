@@ -43,11 +43,35 @@ pub struct ResourceSpec {
   kind: str,
   provider_name: str,
   resource_type: str,
+  count_val: *const dcf.Value,
+  for_each_val: *const dcf.Value,
+  when_val: *const dcf.Value,
   depends_on: []str,
   props: *const dcf.Value,
   triggers: []KvPair,
   lifecycle: LifecycleSpec,
   sensitive: []str,
+}
+
+pub struct DataSourceSpec {
+  name: str,
+  kind: str,
+  provider_name: str,
+  resource_type: str,
+  depends_on: []str,
+  props: *const dcf.Value,
+}
+
+pub struct MovedSpec {
+  from_addr: str,
+  to_addr: str,
+}
+
+pub struct StateS3Config {
+  bucket: str,
+  key: str,
+  region: str,
+  endpoint: str,
 }
 
 pub struct OutputSpec {
@@ -60,8 +84,11 @@ pub struct StackSpec {
   base_dir: str,
   state_driver: str,
   state_path: str,
+  state_s3: StateS3Config,
   providers: []ProviderSpec,
   inputs: []InputSpec,
+  data_sources: []DataSourceSpec,
+  moved: []MovedSpec,
   resources: []ResourceSpec,
   outputs: []OutputSpec,
   canonical_dcf: str,
@@ -206,7 +233,8 @@ fn decode_string_list(arena: *mem.Arena, v: *const dcf.Value) []str {
 
 fn is_reserved_resource_key(k: []const u8) bool {
   return bytes.equal(k, "kind") || bytes.equal(k, "depends_on") || bytes.equal(k, "props") ||
-    bytes.equal(k, "triggers") || bytes.equal(k, "lifecycle") || bytes.equal(k, "sensitive")
+    bytes.equal(k, "triggers") || bytes.equal(k, "lifecycle") || bytes.equal(k, "sensitive") ||
+    bytes.equal(k, "count") || bytes.equal(k, "for_each") || bytes.equal(k, "when")
 }
 
 fn clone_shallow_member(arena: *mem.Arena, src: *const dcf.Value) *dcf.Value {
@@ -296,6 +324,21 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
     if bytes.starts_with(state_val.text, "postgres://") || bytes.starts_with(state_val.text, "postgresql://") {
       stack.state_driver = "postgres"
       stack.state_path = state_val.text
+    } else if bytes.starts_with(state_val.text, "s3://") {
+      stack.state_driver = "s3"
+      rest := state_val.text[5..]
+      sl := rest.len
+      for i in 0..rest.len {
+        if rest[i] == '/' {
+          sl = i
+          break
+        }
+      }
+      bkt := rest[..sl]
+      ky: str = "dam/state.db"
+      if sl + 1 < rest.len { ky = rest[sl + 1..] }
+      stack.state_s3 = StateS3Config{ bucket: bkt, key: ky, region: "us-east-1" }
+      stack.state_path = ".dam/s3-cache.db"
     } else {
       stack.state_driver = "sqlite"
       stack.state_path = state_val.text
@@ -306,6 +349,16 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
     u := val_str(dcf.get(state_val, "url"), "")
     if bytes.equal(stack.state_driver, "postgres") && u.len > 0 {
       stack.state_path = u
+    } else if bytes.equal(stack.state_driver, "s3") {
+      stack.state_s3 = StateS3Config{
+        bucket: val_str(dcf.get(state_val, "bucket"), ""),
+        key: val_str(dcf.get(state_val, "key"), strings.format(arena, "{}/state.db", stack.name)),
+        region: val_str(dcf.get(state_val, "region"), "us-east-1"),
+        endpoint: val_str(dcf.get(state_val, "endpoint"), ""),
+      }
+      if bytes.equal(stack.state_path, ".dam/state.db") {
+        stack.state_path = ".dam/s3-cache.db"
+      }
     }
   }
 
@@ -382,6 +435,47 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
   }
   stack.inputs = inputs.items
 
+  // Read-only data sources (`data { <name> { kind = ..., ... } }`)
+  ds_list := array.make<DataSourceSpec>(arena)
+  d_node := dcf.get(root, "data")
+  if dcf.kind(d_node) == .Table {
+    child := d_node.first
+    for child != nil {
+      if dcf.kind(child) == .Table && child.key.len > 0 {
+        dkind := val_str(dcf.get(child, "kind"), "")
+        dparts := split_kind(dkind)
+        array.push(&ds_list, DataSourceSpec{
+          name: child.key,
+          kind: dkind,
+          provider_name: dparts[0],
+          resource_type: dparts[1],
+          depends_on: decode_string_list(arena, dcf.get(child, "depends_on")),
+          props: build_resource_props(arena, child),
+        })
+      }
+      child = child.next
+    }
+  }
+  stack.data_sources = ds_list.items
+
+  // Declarative state migrations (`moved = [{ from = ..., to = ... }]`)
+  mv_list := array.make<MovedSpec>(arena)
+  m_node := dcf.get(root, "moved")
+  if dcf.kind(m_node) == .List {
+    child := m_node.first
+    for child != nil {
+      if dcf.kind(child) == .Table {
+        f_addr := val_str(dcf.get(child, "from"), "")
+        t_addr := val_str(dcf.get(child, "to"), "")
+        if f_addr.len > 0 && t_addr.len > 0 {
+          array.push(&mv_list, MovedSpec{ from_addr: f_addr, to_addr: t_addr })
+        }
+      }
+      child = child.next
+    }
+  }
+  stack.moved = mv_list.items
+
   // Resources (flat properties merged with explicit `props` if present)
   res_list := array.make<ResourceSpec>(arena)
   r_node := dcf.get(root, "resources")
@@ -399,11 +493,20 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value) StackLoadResult
           ignore_changes: decode_string_list(arena, dcf.get(lc_node, "ignore_changes")),
         }
       }
+      cnt_n := dcf.get(child, "count")
+      if dcf.is_missing(cnt_n) { cnt_n = nil }
+      fe_n := dcf.get(child, "for_each")
+      if dcf.is_missing(fe_n) { fe_n = nil }
+      wh_n := dcf.get(child, "when")
+      if dcf.is_missing(wh_n) { wh_n = nil }
       array.push(&res_list, ResourceSpec{
         address: child.key,
         kind: kind_str,
         provider_name: parts[0],
         resource_type: parts[1],
+        count_val: cnt_n,
+        for_each_val: fe_n,
+        when_val: wh_n,
         depends_on: decode_string_list(arena, dcf.get(child, "depends_on")),
         props: build_resource_props(arena, child),
         triggers: decode_kv_map(arena, dcf.get(child, "triggers")),

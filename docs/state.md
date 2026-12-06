@@ -16,15 +16,31 @@ dam state rm stale_resource
 dam history
 ```
 
-## Team Remote State & Locking (`--pg-url`)
+## Team Remote State & Locking (`s3`, `--pg-url`) & Workspaces
 
-Share state safely across laptops and CI runners with PostgreSQL advisory locking:
+Isolate environment states cleanly with workspaces (`default`, `staging`, `prod`):
+
+```bash
+dam workspace new staging
+dam workspace list
+```
+
+Share state safely across laptops and CI runners using either **S3-compatible object storage** (AWS S3, Cloudflare R2, MinIO — pure-Dyn AWS SigV4 with `.lock` concurrency locking) or **PostgreSQL advisory locking**:
+
+```dcf
+state {
+  driver = s3
+  bucket = acme-dam-state
+  key = "prod/state.db"
+  region = us-east-1
+}
+```
 
 ```bash
 dam apply infra/prod.dcf --pg-url "$DAM_PG_URL"
 ```
 
-Dam acquires an exclusive Postgres advisory lock for the stack name, pulls the latest state snapshot, runs the plan/apply/destroy, pushes the updated state transactionally, and releases the lock.
+Dam acquires an exclusive lock, pulls the latest state snapshot, runs the plan/apply/destroy, pushes the updated state atomically, and releases the lock.
 
 ## AEAD-Encrypted Secrets
 

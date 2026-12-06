@@ -34,6 +34,7 @@ build:
     {{dyn}} build plugins/gcp --output build/dam-provider-gcp
     {{dyn}} build plugins/draw --output build/dam-provider-draw
     {{dyn}} build plugins/desk --output build/dam-provider-desk
+    {{dyn}} build plugins/tf --output build/dam-provider-tf
     {{dyn}} build plugins/desk_operator --output build/dam-operator-bridge
 
 # Build optimized release binaries
@@ -47,6 +48,7 @@ release:
     {{dyn}} build plugins/gcp --release --output build/dam-provider-gcp
     {{dyn}} build plugins/draw --release --output build/dam-provider-draw
     {{dyn}} build plugins/desk --release --output build/dam-provider-desk
+    {{dyn}} build plugins/tf --release --output build/dam-provider-tf
     {{dyn}} build plugins/desk_operator --release --output build/dam-operator-bridge
 
 # Install release binaries & DCF schemas for dcf lsp into ~/.local/bin and ~/.dam/schemas
@@ -60,6 +62,7 @@ install: release
     install -m 755 build/dam-provider-gcp ~/.local/bin/dam-provider-gcp
     install -m 755 build/dam-provider-draw ~/.local/bin/dam-provider-draw
     install -m 755 build/dam-provider-desk ~/.local/bin/dam-provider-desk
+    install -m 755 build/dam-provider-tf ~/.local/bin/dam-provider-tf
     install -m 755 build/dam-operator-bridge ~/.local/bin/dam-operator-bridge
     ~/.local/bin/dam schemas
 

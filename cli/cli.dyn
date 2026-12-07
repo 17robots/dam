@@ -1,18 +1,21 @@
 // Dam CLI: DCF-native Infrastructure-as-Code planner, DAG applier, and state manager.
 
 use "core/bytes"
+use "core/parse"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
+use "std/net"
+use "std/net/socket"
 use "std/process"
 use "std/time"
 use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.16.0"
+pub const Version: str = "0.17.0"
 const DefaultStatePath: str = ".dam/state.db"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -49,6 +52,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "tf-schema") { return cmd_tf_schema(arena, rest) }
   if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
   if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
+  if bytes.equal(cmd, "discover") { return cmd_discover(arena, rest) }
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
 
   console.eprintln("error: unknown command '{}'", cmd)
@@ -77,6 +81,7 @@ fn print_usage() {
   console.println("  dam tf-schema <provider> [--version V] [--from-json FILE]   Generate typed DCF schemas from Terraform/OpenTofu")
   console.println("  dam schemas   [install]                                     Install DCF schemas for dcf lsp")
   console.println("  dam import    <stack.dcf> <addr> <provider_id> [--generate] Adopt an existing resource into state")
+  console.println("  dam discover  <cidr|ips> [--user root] [--key K] [--out F]  Discover LAN/VLAN SSH hosts & emit .dcf")
   console.println("  dam init      [infra.dcf] [--cloud podman|aws|gcp]          Scaffold a starter infra.dcf stack")
   console.println("  dam version                                                 Print version")
 }
@@ -1643,5 +1648,186 @@ fn cmd_plugin(arena: *mem.Arena, args: [][]const u8) i32 {
   )
   fs.write_all(strings.format(arena, "{}/README.md", out_dir), readme) catch {}
   console.println("scaffolded dam provider plugin '{}' in '{}' (run: cd {} && dyn build . --output dam-provider-{})", pname, out_dir, out_dir, pname)
+  return 0
+}
+
+
+fn trim_ws_bytes(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn expand_discover_targets(arena: *mem.Arena, spec: str) []str {
+  out := array.make<str>(arena)
+  // 1. Comma-separated list of IPs/hosts
+  if bytes.contains(spec, ",") {
+    start: usize = 0
+    for i in 0..spec.len + 1 {
+      if i == spec.len || spec[i] == ',' {
+        item := trim_ws_bytes(spec[start..i])
+        if item.len > 0 { array.push(&out, item) }
+        start = i + 1
+      }
+    }
+    return out.items
+  }
+  // 2. /24 CIDR (e.g. 10.20.0.0/24)
+  if bytes.ends_with(spec, "/24") {
+    base := spec[..spec.len - 3]
+    last_dot: usize = base.len
+    i := base.len
+    for i > 0 {
+      i -= 1
+      if base[i] == '.' {
+        last_dot = i
+        break
+      }
+    }
+    if last_dot < base.len {
+      prefix := base[..last_dot]
+      for host_id in 1..255 {
+        array.push(&out, strings.format(arena, "{}.{}", prefix, host_id))
+      }
+      return out.items
+    }
+  }
+  // 3. Single IP or hostname
+  array.push(&out, spec)
+  return out.items
+}
+
+fn tcp_port_open(arena: *mem.Arena, ip: str, port: u16) bool {
+  addr_str := strings.format(arena, "{}:{}", ip, port)
+  sa := socket.parse_ipv4(addr_str) catch { return false }
+  conn := net.connect_tcp_ipv4(&sa) catch { return false }
+  net.connection_close(&conn)
+  return true
+}
+
+fn cmd_discover(arena: *mem.Arena, args: [][]const u8) i32 {
+  target_spec := first_positional(args)
+  if target_spec.len == 0 {
+    console.eprintln("usage: dam discover <cidr|ip1,ip2> [--user root] [--port 22] [--key PATH] [--out inventory.dcf]")
+    return 2
+  }
+  user := find_flag(args, "--user", "root")
+  port_str := find_flag(args, "--port", "22")
+  port := parse.value<u16>(port_str) catch 22
+  key := find_flag(args, "--key", "")
+  out_file := find_flag(args, "--out", "")
+
+  empty_b: []u8
+  ssh_bin_raw := process.find_executable(arena, "ssh") catch empty_b
+  ssh_bin: str = ssh_bin_raw
+  if ssh_bin.len == 0 { ssh_bin = "ssh" }
+
+  env_list := array.make<[]const u8>(arena)
+  env_keys: [5]str = ["PATH", "HOME", "USER", "TMPDIR", "SSH_AUTH_SOCK"]
+  for ek in env_keys {
+    ev := process.environment(arena, ek) catch { continue }
+    array.push(&env_list, strings.format(arena, "{}={}", ek, ev))
+  }
+
+  targets := expand_discover_targets(arena, target_spec)
+  out := strings.Builder{}
+  strings.append(arena, &out, "// Auto-discovered by `dam discover` — assign roles and wire into infra/stack.dcf\n\n")
+  strings.append(arena, &out, "discovered_nodes {\n")
+
+  found: usize = 0
+  for ip in targets {
+    if !tcp_port_open(arena, ip, port) { continue }
+    found += 1
+    // Probe hardware metadata over read-only SSH
+    sargs := array.make<[]const u8>(arena)
+    array.push(&sargs, ssh_bin)
+    array.push(&sargs, "-o")
+    array.push(&sargs, "BatchMode=yes")
+    array.push(&sargs, "-o")
+    array.push(&sargs, "StrictHostKeyChecking=accept-new")
+    array.push(&sargs, "-o")
+    array.push(&sargs, "ConnectTimeout=3")
+    array.push(&sargs, "-p")
+    array.push(&sargs, port_str)
+    if key.len > 0 {
+      array.push(&sargs, "-i")
+      array.push(&sargs, key)
+    }
+    array.push(&sargs, strings.format(arena, "{}@{}", user, ip))
+    array.push(&sargs, "H=$(hostname -s 2>/dev/null || echo host); C=$(nproc 2>/dev/null || echo 2); M=$(awk '/MemTotal/{print $2*1024}' /proc/meminfo 2>/dev/null || echo 4294967296); MAC=$(ip -o link show 2>/dev/null | awk '/state UP/{for(i=1;i<=NF;i++) if($i==\"link/ether\") print $(i+1)}' | head -n1); G=$(nvidia-smi -L 2>/dev/null | wc -l || echo 0); Z=$(command -v zpool >/dev/null 2>&1 && zpool list -H 2>/dev/null | wc -l || echo 0); printf '%s|%s|%s|%s|%s|%s\\n' \"$H\" \"$C\" \"$M\" \"$MAC\" \"$G\" \"$Z\"")
+
+    empty_cap := process.Captured{}
+    cap := process.capture(
+      arena,
+      ssh_bin,
+      sargs.items,
+      process.Options{ environment: env_list.items, group: true },
+      process.CaptureOptions{ timeout: 5 * time.Second, output_limit: 4096, error_limit: 4096 },
+    ) catch empty_cap
+
+    hname: str = strings.format(arena, "node-{}", found)
+    cpus: str = "4"
+    mem_b: str = "4294967296"
+    mac: str = ""
+    gpus: str = "0"
+    zpools: str = "0"
+    if cap.exit.finished && cap.exit.code == 0 {
+      line := trim_ws_bytes(cap.output)
+      parts := array.make<str>(arena)
+      pstart: usize = 0
+      for k in 0..line.len + 1 {
+        if k == line.len || line[k] == '|' {
+          array.push(&parts, trim_ws_bytes(line[pstart..k]))
+          pstart = k + 1
+        }
+      }
+      if parts.items.len >= 6 {
+        if parts.items[0].len > 0 { hname = parts.items[0] }
+        if parts.items[1].len > 0 { cpus = parts.items[1] }
+        if parts.items[2].len > 0 { mem_b = parts.items[2] }
+        mac = parts.items[3]
+        if parts.items[4].len > 0 { gpus = parts.items[4] }
+        if parts.items[5].len > 0 { zpools = parts.items[5] }
+      }
+    }
+    role: str = "worker"
+    gnum := parse.value<u32>(gpus) catch 0
+    znum := parse.value<u32>(zpools) catch 0
+    if gnum > 0 {
+      role = "gpu-worker"
+    } else if znum > 0 {
+      role = "nas"
+    }
+    cnum := parse.value<u64>(cpus) catch 4
+    strings.append(
+      arena,
+      &out,
+      strings.format(
+      arena,
+      "  \"{}\" {{\n    host = \"{}\"\n    mac = \"{}\"\n    suggested_role = \"{}\"\n    cpu_millicores = {}\n    memory_bytes = {}\n    gpus = {}\n  }}\n",
+      hname,
+      ip,
+      mac,
+      role,
+      cnum * 1000,
+      mem_b,
+      gnum,
+    ),
+    )
+  }
+  strings.append(arena, &out, "}\n")
+
+  rendered := strings.bytes(&out)
+  if out_file.len > 0 {
+    fs.write_all(out_file, rendered) catch {
+      console.eprintln("error: failed to write '{}'", out_file)
+      return 1
+    }
+    console.println("discovered {} SSH host(s) -> wrote {}", found, out_file)
+  } else {
+    console.print("{}", rendered)
+  }
   return 0
 }

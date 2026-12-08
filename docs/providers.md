@@ -64,6 +64,8 @@ Configures a default-DROP Root Node edge firewall with MAC+port allowlists, VLAN
 - `clients` — list of `"<mac>=<port1>,<port2>,..."` allowlist rules
 - `forwards?` — list of `"tcp:25565->10.20.0.20:25565"` or `"udp:19132->10.20.0.20:19132"` DNAT forwards
 - `allow_egress_ports?` — optional outbound TCP ports from homelab VLAN to WAN (e.g. `["80", "443"]`)
+- `deadman_guard?` / `deadman_secs?` — snapshots `nft list ruleset`, reloads rules, opens a fresh SSH verification connection, and auto-reverts if SSH access breaks (prevents firewall lockouts)
+- `vpn_iface?` / `vpn_ports?` — optional WireGuard / Tailscale ingress interface (e.g. `vpn_iface = "tailscale0"`, `vpn_ports = ["443", "2456-2458"]`)
 
 ### `ssh.nfs_export`
 Configures a NAS NFS export under `/etc/exports.d/` locked strictly to your homelab CIDR:
@@ -79,6 +81,16 @@ Bootstraps a remote Linux box as a `desk` worker node (systemd service with fall
 
 ### `ssh.exec`
 Generic remote SSH command hook (`create_cmd`, `read_cmd?`, `destroy_cmd?`).
+
+## Dial Provider (`dam-provider-dial`)
+
+Declaratively configure a [Dial](https://17robots.github.io/dial/) secrets & PKI server with **taint-tracked ephemeral outputs** (minted tokens, private keys, and generated passwords are handed off to downstream `${ref.*}` resources in RAM only and masked as `<ephemeral>` before writing `.dam/state.db`):
+
+- `dial.transit_key` — create/manage Vault-compatible Transit KMS keys (`name`, `key_type?`)
+- `dial.pki_ca` — initialize internal Ed25519 X.509 v3 Root CA (`common_name`)
+- `dial.pki_cert` — issue leaf TLS/mTLS certificates (`common_name`, `sans?`, `ttl_secs?`; `key_pem` is ephemeral)
+- `dial.token` — mint path-scoped RBAC tokens (`subject`, `policies`, `ttl_secs?`; `token` is ephemeral)
+- `dial.kv_secret` — create/generate versioned KV secrets (`namespace`, `path`, `value?`, `generate?`, `length?`; `value` is ephemeral)
 
 > **Tip:** You can also inspect every typed field for any bundled provider right on your machine after running `dam schemas install`:
 > ```bash

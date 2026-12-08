@@ -14,7 +14,11 @@ dam state show postgres
 dam state mv old_bucket uploads
 dam state rm stale_resource
 dam history
+dam rollback --list
+dam rollback            # restore latest automatic pre-apply snapshot
 ```
+
+Every `dam apply` and `dam destroy` automatically records a lossless pre-change state snapshot inside SQLite (`state_snapshots`) so you can roll back state in one command.
 
 ## Team Remote State & Locking (`s3`, `--pg-url`) & Workspaces
 
@@ -54,6 +58,11 @@ dam secret rm db_master_password --state .dam/prod.db
 ```
 
 Secrets are decrypted only in memory when dispatching provider requests and are never emitted in plaintext by `dam plan` or stored unencrypted in state snapshots.
+
+### Ephemeral Outputs & Provider-Agnostic Secret Injection
+
+- **Taint-tracked ephemeral outputs**: Sensitive outputs returned by providers (such as `dial.token`, `dial.pki_cert.key_pem`, or `dial.kv_secret`) are passed to downstream `${ref.<res>.<attr>}` resources in RAM during `dam apply`, and masked as `<ephemeral>` before persisting either the producer or downstream consumer into `.dam/state.db`.
+- **Universal `${secret.*}` resolution**: When a secret isn't in `.dam/state.db`, Dam automatically falls back to `env://`, `file://`, `--secrets-file` (SOPS `.dcf`), `DAM_SECRETS_DIR` / systemd `CREDENTIALS_DIRECTORY`, live `dial` KV, or injected environment variables (`dial run`, `op run`, `doppler run`).
 
 ## Importing Existing Resources & Drift Repair
 

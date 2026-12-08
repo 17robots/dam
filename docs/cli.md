@@ -21,7 +21,8 @@
 | `dam workspace show\|list\|new\|select\|delete [name]` | Isolate state cleanly per environment workspace (`default`, `staging`, `prod`). |
 | `dam import <stack.dcf> <addr> <provider_id>` | Adopt an existing live resource into Dam state. |
 | `dam history` | Show recent apply/refresh/destroy runs. |
-| `dam secret set\|get\|list\|rm ...` | Manage AEAD-encrypted stack secrets. |
+| `dam rollback [id] [--list]` | List or restore automatic pre-apply/pre-destroy state snapshots. |
+| `dam secret set\|get\|list\|rm ...` | Manage AEAD-encrypted stack secrets (or inject via `dial run` / `--secrets-file`). |
 | `dam plugin init <name> [dir]` | Scaffold a compilable pure-Dyn HTTP provider plugin. |
 | `dam schemas` | Reinstall `~/.dam/schemas` and register `$dam` in `~/.config/dcf/prefixes.dcf`. |
 

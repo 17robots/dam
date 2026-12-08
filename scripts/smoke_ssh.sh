@@ -162,7 +162,7 @@ echo "$nodes" | grep -q edge-1 || fail "remote desk agent did not register: $nod
 idempotent "deploy"
 on_host 'systemctl restart dial'
 sleep 2
-curl -fsS http://127.0.0.1:18300/v1/sys/health | grep -q "\"sealed\":false" || fail "dial dev server came back sealed after a systemd restart"
+curl -fsS http://127.0.0.1:18300/v1/sys/health | grep "\"sealed\":false" >/dev/null || fail "dial dev server came back sealed after a systemd restart"
 dam destroy ./infra.dcf | tail -1
 on_host 'ls /etc/systemd/system/ | grep -E "^(dial|door|desk)" ' && fail "units left behind" || true
 echo "deploy OK"

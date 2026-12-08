@@ -37,7 +37,7 @@ for _ in $(seq 1 30); do
   fi
   sleep 0.1
 done
-curl -sf "http://127.0.0.1:$PROV_PORT/health" | grep -q '"provider":"podman"'
+curl -sf "http://127.0.0.1:$PROV_PORT/health" | grep '"provider":"podman"' >/dev/null
 
 echo "==> 2. dam provisions REAL Podman network + volume + emits desk_env.dcf"
 cat > "$TMP_DIR/infra.dcf" <<DCF

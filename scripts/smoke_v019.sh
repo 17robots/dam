@@ -190,7 +190,7 @@ dam validate ./infra.dcf
 dam apply ./infra.dcf | tail -2
 dam output
 curl -fsS http://127.0.0.1:18200/v1/sys/health >/dev/null || fail "dial not healthy"
-curl -fsS -H "Authorization: Bearer v019-door-tok" http://127.0.0.1:19200/v1/targets | grep -q demo-web || fail "door target missing"
+curl -fsS -H "Authorization: Bearer v019-door-tok" http://127.0.0.1:19200/v1/targets | grep demo-web >/dev/null || fail "door target missing"
 curl -fsS http://127.0.0.1:17443/api/v1/health >/dev/null || fail "desk not healthy"
 ok=0; out=""
 for _ in $(seq 1 100); do

@@ -5,13 +5,14 @@
 #   1. dial.server as root: install from the GitHub release (checksum verified), systemd
 #      unit, health from the host, idempotent plan, version pin -> drift -> downgrade,
 #      a stopped service -> drift -> restart, destroy removes the unit;
-#   2. the same as a non-root `deploy` user with passwordless sudo, plus door.server;
+#   2. the same as a non-root `deploy` user with passwordless sudo, plus door.server and a
+#      desk control plane with an agent that must register as a node;
 #   3. ssh.* kinds as `deploy`: ssh.systemd_unit (sudo by default), ssh.file in the
 #      user's home (no sudo) and in /etc (sudo = true);
 #   4. a sudo that needs a password fails at once with a clear error.
 #
 # Needs podman (rootless is fine), ssh, ssh-keygen, curl and network access for the
-# container image and the dial/door releases. Uses ports 2222, 18300 and 19300.
+# container image and the dial/door/desk releases. Uses ports 2222, 17600, 18300 and 19300.
 #
 # Usage: scripts/smoke_ssh.sh [path/to/dam]   (default: build/dam; providers beside it)
 set -euo pipefail
@@ -62,7 +63,7 @@ CMD ["/sbin/init"]
 EOF
 echo "### building the systemd + sshd test host"
 podman build -q -t "$IMG" "$TMPD/img" >/dev/null
-podman run -d --name "$CTR" --systemd=always -p 2222:22 -p 18300:18300 -p 19300:19300 "$IMG" >/dev/null
+podman run -d --name "$CTR" --systemd=always -p 2222:22 -p 18300:18300 -p 19300:19300 -p 17600:17600 "$IMG" >/dev/null
 on_host() { ssh -o BatchMode=yes -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -p 2222 -i "$KEY" root@127.0.0.1 "$@"; }
 for _ in $(seq 1 30); do on_host true 2>/dev/null && break; sleep 1; done
 on_host '[ -d /run/systemd/system ]' || fail "systemd is not running in the test host"
@@ -114,7 +115,7 @@ dam destroy ./infra.dcf | tail -1
 on_host '[ ! -f /etc/systemd/system/dial.service ]' || fail "destroy left the unit behind"
 echo "root OK (dial $latest, pinned $older)"
 
-echo "### 2. non-root deploy user with sudo: dial.server + door.server"
+echo "### 2. non-root deploy user with sudo: dial, door, desk control plane + agent"
 on_host 'rm -rf /var/lib/dial'
 stack deploy '' "  gate {
     kind = \"door.server\"
@@ -124,17 +125,46 @@ stack deploy '' "  gate {
     key = \"$KEY\"
     port = 19300
     dev = true
+  }
+  cp {
+    kind = \"desk.control_plane\"
+    host = \"127.0.0.1\"
+    ssh_port = 2222
+    user = \"deploy\"
+    key = \"$KEY\"
+    port = 17600
+    token = \"smoke-desk-token\"
+  }
+  worker {
+    kind = \"desk.agent\"
+    depends_on = [\"cp\"]
+    host = \"127.0.0.1\"
+    ssh_port = 2222
+    user = \"deploy\"
+    key = \"$KEY\"
+    name = \"edge-1\"
+    server = \"\${ref.cp.addr}\"
+    token = \"smoke-desk-token\"
   }"
 dam apply ./infra.dcf | tail -1
 healthy 18300 /v1/sys/health
 healthy 19300 /v1/health
+healthy 17600 /api/v1/health
 on_host 'systemctl is-active --quiet dial && systemctl is-active --quiet door' || fail "units not active"
+on_host 'systemctl is-active --quiet desk-server && systemctl is-active --quiet desk-agent-edge-1' || fail "desk units not active"
+nodes=""
+for _ in $(seq 1 20); do
+  nodes=$(curl -fsS -H "Authorization: Bearer smoke-desk-token" http://127.0.0.1:17600/api/v1/nodes 2>/dev/null || true)
+  echo "$nodes" | grep -q edge-1 && break
+  sleep 1
+done
+echo "$nodes" | grep -q edge-1 || fail "remote desk agent did not register: $nodes"
 idempotent "deploy"
 on_host 'systemctl restart dial'
 sleep 2
 curl -fsS http://127.0.0.1:18300/v1/sys/health | grep -q "\"sealed\":false" || fail "dial dev server came back sealed after a systemd restart"
 dam destroy ./infra.dcf | tail -1
-on_host '[ ! -f /etc/systemd/system/dial.service ] && [ ! -f /etc/systemd/system/door.service ]' || fail "units left behind"
+on_host 'ls /etc/systemd/system/ | grep -E "^(dial|door|desk)" ' && fail "units left behind" || true
 echo "deploy OK"
 
 echo "### 3. ssh.* kinds as deploy"

@@ -1,0 +1,241 @@
+// Dynamic tool resolution for dam's 17robots providers (draw, desk, dial, door).
+//
+// A resource's `version` prop picks the binary a provider runs:
+//   - unset or "latest": the newest GitHub release, looked up at most once per hour
+//     and downloaded (SHA-256 verified) into the tool cache;
+//   - "1.2.3" / "v1.2.3": exactly that release, downloaded into the cache;
+//   - "installed": whatever is on PATH, never touching the network.
+//
+// When the network is unavailable (or `DAM_OFFLINE=1`), "latest" falls back to the newest
+// cached release and then to the installed binary. A pinned version never falls back.
+//
+// Cache layout: `$DAM_TOOLS_DIR` (default `~/.dam/tools`) / <bin> / <version> / <bin>,
+// plus `<bin>/latest` holding "<version> <unix seconds>" for the lookup TTL.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+const LatestTtlSecs: i64 = 3600
+
+pub struct ToolBin {
+  ok: bool,
+  /// Absolute path (cache or PATH), or the bare name when nothing better was found.
+  path: str,
+  /// Resolved release version without a leading "v"; "" for an unversioned installed binary.
+  version: str,
+  /// "cache", "download", "installed" or "fallback".
+  source: str,
+  error: str,
+}
+
+pub struct VersionPref {
+  installed: bool,
+  latest: bool,
+  /// Pinned version without a leading "v" (only when neither flag is set).
+  pinned: str,
+}
+
+pub fn parse_version_pref(want: str) VersionPref {
+  w := trim_ascii(want)
+  if w.len == 0 || bytes.equal(w, "latest") { return VersionPref{ latest: true } }
+  if bytes.equal(w, "installed") || bytes.equal(w, "system") { return VersionPref{ installed: true } }
+  if w[0] == 'v' && w.len > 1 { w = w[1..] }
+  return VersionPref{ pinned: w }
+}
+
+fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
+  v := process.environment(arena, key) catch { return fallback }
+  if v.len == 0 { return fallback }
+  return v
+}
+
+fn offline(arena: *mem.Arena) bool {
+  v := env_or(arena, "DAM_OFFLINE", "")
+  return v.len > 0 && !bytes.equal(v, "0") && !bytes.equal(v, "false")
+}
+
+pub fn tools_dir(arena: *mem.Arena) str {
+  d := env_or(arena, "DAM_TOOLS_DIR", "")
+  if d.len > 0 { return d }
+  return strings.format(arena, "{}/.dam/tools", env_or(arena, "HOME", "/tmp"))
+}
+
+fn cached_bin(arena: *mem.Arena, bin: str, ver: str) str {
+  return strings.format(arena, "{}/{}/{}/{}", tools_dir(arena), bin, ver, bin)
+}
+
+fn installed_bin(arena: *mem.Arena, bin: str) ToolBin {
+  empty: []u8
+  found := process.find_executable(arena, bin) catch empty
+  if found.len == 0 { return ToolBin{ ok: false, path: bin, source: "installed", error: strings.format(arena, "`{}` not found on PATH", bin) } }
+  return ToolBin{ ok: true, path: found, source: "installed" }
+}
+
+fn run_sh(arena: *mem.Arena, script: str, timeout_secs: i64) process.Captured!io.IoErr {
+  argv: [3][]const u8 = ["/bin/sh", "-c", script]
+  return try process.capture(
+    arena,
+    "/bin/sh",
+    argv[..],
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: timeout_secs * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+  )
+}
+
+// Compares dotted numeric versions; non-numeric parts compare as 0. Returns -1, 0 or 1.
+pub fn compare_versions(a: str, b: str) i32 {
+  i: usize = 0
+  j: usize = 0
+  for i < a.len || j < b.len {
+    na: u64 = 0
+    for i < a.len && a[i] != '.' {
+      if a[i] >= '0' && a[i] <= '9' { na = na * 10 + (a[i] - '0') }
+      i += 1
+    }
+    nb: u64 = 0
+    for j < b.len && b[j] != '.' {
+      if b[j] >= '0' && b[j] <= '9' { nb = nb * 10 + (b[j] - '0') }
+      j += 1
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    if i < a.len { i += 1 }
+    if j < b.len { j += 1 }
+  }
+  return 0
+}
+
+// Newest version directory in the cache that holds an executable binary.
+fn newest_cached(arena: *mem.Arena, bin: str) str {
+  dir := strings.format(arena, "{}/{}", tools_dir(arena), bin)
+  script := strings.format(arena, "cd {} 2>/dev/null && for d in */; do d=${{d%/}}; [ -x \"$d/{}\" ] && echo \"$d\"; done", sh_quote(arena, dir), bin)
+  cap := run_sh(arena, script, 10) catch { return "" }
+  best: str = ""
+  pos: usize = 0
+  for pos < cap.output.len {
+    nl := pos
+    for nl < cap.output.len && cap.output[nl] != '\n' { nl += 1 }
+    v := trim_ascii(cap.output[pos..nl])
+    pos = nl + 1
+    if v.len > 0 && (best.len == 0 || compare_versions(v, best) > 0) { best = v }
+  }
+  return best
+}
+
+fn read_latest_cache(arena: *mem.Arena, bin: str, now: i64) str {
+  path := strings.format(arena, "{}/{}/latest", tools_dir(arena), bin)
+  empty_b: []u8
+  raw := trim_ascii(fs.read_all(arena, path, 256) catch empty_b)
+  sp := bytes.find(raw, " ") catch { return "" }
+  ts := parse.value<i64>(trim_ascii(raw[sp + 1..])) catch 0
+  if now - ts > LatestTtlSecs { return "" }
+  return trim_ascii(raw[..sp])
+}
+
+/// Newest release tag of `repo` (e.g. "17robots/draw") without the "v", or "" when the
+/// lookup fails. Follows GitHub's /releases/latest redirect; no API token needed.
+pub fn lookup_latest_version(arena: *mem.Arena, repo: str, bin: str) str {
+  now := time.realtime_now().seconds
+  cached := read_latest_cache(arena, bin, now)
+  if cached.len > 0 { return cached }
+  if offline(arena) { return "" }
+  script := strings.format(
+    arena,
+    "command -v curl >/dev/null 2>&1 || exit 1; curl -fsSI --max-time 8 {} | tr -d '\\r' | sed -n 's#^[Ll]ocation: .*/releases/tag/v\\{{0,1\\}}\\([^/[:space:]]*\\).*#\\1#p' | head -n 1",
+    sh_quote(arena, strings.format(arena, "https://github.com/{}/releases/latest", repo)),
+  )
+  cap := run_sh(arena, script, 15) catch { return "" }
+  ver := trim_ascii(cap.output)
+  if !cap.exit.finished || cap.exit.code != 0 || ver.len == 0 { return "" }
+  dir := strings.format(arena, "{}/{}", tools_dir(arena), bin)
+  _ = fs.make_directory_all(dir) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/latest", dir), strings.format(arena, "{} {}\n", ver, now)) catch {}
+  return ver
+}
+
+// Release asset label for this machine, matching the 17robots release workflows.
+fn host_label(arena: *mem.Arena) str {
+  cap := run_sh(arena, "printf '%s-%s' \"$(uname -s)\" \"$(uname -m)\"", 5) catch { return "" }
+  s := trim_ascii(cap.output)
+  if bytes.equal(s, "Linux-x86_64") || bytes.equal(s, "Linux-amd64") { return "linux-x86_64" }
+  if bytes.equal(s, "Linux-aarch64") || bytes.equal(s, "Linux-arm64") { return "linux-aarch64" }
+  if bytes.equal(s, "Darwin-arm64") || bytes.equal(s, "Darwin-aarch64") { return "macos-aarch64" }
+  return ""
+}
+
+/// Downloads `<bin>-<ver>-<label>.tar.gz` from the GitHub release, checks it against the
+/// release's SHA256SUMS.txt, and installs the binary into the tool cache atomically.
+pub fn download_release(arena: *mem.Arena, repo: str, bin: str, ver: str) ToolBin {
+  if offline(arena) { return ToolBin{ ok: false, error: "DAM_OFFLINE is set" } }
+  label := host_label(arena)
+  if label.len == 0 { return ToolBin{ ok: false, error: "no release build for this OS/CPU" } }
+  dest := cached_bin(arena, bin, ver)
+  asset := strings.format(arena, "{}-{}-{}", bin, ver, label)
+  base := strings.format(arena, "https://github.com/{}/releases/download/v{}", repo, ver)
+  script := strings.format(
+    arena,
+    "set -e; command -v curl >/dev/null 2>&1 || {{ echo 'curl not found' >&2; exit 1; }}; T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; curl -fsSL --max-time 120 -o \"$T/a.tgz\" {}; curl -fsSL --max-time 30 -o \"$T/sums\" {}; WANT=$(awk -v f={} '$2==f{{print $1}}' \"$T/sums\"); [ -n \"$WANT\" ] || {{ echo 'asset missing from SHA256SUMS.txt' >&2; exit 1; }}; if command -v sha256sum >/dev/null 2>&1; then GOT=$(sha256sum \"$T/a.tgz\" | awk '{{print $1}}'); else GOT=$(shasum -a 256 \"$T/a.tgz\" | awk '{{print $1}}'); fi; [ \"$GOT\" = \"$WANT\" ] || {{ echo \"checksum mismatch: got $GOT want $WANT\" >&2; exit 1; }}; tar -xzf \"$T/a.tgz\" -C \"$T\"; mkdir -p {}; install -m 755 \"$T/{}/bin/{}\" {}.tmp; mv -f {}.tmp {}",
+    sh_quote(arena, strings.format(arena, "{}/{}.tar.gz", base, asset)),
+    sh_quote(arena, strings.format(arena, "{}/SHA256SUMS.txt", base)),
+    sh_quote(arena, strings.format(arena, "{}.tar.gz", asset)),
+    sh_quote(arena, dir_of(dest)),
+    asset,
+    bin,
+    sh_quote(arena, dest),
+    sh_quote(arena, dest),
+    sh_quote(arena, dest),
+  )
+  cap := run_sh(arena, script, 180) catch {
+    return ToolBin{ ok: false, error: "failed to run download script" }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = "download failed" }
+    return ToolBin{ ok: false, error: strings.format(arena, "download {} v{}: {}", bin, ver, err) }
+  }
+  return ToolBin{ ok: true, path: dest, version: ver, source: "download" }
+}
+
+fn cached_or_download(arena: *mem.Arena, repo: str, bin: str, ver: str) ToolBin {
+  p := cached_bin(arena, bin, ver)
+  if fs.exists(p) { return ToolBin{ ok: true, path: p, version: ver, source: "cache" } }
+  return download_release(arena, repo, bin, ver)
+}
+
+/// Picks the binary for `bin` per the `version` prop (see the file header).
+pub fn resolve_tool(arena: *mem.Arena, repo: str, bin: str, want: str) ToolBin {
+  pref := parse_version_pref(want)
+  if pref.installed { return installed_bin(arena, bin) }
+  if pref.pinned.len > 0 {
+    r := cached_or_download(arena, repo, bin, pref.pinned)
+    if !r.ok { r.error = strings.format(arena, "{} version {} unavailable: {}", bin, pref.pinned, r.error) }
+    return r
+  }
+  latest := lookup_latest_version(arena, repo, bin)
+  if latest.len > 0 {
+    r := cached_or_download(arena, repo, bin, latest)
+    if r.ok { return r }
+  }
+  newest := newest_cached(arena, bin)
+  if newest.len > 0 {
+    return ToolBin{ ok: true, path: cached_bin(arena, bin, newest), version: newest, source: "fallback" }
+  }
+  inst := installed_bin(arena, bin)
+  if inst.ok { inst.source = "fallback" }
+  return inst
+}
+
+/// Version a remote host should install: the pinned or latest release, or "" to use the
+/// binary already on the host ("installed", or the latest lookup failed).
+pub fn resolve_remote_version(arena: *mem.Arena, repo: str, bin: str, want: str) str {
+  pref := parse_version_pref(want)
+  if pref.installed { return "" }
+  if pref.pinned.len > 0 { return pref.pinned }
+  return lookup_latest_version(arena, repo, bin)
+}

@@ -92,6 +92,22 @@ All four 17robots app servers — **`dial.server`**, **`desk.control_plane`**, *
 - **Relative paths** such as `state = ".desk/server.db"` resolve against the stack file's directory.
 - **Remote SSH mode (set `host`)**: Installs the pinned GitHub Release binary when `version` is specified, uploads local config files (like `door.dcf`), writes and enables `/etc/systemd/system/<name>.service`, and checks `systemctl is-active` on `dam drift`.
 
+### Tool Versions
+
+Every draw, desk, dial and door resource accepts `version`, which picks the release that runs it:
+
+| `version` | Runs |
+|---|---|
+| unset or `"latest"` | The newest GitHub release. dam checks for a new one at most once an hour. |
+| `"0.18.1"` | Exactly that release. If it cannot be downloaded, the apply fails. |
+| `"installed"` | The binary already on `PATH` (local) or on the host (SSH). No network. |
+
+- **Local mode**: dam downloads the release into `~/.dam/tools/<tool>/<version>/` (change with `DAM_TOOLS_DIR`) and checks it against the release's `SHA256SUMS.txt` before use.
+- **SSH mode**: the host installs the same release into `/usr/local/bin`, with the same checksum check.
+- **Upgrades**: servers record the version they run. When a newer release appears, `dam plan` shows the server as drifted and `dam apply` restarts it on the new release. Pin `version` to hold a server back.
+- **Offline**: with `DAM_OFFLINE=1`, or when GitHub is unreachable, `"latest"` uses the newest cached release, then the installed binary.
+- A `bin` prop on a server overrides all of this with an explicit path.
+
 ### Dial Provider (`dam-provider-dial`)
 
 Declaratively run and configure a [Dial](https://17robots.github.io/dial/) secrets & PKI server with **taint-tracked ephemeral outputs** (minted tokens, private keys, and generated passwords are masked as `<ephemeral>` in the plain state rows; the real values are kept AEAD-encrypted in the state store's secrets table so later plans and applies still resolve downstream `${ref.*}` references without a perpetual diff):

@@ -4,7 +4,11 @@
 // Omit `host` -> runs locally as a detached background daemon (`setsid`/`nohup`) tracked by PID/log
 //               under `<base_dir>/.dam/services/<unit>.pid` with live HTTP health polling.
 // Set `host`  -> provisions over SSH as a managed systemd service (`/etc/systemd/system/<unit>.service`),
-//               optionally installing the pinned binary from GitHub Releases and uploading config files.
+//               installing the resolved release from GitHub Releases and uploading config files.
+//
+// `version` (see tools.dyn): unset/"latest" runs the newest release, "X.Y.Z" pins one, "installed"
+// uses the binary already present. The resolved version is the 4th provider_id field, so a new
+// release shows as drift and the next apply upgrades the service.
 
 use "core/bytes"
 use "core/crypto/sha256"
@@ -238,17 +242,21 @@ pub fn render_systemd_unit(
   return strings.bytes(&b)
 }
 
+/// Shell snippet that installs `<bin>` v`ver` into /usr/local/bin on a Linux host unless that
+/// version is already there. The tarball is checked against the release's SHA256SUMS.txt.
 pub fn build_install_snippet(arena: *mem.Arena, repo: str, ver: str, bin_name: str) str {
   if repo.len == 0 || ver.len == 0 || bin_name.len == 0 { return "" }
   return strings.format(
     arena,
-    "if [ ! -x /usr/local/bin/{} ] || ! /usr/local/bin/{} version 2>/dev/null | grep -q '{}'; then ARCH=$(uname -m); [ \"$ARCH\" = \"aarch64\" ] && LBL=linux-aarch64 || LBL=linux-x86_64; TMPD=$(mktemp -d); curl -fsSL \"https://github.com/{}/releases/download/v{}/{}-{}-${{LBL}}.tar.gz\" | tar -xz -C \"$TMPD\"; install -m 755 \"$TMPD/{}-{}-${{LBL}}/bin/{}\" /usr/local/bin/{}; rm -rf \"$TMPD\"; fi; ",
+    "if [ ! -x /usr/local/bin/{} ] || ! /usr/local/bin/{} version 2>/dev/null | grep -qF ' {}'; then ARCH=$(uname -m); [ \"$ARCH\" = \"aarch64\" ] && LBL=linux-aarch64 || LBL=linux-x86_64; A=\"{}-{}-$LBL\"; TMPD=$(mktemp -d); curl -fsSL -o \"$TMPD/a.tgz\" \"https://github.com/{}/releases/download/v{}/$A.tar.gz\"; curl -fsSL -o \"$TMPD/sums\" \"https://github.com/{}/releases/download/v{}/SHA256SUMS.txt\"; WANT=$(awk -v f=\"$A.tar.gz\" '$2==f{{print $1}}' \"$TMPD/sums\"); GOT=$(sha256sum \"$TMPD/a.tgz\" | awk '{{print $1}}'); if [ -z \"$WANT\" ] || [ \"$GOT\" != \"$WANT\" ]; then echo \"{} v{}: checksum mismatch\" >&2; rm -rf \"$TMPD\"; exit 1; fi; tar -xzf \"$TMPD/a.tgz\" -C \"$TMPD\"; install -m 755 \"$TMPD/$A/bin/{}\" /usr/local/bin/{}; rm -rf \"$TMPD\"; fi; ",
     bin_name,
+    bin_name,
+    ver,
     bin_name,
     ver,
     repo,
     ver,
-    bin_name,
+    repo,
     ver,
     bin_name,
     ver,
@@ -367,22 +375,50 @@ fn local_pid_alive(arena: *mem.Arena, pid_file: str) bool {
   return cap.exit.finished && cap.exit.code == 0
 }
 
-fn extract_cfg_hash(pid: str) str {
-  // provider_id format: "<mode>|<unit>|<cfg_hash>"
-  first_bar: usize = pid.len
-  second_bar: usize = pid.len
-  for i in 0..pid.len {
-    if pid[i] == '|' {
-      if first_bar == pid.len {
-        first_bar = i
-      } else {
-        second_bar = i
-        break
-      }
+// provider_id format: "<mode>|<unit>|<cfg_hash>|<version>"; returns field n (0-based) or "".
+// Older provider_ids have no version field.
+pub fn pid_field(pid: str, n: usize) str {
+  idx: usize = 0
+  start: usize = 0
+  for i in 0..pid.len + 1 {
+    if i == pid.len || pid[i] == '|' {
+      if idx == n { return pid[start..i] }
+      idx += 1
+      start = i + 1
     }
   }
-  if second_bar + 1 < pid.len { return pid[second_bar + 1..] }
   return ""
+}
+
+fn extract_cfg_hash(pid: str) str {
+  return pid_field(pid, 2)
+}
+
+// The release version this service should run: `bin` override and "installed" pin nothing.
+fn desired_version(arena: *mem.Arena, spec: *const ServiceSpec) str {
+  if spec.bin_override.len > 0 { return "" }
+  if spec.host.len == 0 {
+    pref := parse_version_pref(spec.tool_version)
+    if pref.installed { return "" }
+    if pref.pinned.len > 0 { return pref.pinned }
+    latest := lookup_latest_version(arena, spec.tool_repo, spec.tool_bin_name)
+    if latest.len > 0 { return latest }
+    return newest_cached(arena, spec.tool_bin_name)
+  }
+  return resolve_remote_version(arena, spec.tool_repo, spec.tool_bin_name, spec.tool_version)
+}
+
+// Drift when a known desired version differs from the one recorded at apply time.
+// A provider_id without a version field (made by older dam) never drifts on version.
+fn version_drifted(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) bool {
+  bars: usize = 0
+  for c in prev_pid {
+    if c == '|' { bars += 1 }
+  }
+  if bars < 3 { return false }
+  want := desired_version(arena, spec)
+  if want.len == 0 { return false }
+  return !bytes.equal(want, pid_field(prev_pid, 3))
 }
 
 // Shell function `dam_stop PID`: TERM the service, and when it leads its own
@@ -401,14 +437,14 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
   // --- LOCAL MODE ---
   if spec.host.len == 0 {
     bin_path := spec.bin_override
+    run_ver: str = ""
     if bin_path.len == 0 {
-      empty: []u8
-      found := process.find_executable(arena, spec.tool_bin_name) catch empty
-      if found.len > 0 {
-        bin_path = found
-      } else {
-        bin_path = spec.tool_bin_name
+      tb := resolve_tool(arena, spec.tool_repo, spec.tool_bin_name, spec.tool_version)
+      if !tb.ok {
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}': {}", unit, tb.error), mode: "local" }
       }
+      bin_path = tb.path
+      run_ver = tb.version
     }
 
     sdir := local_svc_dir(arena, spec.base_dir)
@@ -493,7 +529,7 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
       }
     }
 
-    pid := strings.format(arena, "local|{}|{}", unit, cfg_hash)
+    pid := strings.format(arena, "local|{}|{}|{}", unit, cfg_hash, run_ver)
     return ServiceApplyResult{ ok: true, mode: "local", provider_id: pid, config_sha256: cfg_hash }
   }
 
@@ -504,8 +540,14 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
   }
 
   install_sn := ""
-  if spec.tool_version.len > 0 {
-    install_sn = build_install_snippet(arena, spec.tool_repo, spec.tool_version, spec.tool_bin_name)
+  remote_ver: str = ""
+  if spec.bin_override.len == 0 {
+    remote_ver = resolve_remote_version(arena, spec.tool_repo, spec.tool_bin_name, spec.tool_version)
+    pref := parse_version_pref(spec.tool_version)
+    if remote_ver.len == 0 && pref.pinned.len > 0 { remote_ver = pref.pinned }
+    if remote_ver.len > 0 {
+      install_sn = build_install_snippet(arena, spec.tool_repo, remote_ver, spec.tool_bin_name)
+    }
   }
 
   mkdir_sn := strings.Builder{}
@@ -569,7 +611,7 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
     return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}' on {} failed: {}", unit, spec.host, err), mode: "ssh" }
   }
 
-  pid := strings.format(arena, "ssh:{}|{}|{}", spec.host, unit, cfg_hash)
+  pid := strings.format(arena, "ssh:{}|{}|{}|{}", spec.host, unit, cfg_hash, remote_ver)
   return ServiceApplyResult{ ok: true, mode: "ssh", provider_id: pid, config_sha256: cfg_hash }
 }
 
@@ -588,7 +630,7 @@ pub fn read_service(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) 
     if spec.health_url.len > 0 && !probe_http_health(spec.health_url, spec.accept_503) {
       return ServiceReadResult{ exists: false, drifted: true, mode: "local" }
     }
-    drifted := cfg_hash.len > 0 && !bytes.equal(cfg_hash, prev_hash)
+    drifted := (cfg_hash.len > 0 && !bytes.equal(cfg_hash, prev_hash)) || version_drifted(arena, spec, prev_pid)
     return ServiceReadResult{ exists: true, drifted: drifted, mode: "local" }
   }
 
@@ -605,7 +647,7 @@ pub fn read_service(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) 
   if !cap.exit.finished || cap.exit.code != 0 {
     return ServiceReadResult{ exists: false, drifted: true, mode: "ssh" }
   }
-  drifted := cfg_hash.len > 0 && !bytes.equal(cfg_hash, prev_hash)
+  drifted := (cfg_hash.len > 0 && !bytes.equal(cfg_hash, prev_hash)) || version_drifted(arena, spec, prev_pid)
   return ServiceReadResult{ exists: true, drifted: drifted, mode: "ssh" }
 }
 

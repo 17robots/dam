@@ -292,7 +292,107 @@ fn test_desk_agent_token_from_environment() {
   testing.expect(!agent_secrets_via_env(arena, custom), "custom desk_bin: unknown binary, keep --token")
 
   chk := agent_check_script(arena, ap.unit)
-  testing.expect(bytes.contains(chk, "grep -q '^DESK_TOKEN=' \"$ED\"/'desk-agent-gpu1.env'") && bytes.contains(chk, "echo secrets=env") && bytes.contains(chk, "else exit 1"), "read reports how the token is passed")
+  testing.expect(bytes.contains(chk, "E=\"$ED\"/'desk-agent-gpu1.env'") && bytes.contains(chk, "grep -q '^DESK_TOKEN=' \"$E\"") && bytes.contains(chk, "echo secrets=env") && bytes.contains(chk, "else exit 1"), "read reports how the token is passed")
   cap := run_sh(arena, strings.format(arena, "exec /bin/sh -n -c {}", svc.sh_quote(arena, chk))) catch process.Captured{}
   testing.expect(cap.exit.finished && cap.exit.code == 0, "read script is valid sh")
+}
+
+fn test_reload_cmd_runs_in_the_login_shell() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tmp := process.environment_or(arena, "TMPDIR", "/tmp")
+  dir := strings.format(arena, "{}/dam-ssh-reload-{}", tmp, process.process_id())
+  _ = fs.make_directory_all(dir) catch {}
+  // A stand-in login shell that records it ran, then runs the command with bash.
+  fake := strings.format(arena, "{}/loginsh", dir)
+  marker := strings.format(arena, "{}/used-login-shell", dir)
+  _ = fs.write_all(fake, strings.format(arena, "#!/bin/sh\n: > {}\nexec bash \"$@\"\n", svc.sh_quote(arena, marker))) catch {}
+  out := strings.format(arena, "{}/reloaded", dir)
+  p := plan_file(arena, strings.format(arena, "{}/f.conf", dir), "0644")
+  reload := strings.format(arena, "[[ 1 == 1 ]] && echo \"it's $((6 * 7))\" > {}", svc.sh_quote(arena, out))
+  script := file_write_script(arena, &p, "x", reload)
+  testing.expect(bytes.contains(script, "\"${SHELL:-/bin/sh}\" -c '[[ 1 == 1 ]]"), "reload_cmd single-quoted for the login shell")
+  cap := run_sh(arena, strings.format(arena, "chmod +x {}; SHELL={}; export SHELL; {}", svc.sh_quote(arena, fake), svc.sh_quote(arena, fake), script)) catch process.Captured{}
+  testing.expect(cap.exit.finished && cap.exit.code == 0, "write + reload succeeded")
+  testing.expect(fs.exists(marker), "reload_cmd ran in $SHELL")
+  empty: []u8
+  testing.expect(bytes.equal(trim_ascii(fs.read_all(arena, out, 256) catch empty), "it's 42"), "bash-only syntax and quotes intact")
+  // No $SHELL: /bin/sh.
+  _ = fs.remove(out) catch {}
+  cap2 := run_sh(arena, strings.format(arena, "unset SHELL; {}", file_write_script(arena, &p, "x", strings.format(arena, "echo ok > {}", svc.sh_quote(arena, out))))) catch process.Captured{}
+  testing.expect(cap2.exit.finished && cap2.exit.code == 0 && fs.exists(out), "falls back to /bin/sh")
+  // A failing reload fails the apply.
+  cap3 := run_sh(arena, strings.format(arena, "unset SHELL; {}", file_write_script(arena, &p, "x", "exit 3"))) catch process.Captured{}
+  testing.expect(cap3.exit.finished && cap3.exit.code != 0, "failing reload_cmd fails the script")
+  _ = run_sh(arena, strings.format(arena, "rm -rf -- {}", svc.sh_quote(arena, dir))) catch process.Captured{}
+}
+
+fn test_empty_props_fall_back_to_defaults() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  v := json.parse(arena, "{\"name\":\"web\",\"exec_start\":\"/bin/web\",\"restart\":\"\",\"after\":\"\",\"description\":\"\"}") catch nil
+  up := plan_systemd_unit(arena, v, "")
+  testing.expect(up.error.len == 0, "empty restart/after/description accepted")
+  testing.expect(bytes.contains(up.unit_src, "Restart=always\n"), "empty restart means always")
+  testing.expect(bytes.contains(up.unit_src, "After=network-online.target\nWants=network-online.target\n"), "empty after means network-online.target")
+  testing.expect(bytes.contains(up.unit_src, "Description=dam managed service (web)\n"), "empty description means the default")
+  np := plan_nfs_export(arena, "media", "/srv/nas/media", "10.20.0.0/24", "")
+  testing.expect(np.error.len == 0 && bytes.contains(np.src, "/srv/nas/media 10.20.0.0/24(rw,sync,no_subtree_check,no_root_squash)\n"), "empty NFS options mean the default")
+  a := json.parse(arena, "{\"name\":\"gpu1\",\"server\":\"https://desk:7443\",\"token\":\"t\",\"desk_bin\":\"\",\"desk_version\":\"0.19.0\"}") catch nil
+  ap := plan_desk_agent(arena, a, "10.0.0.7")
+  testing.expect(ap.error.len == 0 && bytes.contains(ap.unit_src, "ExecStart=\"/usr/local/bin/desk\" "), "empty desk_bin means /usr/local/bin/desk")
+  testing.expect(ap.secrets_env, "empty desk_bin is the default binary, not an override")
+  // Non-empty bad values are still rejected.
+  bad := json.parse(arena, "{\"name\":\"web\",\"exec_start\":\"/bin/web\",\"restart\":\"sometimes\"}") catch nil
+  testing.expect(bytes.contains(plan_systemd_unit(arena, bad, "").error, "props.restart"), "bad restart rejected")
+}
+
+fn test_desk_agent_units_from_older_dam_drift() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tmp := process.environment_or(arena, "TMPDIR", "/tmp")
+  dir := strings.format(arena, "{}/dam-ssh-agent-{}", tmp, process.process_id())
+  units := strings.format(arena, "{}/units", dir)
+  env_dir := strings.format(arena, "{}/home/.dam/env", dir)
+  _ = fs.make_directory_all(units) catch {}
+  _ = fs.make_directory_all(strings.format(arena, "{}/bin", dir)) catch {}
+  _ = fs.make_directory_all(env_dir) catch {}
+  // systemctl reports the agent active; id says non-root so ED is $HOME/.dam/env.
+  _ = fs.write_all(strings.format(arena, "{}/bin/systemctl", dir), "#!/bin/sh\nexit 0\n") catch {}
+  prefix := strings.format(arena, "chmod +x {}/bin/systemctl; id() {{ echo 1000; }}; HOME={}/home; PATH={}/bin:$PATH; export HOME PATH\n", svc.sh_quote(arena, dir), svc.sh_quote(arena, dir), svc.sh_quote(arena, dir))
+  unit := "desk-agent-gpu1"
+  chk := agent_check_script_in(arena, unit, units)
+  ufile := strings.format(arena, "{}/{}.service", units, unit)
+  efile := strings.format(arena, "{}/{}.env", env_dir, unit)
+  v := json.parse(arena, "{\"name\":\"gpu1\",\"server\":\"https://desk:7443\",\"token\":\"tok\"}") catch nil
+  cur := plan_desk_agent(arena, v, "10.0.0.7")
+
+  // dam 0.19.x: token inline in ExecStart, no EnvironmentFile=, no env file.
+  _ = fs.write_all(ufile, "[Service]\nExecStart=/usr/local/bin/desk agent --server 'https://desk:7443' --token 'tok' --name 'gpu1'\n") catch {}
+  _ = fs.remove(efile) catch {}
+  c1 := run_sh(arena, strings.format(arena, "{}{}", prefix, chk)) catch process.Captured{}
+  testing.expect(c1.exit.code == 0 && bytes.contains(c1.output, "secrets=legacy"), "0.19 unit without env file: legacy")
+  testing.expect(agent_drifted(c1.output, false) && agent_drifted(c1.output, true), "legacy drifts in flag and env mode")
+  // An env file left by something else, but the unit still has the token inline.
+  _ = fs.write_all(efile, "X=1\n") catch {}
+  c2 := run_sh(arena, strings.format(arena, "{}{}", prefix, chk)) catch process.Captured{}
+  testing.expect(bytes.contains(c2.output, "secrets=legacy"), "unit without EnvironmentFile=: legacy")
+  _ = fs.write_all(ufile, "[Service]\nEnvironmentFile=/etc/dam/env/desk-agent-gpu1.env\nExecStart=/usr/local/bin/desk agent --token 'tok'\n") catch {}
+  c3 := run_sh(arena, strings.format(arena, "{}{}", prefix, chk)) catch process.Captured{}
+  testing.expect(bytes.contains(c3.output, "secrets=legacy"), "inline --token ' : legacy")
+  // The current unit (flag mode): token only as ${DAM_SECRET_1} from the env file.
+  _ = fs.write_all(ufile, cur.unit_src) catch {}
+  _ = fs.write_all(efile, cur.env_src) catch {}
+  c4 := run_sh(arena, strings.format(arena, "{}{}", prefix, chk)) catch process.Captured{}
+  testing.expect(bytes.contains(c4.output, "secrets=flags") && !agent_drifted(c4.output, false), "current flag-mode unit: no drift")
+  testing.expect(agent_drifted(c4.output, true), "flag mode where env is wanted: drift")
+  // Env mode.
+  _ = fs.write_all(efile, "DESK_TOKEN=\"tok\"\n") catch {}
+  c5 := run_sh(arena, strings.format(arena, "{}{}", prefix, chk)) catch process.Captured{}
+  testing.expect(bytes.contains(c5.output, "secrets=env") && !agent_drifted(c5.output, true), "env mode: no drift")
+  // No systemd unit (nohup fallback) but a current env file: not legacy.
+  _ = fs.remove(ufile) catch {}
+  c6 := run_sh(arena, strings.format(arena, "{}{}", prefix, chk)) catch process.Captured{}
+  testing.expect(bytes.contains(c6.output, "secrets=env"), "no unit file: judged by the env file")
+  _ = run_sh(arena, strings.format(arena, "rm -rf -- {}", svc.sh_quote(arena, dir))) catch process.Captured{}
 }

@@ -4,7 +4,8 @@
 #   1. a zero-exec stack: dial server + transit key + PKI CA + scoped token + generated
 #      secret, door gateway + target, desk control plane + agent + an applied workload
 #      that reads its secret from dial; checks the services, that no sensitive input
-#      reaches the state DB in plain text, an idempotent re-plan and a clean destroy;
+#      reaches the state DB in plain text, an idempotent re-plan, that pki_ca's
+#      replace_existing replaces only a CA with another common_name, and a clean destroy;
 #   2. draw supply-chain gates (draw.image -> draw.sbom + draw.verify), including a
 #      tampered SBOM showing as drift and both gates blocking (skipped without podman);
 #   3. tool versions: pin, unpin (drift + upgrade), "installed" and a bad pin.
@@ -207,6 +208,35 @@ if command -v sqlite3 >/dev/null 2>&1; then
   echo "state: no plaintext tokens"
 fi
 plan_changes | grep "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || fail "re-plan not idempotent: $(plan_changes)"
+# dial.pki_ca with replace_existing = true replaces only a CA whose common_name differs: an
+# update that keeps the name adopts the CA, it never regenerates it.
+ca_field() {
+  curl -fsS -H "X-Vault-Token: v019-dial-root" http://127.0.0.1:18200/v1/pki/ca |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
+set_ca_props() { # COMMON_NAME TTL_DAYS
+  python3 - "$1" "$2" << 'PY'
+import re, sys
+p = "infra.dcf"
+s = open(p).read()
+s = re.sub(r'common_name = "v019-root-ca[^"]*"(\n    replace_existing = true\n    ttl_days = \d+)?',
+           'common_name = "%s"\n    replace_existing = true\n    ttl_days = %s' % (sys.argv[1], sys.argv[2]), s)
+open(p, "w").write(s)
+PY
+}
+fp1=$(ca_field fingerprint)
+set_ca_props v019-root-ca 3000
+dam apply ./infra.dcf | tail -1
+[ "$(ca_field fingerprint)" = "$fp1" ] || fail "replace_existing regenerated a CA that already had the wanted common_name"
+set_ca_props v019-root-ca-2 3000
+dam apply ./infra.dcf | tail -1
+[ "$(ca_field common_name)" = "v019-root-ca-2" ] || fail "replace_existing did not replace a CA with another common_name"
+fp2=$(ca_field fingerprint)
+[ "$fp2" != "$fp1" ] || fail "new common_name but the same CA"
+set_ca_props v019-root-ca-2 3001
+dam apply ./infra.dcf | tail -1
+[ "$(ca_field fingerprint)" = "$fp2" ] || fail "replace_existing regenerated the replacement CA on a later update"
+echo "pki_ca replace_existing OK"
 dam destroy ./infra.dcf | tail -1
 for p in 18200 19200 17443 18088; do
   if curl -fsS --max-time 1 "http://127.0.0.1:$p/" >/dev/null 2>&1; then fail "port $p still listening after destroy"; fi

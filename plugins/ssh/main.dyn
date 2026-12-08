@@ -257,6 +257,9 @@ fn run_ssh_user_cmd(
 // quoted in one place. Errors read "invalid props.<name>: <rule>".
 
 const OneLineRule := "must be one line without newlines or control characters"
+const DefaultRestart := "always"
+const DefaultAfter := "network-online.target"
+const DefaultNfsOptions := "rw,sync,no_subtree_check,no_root_squash"
 const UnitNameRule := "must be a unit name matching [A-Za-z0-9_][A-Za-z0-9._-]*"
 
 /// The connection props every ssh.* kind shares (`host`, `user`, `port`, `key`).
@@ -283,10 +286,12 @@ pub fn plan_file(arena: *mem.Arena, path: str, mode: str) FilePlan {
 }
 
 /// Script that installs `content` at the planned path atomically: a private temp file in the
-/// same directory, chmod, then rename; `reload_cmd` (the user's own command) runs after.
+/// same directory, chmod, then rename. `reload_cmd` (the user's own command) runs after, in
+/// the login shell (`$SHELL -c`, falling back to /bin/sh) as it did when it was the ssh
+/// argument, so bash syntax keeps working; it is single-quoted so the sh script can't alter it.
 pub fn file_write_script(arena: *mem.Arena, p: *const FilePlan, content: []const u8, reload_cmd: str) str {
   reload := ""
-  if reload_cmd.len > 0 { reload = strings.format(arena, "{}\n", reload_cmd) }
+  if reload_cmd.len > 0 { reload = strings.format(arena, "\"${{SHELL:-/bin/sh}}\" -c {}\n", svc.sh_quote(arena, reload_cmd)) }
   return strings.format(
     arena,
     "set -e\nP={}\nD=$(dirname -- \"$P\")\nmkdir -p -- \"$D\"\nT=$(mktemp \"$D/.dam-tmp.XXXXXX\")\ntrap 'rm -f -- \"$T\"' EXIT\nprintf '%s' '{}' | base64 -d > \"$T\"\nchmod -- {} \"$T\"\nmv -f -- \"$T\" \"$P\"\ntrap - EXIT\n{}",
@@ -330,11 +335,14 @@ pub fn plan_systemd_unit(arena: *mem.Arena, props: *const json.Value, fallback_n
   if service_user.len > 0 && !svc.valid_user(service_user) {
     return UnitPlan{ error: svc.invalid(arena, "props.service_user", "must match [A-Za-z0-9._-]+ and not start with '-'") }
   }
-  restart := json_str_or_int(arena, props, "restart", "always")
+  // An empty restart or after means the default, as it did before these were validated.
+  restart := json_str_or_int(arena, props, "restart", DefaultRestart)
+  if restart.len == 0 { restart = DefaultRestart }
   if !svc.valid_restart(restart) {
     return UnitPlan{ error: svc.invalid(arena, "props.restart", "must be one of no, always, on-success, on-failure, on-abnormal, on-abort, on-watchdog") }
   }
-  after := json_str_or_int(arena, props, "after", "network-online.target")
+  after := json_str_or_int(arena, props, "after", DefaultAfter)
+  if after.len == 0 { after = DefaultAfter }
   if !svc.valid_unit_list(after) {
     return UnitPlan{ error: svc.invalid(arena, "props.after", "must be space-separated unit names ([A-Za-z0-9._@:-])") }
   }
@@ -418,7 +426,10 @@ pub struct NfsPlan {
   error: str,
 }
 
-pub fn plan_nfs_export(arena: *mem.Arena, raw_name: str, path: str, cidr: str, opts: str) NfsPlan {
+/// Validates an ssh.nfs_export; an empty `opts` means DefaultNfsOptions.
+pub fn plan_nfs_export(arena: *mem.Arena, raw_name: str, path: str, cidr: str, raw_opts: str) NfsPlan {
+  opts := raw_opts
+  if opts.len == 0 { opts = DefaultNfsOptions }
   name := svc.sanitize_ident(arena, raw_name)
   if !svc.valid_unit_name(name) { return NfsPlan{ error: svc.invalid(arena, "props.name", UnitNameRule) } }
   if !svc.valid_nfs_path(path) {
@@ -547,7 +558,7 @@ pub fn agent_secrets_via_env(arena: *mem.Arena, props: *const json.Value) bool {
   if desk_ver.len == 0 { desk_ver = "installed" }
   desk_bin := json_str_or_int(arena, props, "desk_bin", DefaultDeskBin)
   bin_override := ""
-  if !bytes.equal(desk_bin, DefaultDeskBin) { bin_override = desk_bin }
+  if desk_bin.len > 0 && !bytes.equal(desk_bin, DefaultDeskBin) { bin_override = desk_bin }
   return svc.secrets_via_env("desk", desk_ver, "", bin_override)
 }
 
@@ -587,6 +598,7 @@ pub fn plan_desk_agent(arena: *mem.Arena, props: *const json.Value, host: str) A
   }
   if svc.has_control(token) { return AgentPlan{ error: svc.invalid(arena, "props.token", OneLineRule) } }
   desk_bin := json_str_or_int(arena, props, "desk_bin", DefaultDeskBin)
+  if desk_bin.len == 0 { desk_bin = DefaultDeskBin }
   if !svc.valid_line(desk_bin) { return AgentPlan{ error: svc.invalid(arena, "props.desk_bin", OneLineRule) } }
   desk_ver := json_str_or_int(arena, props, "desk_version", "")
   if desk_ver.len > 0 && !svc.valid_version(desk_ver) {
@@ -679,17 +691,34 @@ pub fn agent_apply_script(arena: *mem.Arena, p: *const AgentPlan) str {
   )
 }
 
-/// Exits non-zero unless the agent runs. When it does, prints `secrets=env` if its environment
-/// file passes the token as DESK_TOKEN, else `secrets=flags` (never the token itself).
+/// Exits non-zero unless the agent runs. When it does, prints how the token is passed (never
+/// the token itself): `secrets=legacy` when the agent was set up by dam <= 0.19.x, which put
+/// `--token '<token>'` in the world-readable unit (no environment file, a unit without
+/// EnvironmentFile=, or an inline `--token '`); else `secrets=env` if the environment file
+/// passes it as DESK_TOKEN, or `secrets=flags`.
 pub fn agent_check_script(arena: *mem.Arena, unit: str) str {
+  return agent_check_script_in(arena, unit, "/etc/systemd/system")
+}
+
+/// agent_check_script with the unit file looked up in `unit_dir` (tests use a temp dir).
+pub fn agent_check_script_in(arena: *mem.Arena, unit: str, unit_dir: str) str {
   return strings.format(
     arena,
-    "{}dam_paths\nif systemctl is-active --quiet -- {} 2>/dev/null || dam_pid_alive \"$RD\"/{}; then if grep -q '^DESK_TOKEN=' \"$ED\"/{} 2>/dev/null; then echo secrets=env; else echo secrets=flags; fi; else exit 1; fi\n",
+    "{}dam_paths\nU={}\nE=\"$ED\"/{}\nif systemctl is-active --quiet -- {} 2>/dev/null || dam_pid_alive \"$RD\"/{}; then if [ ! -f \"$E\" ]; then echo secrets=legacy; elif [ -f \"$U\" ] && ! grep -q '^EnvironmentFile=' \"$U\" 2>/dev/null; then echo secrets=legacy; elif [ -f \"$U\" ] && grep -qF -- \"--token '\" \"$U\" 2>/dev/null; then echo secrets=legacy; elif grep -q '^DESK_TOKEN=' \"$E\" 2>/dev/null; then echo secrets=env; else echo secrets=flags; fi; else exit 1; fi\n",
     svc.RemoteHelpersSh,
+    svc.sh_quote(arena, strings.format(arena, "{}/{}.service", unit_dir, unit)),
+    svc.sh_quote(arena, strings.format(arena, "{}.env", unit)),
     svc.sh_quote(arena, unit),
     svc.sh_quote(arena, strings.format(arena, "{}.pid", unit)),
-    svc.sh_quote(arena, strings.format(arena, "{}.env", unit)),
   )
+}
+
+/// Whether a running agent's check output (agent_check_script) means its unit must be
+/// rewritten: a legacy unit with the token in it, or the token passed as a flag where
+/// `want_env` says DESK_TOKEN (or the reverse).
+pub fn agent_drifted(check_output: str, want_env: bool) bool {
+  if bytes.contains(check_output, "secrets=legacy") { return true }
+  return bytes.contains(check_output, "secrets=env") != want_env
 }
 
 pub fn agent_delete_script(arena: *mem.Arena, unit: str) str {
@@ -753,7 +782,7 @@ pub fn render_systemd_unit(
 /// Exports-file line; callers validate every value first (plan_nfs_export).
 pub fn render_nfs_export(arena: *mem.Arena, path: str, allowed_cidr: str, options: str) str {
   opts := options
-  if opts.len == 0 { opts = "rw,sync,no_subtree_check,no_root_squash" }
+  if opts.len == 0 { opts = DefaultNfsOptions }
   return strings.format(arena, "# Managed by dam (ssh.nfs_export)\n{} {}({})\n", path, allowed_cidr, opts)
 }
 
@@ -1099,7 +1128,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
       json_str_or_int(arena, props, "name", pid),
       json_str_or_int(arena, props, "path", ""),
       json_str_or_int(arena, props, "allowed_cidr", "10.20.0.0/24"),
-      json_str_or_int(arena, props, "options", "rw,sync,no_subtree_check,no_root_squash"),
+      json_str_or_int(arena, props, "options", DefaultNfsOptions),
     )
     if np.error.len > 0 {
       try send_invalid(res, arena, kind, np.error)
@@ -1137,10 +1166,11 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
       return
     }
     if cap.exit.finished && cap.exit.code == 0 {
-      // A token still passed as --token where desk_version now reads DESK_TOKEN (or the
-      // reverse) is drift once; the update rewrites the unit and environment file.
+      // A unit from dam <= 0.19.x (token inline), or a token still passed as --token where
+      // desk_version now reads DESK_TOKEN (or the reverse), is drift once; the update
+      // rewrites the unit and environment file.
       dstr: str = "false"
-      if bytes.contains(cap.output, "secrets=env") != agent_secrets_via_env(arena, props) { dstr = "true" }
+      if agent_drifted(cap.output, agent_secrets_via_env(arena, props)) { dstr = "true" }
       try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"name\":{},\"host\":{},\"running\":true}}}}", dstr, json.write_string(arena, pid), json.write_string(arena, name), json.write_string(arena, host)))
       return
     }
@@ -1338,7 +1368,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       json_str_or_int(arena, props, "name", "share"),
       path,
       json_str_or_int(arena, props, "allowed_cidr", "10.20.0.0/24"),
-      json_str_or_int(arena, props, "options", "rw,sync,no_subtree_check,no_root_squash"),
+      json_str_or_int(arena, props, "options", DefaultNfsOptions),
     )
     if np.error.len > 0 {
       try send_invalid(res, arena, kind, np.error)

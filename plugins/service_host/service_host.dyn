@@ -888,8 +888,22 @@ pub fn render_systemd_unit(
   return strings.bytes(&b)
 }
 
+/// Shell condition that succeeds when `<q_bin> version` prints exactly version `v`: one of its
+/// words, less a leading "v", equals `v` (so "0.3.0" matches "dial 0.3.0" and "dial v0.3.0"
+/// but not "dial 0.3.0-rc.1" or "dial 10.3.0"). `q_bin` is already shell-quoted; `v` must
+/// pass valid_version.
+pub fn installed_version_check_sh(arena: *mem.Arena, q_bin: str, v: str) str {
+  return strings.format(
+    arena,
+    "{} version 2>/dev/null | awk -v w={} 'BEGIN{{f=0}} {{for(i=1;i<=NF;i++){{t=$i; sub(/^v/,\"\",t); if(t==w)f=1}}}} END{{exit f?0:1}}'",
+    q_bin,
+    sh_quote(arena, v),
+  )
+}
+
 /// Shell snippet that installs `<bin>` v`ver` into /usr/local/bin on a Linux host unless that
-/// version is already there. The tarball is checked against the release's SHA256SUMS.txt.
+/// exact version is already there (a word of `<bin> version`, less any leading "v", equals
+/// `ver`, so 0.3.0 matches neither 0.3.0-rc.1 nor 10.3.0). The tarball is checked against the release's SHA256SUMS.txt.
 /// Returns "" unless check_install accepts repo, ver and bin_name; every value is also
 /// single-quoted, since this runs as root before the checksum check.
 pub fn build_install_snippet(arena: *mem.Arena, repo: str, ver: str, bin_name: str) str {
@@ -899,10 +913,9 @@ pub fn build_install_snippet(arena: *mem.Arena, repo: str, ver: str, bin_name: s
   bin_path := sh_quote(arena, strings.format(arena, "/usr/local/bin/{}", bin_name))
   return strings.format(
     arena,
-    "if [ ! -x {} ] || ! {} version 2>/dev/null | grep -qF {}; then ARCH=$(uname -m); [ \"$ARCH\" = \"aarch64\" ] && LBL=linux-aarch64 || LBL=linux-x86_64; A={}\"-$LBL\"; U={}; TMPD=$(mktemp -d); curl -fsSL -o \"$TMPD/a.tgz\" \"$U/$A.tar.gz\"; curl -fsSL -o \"$TMPD/sums\" \"$U/SHA256SUMS.txt\"; WANT=$(awk -v f=\"$A.tar.gz\" '$2==f{{print $1}}' \"$TMPD/sums\"); GOT=$(sha256sum \"$TMPD/a.tgz\" | awk '{{print $1}}'); if [ -z \"$WANT\" ] || [ \"$GOT\" != \"$WANT\" ]; then echo {} >&2; rm -rf \"$TMPD\"; exit 1; fi; tar -xzf \"$TMPD/a.tgz\" -C \"$TMPD\"; install -m 755 \"$TMPD/$A/bin/\"{} {}; rm -rf \"$TMPD\"; fi\n",
+    "if [ ! -x {} ] || ! {}; then ARCH=$(uname -m); [ \"$ARCH\" = \"aarch64\" ] && LBL=linux-aarch64 || LBL=linux-x86_64; A={}\"-$LBL\"; U={}; TMPD=$(mktemp -d); curl -fsSL -o \"$TMPD/a.tgz\" \"$U/$A.tar.gz\"; curl -fsSL -o \"$TMPD/sums\" \"$U/SHA256SUMS.txt\"; WANT=$(awk -v f=\"$A.tar.gz\" '$2==f{{print $1}}' \"$TMPD/sums\"); GOT=$(sha256sum \"$TMPD/a.tgz\" | awk '{{print $1}}'); if [ -z \"$WANT\" ] || [ \"$GOT\" != \"$WANT\" ]; then echo {} >&2; rm -rf \"$TMPD\"; exit 1; fi; tar -xzf \"$TMPD/a.tgz\" -C \"$TMPD\"; install -m 755 \"$TMPD/$A/bin/\"{} {}; rm -rf \"$TMPD\"; fi\n",
     bin_path,
-    bin_path,
-    sh_quote(arena, strings.format(arena, " {}", v)),
+    installed_version_check_sh(arena, bin_path, v),
     sh_quote(arena, strings.format(arena, "{}-{}", bin_name, v)),
     sh_quote(arena, strings.format(arena, "https://github.com/{}/releases/download/v{}", repo, v)),
     sh_quote(arena, strings.format(arena, "{} v{}: checksum mismatch", bin_name, v)),
@@ -1030,9 +1043,12 @@ fn probe_http_health(url: str, accept_503: bool) bool {
   return false
 }
 
+// Whether the PID in `pid_file` runs. The same guard as the remote dam_pid_alive: the file
+// must hold only digits (at most 9) and a PID above 1, so `-1`, `0` or `1` (which `kill -0`
+// would accept for every process, the process group or init) never count as alive.
 fn local_pid_alive(arena: *mem.Arena, pid_file: str) bool {
   if !fs.exists(pid_file) { return false }
-  cmd := strings.format(arena, "P=$(cat {} 2>/dev/null || true); [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null", sh_quote(arena, pid_file))
+  cmd := strings.format(arena, "{}dam_pid_alive {}", RemoteHelpersSh, sh_quote(arena, pid_file))
   no_env: []const str
   cap := run_local_sh(arena, cmd, false, no_env) catch { return false }
   return cap.exit.finished && cap.exit.code == 0
@@ -1078,11 +1094,33 @@ fn secrets_mode(via_env: bool) str {
   return ""
 }
 
+// Whether a remote service's unit may hold secrets in plain text: dam <= 0.19.x wrote secret
+// flags into ExecStart= and `envs` as Environment= lines of the world-readable (0644) unit,
+// and recorded a provider_id without the secrets field (fewer than 5 fields). Such a service
+// drifts once, whatever its version, so the next apply rewrites the unit (secrets only as
+// ${DAM_SECRET_N} / variables from the 0600 environment file) and records the 5-field id.
+pub fn legacy_secret_unit(spec: *const ServiceSpec, prev_pid: str) bool {
+  if spec.host.len == 0 || prev_pid.len == 0 { return false }
+  bars: usize = 0
+  for c in prev_pid {
+    if c == '|' { bars += 1 }
+  }
+  if bars >= 4 { return false }
+  if spec.secret_args.len > 0 || spec.envs.len > 0 { return true }
+  for a in spec.args {
+    eq := index_of(a, '=')
+    if is_secret_flag(a) || is_secret_flag(a[..eq]) { return true }
+  }
+  return false
+}
+
 // Drift when a known desired version differs from the one recorded at apply time, or when
 // that version moves the secrets between flags and environment (a one-time update after
-// upgrading dam or the tool: the next apply records the new mode). A provider_id without a
+// upgrading dam or the tool: the next apply records the new mode), or when the unit was
+// written by a dam that kept secrets in it (legacy_secret_unit). A provider_id without a
 // version field (made by older dam) never drifts on version.
 fn version_drifted(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) bool {
+  if legacy_secret_unit(spec, prev_pid) { return true }
   want := desired_version(arena, spec)
   if want.len == 0 { return false }
   bars: usize = 0
@@ -1340,7 +1378,16 @@ pub fn read_service(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) 
   return ServiceReadResult{ exists: true, drifted: drifted, mode: "ssh" }
 }
 
-pub fn delete_service(arena: *mem.Arena, spec: *const ServiceSpec) {
+/// Outcome of delete_service. When !ok, `status` is the HTTP status the provider returns:
+/// 400 for props that fail validation, 502 when the host couldn't be reached or the stop
+/// script failed. Either way the service may still run, so the resource must stay in state.
+pub struct ServiceDeleteResult {
+  ok: bool,
+  status: u16,
+  error: str,
+}
+
+pub fn delete_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceDeleteResult {
   unit := sanitize_ident(arena, spec.unit_name)
   no_cap := process.Captured{}
 
@@ -1360,10 +1407,16 @@ pub fn delete_service(arena: *mem.Arena, spec: *const ServiceSpec) {
     )
     no_env: []const str
     _ = run_local_sh(arena, cmd, false, no_env) catch no_cap
-    return
+    return ServiceDeleteResult{ ok: true, status: 200 }
   }
 
-  if check_ssh_target(arena, spec.host, spec.user, spec.ssh_port, spec.key, "ssh_port").len > 0 || !valid_unit_name(unit) { return }
+  target_err := check_ssh_target(arena, spec.host, spec.user, spec.ssh_port, spec.key, "ssh_port")
+  if target_err.len > 0 {
+    return ServiceDeleteResult{ ok: false, status: 400, error: strings.format(arena, "remote service '{}': {}", unit, target_err) }
+  }
+  if !valid_unit_name(unit) {
+    return ServiceDeleteResult{ ok: false, status: 400, error: strings.format(arena, "remote service '{}': {}", unit, invalid(arena, "props.name", "must be a unit name matching [A-Za-z0-9_][A-Za-z0-9._-]*")) }
+  }
   q_unit := sh_quote(arena, unit)
   stop_cmd := strings.format(
     arena,
@@ -1375,5 +1428,16 @@ pub fn delete_service(arena: *mem.Arena, spec: *const ServiceSpec) {
     sh_quote(arena, strings.format(arena, "{}.log", unit)),
     sh_quote(arena, strings.format(arena, "{}.env", unit)),
   )
-  _ = run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, stop_cmd) catch no_cap
+  // Every step of the stop script tolerates a unit, PID file or env file that isn't there,
+  // so a non-zero exit means ssh or sudo failed and the service may still run.
+  cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, stop_cmd) catch {
+    return ServiceDeleteResult{ ok: false, status: 502, error: strings.format(arena, "failed to run ssh to stop remote service '{}' on {}", unit, spec.host) }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = trim_ascii(cap.output) }
+    if err.len == 0 { err = "ssh failed" }
+    return ServiceDeleteResult{ ok: false, status: 502, error: strings.format(arena, "stopping remote service '{}' on {} failed: {}", unit, spec.host, err) }
+  }
+  return ServiceDeleteResult{ ok: true, status: 200 }
 }

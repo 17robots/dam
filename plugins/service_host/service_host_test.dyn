@@ -2,6 +2,9 @@
 
 use "core/bytes"
 use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
 use "std/testing"
 
 fn test_sh_quote_escapes_single_quotes() {
@@ -70,4 +73,103 @@ fn test_as_root_cmd_uses_sudo_for_non_root() {
   testing.expect(bytes.contains(w, "if [ \"$(id -u)\" -eq 0 ]; then exec sh -c "), "root runs directly")
   testing.expect(bytes.contains(w, "else exec sudo -n sh -c "), "others use non-interactive sudo")
   testing.expect(bytes.contains(w, "'systemctl restart '\\''dial'\\'''"), "command is single-quoted with quotes escaped")
+}
+
+fn test_compare_versions_follows_semver_precedence() {
+  testing.expect(compare_versions("0.19.0-rc.1", "0.19.0") == -1, "pre-release sorts below its release")
+  testing.expect(compare_versions("0.19.0", "0.19.0-rc.1") == 1, "release sorts above its pre-release")
+  testing.expect(compare_versions("0.19.0-rc.1", "0.18.3") == 1, "pre-release of a newer release is still newer")
+  testing.expect(compare_versions("0.19.0-alpha", "0.19.0-beta") == -1 && compare_versions("0.19.0-beta", "0.19.0-rc.1") == -1, "alphanumeric identifiers in ASCII order")
+  testing.expect(compare_versions("0.19.0-rc.2", "0.19.0-rc.10") == -1, "numeric identifiers compare numerically")
+  testing.expect(compare_versions("0.19.0-1", "0.19.0-alpha") == -1, "numeric identifier below alphanumeric")
+  testing.expect(compare_versions("0.19.0-alpha", "0.19.0-alpha.1") == -1, "fewer identifiers sort first")
+  testing.expect(compare_versions("0.19.0-rc.1", "0.19.0-rc.1") == 0, "equal pre-releases")
+  testing.expect(compare_versions("0.19.0+build.5", "0.19.0") == 0 && compare_versions("0.19.0-rc.1+b", "0.19.0-rc.1+c") == 0, "build metadata ignored")
+  testing.expect(compare_versions("0.19.0+build-1", "0.19.0") == 0, "a dash inside build metadata is not a pre-release")
+  testing.expect(compare_versions("0.10.0", "0.9.9") == 1 && compare_versions("1.0", "1.0.0") == 0, "release cores still numeric")
+}
+
+fn test_pre_releases_keep_secret_flags() {
+  testing.expect(!secrets_via_env("desk", "0.19.0-rc.1", "", ""), "desk 0.19.0-rc.1 is older than 0.19.0: flags")
+  testing.expect(!secrets_via_env("desk", "0.19.0-alpha", "", "") && !secrets_via_env("desk", "0.19.0-beta.2", "", ""), "alpha/beta: flags")
+  testing.expect(!secrets_via_env("dial", "latest", "0.3.0-rc.1", ""), "latest resolving to an rc below the minimum: flags")
+  testing.expect(secrets_via_env("desk", "0.19.0+build.7", "", "") && secrets_via_env("desk", "0.19.1-rc.1", "", ""), "build metadata or a later rc: env")
+  testing.expect(secrets_via_env("dial", "v0.3.0", "", ""), "the release itself: env")
+}
+
+fn test_installed_version_check_matches_exactly() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tmp := process.environment_or(arena, "TMPDIR", "/tmp")
+  dir := strings.format(arena, "{}/dam-svc-vercheck-{}", tmp, process.process_id())
+  _ = fs.make_directory_all(dir) catch {}
+  bin := strings.format(arena, "{}/fakebin", dir)
+  outputs: [7]str = ["dial 0.3.0", "dial v0.3.0", "dial 0.3.0-rc.1", "dial 10.3.0", "dial 0.3.0.1", "dial 0.3.01", "dial 0.3"]
+  want: [7]bool = [true, true, false, false, false, false, false]
+  no_env: []const str
+  for i in 0..outputs.len {
+    _ = fs.write_all(bin, strings.format(arena, "#!/bin/sh\necho '{}'\n", outputs[i])) catch {}
+    script := strings.format(arena, "chmod +x {}; {}", sh_quote(arena, bin), installed_version_check_sh(arena, sh_quote(arena, bin), "0.3.0"))
+    cap := run_local_sh(arena, script, false, no_env) catch process.Captured{}
+    testing.expect((cap.exit.finished && cap.exit.code == 0) == want[i], strings.format(arena, "`{}` matches 0.3.0: {}", outputs[i], want[i]))
+  }
+  _ = fs.write_all(bin, "#!/bin/sh\necho 'desk 0.19.0-rc.1 (abc123)'\n") catch {}
+  ok := run_local_sh(arena, installed_version_check_sh(arena, sh_quote(arena, bin), "0.19.0-rc.1"), false, no_env) catch process.Captured{}
+  testing.expect(ok.exit.finished && ok.exit.code == 0, "an installed rc matches its own pin")
+  testing.expect(bytes.contains(build_install_snippet(arena, "17robots/dial", "0.3.0", "dial"), "awk -v w='0.3.0'"), "install snippet uses the exact check")
+  testing.expect(!bytes.contains(build_install_snippet(arena, "17robots/dial", "0.3.0", "dial"), "grep -qF"), "no substring match left")
+  no_cap := process.Captured{}
+  _ = run_local_sh(arena, strings.format(arena, "rm -rf -- {}", sh_quote(arena, dir)), false, no_env) catch no_cap
+}
+
+fn test_local_pid_alive_rejects_special_pids() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tmp := process.environment_or(arena, "TMPDIR", "/tmp")
+  dir := strings.format(arena, "{}/dam-svc-pid-{}", tmp, process.process_id())
+  _ = fs.make_directory_all(dir) catch {}
+  f := strings.format(arena, "{}/svc.pid", dir)
+  bad: [7]str = ["-1", "0", "1", "abc", "", "12 34", "1234567890"]
+  for b in bad {
+    _ = fs.write_all(f, strings.format(arena, "{}\n", b)) catch {}
+    testing.expect(!local_pid_alive(arena, f), strings.format(arena, "pid file `{}` is not a live service", b))
+  }
+  _ = fs.write_all(f, strings.format(arena, "{}\n", process.process_id())) catch {}
+  testing.expect(local_pid_alive(arena, f), "a real live pid is alive")
+  testing.expect(!local_pid_alive(arena, strings.format(arena, "{}/missing.pid", dir)), "missing pid file")
+  no_env: []const str
+  no_cap := process.Captured{}
+  _ = run_local_sh(arena, strings.format(arena, "rm -rf -- {}", sh_quote(arena, dir)), false, no_env) catch no_cap
+}
+
+fn test_delete_service_reports_failures() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  empty: []const str
+  spec := ServiceSpec{
+    host: "-oProxyCommand=touch /tmp/pwned",
+    unit_name: "dial",
+    tool_repo: "17robots/dial",
+    tool_bin_name: "dial",
+    args: empty,
+    envs: empty,
+    mkdir_paths: empty,
+  }
+  r := delete_service(arena, &spec)
+  testing.expect(!r.ok && r.status == 400 && bytes.contains(r.error, "props.host"), "invalid host: 400 naming the prop")
+  spec.host = "127.0.0.1"
+  spec.ssh_port = "99999"
+  r = delete_service(arena, &spec)
+  testing.expect(!r.ok && r.status == 400 && bytes.contains(r.error, "props.ssh_port"), "invalid port: 400")
+  spec.ssh_port = ""
+  b := strings.Builder{}
+  for _ in 0..250 { strings.append_byte(arena, &b, 'a') }
+  spec.unit_name = strings.bytes(&b)
+  r = delete_service(arena, &spec)
+  testing.expect(!r.ok && r.status == 400 && bytes.contains(r.error, "props.name"), "invalid unit name: 400")
+  // Nothing listens on port 1, so ssh fails: the service may still run, never "deleted".
+  spec.unit_name = "dial"
+  spec.ssh_port = "1"
+  r = delete_service(arena, &spec)
+  testing.expect(!r.ok && r.status == 502 && r.error.len > 0, "ssh failure: 502")
 }

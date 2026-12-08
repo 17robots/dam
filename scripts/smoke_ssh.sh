@@ -132,7 +132,7 @@ on_host 'systemctl is-active --quiet dial && systemctl is-active --quiet door' |
 idempotent "deploy"
 on_host 'systemctl restart dial'
 sleep 2
-curl -fsS http://127.0.0.1:18300/v1/sys/health | grep -q '"sealed":false' || echo "note: dial dev server came back sealed after a restart (fixed in dial 0.2.3)"
+curl -fsS http://127.0.0.1:18300/v1/sys/health | grep -q "\"sealed\":false" || fail "dial dev server came back sealed after a systemd restart"
 dam destroy ./infra.dcf | tail -1
 on_host '[ ! -f /etc/systemd/system/dial.service ] && [ ! -f /etc/systemd/system/door.service ]' || fail "units left behind"
 echo "deploy OK"

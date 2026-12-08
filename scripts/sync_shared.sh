@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PARENT="$(dirname "$ROOT")"
-FILES="core/self_update.dyn core/self_update.sh core/self_update_test.dyn"
+FILES="core/self_update.dyn core/self_update.sh core/self_update_test.dyn scripts/arm64_sysroot.sh"
 REPOS="draw desk dial door"
 CHECK=0
 [ "${1:-}" = "--check" ] && CHECK=1

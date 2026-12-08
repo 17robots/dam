@@ -11,6 +11,8 @@ mise use -g github:17robots/dcf@latest github:17robots/dam@latest
 dam --version
 ```
 
+Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On Linux it needs glibc 2.34+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm or newer) and `libsqlite3` and `libssl3`. Upgrade later with `dam self-update`.
+
 On first run (and automatically after every upgrade), Dam installs its DCF schemas into `~/.dam/schemas` and registers the `$dam` prefix in `~/.config/dcf/prefixes.dcf` for `dcf check` and `dcf lsp`.
 
 ## Quickstart

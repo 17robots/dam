@@ -45,19 +45,25 @@ providers {
 
 Every `ssh.*` resource accepts common SSH connection fields: `host` (required), `user` (default `root`), `port` (default `22`), `key` (private key path) and `sudo`. With `sudo = true`, remote commands run as root: directly when `user` is root, otherwise through passwordless `sudo -n` (a user that needs a password fails at once with "a password is required"). `sudo` defaults to true for the system-level kinds (`ssh.systemd_unit`, `ssh.nftables_edge`, `ssh.nfs_export`, `ssh.desk_agent`) and to false for `ssh.exec` and `ssh.file`, which run as `user`.
 
+`host` and `user` must not start with `-` (`user` matches `[A-Za-z0-9._-]+`) and `port` is a number from 1 to 65535; dam passes `--` before the destination so neither can be read as an ssh option. Except for `ssh.exec`, whose commands you write yourself, dam sends the scripts it generates over ssh's standard input, so file contents, unit sources and tokens never appear in an `ssh` or remote `sh -c` command line. Every value dam puts into a remote script, unit, exports file or ruleset is either single-quoted or checked against the rules below. A value that breaks a rule fails `dam plan` / `dam apply` with an error naming the prop, such as `ssh.file: invalid props.mode: must be an octal mode matching ^[0-7]{3,4}$`.
+
+Secrets and PID files live in private, root-owned directories: environment files in `/etc/dam/env/<unit>.env` (mode 0600, directory 0700) and PID and log files of non-systemd fallbacks in `/run/dam/` (0700). For a non-root SSH user without `sudo`, the directories are `~/.dam/env` and `~/.dam/run`. A PID file is trusted only when it holds a plain number greater than 1, so dam never signals PID 0, 1 or a negative PID. dam no longer reads PID files left in `/tmp` by older releases. Stop those processes by hand.
+
 ### `ssh.file`
 Pushes a local file or inline content safely over SSH (base64-encoded) with SHA-256 drift detection:
-- `path` — destination absolute path on the remote host (e.g. `"/etc/door/door.dcf"`)
+- `path` — destination absolute path on the remote host (e.g. `"/etc/door/door.dcf"`). Any characters are allowed except newlines and other control characters; dam quotes the path. A relative path is relative to the login directory.
 - `source` *or* `content` — local file path (relative to the stack directory) or inline text
-- `mode?` — octal permissions (default `"0644"`)
+- `mode?` — octal permissions matching `^[0-7]{3,4}$` (default `"0644"`)
 - `reload_cmd?` — optional command run after updating the file (e.g. `"systemctl restart door || true"`)
 
 ### `ssh.systemd_unit`
 Writes, enables, and starts a systemd `.service` unit (with optional pinned GitHub release binary auto-install) and verifies both unit checksum and `systemctl is-active` on `dam drift`:
 - `name` — systemd unit name without `.service` (e.g. `"dial"`, `"desk-server"`, `"door"`)
-- `exec_start` — full `ExecStart=` command line
+- `exec_start` — full `ExecStart=` command line, written to the unit as is, in systemd syntax: `%` starts a specifier and `$VAR` expands. Write `%%` and `$$` for literal characters.
 - `description?`, `working_dir?`, `service_user?`, `environment?`, `restart?`, `after?`
-- `install_github?`, `install_version?`, `install_bin?` — auto-install a pinned release tarball (e.g. `"17robots/door"`, `"0.1.1"`, `"door"`)
+- `install_github?`, `install_version?`, `install_bin?` — auto-install a pinned release tarball (e.g. `"17robots/door"`, `"0.1.1"`, `"door"`), verified against the release's `SHA256SUMS.txt`
+
+Unit values must each be a single line: newlines and other control characters are rejected, and so is a trailing `\`. `%` in `description` and `working_dir` is escaped. `service_user` matches `[A-Za-z0-9._-]+`, `restart` is a systemd `Restart=` policy and `after` lists unit names separated by spaces. `environment` keys match `[A-Za-z_][A-Za-z0-9_]*`. The environment goes to the 0600 file `/etc/dam/env/<name>.env`, which the unit loads with `EnvironmentFile=`, so values stay out of the world-readable unit and out of `systemctl show`. `install_github` is `owner/repo`, `install_version` matches `^v?[0-9A-Za-z.+-]+$` and `install_bin` matches `[A-Za-z0-9][A-Za-z0-9._-]*`.
 
 ### `ssh.nftables_edge`
 Configures a default-DROP Root Node edge firewall with MAC+port allowlists, VLAN isolation, and optional TCP/UDP port forwards — syntax-checked with `nft -c -f` **before** applying:
@@ -69,6 +75,8 @@ Configures a default-DROP Root Node edge firewall with MAC+port allowlists, VLAN
 - `deadman_guard?` / `deadman_secs?` — snapshots `nft list ruleset`, reloads rules, opens a fresh SSH verification connection, and auto-reverts if SSH access breaks (prevents firewall lockouts)
 - `vpn_iface?` / `vpn_ports?` — optional WireGuard / Tailscale ingress interface (e.g. `vpn_iface = "tailscale0"`, `vpn_ports = ["443", "2456-2458"]`)
 
+Interface names match `[A-Za-z0-9_.-]{1,15}`. CIDRs are IPv4 addresses with an optional `/0`–`/32` prefix. Client keys are MAC addresses (`aa:bb:cc:11:22:33`). Ports are numbers from 1 to 65535 or `LOW-HIGH` ranges. A forward is `[tcp|udp:]PORT[-PORT]` → `IPv4[:PORT[-PORT]]`. The dead-man guard keeps its ruleset snapshot and timer PID in `/run/dam/`.
+
 ### `ssh.nfs_export`
 Configures a NAS NFS export under `/etc/exports.d/` locked strictly to your homelab CIDR:
 - `name` — drop-in name (e.g. `"media"`, `"backups"`)
@@ -76,10 +84,14 @@ Configures a NAS NFS export under `/etc/exports.d/` locked strictly to your home
 - `allowed_cidr` — allowed client subnet (e.g. `"10.20.0.0/24"`)
 - `options?` — NFS mount options (default `"rw,sync,no_subtree_check,no_root_squash"`)
 
+Since these values are written to an exports file, they're validated strictly. `path` is absolute and uses only `[A-Za-z0-9/._+@:,=~-]`. `allowed_cidr` is a CIDR, host, `*` wildcard or `@netgroup` without spaces or parentheses. `options` uses only `[A-Za-z0-9_,=:./@-]`.
+
 ### `ssh.desk_agent`
 Bootstraps a remote Linux box as a `desk` worker node (systemd service with fallback to `nohup`):
 - `name`, `server`, `token`
 - `labels?`, `cpu?`, `memory?`, `gpus?`, `gpu_model?`, `desk_bin?`, `desk_version?`
+
+`server` must be an `http://` or `https://` URL. `cpu` (millicores), `memory` (bytes) and `gpus` are whole numbers. `desk_version` matches `^v?[0-9A-Za-z.+-]+$`. Every value is quoted. The unit is named `desk-agent-<name>`, with characters outside `[A-Za-z0-9._-]` replaced by `_`. The join token goes to the 0600 environment file and the unit's `ExecStart=` refers to it as `${DAM_SECRET_1}`, so the token isn't stored in the unit. `desk agent` only reads the token from `--token`, though, so it still shows in the running agent's process arguments.
 
 ### `ssh.exec`
 Generic remote SSH command hook (`create_cmd`, `read_cmd?`, `destroy_cmd?`).
@@ -91,6 +103,7 @@ All four 17robots app servers — **`dial.server`**, **`desk.control_plane`**, *
 - **Local mode (omit `host`)**: Launches as a detached background daemon (its own session) tracked under `.dam/services/`, polls HTTP `/health` before returning, and tears down cleanly on `dam destroy`. Stopping a service also stops every process it started in that session, like systemd's `KillMode=control-group`, so a local `desk.agent` leaves no orphaned workloads.
 - **Relative paths** such as `state = ".desk/server.db"` resolve against the stack file's directory.
 - **Remote SSH mode (set `host`)**: Installs the release picked by `version` (see below) into `/usr/local/bin`, uploads local config files (like `door.dcf`), writes and enables `/etc/systemd/system/<name>.service`, and checks `systemctl is-active` on every plan, so a stopped service shows as drift and the next apply restarts it. SSH as root, or as a user with passwordless sudo: dam runs these steps through `sudo -n` when `user` is not root. Hosts without systemd fall back to a `setsid` background process.
+- **Remote input checks and secrets**: these kinds follow the same rules as the `ssh.*` kinds. `host` and `user` can't start with `-`. `version` must be `latest`, `installed` or match `^v?[0-9A-Za-z.+-]+$`, and the same check applies to the tag read from GitHub's `releases/latest` redirect. Unit values must be single lines. Token-like flags (`--token`, `--root-token`, `--admin-token`, `--dial-token`, `--pg-url`, `--alert-webhook`, `--audit-webhook`) and every environment value go to the 0600 file `/etc/dam/env/<unit>.env`. `ExecStart=` refers to them as `${DAM_SECRET_N}`, so they stay out of the unit file, `systemctl show` and the ssh command line. desk, dial and door read their server tokens only from flags, so a token is still visible in the running server's process arguments.
 
 ### Tool Versions
 
@@ -191,6 +204,12 @@ dyn build . --output dam-provider-stripe
 Every provider plugin listens on `--port <PORT>` and implements 5 JSON endpoints:
 
 - `GET /health` → `{"status":"ok","provider":"...","resources":[...]}`
-- `POST /read` → receives `{"address","kind","provider_id","base_dir","props"}` and returns `{"exists","drifted","provider_id","outputs"}`
+- `POST /read` → receives `{"address","kind","provider_id","base_dir","props"}` and returns `{"exists","drifted","provider_id","outputs"}`, optionally with `"drifted_keys":["prop",...]` so `lifecycle.ignore_changes` can ignore drift in just those props
 - `POST /create` / `POST /update` → returns `{"exists":true,"drifted":false,"provider_id","outputs"}`
 - `POST /delete` → returns `{"exists":false,"outputs":{}}`
+
+Errors and "not found" must be kept apart:
+
+- Answer `"exists": false` from `/read` only when the object is definitely gone (the upstream API said 404 / not found). For anything else (network failure, auth error, throttling, 5xx) return a non-2xx status with `{"error":"..."}`: dam then fails the plan instead of creating a duplicate.
+- `/create` and `/update` must return a JSON object with `exists` not `false`. `/create` must include a non-empty string `provider_id`; `/update` may omit it to keep the current one. Anything else (`{}`, `[]`, `null`, an empty id) fails the apply as a "malformed provider response" and nothing is recorded.
+- `/delete` of an object that is already gone should succeed; any other failure should be an error, so dam keeps the object in state and retries.

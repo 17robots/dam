@@ -1,7 +1,12 @@
 use "core/bytes"
+use "core/io"
 use json "heap/encoding/json"
 use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
 use "std/testing"
+use "std/time"
 
 fn test_render_nftables_edge_mac_allowlist_and_vlan_isolation() {
   arena := mem.arena_alloc(0)
@@ -40,10 +45,9 @@ fn test_render_systemd_unit_and_nfs_export() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  envs: [2]str = ["DESK_KMS_VAULT_ADDR=http://127.0.0.1:8200", "DESK_KMS_VAULT_KEY=desk-root"]
-  unit := render_systemd_unit(arena, "desk-server", "Desk Control Plane", "/usr/local/bin/desk server --port 7443 --ui", "/var/lib/desk", "root", envs[..], "always", "network-online.target")
+  unit := render_systemd_unit(arena, "desk-server", "Desk Control Plane", "/usr/local/bin/desk server --port 7443 --ui", "/var/lib/desk", "root", "/etc/dam/env/desk-server.env", "always", "network-online.target")
   testing.expect(bytes.contains(unit, "ExecStart=/usr/local/bin/desk server --port 7443 --ui"), "ExecStart rendered")
-  testing.expect(bytes.contains(unit, "Environment=\"DESK_KMS_VAULT_ADDR=http://127.0.0.1:8200\""), "Environment rendered")
+  testing.expect(bytes.contains(unit, "EnvironmentFile=/etc/dam/env/desk-server.env"), "EnvironmentFile rendered")
   testing.expect(bytes.contains(unit, "WantedBy=multi-user.target"), "Install target rendered")
 
   exp := render_nfs_export(arena, "/srv/nas/media", "10.20.0.0/24", "")
@@ -101,4 +105,169 @@ fn test_wants_root_defaults_per_kind() {
   testing.expect(!wants_root("ssh.file", ""), "file runs as the login user")
   testing.expect(wants_root("ssh.file", "true"), "sudo = true opts in")
   testing.expect(!wants_root("ssh.desk_agent", "false"), "sudo = false opts out")
+}
+
+// --- Hostile inputs: quotes, $(), backticks, newlines, %, \ and leading dashes ---
+
+fn run_sh(arena: *mem.Arena, script: str) process.Captured!io.IoErr {
+  argv: [3][]const u8 = ["/bin/sh", "-c", script]
+  return try process.capture(arena, "/bin/sh", argv[..], process.Options{}, process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 })
+}
+
+fn test_file_plan_quotes_path_and_checks_mode() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := plan_file(arena, "/etc/it's $(id) `id`.conf", "0640")
+  testing.expect(p.error.len == 0, "path with quotes is allowed")
+  testing.expect(bytes.equal(p.q_path, "'/etc/it'\\''s $(id) `id`.conf'"), "path single-quoted")
+  w := file_write_script(arena, &p, "x", "")
+  testing.expect(bytes.contains(w, "P='/etc/it'\\''s $(id) `id`.conf'\n") && bytes.contains(w, "chmod -- '0640' \"$T\""), "write script quotes path and mode")
+  testing.expect(bytes.contains(file_delete_script(arena, &p), "rm -f -- '/etc/it'\\''s"), "delete quotes path")
+  testing.expect(bytes.contains(file_hash_script(arena, &p), "sha256sum < \"$P\""), "hash reads stdin")
+  testing.expect(bytes.equal(plan_file(arena, "-rf", "0644").q_path, "'./-rf'"), "relative path can't become an option")
+  testing.expect(bytes.contains(plan_file(arena, "/x", "777; touch /pwned").error, "invalid props.mode"), "mode injection rejected")
+  testing.expect(bytes.contains(plan_file(arena, "/x", "-R").error, "invalid props.mode"), "mode option rejected")
+  testing.expect(bytes.contains(plan_file(arena, "/x\ny", "0644").error, "invalid props.path"), "newline path rejected")
+}
+
+fn test_file_write_script_runs_with_hostile_path() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tmp := process.environment_or(arena, "TMPDIR", "/tmp")
+  dir := strings.format(arena, "{}/dam-ssh-test-{}", tmp, process.process_id())
+  _ = fs.make_directory_all(dir) catch {}
+  canary := strings.format(arena, "{}/pwned", dir)
+  path := strings.format(arena, "{}/it's $(touch {}) `touch {}` \\ %n.conf", dir, canary, canary)
+  p := plan_file(arena, path, "0600")
+  testing.expect(p.error.len == 0, "plan ok")
+  cap := run_sh(arena, file_write_script(arena, &p, "hello'\n$(x)", "")) catch {
+    testing.expect(false, "sh ran")
+    return
+  }
+  testing.expect(cap.exit.finished && cap.exit.code == 0, "write script succeeded")
+  empty: []u8
+  got := fs.read_all(arena, path, 1024) catch empty
+  testing.expect(bytes.equal(got, "hello'\n$(x)"), "content written to the literal path")
+  testing.expect(!fs.exists(canary), "no command substitution ran")
+  hcap := run_sh(arena, file_hash_script(arena, &p)) catch {
+    testing.expect(false, "sh ran")
+    return
+  }
+  testing.expect(bytes.equal(trim_ascii(hcap.output), sha256_hex(arena, "hello'\n$(x)")), "hash script reads the same file")
+  _ = run_sh(arena, file_delete_script(arena, &p)) catch process.Captured{}
+  testing.expect(!fs.exists(path), "delete removed it")
+  _ = run_sh(arena, strings.format(arena, "rm -rf -- '{}'", dir)) catch process.Captured{}
+}
+
+fn test_nfs_export_rejects_injected_exports() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ok := plan_nfs_export(arena, "media", "/srv/nas/media", "10.20.0.0/24", "rw,sync")
+  testing.expect(ok.error.len == 0 && bytes.contains(ok.src, "/srv/nas/media 10.20.0.0/24(rw,sync)\n"), "normal export")
+  testing.expect(bytes.contains(nfs_apply_script(arena, &ok), "mkdir -p -- '/srv/nas/media' /etc/exports.d"), "path quoted in mkdir")
+  testing.expect(bytes.contains(plan_nfs_export(arena, "m", "/srv/a\n/ *(rw,no_root_squash)", "10.20.0.0/24", "rw").error, "props.path"), "newline in path")
+  testing.expect(bytes.contains(plan_nfs_export(arena, "m", "/srv/a /", "10.20.0.0/24", "rw").error, "props.path"), "space in path")
+  testing.expect(bytes.contains(plan_nfs_export(arena, "m", "/srv/'$(id)'", "10.20.0.0/24", "rw").error, "props.path"), "quote in path")
+  testing.expect(bytes.contains(plan_nfs_export(arena, "m", "/srv/a", "10.20.0.0/24 *", "rw").error, "props.allowed_cidr"), "space in clients")
+  testing.expect(bytes.contains(plan_nfs_export(arena, "m", "/srv/a", "10.20.0.0/24", "rw) *(rw,no_root_squash").error, "props.options"), "paren in options")
+  testing.expect(bytes.contains(plan_nfs_export(arena, "m", "/srv/a", "10.20.0.0/24", "rw\n/ *(rw)").error, "props.options"), "newline in options")
+}
+
+fn test_systemd_unit_rejects_directive_injection() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  good := json.parse(arena, "{\"name\":\"web\",\"description\":\"Web 100%\",\"exec_start\":\"/usr/bin/web --port 80\",\"environment\":{\"API_TOKEN\":\"t'$(id)`x`\\\\\"},\"install_github\":\"17robots/desk\",\"install_version\":\"0.18.1\",\"install_bin\":\"desk\"}") catch nil
+  up := plan_systemd_unit(arena, good, "")
+  testing.expect(up.error.len == 0, "good unit")
+  testing.expect(bytes.contains(up.unit_src, "Description=Web 100%%\n"), "description % escaped")
+  testing.expect(bytes.contains(up.unit_src, "EnvironmentFile=/etc/dam/env/web.env\n") && !bytes.contains(up.unit_src, "API_TOKEN"), "environment kept out of the unit")
+  testing.expect(bytes.contains(up.env_src, "API_TOKEN=\"t'\\$(id)\\`x\\`\\\\\"\n"), "env file escapes $, ` and \\")
+  testing.expect(bytes.contains(up.install_sn, "SHA256SUMS.txt"), "install verifies checksums")
+  script := unit_install_script(arena, up.name, up.unit_src, up.env_src, up.install_sn)
+  testing.expect(!bytes.contains(script, "API_TOKEN") && !bytes.contains(script, "/tmp/"), "no plaintext env or /tmp in the script")
+  testing.expect(bytes.contains(script, "systemctl restart -- 'web'"), "unit name quoted")
+
+  cases: [8]str = [
+    "{\"name\":\"web\",\"exec_start\":\"/bin/x\",\"description\":\"a\\n[Service]\\nExecStartPre=/bin/id\"}",
+    "{\"name\":\"web\",\"exec_start\":\"/bin/x\\nExecStartPre=/bin/id\"}",
+    "{\"name\":\"web\",\"exec_start\":\"/bin/x\",\"environment\":[\"K=v\\nExecStartPre=/bin/id\"]}",
+    "{\"name\":\"web\",\"exec_start\":\"/bin/x\",\"working_dir\":\"/srv\\nUser=root\"}",
+    "{\"name\":\"web\",\"exec_start\":\"/bin/x\",\"service_user\":\"-root\"}",
+    "{\"name\":\"web\",\"exec_start\":\"/bin/x\",\"restart\":\"always\\nExecStartPre=/bin/id\"}",
+    "{\"name\":\"web\",\"exec_start\":\"/bin/x\",\"after\":\"a.target\\nExecStartPre=/bin/id\"}",
+    "{\"name\":\"web\",\"exec_start\":\"/bin/x\",\"install_github\":\"17robots/desk\",\"install_version\":\"1.0$(touch /pwned)\",\"install_bin\":\"desk\"}",
+  ]
+  props: [8]str = ["props.description", "props.exec_start", "props.environment", "props.working_dir", "props.service_user", "props.restart", "props.after", "props.install_version"]
+  for i in 0..cases.len {
+    v := json.parse(arena, cases[i]) catch nil
+    testing.expect(bytes.contains(plan_systemd_unit(arena, v, "").error, props[i]), "injection rejected naming the prop")
+  }
+}
+
+fn test_desk_agent_quotes_values_and_hides_token() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  v := json.parse(arena, "{\"name\":\"gpu'1 $(id)\",\"server\":\"https://desk:7443\",\"token\":\"tok'$(id)%n\",\"gpu_model\":\"rtx`id`\",\"labels\":{\"role\":\"w'x\"},\"cpu\":8000,\"memory\":\"34359738368\"}") catch nil
+  ap := plan_desk_agent(arena, v, "10.0.0.7")
+  testing.expect(ap.error.len == 0, "plan ok")
+  testing.expect(bytes.equal(ap.unit, "desk-agent-gpu_1___id_"), "unit name sanitized")
+  testing.expect(!bytes.contains(ap.unit_src, "tok'") && !bytes.contains(ap.shell_line, "tok'"), "token not in unit or launch line")
+  testing.expect(bytes.contains(ap.env_src, "DAM_SECRET_1=\"tok'\\$(id)%n\""), "token in the 0600 env file")
+  testing.expect(bytes.contains(ap.unit_src, "\"--token\" ${DAM_SECRET_1}"), "unit references the token variable")
+  testing.expect(bytes.contains(ap.unit_src, "\"--gpu-model\" \"rtx`id`\"") && bytes.contains(ap.shell_line, "'--gpu-model' 'rtx`id`'"), "gpu_model quoted for systemd and sh")
+  testing.expect(bytes.contains(ap.shell_line, "'--name' 'gpu'\\''1 $(id)'") && bytes.contains(ap.shell_line, "'--labels' 'role=w'\\''x'"), "name and labels sh-quoted")
+  testing.expect(bytes.contains(ap.unit_src, "Description=Desk worker agent (gpu'1 $(id))"), "description is literal")
+  script := agent_apply_script(arena, &ap)
+  testing.expect(!bytes.contains(script, "/tmp/") && !bytes.contains(script, "tok'"), "no /tmp and no plaintext token in the script")
+  testing.expect(bytes.contains(script, "dam_kill_pidfile \"$RD\"/'desk-agent-gpu_1___id_.pid'"), "pid file in private run dir")
+  testing.expect(bytes.contains(agent_delete_script(arena, ap.unit), "dam_kill_pidfile \"$RD\"/'desk-agent-gpu_1___id_.pid'"), "delete uses the safe pid helper")
+  testing.expect(bytes.contains(agent_check_script(arena, ap.unit), "dam_pid_alive \"$RD\"/"), "read uses the safe pid helper")
+
+  bad: [6]str = [
+    "{\"name\":\"n\",\"server\":\"https://d\",\"token\":\"t\",\"cpu\":\"8000; id\"}",
+    "{\"name\":\"n\",\"server\":\"https://d\",\"token\":\"t\",\"memory\":\"4Gi\"}",
+    "{\"name\":\"n\\nx\",\"server\":\"https://d\",\"token\":\"t\"}",
+    "{\"name\":\"n\",\"server\":\"-oProxyCommand=id\",\"token\":\"t\"}",
+    "{\"name\":\"n\",\"server\":\"https://d\",\"token\":\"t\\nExecStartPre=/bin/id\"}",
+    "{\"name\":\"n\",\"server\":\"https://d\",\"token\":\"t\",\"desk_version\":\"1.0'; id; '\"}",
+  ]
+  bad_props: [6]str = ["props.cpu", "props.memory", "props.name", "props.server", "props.token", "props.desk_version"]
+  for i in 0..bad.len {
+    b := json.parse(arena, bad[i]) catch nil
+    testing.expect(bytes.contains(plan_desk_agent(arena, b, "h").error, bad_props[i]), "hostile agent prop rejected")
+  }
+}
+
+fn test_nftables_values_validated() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  clients: [1]str = ["aa:bb:cc:11:22:33=22,443"]
+  fwds: [1]str = ["udp:2456-2458->10.20.0.21:2456-2458"]
+  egress: [1]str = ["443"]
+  vpn: [1]str = ["443"]
+  none: []const str
+  testing.expect(check_nftables(arena, "eth0.10", "eth0.20", "192.168.10.0/24", "10.20.0.0/24", clients[..], fwds[..], egress[..], "tailscale0", vpn[..]).len == 0, "valid edge")
+  testing.expect(bytes.contains(check_nftables(arena, "eth0\" accept #", "eth0.20", "", "10.20.0.0/24", none, none, none, "", none), "props.house_iface"), "iface injection")
+  testing.expect(bytes.contains(check_nftables(arena, "eth0", "eth0.20", "", "10.20.0.0/24", none, none, none, "wg0\nx", none), "props.vpn_iface"), "vpn iface newline")
+  testing.expect(bytes.contains(check_nftables(arena, "eth0", "eth1", "0.0.0.0/0 accept", "10.20.0.0/24", none, none, none, "", none), "props.house_cidr"), "cidr injection")
+  bad_c: [1]str = ["aa:bb:cc:11:22:33=22 } accept; chain x {"]
+  testing.expect(bytes.contains(check_nftables(arena, "eth0", "eth1", "", "10.20.0.0/24", bad_c[..], none, none, "", none), "props.clients"), "client ports injection")
+  bad_m: [1]str = ["any=22"]
+  testing.expect(bytes.contains(check_nftables(arena, "eth0", "eth1", "", "10.20.0.0/24", bad_m[..], none, none, "", none), "props.clients"), "bad MAC")
+  bad_f: [1]str = ["tcp:22->10.0.0.1:22 accept"]
+  testing.expect(bytes.contains(check_nftables(arena, "eth0", "eth1", "", "10.20.0.0/24", none, bad_f[..], none, "", none), "props.forwards"), "forward target injection")
+  bad_p: [1]str = ["icmp:22->10.0.0.1"]
+  testing.expect(bytes.contains(check_nftables(arena, "eth0", "eth1", "", "10.20.0.0/24", none, bad_p[..], none, "", none), "props.forwards"), "forward proto")
+  bad_e: [1]str = ["443 } accept"]
+  testing.expect(bytes.contains(check_nftables(arena, "eth0", "eth1", "", "10.20.0.0/24", none, none, bad_e[..], "", none), "props.allow_egress_ports"), "egress injection")
+  testing.expect(bytes.contains(check_nftables(arena, "eth0", "eth1", "", "10.20.0.0/24", none, none, none, "wg0", bad_e[..]), "props.vpn_ports"), "vpn ports injection")
+}
+
+fn test_conn_rejects_option_hosts() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.contains(check_conn(arena, "-oProxyCommand=touch /tmp/x", "", "", ""), "props.host"), "dash host")
+  testing.expect(bytes.contains(check_conn(arena, "h", "-l", "", ""), "props.user"), "dash user")
+  testing.expect(bytes.contains(check_conn(arena, "h", "", "22x", ""), "props.port"), "bad port")
+  testing.expect(check_conn(arena, "nas.lan", "admin", "2222", "/home/me/.ssh/id_ed25519").len == 0, "good")
 }

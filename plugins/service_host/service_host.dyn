@@ -80,11 +80,14 @@ pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
   return out
 }
 
+/// Unit/file-name-safe identifier: anything outside [A-Za-z0-9._-] becomes `_`, and so does a
+/// leading `-` or `.` (which commands would read as an option, or as a hidden/relative name).
 pub fn sanitize_ident(arena: *mem.Arena, s: str) str {
   b := strings.Builder{}
   for i in 0..s.len {
     c := s[i]
-    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+    lead := i == 0 && (c == '-' || c == '.')
+    if !lead && (is_alnum(c) || c == '-' || c == '_' || c == '.') {
       strings.append_byte(arena, &b, c)
     } else {
       strings.append_byte(arena, &b, '_')
@@ -107,6 +110,562 @@ pub fn sh_quote(arena: *mem.Arena, s: str) str {
   }
   strings.append_byte(arena, &b, '\'')
   return strings.bytes(&b)
+}
+
+// --- Input validation & quoting shared by every remote (SSH) kind ---
+//
+// Everything dam puts into a remote shell script, a systemd unit, an environment file, an
+// exports file or an nftables ruleset goes through a check or a quoter below. Checks named
+// `check_*` return "" when the value is fine, or an error naming the prop.
+
+fn is_alnum(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+fn is_digit(c: u8) bool {
+  return c >= '0' && c <= '9'
+}
+
+fn is_hex(c: u8) bool {
+  return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// Whether s holds a control character (newline, carriage return, tab, NUL, DEL, ...).
+pub fn has_control(s: str) bool {
+  for c in s {
+    if c < 0x20 || c == 0x7f { return true }
+  }
+  return false
+}
+
+// Every byte is ASCII alphanumeric or one of `extra`.
+fn only_chars(s: str, extra: str) bool {
+  for c in s {
+    if !is_alnum(c) && !byte_in(c, extra) { return false }
+  }
+  return true
+}
+
+fn byte_in(c: u8, set: str) bool {
+  for e in set {
+    if c == e { return true }
+  }
+  return false
+}
+
+/// "invalid <prop>: <rule>", the error every check returns.
+pub fn invalid(arena: *mem.Arena, prop: str, rule: str) str {
+  return strings.format(arena, "invalid {}: {}", prop, rule)
+}
+
+// Decimal value of 1-9 digits, or -1.
+fn small_uint(s: str) i64 {
+  if s.len == 0 || s.len > 9 { return -1 }
+  v: i64 = 0
+  for c in s {
+    if !is_digit(c) { return -1 }
+    v = v * 10 + (c - '0')
+  }
+  return v
+}
+
+/// Non-negative decimal integer (digits only, at most 19).
+pub fn valid_uint(s: str) bool {
+  if s.len == 0 || s.len > 19 { return false }
+  for c in s {
+    if !is_digit(c) { return false }
+  }
+  return true
+}
+
+/// SSH destination host: hostname, IPv4/IPv6 address or ssh_config alias; never starts with `-`.
+pub fn valid_host(s: str) bool {
+  return s.len > 0 && s.len <= 253 && s[0] != '-' && only_chars(s, ".-_:[]%")
+}
+
+/// Login / service user name: [A-Za-z0-9._-], not starting with `-`.
+pub fn valid_user(s: str) bool {
+  return s.len > 0 && s.len <= 64 && s[0] != '-' && only_chars(s, "._-")
+}
+
+/// TCP/UDP port 1-65535.
+pub fn valid_port(s: str) bool {
+  v := small_uint(s)
+  return v >= 1 && v <= 65535
+}
+
+/// A port or an inclusive range "LOW-HIGH".
+pub fn valid_port_range(s: str) bool {
+  dash := s.len
+  for i in 0..s.len {
+    if s[i] == '-' {
+      dash = i
+      break
+    }
+  }
+  if dash == s.len { return valid_port(s) }
+  lo := s[..dash]
+  hi := s[dash + 1..]
+  return valid_port(lo) && valid_port(hi) && small_uint(lo) <= small_uint(hi)
+}
+
+/// Comma-separated ports / port ranges ("22, 443,2456-2458").
+pub fn valid_port_list(s: str) bool {
+  start: usize = 0
+  n: usize = 0
+  for i in 0..s.len + 1 {
+    if i == s.len || s[i] == ',' {
+      if !valid_port_range(trim_ascii(s[start..i])) { return false }
+      n += 1
+      start = i + 1
+    }
+  }
+  return n > 0
+}
+
+/// Release version: ^v?[0-9A-Za-z.+-]+$ starting with an alphanumeric, no "..", at most 64 bytes.
+pub fn valid_version(s: str) bool {
+  if s.len == 0 || s.len > 64 { return false }
+  r := s
+  if r[0] == 'v' && r.len > 1 { r = r[1..] }
+  return is_alnum(r[0]) && only_chars(r, ".+-") && !bytes.contains(r, "..")
+}
+
+/// Release binary name: [A-Za-z0-9][A-Za-z0-9._-]*.
+pub fn valid_bin_name(s: str) bool {
+  return s.len > 0 && s.len <= 64 && is_alnum(s[0]) && only_chars(s, "._-")
+}
+
+/// GitHub "owner/repo".
+pub fn valid_repo(s: str) bool {
+  slash := s.len
+  for i in 0..s.len {
+    if s[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  if slash == 0 || slash + 1 >= s.len { return false }
+  owner := s[..slash]
+  name := s[slash + 1..]
+  return owner.len <= 39 && is_alnum(owner[0]) && only_chars(owner, "-") && name.len <= 100 && (is_alnum(name[0]) || name[0] == '_') && only_chars(name, "._-")
+}
+
+/// systemd unit / drop-in file name: [A-Za-z0-9_][A-Za-z0-9._-]*.
+pub fn valid_unit_name(s: str) bool {
+  return s.len > 0 && s.len <= 200 && (is_alnum(s[0]) || s[0] == '_') && only_chars(s, "._-")
+}
+
+/// Space-separated systemd unit names for After=/Wants= ("network-online.target foo@bar.service").
+pub fn valid_unit_list(s: str) bool {
+  if s.len == 0 || s.len > 1024 { return false }
+  start: usize = 0
+  n: usize = 0
+  for i in 0..s.len + 1 {
+    if i == s.len || s[i] == ' ' {
+      w := s[start..i]
+      if w.len > 0 {
+        if !(is_alnum(w[0]) || w[0] == '_') || !only_chars(w, "._-@:") { return false }
+        n += 1
+      }
+      start = i + 1
+    }
+  }
+  return n > 0
+}
+
+/// systemd Restart= policy.
+pub fn valid_restart(s: str) bool {
+  policies: [7]str = ["no", "always", "on-success", "on-failure", "on-abnormal", "on-abort", "on-watchdog"]
+  for p in policies {
+    if bytes.equal(s, p) { return true }
+  }
+  return false
+}
+
+/// Octal file mode, 3 or 4 digits.
+pub fn valid_mode(s: str) bool {
+  if s.len < 3 || s.len > 4 { return false }
+  for c in s {
+    if c < '0' || c > '7' { return false }
+  }
+  return true
+}
+
+/// Network interface name: [A-Za-z0-9_.-]{1,15}.
+pub fn valid_iface(s: str) bool {
+  return s.len > 0 && s.len <= 15 && only_chars(s, "_.-")
+}
+
+/// Dotted-quad IPv4 address.
+pub fn valid_ipv4(s: str) bool {
+  parts: usize = 0
+  start: usize = 0
+  for i in 0..s.len + 1 {
+    if i == s.len || s[i] == '.' {
+      oct := s[start..i]
+      if oct.len == 0 || oct.len > 3 { return false }
+      v := small_uint(oct)
+      if v < 0 || v > 255 { return false }
+      parts += 1
+      start = i + 1
+    }
+  }
+  return parts == 4
+}
+
+/// IPv4 address or CIDR ("10.20.0.0/24").
+pub fn valid_ipv4_cidr(s: str) bool {
+  slash := s.len
+  for i in 0..s.len {
+    if s[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  if slash == s.len { return valid_ipv4(s) }
+  pfx := s[slash + 1..]
+  if pfx.len == 0 || pfx.len > 2 { return false }
+  v := small_uint(pfx)
+  return valid_ipv4(s[..slash]) && v >= 0 && v <= 32
+}
+
+/// Ethernet MAC "aa:bb:cc:11:22:33".
+pub fn valid_mac(s: str) bool {
+  if s.len != 17 { return false }
+  for i in 0..17 {
+    if i % 3 == 2 {
+      if s[i] != ':' { return false }
+    } else if !is_hex(s[i]) {
+      return false
+    }
+  }
+  return true
+}
+
+/// DNAT target "IPv4", "IPv4:PORT" or "IPv4:LOW-HIGH".
+pub fn valid_dnat_target(s: str) bool {
+  col := s.len
+  for i in 0..s.len {
+    if s[i] == ':' {
+      col = i
+      break
+    }
+  }
+  if col == s.len { return valid_ipv4(s) }
+  return valid_ipv4(s[..col]) && valid_port_range(s[col + 1..])
+}
+
+/// Exported NFS directory: absolute, [A-Za-z0-9/._+@:,=~-] only (no whitespace or quotes).
+pub fn valid_nfs_path(s: str) bool {
+  return s.len > 0 && s.len <= 4096 && s[0] == '/' && only_chars(s, "/._-+@:,=~")
+}
+
+/// NFS client spec: CIDR, host, wildcard or @netgroup, no whitespace or parentheses.
+pub fn valid_nfs_client(s: str) bool {
+  return s.len > 0 && s.len <= 253 && s[0] != '-' && only_chars(s, "._-:/*@")
+}
+
+/// NFS export option list ("rw,sync,no_subtree_check,sec=krb5:krb5i").
+pub fn valid_nfs_options(s: str) bool {
+  return s.len > 0 && s.len <= 512 && only_chars(s, "_,=:./-@")
+}
+
+/// Environment variable name: [A-Za-z_][A-Za-z0-9_]*.
+pub fn valid_env_key(s: str) bool {
+  if s.len == 0 || s.len > 128 || is_digit(s[0]) { return false }
+  return only_chars(s, "_")
+}
+
+/// One-line text for a systemd setting or a shell word: no control characters and no
+/// trailing backslash (which would continue the unit-file line).
+pub fn valid_line(s: str) bool {
+  return !has_control(s) && !(s.len > 0 && s[s.len - 1] == '\\')
+}
+
+/// Checks the SSH connection props (`host`, `user`, `<port_prop>`, `key`).
+pub fn check_ssh_target(arena: *mem.Arena, host: str, user: str, port: str, key: str, port_prop: str) str {
+  if !valid_host(host) { return invalid(arena, "props.host", "must be a hostname or IP address ([A-Za-z0-9.:_%[]-], not starting with '-')") }
+  if user.len > 0 && !valid_user(user) { return invalid(arena, "props.user", "must match [A-Za-z0-9._-]+ and not start with '-'") }
+  if port.len > 0 && !valid_port(port) { return invalid(arena, strings.format(arena, "props.{}", port_prop), "must be a port number 1-65535") }
+  if key.len > 0 && (has_control(key) || key[0] == '-') { return invalid(arena, "props.key", "must be a file path without control characters, not starting with '-'") }
+  return ""
+}
+
+/// Checks a GitHub release install: repo, version (leading "v" allowed) and binary name.
+pub fn check_install(arena: *mem.Arena, repo: str, ver: str, bin_name: str, repo_prop: str, ver_prop: str, bin_prop: str) str {
+  if !valid_repo(repo) { return invalid(arena, repo_prop, "must be a GitHub \"owner/repo\"") }
+  if !valid_version(ver) { return invalid(arena, ver_prop, "must be a release version matching ^v?[0-9A-Za-z.+-]+$") }
+  if !valid_bin_name(bin_name) { return invalid(arena, bin_prop, "must match [A-Za-z0-9][A-Za-z0-9._-]*") }
+  return ""
+}
+
+/// Checks `KEY=VALUE` environment entries: a valid name and a single-line value.
+pub fn check_env_entries(arena: *mem.Arena, prop: str, kvs: []const str) str {
+  for e in kvs {
+    if e.len == 0 { continue }
+    eq := e.len
+    for i in 0..e.len {
+      if e[i] == '=' {
+        eq = i
+        break
+      }
+    }
+    if eq == e.len || !valid_env_key(e[..eq]) { return invalid(arena, prop, "entries must be KEY=VALUE with KEY matching [A-Za-z_][A-Za-z0-9_]*") }
+    if has_control(e[eq + 1..]) { return invalid(arena, prop, strings.format(arena, "value of {} must not contain newlines or control characters", e[..eq])) }
+  }
+  return ""
+}
+
+/// One ExecStart= word, double-quoted for systemd: `\` -> `\\`, `"` -> `\"`, `%` -> `%%`
+/// (specifiers) and `$` -> `$$` (variables). Callers reject control characters first.
+pub fn systemd_quote_word(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{}
+  strings.append_byte(arena, &b, '"')
+  for c in s {
+    if c == '\\' || c == '"' {
+      strings.append_byte(arena, &b, '\\')
+      strings.append_byte(arena, &b, c)
+    } else if c == '%' {
+      strings.append(arena, &b, "%%")
+    } else if c == '$' {
+      strings.append(arena, &b, "$$")
+    } else {
+      strings.append_byte(arena, &b, c)
+    }
+  }
+  strings.append_byte(arena, &b, '"')
+  return strings.bytes(&b)
+}
+
+/// Plain unit-file values (Description=, WorkingDirectory=, User=): `%` -> `%%`.
+pub fn systemd_escape_specifiers(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{}
+  for c in s {
+    if c == '%' {
+      strings.append(arena, &b, "%%")
+    } else {
+      strings.append_byte(arena, &b, c)
+    }
+  }
+  return strings.bytes(&b)
+}
+
+/// EnvironmentFile= contents for `KEY=VALUE` entries (checked with check_env_entries): each value
+/// double-quoted with `\`, `"`, `$` and backquote backslash-escaped, which systemd's parser and
+/// POSIX sh (`set -a; . FILE`) both read back as the literal value.
+pub fn render_env_file(arena: *mem.Arena, kvs: []const str) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, "# Managed by dam — do not edit manually\n")
+  for e in kvs {
+    eq := e.len
+    for i in 0..e.len {
+      if e[i] == '=' {
+        eq = i
+        break
+      }
+    }
+    if eq == e.len { continue }
+    strings.append(arena, &b, e[..eq])
+    strings.append(arena, &b, "=\"")
+    for c in e[eq + 1..] {
+      if c == '\\' || c == '"' || c == '$' || c == '`' { strings.append_byte(arena, &b, '\\') }
+      strings.append_byte(arena, &b, c)
+    }
+    strings.append(arena, &b, "\"\n")
+  }
+  return strings.bytes(&b)
+}
+
+// Flags whose value is a credential: tokens, a Postgres URL (may embed a password) and
+// webhook URLs (Slack-style webhooks are bearer secrets).
+const SecretFlags: [9]str = ["--token", "--root-token", "--admin-token", "--dial-token", "--password", "--secret", "--pg-url", "--alert-webhook", "--audit-webhook"]
+
+/// Whether `arg` is a flag whose value is a secret (`--token`, `--root-token`, ...).
+pub fn is_secret_flag(arg: str) bool {
+  for f in SecretFlags {
+    if bytes.equal(arg, f) { return true }
+  }
+  return false
+}
+
+/// A service command line in both syntaxes, with secret flag values moved out of it.
+pub struct ExecPlan {
+  /// ExecStart= value: systemd-quoted words, secrets as `${DAM_SECRET_N}`.
+  systemd_line: str,
+  /// The same command as POSIX sh words, secrets as "$DAM_SECRET_N".
+  shell_line: str,
+  /// `KEY=VALUE` lines for the 0600 environment file: `envs` plus every DAM_SECRET_N.
+  env_entries: []str,
+  error: str,
+}
+
+/// Builds the command line for `bin_path args...`. The value after a secret flag (see
+/// is_secret_flag), or in `--flag=value`, never appears in the unit, the script or ssh's argv:
+/// it goes to the environment file and systemd (or the shell) expands it at start.
+pub fn plan_exec(arena: *mem.Arena, bin_path: str, args: []const str, envs: []const str, prop: str) ExecPlan {
+  if bin_path.len == 0 || !valid_line(bin_path) {
+    return ExecPlan{ error: invalid(arena, prop, "binary path must be one line without control characters") }
+  }
+  env_err := check_env_entries(arena, "environment", envs)
+  if env_err.len > 0 { return ExecPlan{ error: env_err } }
+  sd := strings.Builder{}
+  shl := strings.Builder{}
+  entries := array.make<str>(arena)
+  for e in envs {
+    if e.len > 0 { array.push(&entries, e) }
+  }
+  strings.append(arena, &sd, systemd_quote_word(arena, bin_path))
+  strings.append(arena, &shl, sh_quote(arena, bin_path))
+  secret_next := false
+  n: usize = 0
+  for a in args {
+    if has_control(a) {
+      return ExecPlan{ error: invalid(arena, prop, "command arguments must not contain newlines or control characters") }
+    }
+    strings.append_byte(arena, &sd, ' ')
+    strings.append_byte(arena, &shl, ' ')
+    eq := a.len
+    if !secret_next && bytes.starts_with(a, "--") {
+      for i in 0..a.len {
+        if a[i] == '=' {
+          eq = i
+          break
+        }
+      }
+    }
+    if secret_next || (eq < a.len && is_secret_flag(a[..eq])) {
+      n += 1
+      name := strings.format(arena, "DAM_SECRET_{}", n)
+      val := a
+      if !secret_next {
+        val = a[eq + 1..]
+        strings.append(arena, &sd, a[..eq + 1])
+        strings.append(arena, &shl, a[..eq + 1])
+      }
+      array.push(&entries, strings.format(arena, "{}={}", name, val))
+      strings.append(arena, &sd, strings.format(arena, "${{{}}}", name))
+      strings.append(arena, &shl, strings.format(arena, "\"${}\"", name))
+      secret_next = false
+      continue
+    }
+    strings.append(arena, &sd, systemd_quote_word(arena, a))
+    strings.append(arena, &shl, sh_quote(arena, a))
+    secret_next = is_secret_flag(a)
+  }
+  return ExecPlan{ systemd_line: strings.bytes(&sd), shell_line: strings.bytes(&shl), env_entries: entries.items }
+}
+
+/// Shell helpers every remote script starts with:
+///   dam_paths  sets RD (pid/log dir) and ED (environment-file dir): /run/dam and /etc/dam/env
+///              as root, ~/.dam/run and ~/.dam/env otherwise — never a shared, writable /tmp;
+///   dam_dirs   dam_paths, then creates both directories mode 0700;
+///   dam_kill_pidfile FILE / dam_pid_alive FILE  read FILE as a PID only when it is all digits
+///              and greater than 1, so a tampered file can never make root signal -1, 0 or init.
+pub const RemoteHelpersSh := "dam_paths() { if [ \"$(id -u)\" -eq 0 ]; then RD=/run/dam; ED=/etc/dam/env; else RD=\"${HOME:?}/.dam/run\"; ED=\"${HOME:?}/.dam/env\"; fi; }; dam_dirs() { dam_paths; mkdir -p \"$RD\" \"$ED\"; chmod 700 \"$RD\" \"$ED\"; }; dam_pid() { [ -f \"$1\" ] || return 1; P=$(cat \"$1\" 2>/dev/null || true); case \"$P\" in ''|*[!0-9]*) return 1;; esac; [ \"${#P}\" -le 9 ] && [ \"$P\" -gt 1 ]; }; dam_kill_pidfile() { if dam_pid \"$1\"; then kill \"$P\" 2>/dev/null || true; fi; rm -f \"$1\"; }; dam_pid_alive() { dam_pid \"$1\" && kill -0 \"$P\" 2>/dev/null; }\n"
+
+/// Script lines that write `content` to the 0600 file at the shell expression `path_expr`
+/// (e.g. "\"$ED/dial.env\"") atomically, or remove the file when `content` is empty.
+pub fn write_private_file_sh(arena: *mem.Arena, path_expr: str, content: str) str {
+  if content.len == 0 { return strings.format(arena, "rm -f {}\n", path_expr) }
+  return strings.format(
+    arena,
+    "(umask 077; printf '%s' '{}' | base64 -d > {}.tmp); chmod 600 {}.tmp; mv -f {}.tmp {}\n",
+    base64.encode(arena, content),
+    path_expr,
+    path_expr,
+    path_expr,
+    path_expr,
+  )
+}
+
+// Writes `{ script } </dev/null` to a fresh private (0600) temp file, reopens it for reading and
+// unlinks it, so the returned File is the only way to the script. The braces make `sh -s` read
+// the whole script before running any of it, so no command can swallow the rest from stdin.
+fn script_stdin(arena: *mem.Arena, script: str) fs.File!io.IoErr {
+  tmp := process.environment_or(arena, "TMPDIR", "/tmp")
+  if tmp.len == 0 { tmp = "/tmp" }
+  body := strings.format(arena, "{{\n{}\n}} </dev/null\n", script)
+  attempt: usize = 0
+  for attempt < 16 {
+    now := time.realtime_now()
+    path := strings.format(arena, "{}/dam-ssh-{}-{}{}-{}.sh", tmp, process.process_id(), now.seconds, now.nanoseconds, attempt)
+    attempt += 1
+    wf := fs.create_private(path) catch { continue }
+    written := true
+    fs.write(&wf, body) catch { written = false }
+    fs.close(&wf)
+    if !written {
+      _ = fs.remove(path) catch {}
+      fail .InvalidInput
+    }
+    rf := fs.open(path) catch {
+      _ = fs.remove(path) catch {}
+      fail .InvalidInput
+    }
+    _ = fs.remove(path) catch {}
+    return rf
+  }
+  fail .AlreadyExists
+}
+
+const RootStdinWrapper := "if [ \"$(id -u)\" -eq 0 ]; then exec sh -s; else exec sudo -n sh -s; fi"
+
+/// Runs `cmd` on `host` over ssh. `--` ends ssh's options so the destination is never read as
+/// one. With `via_stdin` the command travels on ssh's stdin (into `sh -s`, as root via
+/// `sudo -n` when `as_root`), so file contents and secrets stay out of every process's argv;
+/// otherwise it is the ssh argument (`ssh.exec` keeps the login shell this way).
+pub fn ssh_capture(
+  arena: *mem.Arena,
+  ssh_bin: str,
+  host: str,
+  user: str,
+  port: str,
+  key: str,
+  as_root: bool,
+  cmd: str,
+  via_stdin: bool,
+) process.Captured!io.IoErr {
+  if check_ssh_target(arena, host, user, port, key, "port").len > 0 { fail .InvalidInput }
+  args := array.make<[]const u8>(arena)
+  array.push(&args, ssh_bin)
+  array.push(&args, "-o")
+  array.push(&args, "BatchMode=yes")
+  array.push(&args, "-o")
+  array.push(&args, "StrictHostKeyChecking=accept-new")
+  array.push(&args, "-o")
+  array.push(&args, "ConnectTimeout=10")
+  // Keep ssh's own notices (known-hosts additions, key-exchange advisories) out of error text.
+  array.push(&args, "-o")
+  array.push(&args, "LogLevel=ERROR")
+  if port.len > 0 {
+    array.push(&args, "-p")
+    array.push(&args, port)
+  }
+  if key.len > 0 {
+    array.push(&args, "-i")
+    array.push(&args, key)
+  }
+  target := host
+  if user.len > 0 { target = strings.format(arena, "{}@{}", user, host) }
+  array.push(&args, "--")
+  array.push(&args, target)
+  limits := process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 }
+  if !via_stdin {
+    remote := cmd
+    if as_root { remote = as_root_cmd(arena, cmd) }
+    array.push(&args, remote)
+    return try process.capture(arena, ssh_bin, args.items, process.Options{ environment: inherit_env(arena), group: true }, limits)
+  }
+  if as_root {
+    array.push(&args, RootStdinWrapper)
+  } else {
+    array.push(&args, "exec sh -s")
+  }
+  env := inherit_env(arena)
+  input := try script_stdin(arena, cmd)
+  defer fs.close(&input)
+  return try process.capture(arena, ssh_bin, args.items, process.Options{ input: process.redirect(input.descriptor), environment: env, group: true }, limits)
 }
 
 pub fn dir_of(path: str) str {
@@ -205,36 +764,26 @@ pub fn build_exec_line(arena: *mem.Arena, bin_path: str, args: []const str) str 
   return strings.bytes(&b)
 }
 
-fn systemd_escape_env(arena: *mem.Arena, kv: str) str {
-  b := strings.Builder{}
-  for i in 0..kv.len {
-    if kv[i] == '"' || kv[i] == '\\' {
-      strings.append_byte(arena, &b, '\\')
-    }
-    strings.append_byte(arena, &b, kv[i])
-  }
-  return strings.bytes(&b)
-}
-
+/// The systemd unit for a dam service. `desc` must pass valid_line; `exec_start` is a
+/// systemd-quoted line (ExecPlan.systemd_line); `env_file`, when set, is referenced as
+/// EnvironmentFile= so secrets live in that 0600 file instead of the world-readable unit.
 pub fn render_systemd_unit(
   arena: *mem.Arena,
   unit_name: str,
   desc: str,
   exec_start: str,
-  envs: []const str,
+  env_file: str,
 ) str {
   d := desc
   if d.len == 0 { d = strings.format(arena, "dam managed service ({})", unit_name) }
   b := strings.Builder{}
   strings.append(arena, &b, "# Managed by dam — do not edit manually\n")
   strings.append(arena, &b, "[Unit]\n")
-  strings.append(arena, &b, strings.format(arena, "Description={}\n", d))
+  strings.append(arena, &b, strings.format(arena, "Description={}\n", systemd_escape_specifiers(arena, d)))
   strings.append(arena, &b, "After=network-online.target\nWants=network-online.target\n\n")
   strings.append(arena, &b, "[Service]\nType=simple\n")
-  for e in envs {
-    if e.len > 0 {
-      strings.append(arena, &b, strings.format(arena, "Environment=\"{}\"\n", systemd_escape_env(arena, e)))
-    }
+  if env_file.len > 0 {
+    strings.append(arena, &b, strings.format(arena, "EnvironmentFile={}\n", env_file))
   }
   strings.append(arena, &b, strings.format(arena, "ExecStart={}\n", exec_start))
   strings.append(arena, &b, "Restart=always\nRestartSec=3\nLimitNOFILE=65536\n\n")
@@ -244,24 +793,24 @@ pub fn render_systemd_unit(
 
 /// Shell snippet that installs `<bin>` v`ver` into /usr/local/bin on a Linux host unless that
 /// version is already there. The tarball is checked against the release's SHA256SUMS.txt.
+/// Returns "" unless check_install accepts repo, ver and bin_name; every value is also
+/// single-quoted, since this runs as root before the checksum check.
 pub fn build_install_snippet(arena: *mem.Arena, repo: str, ver: str, bin_name: str) str {
-  if repo.len == 0 || ver.len == 0 || bin_name.len == 0 { return "" }
+  if check_install(arena, repo, ver, bin_name, "repo", "version", "bin").len > 0 { return "" }
+  v := ver
+  if v[0] == 'v' && v.len > 1 { v = v[1..] }
+  bin_path := sh_quote(arena, strings.format(arena, "/usr/local/bin/{}", bin_name))
   return strings.format(
     arena,
-    "if [ ! -x /usr/local/bin/{} ] || ! /usr/local/bin/{} version 2>/dev/null | grep -qF ' {}'; then ARCH=$(uname -m); [ \"$ARCH\" = \"aarch64\" ] && LBL=linux-aarch64 || LBL=linux-x86_64; A=\"{}-{}-$LBL\"; TMPD=$(mktemp -d); curl -fsSL -o \"$TMPD/a.tgz\" \"https://github.com/{}/releases/download/v{}/$A.tar.gz\"; curl -fsSL -o \"$TMPD/sums\" \"https://github.com/{}/releases/download/v{}/SHA256SUMS.txt\"; WANT=$(awk -v f=\"$A.tar.gz\" '$2==f{{print $1}}' \"$TMPD/sums\"); GOT=$(sha256sum \"$TMPD/a.tgz\" | awk '{{print $1}}'); if [ -z \"$WANT\" ] || [ \"$GOT\" != \"$WANT\" ]; then echo \"{} v{}: checksum mismatch\" >&2; rm -rf \"$TMPD\"; exit 1; fi; tar -xzf \"$TMPD/a.tgz\" -C \"$TMPD\"; install -m 755 \"$TMPD/$A/bin/{}\" /usr/local/bin/{}; rm -rf \"$TMPD\"; fi; ",
-    bin_name,
-    bin_name,
-    ver,
-    bin_name,
-    ver,
-    repo,
-    ver,
-    repo,
-    ver,
-    bin_name,
-    ver,
-    bin_name,
-    bin_name,
+    "if [ ! -x {} ] || ! {} version 2>/dev/null | grep -qF {}; then ARCH=$(uname -m); [ \"$ARCH\" = \"aarch64\" ] && LBL=linux-aarch64 || LBL=linux-x86_64; A={}\"-$LBL\"; U={}; TMPD=$(mktemp -d); curl -fsSL -o \"$TMPD/a.tgz\" \"$U/$A.tar.gz\"; curl -fsSL -o \"$TMPD/sums\" \"$U/SHA256SUMS.txt\"; WANT=$(awk -v f=\"$A.tar.gz\" '$2==f{{print $1}}' \"$TMPD/sums\"); GOT=$(sha256sum \"$TMPD/a.tgz\" | awk '{{print $1}}'); if [ -z \"$WANT\" ] || [ \"$GOT\" != \"$WANT\" ]; then echo {} >&2; rm -rf \"$TMPD\"; exit 1; fi; tar -xzf \"$TMPD/a.tgz\" -C \"$TMPD\"; install -m 755 \"$TMPD/$A/bin/\"{} {}; rm -rf \"$TMPD\"; fi\n",
+    bin_path,
+    bin_path,
+    sh_quote(arena, strings.format(arena, " {}", v)),
+    sh_quote(arena, strings.format(arena, "{}-{}", bin_name, v)),
+    sh_quote(arena, strings.format(arena, "https://github.com/{}/releases/download/v{}", repo, v)),
+    sh_quote(arena, strings.format(arena, "{} v{}: checksum mismatch", bin_name, v)),
+    sh_quote(arena, bin_name),
+    bin_path,
   )
 }
 
@@ -309,6 +858,7 @@ pub fn as_root_cmd(arena: *mem.Arena, cmd: str) str {
   )
 }
 
+// Runs a dam-generated script as root on the spec's host, sent over ssh's stdin.
 fn run_ssh(
   arena: *mem.Arena,
   host: str,
@@ -320,38 +870,30 @@ fn run_ssh(
   empty: []u8
   ssh_bin: str = process.find_executable(arena, "ssh") catch empty
   if ssh_bin.len == 0 { ssh_bin = "/usr/bin/ssh" }
+  return try ssh_capture(arena, ssh_bin, host, user, ssh_port, key, true, remote_cmd, true)
+}
 
-  args := array.make<[]const u8>(arena)
-  array.push(&args, ssh_bin)
-  array.push(&args, "-o")
-  array.push(&args, "BatchMode=yes")
-  array.push(&args, "-o")
-  array.push(&args, "StrictHostKeyChecking=accept-new")
-  array.push(&args, "-o")
-  array.push(&args, "ConnectTimeout=10")
-  // Keep ssh's own notices (known-hosts additions, key-exchange advisories) out of error text.
-  array.push(&args, "-o")
-  array.push(&args, "LogLevel=ERROR")
-  if ssh_port.len > 0 {
-    array.push(&args, "-p")
-    array.push(&args, ssh_port)
+/// Checks every value of a remote (`host` set) spec that reaches the remote script, the unit or
+/// the install snippet. Returns "" or an error naming the prop.
+pub fn check_remote_spec(arena: *mem.Arena, spec: *const ServiceSpec) str {
+  e := check_ssh_target(arena, spec.host, spec.user, spec.ssh_port, spec.key, "ssh_port")
+  if e.len > 0 { return e }
+  if !valid_unit_name(sanitize_ident(arena, spec.unit_name)) { return invalid(arena, "props.name", "must be a unit name matching [A-Za-z0-9_][A-Za-z0-9._-]*") }
+  if !valid_line(spec.description) { return invalid(arena, "description", "must be one line without control characters") }
+  if spec.bin_override.len > 0 {
+    if !valid_line(spec.bin_override) { return invalid(arena, "props.bin", "must be one line without control characters") }
+  } else {
+    pref := parse_version_pref(spec.tool_version)
+    ver := "0"
+    if pref.pinned.len > 0 { ver = pref.pinned }
+    e = check_install(arena, spec.tool_repo, ver, spec.tool_bin_name, "tool repo", "props.version", "tool binary")
+    if e.len > 0 { return e }
   }
-  if key.len > 0 {
-    array.push(&args, "-i")
-    array.push(&args, key)
+  for mp in spec.mkdir_paths {
+    if has_control(mp) { return invalid(arena, "props.state", "paths must not contain newlines or control characters") }
   }
-  target := host
-  if user.len > 0 { target = strings.format(arena, "{}@{}", user, host) }
-  array.push(&args, target)
-  array.push(&args, as_root_cmd(arena, remote_cmd))
-
-  return try process.capture(
-    arena,
-    ssh_bin,
-    args.items,
-    process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 },
-  )
+  if has_control(spec.upload_remote_path) { return invalid(arena, "props.config", "remote path must not contain control characters") }
+  return ""
 }
 
 fn local_svc_dir(arena: *mem.Arena, base_dir: str) str {
@@ -441,7 +983,7 @@ fn version_drifted(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) b
 // session (local launches use setsid) everything it spawned in that session,
 // e.g. desk agent workloads. Mirrors systemd's KillMode=control-group so a
 // local stop leaves no orphans. Escalates to KILL after ~2s.
-const StopFnSh := "dam_stop() { P=\"$1\"; S=$(ps -o sid= -p \"$P\" 2>/dev/null | tr -d ' '); G=0; [ \"$S\" = \"$P\" ] && command -v pkill >/dev/null 2>&1 && G=1; kill \"$P\" 2>/dev/null || true; [ $G = 1 ] && pkill -TERM -s \"$P\" 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ $G = 1 ]; then pgrep -s \"$P\" >/dev/null 2>&1 || break; else kill -0 \"$P\" 2>/dev/null || break; fi; sleep 0.1; done; kill -9 \"$P\" 2>/dev/null || true; [ $G = 1 ] && pkill -KILL -s \"$P\" 2>/dev/null; return 0; }; "
+const StopFnSh := "dam_stop() { P=\"$1\"; case \"$P\" in ''|*[!0-9]*) return 0;; esac; [ \"${#P}\" -le 9 ] && [ \"$P\" -gt 1 ] || return 0; S=$(ps -o sid= -p \"$P\" 2>/dev/null | tr -d ' '); G=0; [ \"$S\" = \"$P\" ] && command -v pkill >/dev/null 2>&1 && G=1; kill \"$P\" 2>/dev/null || true; [ $G = 1 ] && pkill -TERM -s \"$P\" 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ $G = 1 ]; then pgrep -s \"$P\" >/dev/null 2>&1 || break; else kill -0 \"$P\" 2>/dev/null || break; fi; sleep 0.1; done; kill -9 \"$P\" 2>/dev/null || true; [ $G = 1 ] && pkill -KILL -s \"$P\" 2>/dev/null; return 0; }; "
 
 pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyResult {
   unit := sanitize_ident(arena, spec.unit_name)
@@ -550,6 +1092,10 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
   }
 
   // --- REMOTE SSH SYSTEMD MODE ---
+  spec_err := check_remote_spec(arena, spec)
+  if spec_err.len > 0 {
+    return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, spec_err), mode: "ssh" }
+  }
   bin_path := spec.bin_override
   if bin_path.len == 0 {
     bin_path = strings.format(arena, "/usr/local/bin/{}", spec.tool_bin_name)
@@ -562,6 +1108,9 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
     pref := parse_version_pref(spec.tool_version)
     if remote_ver.len == 0 && pref.pinned.len > 0 { remote_ver = pref.pinned }
     if remote_ver.len > 0 {
+      if !valid_version(remote_ver) {
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, invalid(arena, "props.version", "must be a release version matching ^v?[0-9A-Za-z.+-]+$")), mode: "ssh" }
+      }
       install_sn = build_install_snippet(arena, spec.tool_repo, remote_ver, spec.tool_bin_name)
     }
   }
@@ -569,7 +1118,7 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
   mkdir_sn := strings.Builder{}
   for mp in spec.mkdir_paths {
     if mp.len > 0 {
-      strings.append(arena, &mkdir_sn, strings.format(arena, "mkdir -p {}; ", sh_quote(arena, mp)))
+      strings.append(arena, &mkdir_sn, strings.format(arena, "mkdir -p -- {}\n", sh_quote(arena, mp)))
     }
   }
 
@@ -577,45 +1126,55 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
   if spec.upload_remote_path.len > 0 && spec.upload_content.len > 0 {
     up_dir := dir_of(spec.upload_remote_path)
     ub64 := base64.encode(arena, spec.upload_content)
+    q_up := sh_quote(arena, spec.upload_remote_path)
     if up_dir.len > 0 {
-      upload_sn = strings.format(arena, "mkdir -p {}; printf '%s' '{}' | base64 -d > {}; ", sh_quote(arena, up_dir), ub64, sh_quote(arena, spec.upload_remote_path))
+      upload_sn = strings.format(arena, "mkdir -p -- {}\nprintf '%s' '{}' | base64 -d > {}\n", sh_quote(arena, up_dir), ub64, q_up)
     } else {
-      upload_sn = strings.format(arena, "printf '%s' '{}' | base64 -d > {}; ", ub64, sh_quote(arena, spec.upload_remote_path))
+      upload_sn = strings.format(arena, "printf '%s' '{}' | base64 -d > {}\n", ub64, q_up)
     }
   }
 
-  exec_cmd := build_exec_line(arena, bin_path, spec.args)
-  unit_src := render_systemd_unit(arena, unit, spec.description, exec_cmd, spec.envs)
+  // Secret flag values and all envs go to /etc/dam/env/<unit>.env (0600, root) — never into
+  // the world-readable unit, `systemctl show`, or ssh's argv (the script travels on stdin).
+  plan := plan_exec(arena, bin_path, spec.args, spec.envs, "props")
+  if plan.error.len > 0 {
+    return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, plan.error), mode: "ssh" }
+  }
+  env_src := ""
+  env_file := ""
+  if plan.env_entries.len > 0 {
+    env_src = render_env_file(arena, plan.env_entries)
+    env_file = strings.format(arena, "/etc/dam/env/{}.env", unit)
+  }
+  unit_src := render_systemd_unit(arena, unit, spec.description, plan.systemd_line, env_file)
   unit_b64 := base64.encode(arena, unit_src)
-
-  // Also build fallback env prefix for non-systemd remote hosts
-  env_b := strings.Builder{}
-  if spec.envs.len > 0 {
-    strings.append(arena, &env_b, "env ")
-    for e in spec.envs {
-      if e.len > 0 {
-        strings.append(arena, &env_b, sh_quote(arena, e))
-        strings.append_byte(arena, &env_b, ' ')
-      }
-    }
-  }
+  q_unit := sh_quote(arena, unit)
+  envf := strings.format(arena, "\"$ED\"/{}", sh_quote(arena, strings.format(arena, "{}.env", unit)))
+  pidf := strings.format(arena, "\"$RD\"/{}", sh_quote(arena, strings.format(arena, "{}.pid", unit)))
+  logf := strings.format(arena, "\"$RD\"/{}", sh_quote(arena, strings.format(arena, "{}.log", unit)))
+  ufile := sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", unit))
 
   remote_cmd := strings.format(
     arena,
-    "set -e; {}{}{}if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '%s' '{}' | base64 -d > '/etc/systemd/system/{}.service' && systemctl daemon-reload && systemctl enable '{}' && systemctl restart '{}'; else if [ -f '/tmp/dam-{}.pid' ]; then kill $(cat '/tmp/dam-{}.pid') 2>/dev/null || true; fi; setsid {}{} >'/tmp/dam-{}.log' 2>&1 </dev/null & echo $! > '/tmp/dam-{}.pid'; fi",
+    "set -e\n{}{}{}{}dam_dirs\n{}if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '%s' '{}' | base64 -d > {}.tmp && chmod 644 {}.tmp && mv -f {}.tmp {} && systemctl daemon-reload && systemctl enable -- {} && systemctl restart -- {}; else dam_kill_pidfile {}; ( if [ -f {} ]; then set -a; . {}; set +a; fi; exec setsid {} ) >{} 2>&1 </dev/null & echo $! > {}; fi\n",
+    RemoteHelpersSh,
     install_sn,
     strings.bytes(&mkdir_sn),
     upload_sn,
+    write_private_file_sh(arena, envf, env_src),
     unit_b64,
-    unit,
-    unit,
-    unit,
-    unit,
-    unit,
-    strings.bytes(&env_b),
-    exec_cmd,
-    unit,
-    unit,
+    ufile,
+    ufile,
+    ufile,
+    ufile,
+    q_unit,
+    q_unit,
+    pidf,
+    envf,
+    envf,
+    plan.shell_line,
+    logf,
+    pidf,
   )
 
   cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, remote_cmd) catch {
@@ -650,12 +1209,15 @@ pub fn read_service(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) 
     return ServiceReadResult{ exists: true, drifted: drifted, mode: "local" }
   }
 
+  if check_remote_spec(arena, spec).len > 0 {
+    return ServiceReadResult{ exists: false, drifted: true, mode: "ssh" }
+  }
   chk := strings.format(
     arena,
-    "if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl is-active --quiet '{}'; else [ -f '/tmp/dam-{}.pid' ] && kill -0 $(cat '/tmp/dam-{}.pid') 2>/dev/null; fi",
-    unit,
-    unit,
-    unit,
+    "{}dam_paths\nif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl is-active --quiet -- {}; else dam_pid_alive \"$RD\"/{}; fi\n",
+    RemoteHelpersSh,
+    sh_quote(arena, unit),
+    sh_quote(arena, strings.format(arena, "{}.pid", unit)),
   )
   cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, chk) catch {
     return ServiceReadResult{ exists: false, drifted: true, mode: "ssh" }
@@ -689,15 +1251,17 @@ pub fn delete_service(arena: *mem.Arena, spec: *const ServiceSpec) {
     return
   }
 
+  if check_ssh_target(arena, spec.host, spec.user, spec.ssh_port, spec.key, "ssh_port").len > 0 || !valid_unit_name(unit) { return }
+  q_unit := sh_quote(arena, unit)
   stop_cmd := strings.format(
     arena,
-    "if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl disable --now '{}' 2>/dev/null || true; rm -f '/etc/systemd/system/{}.service' && systemctl daemon-reload 2>/dev/null || true; fi; if [ -f '/tmp/dam-{}.pid' ]; then kill $(cat '/tmp/dam-{}.pid') 2>/dev/null || true; rm -f '/tmp/dam-{}.pid' '/tmp/dam-{}.log'; fi",
-    unit,
-    unit,
-    unit,
-    unit,
-    unit,
-    unit,
+    "{}dam_paths\nif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl disable --now -- {} 2>/dev/null || true; rm -f {} && systemctl daemon-reload 2>/dev/null || true; fi; dam_kill_pidfile \"$RD\"/{}; rm -f \"$RD\"/{} \"$ED\"/{}\n",
+    RemoteHelpersSh,
+    q_unit,
+    sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", unit)),
+    sh_quote(arena, strings.format(arena, "{}.pid", unit)),
+    sh_quote(arena, strings.format(arena, "{}.log", unit)),
+    sh_quote(arena, strings.format(arena, "{}.env", unit)),
   )
   _ = run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, stop_cmd) catch no_cap
 }

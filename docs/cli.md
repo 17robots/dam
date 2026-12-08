@@ -10,7 +10,7 @@
 | `dam plan <stack.dcf> [--out plan.json] [--detailed-exitcode] [--json]` | Detect drift, preview creates/updates/moves/destroys, and optionally save a verified plan file. |
 | `dam apply <stack.dcf\|plan.json> [--target ADDR] [--replace ADDR]` | Provision and repair resources in topological DAG order (or apply an exact saved `plan.json` with drift verification). |
 | `dam refresh <stack.dcf>` | Query live providers to update state and report drift. |
-| `dam destroy <stack.dcf> [--target ADDR]` | Tear down resources in reverse DAG order (honoring `prevent_destroy`). |
+| `dam destroy <stack.dcf> [--target ADDR] [--var k=v] [--vars-file f.dcf]` | Tear down this stack's resources, dependents first (honoring `prevent_destroy`). The inputs let destroy expand `count`/`for_each` for ordering. |
 | `dam output [name] [--dcf]` | Print stack outputs (or valid `.dcf` consumable by `desk`). |
 
 ## State, Workspaces, Imports, Secrets & Plugins
@@ -32,4 +32,5 @@
 - `--pg-url URL` — Sync state to PostgreSQL with exclusive advisory locking.
 - `--var key=val` — Override a typed stack input (repeatable).
 - `--vars-file path.dcf` — Load input overrides from a DCF file.
-- `--target ADDR` / `--replace ADDR` — Scope plan/apply/destroy or force replacement (repeatable).
+- `--target ADDR` / `--replace ADDR` — Scope plan/apply/destroy or force replacement (repeatable). Unknown addresses are errors.
+- `--allow-other-stacks` — Treat state rows recorded by other stacks in the same state file as this stack's (see [State](state.md)).

@@ -97,6 +97,49 @@ fn cf_api_call(
   )
 }
 
+struct CfResp {
+  // HTTP status, or 0 when no HTTP response arrived (curl failed, timeout).
+  status: u16,
+  body: str,
+}
+
+// Like `cf_api_call`, also returning the HTTP status so callers can tell a
+// definite 404 from an outage, an auth failure or a rate limit.
+fn cf_api_status(arena: *mem.Arena, curl_bin: str, method: str, url: str, token: str) CfResp {
+  args := array.make<[]const u8>(arena)
+  array.push(&args, curl_bin)
+  array.push(&args, "-sS")
+  array.push(&args, "-X")
+  array.push(&args, method)
+  array.push(&args, "-H")
+  array.push(&args, strings.format(arena, "Authorization: Bearer {}", token))
+  array.push(&args, "-w")
+  array.push(&args, "\n%{http_code}")
+  array.push(&args, url)
+  cap := process.capture(
+    arena,
+    curl_bin,
+    args.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+  ) catch {
+    return CfResp{ status: 0, body: "" }
+  }
+  out := cap.output
+  nl := out.len
+  for nl > 0 && out[nl - 1] != '\n' { nl -= 1 }
+  if nl == 0 { return CfResp{ status: 0, body: out } }
+  code := parse.value<u16>(trim_ascii(out[nl..])) catch 0
+  return CfResp{ status: code, body: out[..nl - 1] }
+}
+
+fn cf_read_error(arena: *mem.Arena, what: str, r: *const CfResp) str {
+  if r.status == 0 {
+    return json_err(arena, strings.format(arena, "Cloudflare API unreachable while reading {}", what))
+  }
+  return json_err(arena, strings.format(arena, "Cloudflare API returned HTTP {} while reading {}: {}", r.status, what, trim_ascii(r.body)))
+}
+
 fn api_base_of(props: *const json.Value) str {
   b := json.get<str>(props, "api_base") catch ""
   if b.len > 0 { return b }
@@ -112,6 +155,9 @@ fn handle_health(res: *http.Response, _req: *const http.Request, _app: *CfApp) !
   try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"cloudflare\",\"resources\":[\"cloudflare.dns_record\",\"cloudflare.r2_bucket\"]}")
 }
 
+// Reports `exists:false` only for a definite HTTP 404 from Cloudflare. Any
+// other failure (network, 401/403, 429, 5xx, unreadable body) is an error, so
+// dam stops instead of creating a duplicate of an object it could not see.
 fn handle_read(res: *http.Response, req: *const http.Request, app: *CfApp) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
@@ -127,19 +173,20 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *CfApp) !io.I
     if bname.len == 0 { bname = json.get<str>(props, "name") catch "" }
     token := json.get<str>(props, "api_token") catch ""
     if acc.len == 0 || bname.len == 0 || token.len == 0 {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, bname)))
+      try send_json(res, 400, json_err(arena, "cloudflare.r2_bucket read requires account_id, name, api_token"))
       return
     }
     url := strings.format(arena, "{}/accounts/{}/r2/buckets/{}", api_base_of(props), acc, bname)
-    cap := cf_api_call(arena, app.curl_bin, "GET", url, token, "") catch {
+    r := cf_api_status(arena, app.curl_bin, "GET", url, token)
+    if r.status == 404 {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, bname)))
       return
     }
-    if bytes.contains(cap.output, "\"success\":true") || bytes.contains(cap.output, "\"success\": true") {
+    if r.status == 200 && (bytes.contains(r.body, "\"success\":true") || bytes.contains(r.body, "\"success\": true")) {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"account_id\":{}}}}}", json.write_string(arena, bname), json.write_string(arena, bname), json.write_string(arena, bname), json.write_string(arena, acc)))
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, bname)))
+    try send_json(res, 502, cf_read_error(arena, strings.format(arena, "R2 bucket '{}'", bname), &r))
     return
   }
   if !bytes.equal(kind, "cloudflare.dns_record") {
@@ -149,21 +196,27 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *CfApp) !io.I
   zone_id := json.get<str>(props, "zone_id") catch ""
   token := json.get<str>(props, "api_token") catch ""
   if zone_id.len == 0 || pid.len == 0 || token.len == 0 {
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_json(res, 400, json_err(arena, "cloudflare.dns_record read requires zone_id, api_token and a record id"))
     return
   }
   url := strings.format(arena, "{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, pid)
-  cap := cf_api_call(arena, app.curl_bin, "GET", url, token, "") catch {
+  r := cf_api_status(arena, app.curl_bin, "GET", url, token)
+  if r.status == 404 {
     try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
     return
   }
-  resp_json := json.parse(arena, cap.output) catch {
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+  what := strings.format(arena, "DNS record '{}'", pid)
+  if r.status != 200 {
+    try send_json(res, 502, cf_read_error(arena, what, &r))
+    return
+  }
+  resp_json := json.parse(arena, r.body) catch {
+    try send_json(res, 502, cf_read_error(arena, what, &r))
     return
   }
   ok_v := json.object_get(resp_json, "success")
   if !json.is_bool(ok_v) || !ok_v.boolean {
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_json(res, 502, cf_read_error(arena, what, &r))
     return
   }
   result := json.object_get(resp_json, "result")
@@ -304,20 +357,29 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *CfApp) !io
   pid := json.get<str>(parsed, "provider_id") catch ""
   props := json.object_get(parsed, "props")
   token := json.get<str>(props, "api_token") catch ""
+  url: str = ""
   if bytes.equal(kind, "cloudflare.r2_bucket") {
     acc := json.get<str>(props, "account_id") catch ""
     if acc.len > 0 && pid.len > 0 && token.len > 0 {
-      url := strings.format(arena, "{}/accounts/{}/r2/buckets/{}", api_base_of(props), acc, pid)
-      no_cap := process.Captured{}
-      _ = cf_api_call(arena, app.curl_bin, "DELETE", url, token, "") catch no_cap
+      url = strings.format(arena, "{}/accounts/{}/r2/buckets/{}", api_base_of(props), acc, pid)
     }
   } else {
     zone_id := json.get<str>(props, "zone_id") catch ""
     if zone_id.len > 0 && pid.len > 0 && token.len > 0 {
-      url := strings.format(arena, "{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, pid)
-      no_cap := process.Captured{}
-      _ = cf_api_call(arena, app.curl_bin, "DELETE", url, token, "") catch no_cap
+      url = strings.format(arena, "{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, pid)
     }
+  }
+  if url.len == 0 {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete {} '{}': missing api_token, account/zone id or object id", kind, pid)))
+    return
+  }
+  // Gone already (404) counts as deleted; any other failure must keep the object in state.
+  r := cf_api_status(arena, app.curl_bin, "DELETE", url, token)
+  if r.status != 404 && (r.status < 200 || r.status > 299) {
+    detail := "Cloudflare API unreachable"
+    if r.status != 0 { detail = strings.format(arena, "Cloudflare API returned HTTP {}: {}", r.status, trim_ascii(r.body)) }
+    try send_json(res, 502, json_err(arena, strings.format(arena, "delete {} '{}' failed: {}", kind, pid, detail)))
+    return
   }
   try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
 }

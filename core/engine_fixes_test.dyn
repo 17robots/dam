@@ -1,0 +1,541 @@
+// Regression tests for engine and state fixes: provider read failures, malformed
+// provider replies, dependency-ordered orphan/instance destroys, secrets with
+// `ignore_changes`, saved-plan inputs, import/refresh redaction and locking,
+// policy redaction, address validation, per-stack state ownership and the
+// state schema migration.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use sq "vendor/sqlite"
+use dcf "../deps/dcf"
+
+fn test_malformed_provider_responses_rejected() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  bad: [7]str = ["{}", "[]", "null", "\"ok\"", "{\"exists\":false,\"provider_id\":\"x\"}", "{\"provider_id\":\"\"}", "{\"provider_id\":7}"]
+  for b in bad {
+    r := parse_provider_response(arena, "mock", "/create", "", b)
+    testing.expect(!r.ok && bytes.contains(r.error, "malformed provider response"), strings.format(arena, "/create reply {} must be rejected", b))
+  }
+  upd_bad: [4]str = ["[]", "null", "{\"exists\":false}", "{\"provider_id\":\"\"}"]
+  for b in upd_bad {
+    r := parse_provider_response(arena, "mock", "/update", "old-id", b)
+    testing.expect(!r.ok && bytes.contains(r.error, "malformed provider response"), strings.format(arena, "/update reply {} must be rejected", b))
+  }
+
+  good := parse_provider_response(arena, "mock", "/create", "", "{\"provider_id\":\"new-1\",\"outputs\":{\"ip\":\"1.2.3.4\"}}")
+  testing.expect(good.ok && bytes.equal(good.provider_id, "new-1"), good.error)
+  // /update may omit provider_id to keep the current one.
+  upd := parse_provider_response(arena, "mock", "/update", "old-id", "{\"exists\":true}")
+  testing.expect(upd.ok && bytes.equal(upd.provider_id, "old-id"), upd.error)
+  rd := parse_provider_response(arena, "mock", "/read", "x", "{\"exists\":false}")
+  testing.expect(rd.ok && !rd.exists, "a read may report a missing object")
+  err := parse_provider_response(arena, "mock", "/read", "x", "{\"error\":\"throttled\"}")
+  testing.expect(!err.ok && bytes.equal(err.error, "throttled"), "error field surfaces")
+}
+
+fn test_failed_provider_read_fails_plan_and_apply() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  // Nothing listens on port 9: every provider call fails.
+  src := "name = readfail\nproviders = [\n  { kind = http, name = cloud, endpoint = \"http://127.0.0.1:9\" }\n]\nresources {\n  vm {\n    kind = cloud.vm\n    provider = cloud\n    size = small\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "readfail.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  plan0 := plan_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(plan0.ok && plan0.creates == 1, plan0.error)
+
+  rec := ResourceState{
+    address: "vm",
+    kind: "cloud.vm",
+    provider: "cloud",
+    provider_id: "vm-1",
+    props_dcf: "size = small\n",
+    props_hash: plan0.items[0].new_hash,
+    status: "ready",
+    stack: "readfail",
+  }
+  put_resource(&store, &rec) catch {
+    testing.expect(false, "put_resource failed")
+    return
+  }
+  plan := plan_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(!plan.ok && bytes.contains(plan.error, "provider read failed"), "a failed read must fail the plan, not report unchanged")
+  ap := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(!ap.ok && bytes.contains(ap.error, "provider read failed"), "a failed read must fail apply")
+}
+
+fn test_destroy_and_orphans_follow_recorded_dependencies() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove("/tmp/dam-fix-order/f0.txt") catch {}
+    _ = fs.remove("/tmp/dam-fix-order/f1.txt") catch {}
+    _ = fs.remove_directory("/tmp/dam-fix-order") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  // `zz_dir` sorts last, so deleting in reverse address order removed it
+  // before the files inside it (and local.dir refuses a non-empty directory).
+  src := "name = order\nresources {\n  zz_dir {\n    kind = local.dir\n    path = \"/tmp/dam-fix-order\"\n  }\n  aa_file {\n    kind = local.file\n    count = 2\n    path = \"${ref.zz_dir.path}/f${each.index}.txt\"\n    content = \"x\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "order.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  ap := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap.ok && ap.created == 3, ap.error)
+
+  f0 := get_resource(arena, &store, "aa_file[0]") catch {
+    testing.expect(false, "aa_file[0] missing from state")
+    return
+  }
+  testing.expect(bytes.equal(f0.depends_on, "zz_dir"), "dependency edge recorded in state")
+  testing.expect(bytes.equal(f0.stack, "order"), "owning stack recorded in state")
+
+  // Orphan cleanup: drop everything from the stack (keep one unrelated resource).
+  src2 := "name = order\nresources {\n  keep {\n    kind = local.dir\n    path = \"/tmp/dam-fix-order-keep\"\n  }\n}\n"
+  l2 := parse_stack_source(arena, src2, "order.dcf")
+  testing.expect(l2.ok, l2.error)
+  p2 := plan_stack(arena, &store, &l2.stack, [], nil)
+  testing.expect(p2.ok && p2.destroys == 3, p2.error)
+  // The plan lists deletions in the order apply runs them: the directory last.
+  last := ""
+  for it in p2.items {
+    if it.kind == .Destroy { last = it.address }
+  }
+  testing.expect(bytes.equal(last, "zz_dir"), "plan deletes the directory after its files")
+  ap2 := apply_stack(arena, &store, &l2.stack, [], nil)
+  testing.expect(ap2.ok && ap2.destroyed == 3, ap2.error)
+  testing.expect(!fs.exists("/tmp/dam-fix-order"), "orphaned directory removed after its files")
+
+  // Full destroy of count instances: re-create, then destroy the original stack.
+  ds_keep := destroy_stack(arena, &store, &l2.stack)
+  testing.expect(ds_keep.ok, ds_keep.error)
+  ap3 := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap3.ok && ap3.created == 3, ap3.error)
+  ds := destroy_stack(arena, &store, &loaded.stack)
+  testing.expect(ds.ok && ds.destroyed == 3, ds.error)
+  testing.expect(!fs.exists("/tmp/dam-fix-order"), "destroy removed the directory after its count instances")
+
+  // Legacy state rows without edges still destroy in graph order (edges from the expanded stack).
+  ap4 := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap4.ok, ap4.error)
+  for addr in ["aa_file[0]", "aa_file[1]", "zz_dir"] {
+    _ = set_resource_meta(&store, addr, "", "") catch {}
+  }
+  ds2 := destroy_stack(arena, &store, &loaded.stack)
+  testing.expect(ds2.ok && ds2.destroyed == 3, ds2.error)
+}
+
+fn test_destroy_layers_respect_edges() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  states: [3]ResourceState = [
+    ResourceState{ address: "a" },
+    ResourceState{ address: "b", depends_on: "a" },
+    ResourceState{ address: "c", depends_on: "b\na" },
+  ]
+  no_edges: []GraphEdge
+  layers := destroy_layers_for(arena, states[..], no_edges)
+  testing.expect(layers.len == 3, "three layers for a chain")
+  testing.expect(layers[0].len == 1 && layers[0][0] == 2, "c first")
+  testing.expect(layers[1].len == 1 && layers[1][0] == 1, "then b")
+  testing.expect(layers[2].len == 1 && layers[2][0] == 0, "a last")
+
+  // Graph edges on a base address cover its expanded instances.
+  inst: [3]ResourceState = [
+    ResourceState{ address: "db" },
+    ResourceState{ address: "web[0]" },
+    ResourceState{ address: "web[1]" },
+  ]
+  edges: [1]GraphEdge = [GraphEdge{ from: "db", to: "web" }]
+  l2 := destroy_layers_for(arena, inst[..], edges[..])
+  testing.expect(l2.len == 2 && l2[0].len == 2 && l2[1].len == 1 && l2[1][0] == 0, "instances before what they depend on")
+}
+
+fn test_sensitive_props_with_ignore_changes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove("/tmp/dam-fix-ignore.txt") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src1 := "name = ign\ninputs {\n  tok { type = string, sensitive = true }\n}\nresources {\n  f {\n    kind = local.file\n    lifecycle { ignore_changes = [content] }\n    path = \"/tmp/dam-fix-ignore.txt\"\n    content = \"tok=${input.tok}\"\n    mode = \"0644\"\n  }\n}\n"
+  l1 := parse_stack_source(arena, src1, "ign.dcf")
+  testing.expect(l1.ok, l1.error)
+  v1: [1]KvPair = [KvPair{ key: "tok", value: "first-secret" }]
+  ap := apply_stack(arena, &store, &l1.stack, v1[..], nil)
+  testing.expect(ap.ok && ap.created == 1, ap.error)
+
+  st := get_resource(arena, &store, "f") catch {
+    testing.expect(false, "f missing from state")
+    return
+  }
+  testing.expect(!bytes.contains(st.props_dcf, "first-secret"), "state props stay redacted")
+
+  // The plan settles: same inputs -> nothing to do.
+  p1 := plan_stack(arena, &store, &l1.stack, v1[..], nil)
+  testing.expect(p1.ok && !p1.has_changes, "plan settles after applying sensitive props")
+
+  // A new secret value is ignored (content is in ignore_changes); a changed
+  // `mode` forces an update that must send the previous REAL content, not `<sensitive>`.
+  src2 := "name = ign\ninputs {\n  tok { type = string, sensitive = true }\n}\nresources {\n  f {\n    kind = local.file\n    lifecycle { ignore_changes = [content] }\n    path = \"/tmp/dam-fix-ignore.txt\"\n    content = \"tok=${input.tok}\"\n    mode = \"0600\"\n  }\n}\n"
+  l2 := parse_stack_source(arena, src2, "ign.dcf")
+  testing.expect(l2.ok, l2.error)
+  v2: [1]KvPair = [KvPair{ key: "tok", value: "second-secret" }]
+  p2 := plan_stack(arena, &store, &l2.stack, v2[..], nil)
+  testing.expect(p2.ok && p2.updates == 1, p2.error)
+  ap2 := apply_stack(arena, &store, &l2.stack, v2[..], nil)
+  testing.expect(ap2.ok && ap2.updated == 1, ap2.error)
+  empty_b: []u8
+  body := fs.read_all(arena, "/tmp/dam-fix-ignore.txt", 1024) catch empty_b
+  testing.expect(bytes.equal(body, "tok=first-secret"), "ignored secret content keeps its previous real value")
+  p3 := plan_stack(arena, &store, &l2.stack, v2[..], nil)
+  testing.expect(p3.ok && !p3.has_changes, "plan settles with ignore_changes on a secret prop")
+  st2 := get_resource(arena, &store, "f") catch {
+    testing.expect(false, "f missing from state")
+    return
+  }
+  testing.expect(!bytes.contains(st2.props_dcf, "secret") && bytes.contains(st2.props_dcf, "0600"), "state holds the masked applied props")
+
+  ds := destroy_stack(arena, &store, &l2.stack)
+  testing.expect(ds.ok, ds.error)
+}
+
+fn test_saved_plan_records_and_seals_inputs() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all("/tmp/dam-fix-planfile") catch {}
+  defer {
+    _ = fs.remove("/tmp/dam-fix-planfile/plan.json") catch {}
+    _ = fs.remove("/tmp/dam-fix-planfile/vars.dcf") catch {}
+    _ = fs.remove("/tmp/dam-fix-planfile/f.txt") catch {}
+    _ = fs.remove_directory("/tmp/dam-fix-planfile") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src := "name = pf2\ninputs {\n  env { type = string, default = dev }\n  tok { type = string, sensitive = true }\n  db_pass { type = string, sensitive = true, default = none }\n}\nresources {\n  f {\n    kind = local.file\n    path = \"/tmp/dam-fix-planfile/f.txt\"\n    content = \"${input.env}:${input.tok}:${input.db_pass}\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "pf2.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  _ = fs.write_all("/tmp/dam-fix-planfile/vars.dcf", "env = prod\ndb_pass = \"vf-hunter2\"\n") catch {}
+  vf := load_vars_dcf_file(arena, "/tmp/dam-fix-planfile/vars.dcf") catch {
+    testing.expect(false, "vars file load failed")
+    return
+  }
+  vars: [1]KvPair = [KvPair{ key: "tok", value: "cli-hunter2" }]
+  opts := EngineOptions{}
+  plan := plan_stack_opts(arena, &store, &loaded.stack, vars[..], vf, &opts)
+  testing.expect(plan.ok, plan.error)
+  save_ok := true
+  save_plan_file(arena, "/tmp/dam-fix-planfile/plan.json", "pf2.dcf", &loaded.stack, &store, vars[..], vf, "/tmp/dam-fix-planfile/vars.dcf", &opts, &plan) catch { save_ok = false }
+  testing.expect(save_ok, "save_plan_file succeeded")
+
+  empty_b: []u8
+  raw := fs.read_all(arena, "/tmp/dam-fix-planfile/plan.json", 1024 * 1024) catch empty_b
+  testing.expect(raw.len > 0, "plan file written")
+  testing.expect(!bytes.contains(raw, "cli-hunter2"), "sensitive --var is not stored in plaintext")
+  testing.expect(!bytes.contains(raw, "vf-hunter2"), "sensitive --vars-file input is not stored in plaintext")
+  testing.expect(bytes.contains(raw, "dam-plan/v2") && bytes.contains(raw, "prod"), "plan records the non-sensitive vars-file inputs")
+
+  pf := load_plan_file(arena, "/tmp/dam-fix-planfile/plan.json")
+  testing.expect(pf.ok, pf.error)
+  rerr := resolve_saved_plan_inputs(arena, &pf, &store)
+  testing.expect(rerr.len == 0, rerr)
+  testing.expect(pf.vars.len == 1 && bytes.equal(pf.vars[0].value, "cli-hunter2"), "sealed --var decrypts")
+  testing.expect(pf.vars_file != nil, "vars-file inputs restored")
+
+  // Applying the saved plan's inputs reproduces the reviewed actions...
+  same := compare_plan_actions(arena, pf.actions, &plan)
+  testing.expect(same.len == 0, same)
+  apply_opts := EngineOptions{ expected_actions: pf.actions, check_expected: true }
+  // ...while different inputs (e.g. another vars file) are refused.
+  other_vf := dcf.parse_tree(arena, "env = staging\n", nil) catch nil
+  bad := apply_stack_opts(arena, &store, &loaded.stack, pf.vars, other_vf, &apply_opts)
+  testing.expect(!bad.ok && bytes.contains(bad.error, "saved plan no longer matches"), "apply refuses inputs that change the planned actions")
+  testing.expect(!fs.exists("/tmp/dam-fix-planfile/f.txt"), "refused apply changed nothing")
+  good := apply_stack_opts(arena, &store, &loaded.stack, pf.vars, pf.vars_file, &apply_opts)
+  testing.expect(good.ok && good.created == 1, good.error)
+  body := fs.read_all(arena, "/tmp/dam-fix-planfile/f.txt", 1024) catch empty_b
+  testing.expect(bytes.equal(body, "prod:cli-hunter2:vf-hunter2"), "apply used exactly the planned inputs")
+}
+
+fn test_import_redacts_and_locks() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  path := "/tmp/dam-fix-import.txt"
+  _ = fs.write_all(path, "live") catch {}
+  defer {
+    _ = fs.remove(path) catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src := "name = imp2\ninputs {\n  tok { type = string, sensitive = true }\n}\nresources {\n  cfg {\n    kind = local.file\n    path = \"/tmp/dam-fix-import.txt\"\n    content = \"tok=${input.tok}\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "imp2.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  vars: [1]KvPair = [KvPair{ key: "tok", value: "imp-hunter2" }]
+
+  acquire_lock(&store, "someone-else") catch {}
+  locked := import_existing_resource(arena, &store, &loaded.stack, "cfg", path, vars[..], nil)
+  testing.expect(!locked.ok && bytes.contains(locked.error, "locked"), "import honours the state lock")
+  release_lock(&store)
+
+  res := import_existing_resource(arena, &store, &loaded.stack, "cfg", path, vars[..], nil)
+  testing.expect(res.ok, res.error)
+  testing.expect(!bytes.contains(res.generated_dcf, "imp-hunter2"), "--generate output redacts secrets")
+  st := get_resource(arena, &store, "cfg") catch {
+    testing.expect(false, "cfg missing")
+    return
+  }
+  testing.expect(!bytes.contains(st.props_dcf, "imp-hunter2") && bytes.contains(st.props_dcf, "<sensitive>"), "imported state props are redacted")
+  full := get_internal_secret(arena, &store, "props", "cfg")
+  testing.expect(bytes.contains(full, "imp-hunter2"), "real props kept in the encrypted internal secret")
+  testing.expect(bytes.equal(st.stack, "imp2"), "import records the owning stack")
+}
+
+fn test_refresh_locks_and_updates_only_observed_columns() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove("/tmp/dam-fix-refresh.txt") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src := "name = rf\nresources {\n  f {\n    kind = local.file\n    path = \"/tmp/dam-fix-refresh.txt\"\n    content = \"hello\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "rf.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  ap := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap.ok, ap.error)
+
+  acquire_lock(&store, "someone-else") catch {}
+  r_locked := refresh_stack(arena, &store, &loaded.stack)
+  testing.expect(!r_locked.ok && bytes.contains(r_locked.error, "locked"), "refresh honours the state lock")
+  release_lock(&store)
+
+  _ = fs.write_all("/tmp/dam-fix-refresh.txt", "changed") catch {}
+  r := refresh_stack(arena, &store, &loaded.stack)
+  testing.expect(r.ok && r.drifted == 1, r.error)
+  st := get_resource(arena, &store, "f") catch {
+    testing.expect(false, "f missing")
+    return
+  }
+  testing.expect(bytes.equal(st.status, "drifted"), "refresh records drift")
+  testing.expect(bytes.equal(st.depends_on, "") && bytes.equal(st.stack, "rf"), "refresh leaves the rest of the row alone")
+
+  // A row replaced since the read (different provider_id) is not overwritten.
+  ok := update_resource_observed(&store, "f", "some-other-id", "missing", "", false) catch true
+  testing.expect(!ok, "observed update is conditioned on provider_id")
+  st2 := get_resource(arena, &store, "f") catch {
+    testing.expect(false, "f missing")
+    return
+  }
+  testing.expect(bytes.equal(st2.status, "drifted"), "status unchanged for a mismatched provider_id")
+}
+
+fn test_policy_messages_redact_sensitive_values() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pol_src := "rules {\n  pw_rule {\n    kind = \"custom.*\"\n    severity = deny\n    forbid_values {\n      conn = \"prefix:postgres://\"\n    }\n  }\n  pw_req {\n    kind = \"custom.*\"\n    severity = deny\n    require_values {\n      mode = \"safe\"\n    }\n  }\n}\n"
+  ps := parse_policy_source(arena, pol_src, "p.dcf")
+  testing.expect(ps.ok, ps.error)
+  src := "name = polred\ninputs {\n  conn { type = string, sensitive = true }\n  mode { type = string, sensitive = true }\n}\nresources {\n  svc {\n    kind = custom.service\n    conn = \"${input.conn}\"\n    mode = \"${input.mode}\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "polred.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  vars: [2]KvPair = [
+    KvPair{ key: "conn", value: "postgres://admin:pol-hunter2@db" },
+    KvPair{ key: "mode", value: "mode-hunter2" },
+  ]
+  rep := evaluate_policy_for_stack(arena, &loaded.stack, vars[..], nil, &ps)
+  testing.expect(!rep.ok && rep.denies == 2, "both rules still see the real values")
+  txt := format_policy_report(arena, &rep)
+  js := format_policy_report_json(arena, &rep)
+  testing.expect(!bytes.contains(txt, "hunter2") && !bytes.contains(js, "hunter2"), "violation messages never print sensitive values")
+  testing.expect(bytes.contains(txt, "<sensitive>"), "redacted value shown as <sensitive>")
+}
+
+fn test_unknown_addresses_and_ignore_changes_drift() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  src := "name = addr\nresources {\n  web {\n    kind = local.dir\n    count = 2\n    path = \"/tmp/dam-fix-addr-${each.index}\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "addr.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  bad_t: [1]str = ["wbe"]
+  o1 := EngineOptions{ targets: bad_t[..] }
+  p1 := plan_stack_opts(arena, &store, &loaded.stack, [], nil, &o1)
+  testing.expect(!p1.ok && bytes.contains(p1.error, "unknown --target"), "typo in --target is an error")
+  o2 := EngineOptions{ replace: bad_t[..] }
+  p2 := plan_stack_opts(arena, &store, &loaded.stack, [], nil, &o2)
+  testing.expect(!p2.ok && bytes.contains(p2.error, "unknown --replace"), "typo in --replace is an error")
+  good_t: [1]str = ["web"]
+  o3 := EngineOptions{ targets: good_t[..] }
+  p3 := plan_stack_opts(arena, &store, &loaded.stack, [], nil, &o3)
+  testing.expect(p3.ok && p3.creates == 2, "a base address targets all its instances")
+
+  ign: [1]str = ["tags"]
+  only_tags: [1]str = ["tags"]
+  size_too: [2]str = ["tags", "size"]
+  no_keys: []str
+  testing.expect(!drift_counts(true, only_tags[..], ign[..]), "drift only in ignored keys is ignored")
+  testing.expect(drift_counts(true, size_too[..], ign[..]), "drift in other keys is repaired despite ignore_changes")
+  testing.expect(drift_counts(true, no_keys, ign[..]), "drift without per-key detail is repaired")
+  testing.expect(!drift_counts(false, size_too[..], ign[..]), "no drift, nothing to do")
+}
+
+fn test_stacks_sharing_a_state_file() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove_directory("/tmp/dam-fix-stack-a") catch {}
+    _ = fs.remove_directory("/tmp/dam-fix-stack-b") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  a_src := "name = app\nresources {\n  a_dir {\n    kind = local.dir\n    path = \"/tmp/dam-fix-stack-a\"\n  }\n}\n"
+  b_src := "name = infra\nresources {\n  b_dir {\n    kind = local.dir\n    path = \"/tmp/dam-fix-stack-b\"\n  }\n}\n"
+  la := parse_stack_source(arena, a_src, "app.dcf")
+  lb := parse_stack_source(arena, b_src, "infra.dcf")
+  testing.expect(la.ok && lb.ok, "stacks parse")
+  apa := apply_stack(arena, &store, &la.stack, [], nil)
+  testing.expect(apa.ok, apa.error)
+  apb := apply_stack(arena, &store, &lb.stack, [], nil)
+  testing.expect(apb.ok && apb.destroyed == 0, "applying stack B leaves stack A's resources alone")
+  testing.expect(fs.exists("/tmp/dam-fix-stack-a"), "stack A's directory still exists")
+  pb := plan_stack(arena, &store, &lb.stack, [], nil)
+  testing.expect(pb.ok && pb.destroys == 0 && pb.foreign == 1, "other stacks' rows are reported, not destroyed")
+
+  // Declaring another stack's address is refused instead of silently taking it over.
+  clash_src := "name = infra\nresources {\n  a_dir {\n    kind = local.dir\n    path = \"/tmp/dam-fix-stack-a\"\n  }\n}\n"
+  lc := parse_stack_source(arena, clash_src, "infra.dcf")
+  pc := plan_stack(arena, &store, &lc.stack, [], nil)
+  testing.expect(!pc.ok && bytes.contains(pc.error, "recorded in this state by stack 'app'"), "address owned by another stack is refused")
+
+  dsb := destroy_stack(arena, &store, &lb.stack)
+  testing.expect(dsb.ok && dsb.destroyed == 1, "destroying stack B only destroys its own resources")
+  testing.expect(fs.exists("/tmp/dam-fix-stack-a"), "stack A untouched by B's destroy")
+  dsa := destroy_stack(arena, &store, &la.stack)
+  testing.expect(dsa.ok && dsa.destroyed == 1, dsa.error)
+}
+
+fn test_state_schema_migrates_old_files() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := "/tmp/dam-fix-migrate"
+  _ = fs.make_directory_all(dir) catch {}
+  defer {
+    _ = fs.remove("/tmp/dam-fix-migrate/state.db") catch {}
+    _ = fs.remove("/tmp/dam-fix-migrate/master.key") catch {}
+    _ = fs.remove("/tmp/dam-fix-migrate/.master.key") catch {}
+  }
+  db_path := "/tmp/dam-fix-migrate/state.db"
+  _ = fs.remove(db_path) catch {}
+
+  // Make a state file in the pre-migration layout: no depends_on / stack columns.
+  s1 := open_sqlite_store(arena, db_path) catch {
+    testing.expect(false, "open state file failed")
+    return
+  }
+  buf := mem.push_bytes(arena, 256)
+  for stmt in [
+    "ALTER TABLE resources DROP COLUMN depends_on;",
+    "ALTER TABLE resources DROP COLUMN stack;",
+    "INSERT INTO resources (address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at) VALUES ('old', 'local.dir', 'local', '/tmp/x', '', 'h', '', 'ready', 1);",
+  ] {
+    sq.execute(s1.db, stmt, buf) catch { testing.expect(false, stmt) }
+  }
+  close_store(&s1)
+
+  s2 := open_sqlite_store(arena, db_path) catch {
+    testing.expect(false, "re-opening an old state file failed")
+    return
+  }
+  defer close_store(&s2)
+  rows := list_resources(arena, &s2) catch []
+  testing.expect(rows.len == 1 && bytes.equal(rows[0].address, "old") && rows[0].stack.len == 0, "old rows load after migration")
+  set_resource_meta(&s2, "old", "", "app") catch { testing.expect(false, "new columns writable") }
+}
+
+fn test_legacy_rows_in_a_shared_state_file_are_not_orphaned() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  // Rows from a release that did not record the owning stack.
+  for addr in ["a_dir", "b_dir"] {
+    rec := ResourceState{ address: addr, kind: "local.dir", provider: "local", provider_id: strings.format(arena, "/tmp/dam-fix-legacy-{}", addr), status: "ready" }
+    put_resource(&store, &rec) catch { testing.expect(false, "put_resource failed") }
+  }
+  _ = record_run(&store, "app", "apply", "") catch 0
+
+  b_src := "name = infra\nresources {\n  b_dir {\n    kind = local.dir\n    path = \"/tmp/dam-fix-legacy-b_dir\"\n  }\n}\n"
+  lb := parse_stack_source(arena, b_src, "infra.dcf")
+  testing.expect(lb.ok, lb.error)
+
+  // Another stack ("app") used this file: infra must not destroy a_dir.
+  p1 := plan_stack(arena, &store, &lb.stack, [], nil)
+  testing.expect(p1.ok && p1.destroys == 0 && p1.foreign == 1, "legacy row of another stack is left alone")
+  ds := destroy_stack(arena, &store, &lb.stack)
+  testing.expect(ds.ok && ds.destroyed == 1, ds.error)
+  _ = get_resource(arena, &store, "a_dir") catch {
+    testing.expect(false, "destroy of infra removed a legacy row it does not declare")
+    return
+  }
+
+  // An explicit flag takes such rows over.
+  allow := EngineOptions{ allow_other_stacks: true }
+  p2 := plan_stack_opts(arena, &store, &lb.stack, [], nil, &allow)
+  testing.expect(p2.ok && p2.destroys == 1, "--allow-other-stacks treats legacy rows as this stack's")
+
+  // A state file only ever used by one stack keeps the old behaviour.
+  solo := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&solo)
+  rec := ResourceState{ address: "a_dir", kind: "local.dir", provider: "local", provider_id: "/tmp/dam-fix-legacy-a_dir", status: "ready" }
+  put_resource(&solo, &rec) catch { testing.expect(false, "put_resource failed") }
+  _ = record_run(&solo, "infra", "apply", "") catch 0
+  p3 := plan_stack(arena, &solo, &lb.stack, [], nil)
+  testing.expect(p3.ok && p3.destroys == 1, "single-stack legacy state still cleans up orphans")
+}

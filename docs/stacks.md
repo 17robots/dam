@@ -47,10 +47,18 @@ resources {
 ## Saved Checksummed Plans (GitOps / PR Safety)
 
 ```bash
-dam plan infra/prod.dcf --out prod.plan.json
+dam plan infra/prod.dcf --vars-file prod.vars.dcf --out prod.plan.json
 # After PR review, apply that exact plan (aborts if stack or live state drifted!):
 dam apply prod.plan.json
 ```
+
+The plan file (format `dam-plan/v2`) records everything apply needs to reproduce the reviewed plan:
+
+- the `--var` values and the inputs taken from `--vars-file` (with the vars file's path and SHA-256), so `dam apply plan.json` uses exactly those inputs. Passing `--var`, `--vars-file`, `--target` or `--replace` together with a plan file is refused.
+- inputs declared `sensitive = true` are sealed with the state's master key (the one that encrypts state secrets), never stored in plaintext. A plan can only be applied against the state it was made with.
+- every planned action and its props hash. Apply recomputes the plan and refuses to run if any action or hash differs (for example because a `${secret.*}` value changed since review).
+
+`dam-plan/v1` files from older releases still apply; they never recorded `--vars-file`, so pass the same `--vars-file` again.
 
 Dam validates the dependency graph at plan time, rejects cycles, applies in topological order, and destroys in reverse topological order. Inspect the graph with `dam graph infra.dcf` (or `--dot` for Graphviz).
 
@@ -86,8 +94,8 @@ resources {
 ```
 
 - **`prevent_destroy = true`**: blocks `dam destroy` or resource removal until explicitly disabled.
-- **`create_before_destroy = true`**: provisions the replacement resource before tearing down the old one.
-- **`ignore_changes = [prop]`**: suppresses diffs for externally managed properties.
+- **`create_before_destroy = true`**: provisions the replacement resource before tearing down the old one. If the old one cannot be deleted, apply fails and keeps it in state as a deposed record that later applies retry (see [State](state.md)).
+- **`ignore_changes = [prop]`**: suppresses diffs for externally managed properties. Ignored props keep their previously applied values, including real values of secret-bearing props. Drift that a provider reports is still repaired unless every drifted key it lists (`drifted_keys`) is ignored.
 - **`sensitive = [prop]`**: redacts values as `(sensitive)` in plan diffs (alongside automatic redaction of common secret keys like `*password*`, `*token*`, `*secret*`).
 
 ## Targeted Operations
@@ -99,3 +107,5 @@ dam plan infra.dcf --target worker_a
 dam apply infra.dcf --replace worker_a
 dam destroy infra.dcf --target dns_staging
 ```
+
+A base address also names all of its `count`/`for_each` instances (`--target web` covers `web[0]`, `web["eu"]`). An address that names nothing in the stack or state is an error rather than a silent no-op.

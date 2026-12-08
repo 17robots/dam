@@ -25,7 +25,18 @@ pub struct ResourceState {
   outputs_dcf: str,
   status: str,
   updated_at: i64,
+  // Addresses this resource depended on when it was last applied, one per line.
+  // Destroy and orphan cleanup use these edges, so a dependent is deleted
+  // before what it depends on even once the stack no longer declares either.
+  depends_on: str,
+  // Name of the stack that last applied this resource ("" in state written
+  // before dam recorded it; such rows belong to whichever stack uses the file).
+  stack: str,
 }
+
+/// Status of a record kept for an object that a create_before_destroy
+/// replace could not delete. Later applies and `dam destroy` retry the delete.
+pub const DeposedStatus := "deposed"
 
 pub struct OutputState {
   name: str,
@@ -106,6 +117,7 @@ pub fn open_sqlite_store(arena: *mem.Arena, db_path: str) StateStore!io.IoErr {
   _ = sq.busy_timeout(db, 5000) catch {}
   sql_buf := mem.push_bytes(arena, InitSql.len + 1)
   try sq.execute(db, InitSql, sql_buf)
+  try migrate_schema(arena, db)
   key := try ensure_master_key(arena, state_dir)
   return StateStore{
     db: db,
@@ -114,6 +126,33 @@ pub fn open_sqlite_store(arena: *mem.Arena, db_path: str) StateStore!io.IoErr {
     master_key: key,
     open: true,
   }
+}
+
+fn has_column(db: sq.Database, table: str, column: str) bool {
+  prep := sq.prepare(db, "SELECT 1 FROM pragma_table_info(?) WHERE name = ?") catch { return false }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, table) catch { return false }
+  sq.bind_text(&prep.statement, 2, column) catch { return false }
+  return sq.next(&prep.statement) catch false
+}
+
+fn add_column_if_missing(arena: *mem.Arena, db: sq.Database, table: str, column: str, decl: str) !io.IoErr {
+  if has_column(db, table, column) { return }
+  sql := strings.format(arena, "ALTER TABLE {} ADD COLUMN {} {};", table, column, decl)
+  buf := mem.push_bytes(arena, sql.len + 1)
+  ok := true
+  sq.execute(db, sql, buf) catch { ok = false }
+  // Another dam process may have added the column between the check and the ALTER.
+  if !ok && !has_column(db, table, column) { fail .InvalidInput }
+}
+
+// Brings state files written by older dam releases up to the current schema.
+// Every step is additive, so older releases can still read the file.
+fn migrate_schema(arena: *mem.Arena, db: sq.Database) !io.IoErr {
+  try add_column_if_missing(arena, db, "resources", "depends_on", "TEXT NOT NULL DEFAULT ''")
+  try add_column_if_missing(arena, db, "resources", "stack", "TEXT NOT NULL DEFAULT ''")
+  try add_column_if_missing(arena, db, "snapshot_resources", "depends_on", "TEXT NOT NULL DEFAULT ''")
+  try add_column_if_missing(arena, db, "snapshot_resources", "stack", "TEXT NOT NULL DEFAULT ''")
 }
 
 pub fn close_store(store: *StateStore) {
@@ -133,6 +172,11 @@ pub fn store_commit(store: *const StateStore) {
   _ = sq.execute(store.db, "COMMIT;", buf[..]) catch {}
 }
 
+pub fn store_rollback(store: *const StateStore) {
+  buf: [32]u8
+  _ = sq.execute(store.db, "ROLLBACK;", buf[..]) catch {}
+}
+
 pub fn acquire_lock(store: *const StateStore, holder: str) !io.IoErr {
   prep := try sq.prepare(store.db, "INSERT INTO state_lock (id, holder, acquired_at) VALUES (1, ?, ?)")
   defer sq.finalize(&prep.statement)
@@ -150,7 +194,7 @@ pub fn release_lock(store: *const StateStore) {
 pub fn put_resource(store: *const StateStore, rec: *const ResourceState) !io.IoErr {
   prep := try sq.prepare(
     store.db,
-    "INSERT INTO resources (address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET kind=excluded.kind, provider=excluded.provider, provider_id=excluded.provider_id, props_dcf=excluded.props_dcf, props_hash=excluded.props_hash, outputs_dcf=excluded.outputs_dcf, status=excluded.status, updated_at=excluded.updated_at",
+    "INSERT INTO resources (address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET kind=excluded.kind, provider=excluded.provider, provider_id=excluded.provider_id, props_dcf=excluded.props_dcf, props_hash=excluded.props_hash, outputs_dcf=excluded.outputs_dcf, status=excluded.status, updated_at=excluded.updated_at, depends_on=excluded.depends_on, stack=excluded.stack",
   )
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, rec.address)
@@ -162,13 +206,74 @@ pub fn put_resource(store: *const StateStore, rec: *const ResourceState) !io.IoE
   try sq.bind_text(&prep.statement, 7, rec.outputs_dcf)
   try sq.bind_text(&prep.statement, 8, rec.status)
   try sq.bind_i64(&prep.statement, 9, rec.updated_at)
+  try sq.bind_text(&prep.statement, 10, rec.depends_on)
+  try sq.bind_text(&prep.statement, 11, rec.stack)
+  _ = try sq.step(&prep.statement)
+}
+
+/// Records what a refresh observed without rewriting the rest of the row, and
+/// only while the row still tracks `provider_id` (a concurrent apply may have
+/// replaced the object since the read started). Returns false when no row matched.
+pub fn update_resource_observed(
+  store: *const StateStore,
+  address: str,
+  provider_id: str,
+  status: str,
+  outputs_dcf: str,
+  set_outputs: bool,
+) bool!io.IoErr {
+  sql: str = "UPDATE resources SET status = ?, updated_at = ? WHERE address = ? AND provider_id = ?"
+  if set_outputs {
+    sql = "UPDATE resources SET status = ?, updated_at = ?, outputs_dcf = ? WHERE address = ? AND provider_id = ?"
+  }
+  prep := try sq.prepare(store.db, sql)
+  defer sq.finalize(&prep.statement)
+  idx: usize = 1
+  try sq.bind_text(&prep.statement, idx, status)
+  idx += 1
+  try sq.bind_i64(&prep.statement, idx, now_unix_secs())
+  idx += 1
+  if set_outputs {
+    try sq.bind_text(&prep.statement, idx, outputs_dcf)
+    idx += 1
+  }
+  try sq.bind_text(&prep.statement, idx, address)
+  idx += 1
+  try sq.bind_text(&prep.statement, idx, provider_id)
+  _ = try sq.step(&prep.statement)
+  return sq.changes(store.db) > 0
+}
+
+/// True when a stack other than `stack_name` has used this state file: it
+/// recorded a run, or owns a resource row. Errs on the side of true.
+pub fn state_used_by_other_stacks(store: *const StateStore, stack_name: str) bool {
+  prep := sq.prepare(
+    store.db,
+    "SELECT 1 FROM runs WHERE stack_name != ? UNION ALL SELECT 1 FROM resources WHERE stack != '' AND stack != ? LIMIT 1",
+  ) catch { return true }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, stack_name) catch { return true }
+  sq.bind_text(&prep.statement, 2, stack_name) catch { return true }
+  return sq.next(&prep.statement) catch true
+}
+
+/// Updates the dependency edges and owning stack of an existing row (used for
+/// resources an apply left unchanged, so their edges stay current).
+pub fn set_resource_meta(store: *const StateStore, address: str, depends_on: str, stack: str) !io.IoErr {
+  prep := try sq.prepare(store.db, "UPDATE resources SET depends_on = ?, stack = ? WHERE address = ? AND (depends_on != ? OR stack != ?)")
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, depends_on)
+  try sq.bind_text(&prep.statement, 2, stack)
+  try sq.bind_text(&prep.statement, 3, address)
+  try sq.bind_text(&prep.statement, 4, depends_on)
+  try sq.bind_text(&prep.statement, 5, stack)
   _ = try sq.step(&prep.statement)
 }
 
 pub fn get_resource(arena: *mem.Arena, store: *const StateStore, address: str) ResourceState!io.IoErr {
   prep := try sq.prepare(
     store.db,
-    "SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at FROM resources WHERE address = ?",
+    "SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack FROM resources WHERE address = ?",
   )
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, address)
@@ -248,7 +353,7 @@ fn move_internal_secret(arena: *mem.Arena, store: *const StateStore, kind: str, 
 pub fn list_resources(arena: *mem.Arena, store: *const StateStore) []ResourceState!io.IoErr {
   prep := try sq.prepare(
     store.db,
-    "SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at FROM resources ORDER BY address",
+    "SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack FROM resources ORDER BY address",
   )
   defer sq.finalize(&prep.statement)
   rows := array.make<ResourceState>(arena)
@@ -269,6 +374,8 @@ fn scan_resource(arena: *mem.Arena, stmt: *const sq.Statement) ResourceState {
     outputs_dcf: sq.text(arena, stmt, 6),
     status: sq.text(arena, stmt, 7),
     updated_at: sq.integer(stmt, 8),
+    depends_on: sq.text(arena, stmt, 9),
+    stack: sq.text(arena, stmt, 10),
   }
 }
 
@@ -413,7 +520,7 @@ pub fn create_state_snapshot(store: *const StateStore, stack_name: str, reason: 
 
   cp_res := try sq.prepare(
     store.db,
-    "INSERT INTO snapshot_resources (snapshot_id, address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at) SELECT ?, address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at FROM resources",
+    "INSERT INTO snapshot_resources (snapshot_id, address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack) SELECT ?, address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack FROM resources",
   )
   try sq.bind_i64(&cp_res.statement, 1, snap_id)
   _ = try sq.step(&cp_res.statement)
@@ -489,7 +596,7 @@ pub fn restore_state_snapshot(arena: *mem.Arena, store: *const StateStore, targe
 
   r1 := try sq.prepare(
     store.db,
-    "INSERT INTO resources (address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at) SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at FROM snapshot_resources WHERE snapshot_id = ?",
+    "INSERT INTO resources (address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack) SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack FROM snapshot_resources WHERE snapshot_id = ?",
   )
   try sq.bind_i64(&r1.statement, 1, snap.id)
   _ = try sq.step(&r1.statement)

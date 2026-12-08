@@ -13,6 +13,7 @@ use "std/fs"
 use "std/net"
 use "std/net/dns"
 use "std/net/socket"
+use "std/process"
 use "std/time"
 use dcf "../deps/dcf"
 
@@ -104,23 +105,45 @@ pub fn import_existing_resource(
     return ImportResult{ ok: false, error: strings.format(arena, "resource '{}' not declared in stack '{}'", address, stack.name) }
   }
 
+  // Import writes state, so it takes the same lock as apply/destroy/refresh.
+  holder := strings.format(arena, "dam-pid-{}", process.process_id())
+  acquire_lock(store, holder) catch {
+    return ImportResult{ ok: false, error: "state is locked by another dam process" }
+  }
+  defer release_lock(store)
+
   in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
   if !in_res.ok { return ImportResult{ ok: false, error: in_res.error } }
 
   // Build evaluation context from existing state so props with `${input.*}` / `${ref.*}` resolve cleanly.
   existing_states := list_resources(arena, store) catch []
+  for st in existing_states {
+    if bytes.equal(st.address, address) && !owned_by(&st, stack.name) {
+      return ImportResult{ ok: false, error: foreign_collision_error(arena, &st) }
+    }
+  }
   live_outs := build_live_outputs_map(arena, store, existing_states)
+  // The provider gets the real values; state and `--generate` get the redacted
+  // form, with the real props kept in the encrypted internal `props:` secret (as apply does).
   ev := eval_value(arena, target.props, in_res.inputs, live_outs.items, store, true, false)
   if !ev.ok { return ImportResult{ ok: false, error: ev.error } }
+  shown := ev.value
+  full_props_dcf: str = ""
+  if ev.has_sensitive {
+    masked := eval_value(arena, target.props, in_res.inputs, live_outs.items, store, true, true)
+    if !masked.ok { return ImportResult{ ok: false, error: masked.error } }
+    shown = masked.value
+    full_props_dcf = dcf.format_value(arena, ev.value)
+  }
 
-  props_dcf := dcf.format_value(arena, ev.value)
+  props_dcf := dcf.format_value(arena, shown)
   props_hash := compute_props_hash(arena, target, ev.value)
   probe_state := ResourceState{
     address: target.address,
     kind: target.kind,
     provider: target.provider_name,
     provider_id: provider_id,
-    props_dcf: props_dcf,
+    props_dcf: dcf.format_value(arena, ev.value),
     props_hash: props_hash,
     outputs_dcf: "",
     status: "imported",
@@ -140,6 +163,9 @@ pub fn import_existing_resource(
   final_id := live.provider_id
   if final_id.len == 0 { final_id = provider_id }
 
+  deps: str = ""
+  graph := build_graph(arena, stack)
+  if graph.ok { deps = deps_for_state(arena, &graph, target.address) }
   rec := ResourceState{
     address: target.address,
     kind: target.kind,
@@ -150,12 +176,21 @@ pub fn import_existing_resource(
     outputs_dcf: outs_dcf,
     status: "ready",
     updated_at: now_unix_secs(),
+    depends_on: deps,
+    stack: stack.name,
   }
+  store_begin(store)
   put_resource(store, &rec) catch {
+    store_rollback(store)
     return ImportResult{ ok: false, error: "failed to persist imported resource to state store" }
   }
+  if !save_internal_secret(arena, store, "props", target.address, full_props_dcf) {
+    store_rollback(store)
+    return ImportResult{ ok: false, error: "failed to persist imported resource's secret props to state store" }
+  }
+  store_commit(store)
   _ = record_run(store, stack.name, "import", strings.format(arena, "imported {} ({})", address, final_id)) catch 0
-  gen_dcf := format_imported_resource_dcf(arena, target.address, target.kind, final_id, ev.value, live.outputs)
+  gen_dcf := format_imported_resource_dcf(arena, target.address, target.kind, final_id, shown, live.outputs)
   return ImportResult{ ok: true, kind: target.kind, provider_id: final_id, outputs_dcf: outs_dcf, generated_dcf: gen_dcf }
 }
 
@@ -370,10 +405,17 @@ pub fn remote_pg_pull(
 
   params: [1][]const u8 = [stack_key]
   qres := pgdb.query_params(&out_conn.client, arena, "SELECT db_b64 FROM dam_remote_state WHERE stack_key = $1", params[..]) catch {
+    console.eprintln("error: failed to read remote state from PostgreSQL")
     remote_pg_close(out_conn)
     return false
   }
-  if !qres.has_error && qres.rows.len > 0 && qres.rows[0].fields.len > 0 {
+  // A failed query is not "no state yet": carrying on would plan everything as new.
+  if qres.has_error {
+    console.eprintln("error: failed to read remote state from PostgreSQL")
+    remote_pg_close(out_conn)
+    return false
+  }
+  if qres.rows.len > 0 && qres.rows[0].fields.len > 0 {
     b64 := qres.rows[0].fields[0].value
     if b64.len > 0 {
       raw_db := base64.decode(arena, b64) catch {
@@ -411,7 +453,11 @@ pub fn remote_pg_push(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: st
     console.eprintln("error: failed to push remote state to PostgreSQL")
     return false
   }
-  return !res.has_error
+  if res.has_error {
+    console.eprintln("error: failed to push remote state to PostgreSQL")
+    return false
+  }
+  return true
 }
 
 pub fn remote_pg_close(rconn: *PgRemoteConn) {

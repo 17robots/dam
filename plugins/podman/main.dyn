@@ -105,6 +105,39 @@ fn json_scalar_str(jv: *const json.Value) str {
   }
 }
 
+fn send_not_found(res: *http.Response, arena: *mem.Arena, pid: str) !io.IoErr {
+  try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+}
+
+fn podman_failure_detail(arena: *mem.Arena, cap: *const process.Captured) str {
+  if cap.timed_out { return "podman timed out" }
+  msg := trim_ascii(cap.errors)
+  if msg.len == 0 { msg = trim_ascii(cap.output) }
+  if msg.len > 512 { msg = msg[..512] }
+  return strings.format(arena, "podman exited with code {}: {}", cap.exit.code, msg)
+}
+
+// `podman <network|volume|image> exists` exits 1 for a missing object and
+// another code (125) when podman itself failed. Only the former means "gone";
+// anything else is a read error, so dam stops instead of creating a duplicate.
+fn send_exists_failure(res: *http.Response, arena: *mem.Arena, cap: *const process.Captured, kind: str, pid: str) !io.IoErr {
+  if cap.exit.finished && cap.exit.code == 1 && !cap.timed_out {
+    try send_not_found(res, arena, pid)
+    return
+  }
+  try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: {}", kind, pid, podman_failure_detail(arena, cap))))
+}
+
+// Podman's wording for a missing network/volume/image/container.
+fn podman_says_missing(cap: *const process.Captured) bool {
+  e := cap.errors
+  return bytes.contains(e, "no such") || bytes.contains(e, "No such") || bytes.contains(e, "not found") || bytes.contains(e, "not known") || bytes.contains(e, "unable to find")
+}
+
+fn send_podman_unavailable(res: *http.Response, arena: *mem.Arena, kind: str, pid: str) !io.IoErr {
+  try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: cannot run podman", kind, pid)))
+}
+
 fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
@@ -117,7 +150,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
   if bytes.equal(kind, "podman.network") {
     a: [3][]const u8 = ["network", "exists", pid]
     cap := run_podman(arena, app.podman_bin, a[..]) catch {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      try send_podman_unavailable(res, arena, kind, pid)
       return
     }
     if cap.exit.finished && cap.exit.code == 0 {
@@ -133,14 +166,14 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
       )
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_exists_failure(res, arena, &cap, kind, pid)
     return
   }
 
   if bytes.equal(kind, "podman.volume") {
     a: [3][]const u8 = ["volume", "exists", pid]
     cap := run_podman(arena, app.podman_bin, a[..]) catch {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      try send_podman_unavailable(res, arena, kind, pid)
       return
     }
     if cap.exit.finished && cap.exit.code == 0 {
@@ -158,14 +191,14 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
       )
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_exists_failure(res, arena, &cap, kind, pid)
     return
   }
 
   if bytes.equal(kind, "podman.image") {
     a: [3][]const u8 = ["image", "exists", pid]
     cap := run_podman(arena, app.podman_bin, a[..]) catch {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      try send_podman_unavailable(res, arena, kind, pid)
       return
     }
     if cap.exit.finished && cap.exit.code == 0 {
@@ -199,14 +232,14 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
       )
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_exists_failure(res, arena, &cap, kind, pid)
     return
   }
 
   if bytes.equal(kind, "podman.container") {
     a: [4][]const u8 = ["inspect", "--format", "{{.State.Running}}", pid]
     cap := run_podman(arena, app.podman_bin, a[..]) catch {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      try send_podman_unavailable(res, arena, kind, pid)
       return
     }
     if cap.exit.finished && cap.exit.code == 0 && bytes.equal(trim_ascii(cap.output), "true") {
@@ -222,7 +255,16 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
       )
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    // A stopped container, or "no such container", needs (re)creating; any other inspect failure is an error.
+    if cap.exit.finished && cap.exit.code == 0 {
+      try send_not_found(res, arena, pid)
+      return
+    }
+    if podman_says_missing(&cap) {
+      try send_not_found(res, arena, pid)
+      return
+    }
+    try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: {}", kind, pid, podman_failure_detail(arena, &cap))))
     return
   }
 
@@ -643,19 +685,48 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *PluginApp)
   kind := json.get<str>(parsed, "kind") catch ""
   pid := json.get<str>(parsed, "provider_id") catch ""
 
+  // An object that is already gone counts as deleted; any other failure is
+  // reported so dam keeps the object in state and the delete can be retried.
   no_cap := process.Captured{}
+  ran := true
+  called := false
+  cap := process.Captured{}
   if bytes.equal(kind, "podman.network") && pid.len > 0 {
     a: [4][]const u8 = ["network", "rm", "-f", pid]
-    _ = run_podman(arena, app.podman_bin, a[..]) catch no_cap
+    called = true
+    cap = run_podman(arena, app.podman_bin, a[..]) catch {
+      ran = false
+      break no_cap
+    }
   } else if bytes.equal(kind, "podman.volume") && pid.len > 0 {
     a: [4][]const u8 = ["volume", "rm", "-f", pid]
-    _ = run_podman(arena, app.podman_bin, a[..]) catch no_cap
+    called = true
+    cap = run_podman(arena, app.podman_bin, a[..]) catch {
+      ran = false
+      break no_cap
+    }
   } else if bytes.equal(kind, "podman.image") && pid.len > 0 {
     a: [3][]const u8 = ["rmi", "-f", pid]
-    _ = run_podman(arena, app.podman_bin, a[..]) catch no_cap
+    called = true
+    cap = run_podman(arena, app.podman_bin, a[..]) catch {
+      ran = false
+      break no_cap
+    }
   } else if bytes.equal(kind, "podman.container") && pid.len > 0 {
     a: [3][]const u8 = ["rm", "-f", pid]
-    _ = run_podman(arena, app.podman_bin, a[..]) catch no_cap
+    called = true
+    cap = run_podman(arena, app.podman_bin, a[..]) catch {
+      ran = false
+      break no_cap
+    }
+  }
+  if !ran {
+    try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: cannot run podman", kind, pid)))
+    return
+  }
+  if called && !(cap.exit.finished && cap.exit.code == 0) && !podman_says_missing(&cap) {
+    try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: {}", kind, pid, podman_failure_detail(arena, &cap))))
+    return
   }
   try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
 }

@@ -271,15 +271,23 @@ pub fn s3_remote_begin(arena: *mem.Arena, cfg: *const StateS3Config, workspace: 
   // Check if lock object already exists, then atomically acquire via conditional PUT (`If-None-Match: *`).
   chk := s3_signed_request(arena, &conn, "GET", conn.lock_key, "")
   if chk.status == 200 && trim_ascii(chk.body).len > 0 { fail .WouldBlock }
+  // Only "no lock object" (404) may proceed; 403/5xx/network errors say nothing about the lock.
+  if chk.status != 200 && chk.status != 404 { fail .PermissionDenied }
   lock_body := strings.format(arena, "{{\"holder\":\"dam-pid-{}\",\"ts\":{}}}", process.process_id(), now_unix_secs())
   lk := s3_signed_request_opts(arena, &conn, "PUT", conn.lock_key, lock_body, true)
   if lk.status == 412 { fail .WouldBlock }
   if !lk.ok { fail .InvalidInput }
   conn.locked = true
 
-  // Pull remote state snapshot (AEAD-encrypted or legacy base64 SQLite bytes) if it exists; start fresh on 404!
+  // Pull remote state snapshot (AEAD-encrypted or legacy base64 SQLite bytes) if it exists; start
+  // fresh only on a definite 404. Any other status (403, 5xx, network error) fails: treating it
+  // as "no state" would plan every resource as new and create duplicates.
   got := s3_signed_request(arena, &conn, "GET", conn.key, "")
-  if got.ok && trim_ascii(got.body).len > 0 {
+  if got.status != 200 && got.status != 404 {
+    _ = s3_signed_request(arena, &conn, "DELETE", conn.lock_key, "")
+    fail .InvalidInput
+  }
+  if got.status == 200 && trim_ascii(got.body).len > 0 {
     aad := strings.format(arena, "s3://{}/{}", conn.bucket, conn.key)
     raw_db := s3_decrypt_state_payload(arena, &conn.enc_key, aad, got.body) catch {
       _ = s3_signed_request(arena, &conn, "DELETE", conn.lock_key, "")

@@ -77,9 +77,9 @@ fn print_usage() {
   console.println("  dam graph     <stack.dcf> [--dot]                           Print resource dependency DAG")
   console.println("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR]")
   console.println("  dam drift     <stack.dcf> [--json] [--var k=v] [--state PATH]  Read-only CI drift audit (exit 2 on drift)")
-  console.println("  dam apply     <stack.dcf|plan.json> [--policy p.dcf] [--target ADDR] [--replace ADDR]")
+  console.println("  dam apply     <stack.dcf|plan.json> [--policy p.dcf] [--target ADDR] [--replace ADDR] [--allow-other-stacks]")
   console.println("  dam refresh   <stack.dcf> [--state PATH]                    Refresh live state from providers")
-  console.println("  dam destroy   <stack.dcf> [--target ADDR] [--state PATH]    Destroy in reverse DAG order")
+  console.println("  dam destroy   <stack.dcf> [--target ADDR] [--vars-file f.dcf] [--state PATH]  Destroy in reverse DAG order")
   console.println("  dam output    [name] [--dcf] [--state PATH]                 Print stack outputs (or valid .dcf)")
   console.println("  dam state     list|show|mv|rm|pull|push [args]              Inspect or manage state entries")
   console.println("  dam workspace show|list|new|select|delete [name]            Isolate state per environment workspace")
@@ -134,6 +134,7 @@ fn collect_engine_opts(arena: *mem.Arena, args: [][]const u8) core.EngineOptions
   return core.EngineOptions{
     targets: collect_repeated_flag(arena, args, "--target"),
     replace: collect_repeated_flag(arena, args, "--replace"),
+    allow_other_stacks: has_flag(args, "--allow-other-stacks"),
   }
 }
 
@@ -413,7 +414,7 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
 
   out_plan := find_flag(args, "--out", find_flag(args, "-out", ""))
   if out_plan.len > 0 {
-    core.save_plan_file(arena, out_plan, path, &loaded.stack, &store, cli_vars, &eng_opts, &plan) catch {
+    core.save_plan_file(arena, out_plan, path, &loaded.stack, &store, cli_vars, vars_file, find_flag(args, "--vars-file", ""), &eng_opts, &plan) catch {
       console.eprintln("error: failed to write saved plan file '{}'", out_plan)
       return 1
     }
@@ -995,12 +996,24 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
   cli_vars := collect_cli_vars(arena, args)
   eng_opts := collect_engine_opts(arena, args)
   if has_saved_plan {
-    cli_vars = saved_plan.vars
-    eng_opts = core.EngineOptions{ targets: saved_plan.targets, replace: saved_plan.replace }
+    // A saved plan carries the inputs, targets and replacements it was made with;
+    // apply must not run with different ones than were reviewed.
+    v2_plan := bytes.equal(saved_plan.format, core.PlanFormat)
+    if cli_vars.len > 0 || (v2_plan && vars_file != nil) || eng_opts.targets.len > 0 || eng_opts.replace.len > 0 {
+      console.eprintln("error: a saved plan already records its --var, --vars-file, --target and --replace values; re-run `dam plan --out` to change them")
+      return 2
+    }
+    eng_opts = core.EngineOptions{
+      targets: saved_plan.targets,
+      replace: saved_plan.replace,
+      allow_other_stacks: eng_opts.allow_other_stacks,
+      expected_actions: saved_plan.actions,
+      check_expected: true,
+    }
   }
 
   pol_paths := collect_policy_files(arena, args)
-  if pol_paths.len > 0 {
+  if pol_paths.len > 0 && !has_saved_plan {
     pol_rc := run_policy_gate(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"))
     if pol_rc != 0 { return pol_rc }
   }
@@ -1028,11 +1041,24 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
 
   if has_saved_plan {
     verr := core.verify_saved_plan(arena, &saved_plan, &loaded.stack, &store)
+    if verr.len == 0 {
+      verr = core.resolve_saved_plan_inputs(arena, &saved_plan, &store)
+    }
     if verr.len > 0 {
       core.close_store(&store)
       _ = core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
       console.eprintln("apply aborted: {}", verr)
       return 1
+    }
+    cli_vars = saved_plan.vars
+    if saved_plan.vars_file != nil { vars_file = saved_plan.vars_file }
+    if pol_paths.len > 0 {
+      pol_rc := run_policy_gate(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"))
+      if pol_rc != 0 {
+        core.close_store(&store)
+        _ = core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
+        return pol_rc
+      }
     }
   }
 
@@ -1047,18 +1073,15 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
 
   res := core.apply_stack_opts(arena, &store, &loaded.stack, cli_vars, vars_file, &eng_opts)
   core.close_store(&store)
+  // Push the state even when the apply failed part-way: whatever the providers
+  // already created, changed or deleted is recorded locally and must reach the
+  // remote, or the next run would pull stale state and duplicate or orphan it.
+  pushed := push_remote_state(arena, &rconn, &s3conn, db_path)
   if !res.ok {
-    _ = core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
     console.eprintln("apply failed: {}", res.error)
     return 1
   }
-  if !core.remote_pg_push(arena, &rconn, db_path) { return 1 }
-  if s3conn.enabled {
-    core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, true) catch {
-      console.eprintln("error: failed to push state to S3 remote backend")
-      return 1
-    }
-  }
+  if !pushed { return 1 }
   console.print("{}", core.format_plan(arena, &res.plan))
   console.println(
     "applied run {} (created {}, updated {}, destroyed {})",
@@ -1180,10 +1203,23 @@ fn cmd_refresh(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
+// Uploads local state to the PG and/or S3 remote and releases the S3 lock.
+// Returns false (after printing why) when a push failed.
+fn push_remote_state(arena: *mem.Arena, rconn: *core.PgRemoteConn, s3conn: *core.S3StateConn, db_path: str) bool {
+  ok := core.remote_pg_push(arena, rconn, db_path)
+  if s3conn.enabled {
+    core.s3_remote_commit_and_unlock(arena, s3conn, db_path, true) catch {
+      console.eprintln("error: failed to push state to S3 remote backend")
+      ok = false
+    }
+  }
+  return ok
+}
+
 fn cmd_destroy(arena: *mem.Arena, args: [][]const u8) i32 {
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: dam destroy <stack.dcf> [--state PATH]")
+    console.eprintln("usage: dam destroy <stack.dcf> [--var k=v] [--vars-file f.dcf] [--state PATH]")
     return 2
   }
   loaded := core.load_stack_file(arena, path)
@@ -1191,6 +1227,10 @@ fn cmd_destroy(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
+  vars_ok := true
+  vars_file := load_optional_vars_file(arena, args, &vars_ok)
+  if !vars_ok { return 1 }
+  cli_vars := collect_cli_vars(arena, args)
   db_path := resolve_state_path(arena, args, loaded.stack.state_path)
   pg_url := find_flag(args, "--pg-url", "")
   rconn := core.PgRemoteConn{}
@@ -1222,20 +1262,15 @@ fn cmd_destroy(arena: *mem.Arena, args: [][]const u8) i32 {
   defer core.stop_stack_plugins(&plugins)
 
   eng_opts := collect_engine_opts(arena, args)
-  res := core.destroy_stack_opts(arena, &store, &loaded.stack, &eng_opts)
+  res := core.destroy_stack_full(arena, &store, &loaded.stack, cli_vars, vars_file, &eng_opts)
   core.close_store(&store)
+  // As with apply: a destroy that failed part-way already deleted objects, so push regardless.
+  pushed := push_remote_state(arena, &rconn, &s3conn, db_path)
   if !res.ok {
-    _ = core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
     console.eprintln("destroy failed: {}", res.error)
     return 1
   }
-  if !core.remote_pg_push(arena, &rconn, db_path) { return 1 }
-  if s3conn.enabled {
-    core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, true) catch {
-      console.eprintln("error: failed to push destroyed state to S3")
-      return 1
-    }
-  }
+  if !pushed { return 1 }
   console.println("destroyed {} resource(s) (run {})", res.destroyed, res.run_id)
   return 0
 }
@@ -1358,7 +1393,11 @@ fn cmd_state(arena: *mem.Arena, args: [][]const u8) i32 {
       return 0
     }
     for r in items {
-      console.println("{}  [{}]  status={}  id={}  hash={}", r.address, r.kind, r.status, r.provider_id, r.props_hash)
+      if r.stack.len > 0 {
+        console.println("{}  [{}]  status={}  id={}  hash={}  stack={}", r.address, r.kind, r.status, r.provider_id, r.props_hash, r.stack)
+      } else {
+        console.println("{}  [{}]  status={}  id={}  hash={}", r.address, r.kind, r.status, r.provider_id, r.props_hash)
+      }
     }
     return 0
   }
@@ -1379,6 +1418,19 @@ fn cmd_state(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("provider_id = \"{}\"", r.provider_id)
     console.println("status = {}", r.status)
     console.println("props_hash = {}", r.props_hash)
+    if r.stack.len > 0 { console.println("stack = \"{}\"", r.stack) }
+    if r.depends_on.len > 0 {
+      // Stored one address per line; shown as a DCF list.
+      deps := strings.Builder{}
+      for c in r.depends_on {
+        if c == '\n' {
+          strings.append(arena, &deps, "\", \"")
+        } else {
+          strings.append_byte(arena, &deps, c)
+        }
+      }
+      console.println("depends_on = [\"{}\"]", strings.bytes(&deps))
+    }
     console.println("")
     console.println("// outputs:")
     console.print("{}", r.outputs_dcf)

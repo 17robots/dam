@@ -9,15 +9,37 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use dcf "../deps/dcf"
+
+// Format written by this release. v2 adds the --vars-file inputs, encrypted
+// sensitive inputs, and the per-action check at apply. v1 files still load.
+pub const PlanFormat := "dam-plan/v2"
+
+pub struct SavedPlanAction {
+  action: str,
+  address: str,
+  new_hash: str,
+}
 
 pub struct SavedPlanFile {
   ok: bool,
   error: str,
+  format: str,
   stack_path: str,
   stack_name: str,
   stack_hash: str,
   state_hash: str,
+  // --var values; sensitive ones stay in `enc_vars` until `resolve_saved_plan_inputs`.
   vars: []KvPair,
+  enc_vars: []KvPair,
+  // Inputs the plan took from --vars-file, as DCF text (sensitive ones encrypted).
+  vars_file_path: str,
+  vars_file_sha256: str,
+  vars_file_dcf: str,
+  vars_file_secret: str,
+  // Set by `resolve_saved_plan_inputs`: the --vars-file table to apply with (nil if none).
+  vars_file: *const dcf.Value,
+  actions: []SavedPlanAction,
   targets: []str,
   replace: []str,
   creates: i64,
@@ -84,17 +106,46 @@ pub fn save_plan_file(
   stack: *const StackSpec,
   store: *const StateStore,
   cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  vars_file_path: str,
   opts: *const EngineOptions,
   plan: *const StackPlan,
 ) !io.IoErr {
   state_fp := compute_state_fingerprint(arena, store)
+  // Sensitive inputs are sealed with the state master key, so the plan file never holds them in plaintext.
+  plain_vf := strings.Builder{}
+  secret_vf := strings.Builder{}
+  if vars_file != nil && dcf.kind(vars_file) == .Table {
+    for decl in stack.inputs {
+      fv := dcf.get(vars_file, decl.name)
+      if dcf.is_missing(fv) { continue }
+      one := make_table_val(arena)
+      table_add(one, decl.name, clone_dcf_node(arena, fv))
+      if decl.sensitive {
+        strings.append(arena, &secret_vf, dcf.format_value(arena, one))
+      } else {
+        strings.append(arena, &plain_vf, dcf.format_value(arena, one))
+      }
+    }
+  }
+  vf_secret: str = ""
+  if strings.bytes(&secret_vf).len > 0 {
+    vf_secret = try encrypt_secret(arena, &store.master_key, "dam-plan:vars-file", strings.bytes(&secret_vf))
+  }
+  vf_sha: str = ""
+  if vars_file_path.len > 0 {
+    empty_raw: []u8
+    raw_vf := fs.read_all(arena, vars_file_path, 4 * mem.MiB) catch empty_raw
+    vf_sha = sha256_hex(arena, raw_vf)
+  }
   b := strings.Builder{}
   strings.append(
     arena,
     &b,
     strings.format(
     arena,
-    "{{\"format\":\"dam-plan/v1\",\"stack_path\":{},\"stack_name\":{},\"stack_hash\":{},\"state_hash\":{},\"created_at\":{},\"summary\":{{\"creates\":{},\"updates\":{},\"moves\":{},\"drifts\":{},\"destroys\":{},\"unchanged\":{}}},\"vars\":[",
+    "{{\"format\":{},\"stack_path\":{},\"stack_name\":{},\"stack_hash\":{},\"state_hash\":{},\"created_at\":{},\"summary\":{{\"creates\":{},\"updates\":{},\"moves\":{},\"drifts\":{},\"destroys\":{},\"unchanged\":{}}},\"vars_file\":{{\"path\":{},\"sha256\":{},\"inputs_dcf\":{},\"sealed_inputs\":{}}},\"vars\":[",
+    json.write_string(arena, PlanFormat),
     json.write_string(arena, stack_path),
     json.write_string(arena, stack.name),
     json.write_string(arena, stack.stack_hash),
@@ -106,15 +157,28 @@ pub fn save_plan_file(
     plan.drifts,
     plan.destroys,
     plan.unchanged,
+    json.write_string(arena, vars_file_path),
+    json.write_string(arena, vf_sha),
+    json.write_string(arena, strings.bytes(&plain_vf)),
+    json.write_string(arena, vf_secret),
   ),
   )
   for i in 0..cli_vars.len {
     if i > 0 { strings.append(arena, &b, ",") }
-    strings.append(
-      arena,
-      &b,
-      strings.format(arena, "{{\"key\":{},\"value\":{}}}", json.write_string(arena, cli_vars[i].key), json.write_string(arena, cli_vars[i].value)),
-    )
+    if input_is_sensitive(stack, cli_vars[i].key) {
+      sealed := try encrypt_secret(arena, &store.master_key, plan_var_aad(arena, cli_vars[i].key), cli_vars[i].value)
+      strings.append(
+        arena,
+        &b,
+        strings.format(arena, "{{\"key\":{},\"sealed\":{}}}", json.write_string(arena, cli_vars[i].key), json.write_string(arena, sealed)),
+      )
+    } else {
+      strings.append(
+        arena,
+        &b,
+        strings.format(arena, "{{\"key\":{},\"value\":{}}}", json.write_string(arena, cli_vars[i].key), json.write_string(arena, cli_vars[i].value)),
+      )
+    }
   }
   strings.append(arena, &b, "],\"targets\":[")
   for i in 0..opts.targets.len {
@@ -162,18 +226,40 @@ pub fn load_plan_file(arena: *mem.Arena, path: str) SavedPlanFile {
     return SavedPlanFile{ ok: false, error: strings.format(arena, "invalid JSON in plan file '{}'", path) }
   }
   fmt := json.get<str>(parsed, "format") catch ""
-  if !bytes.equal(fmt, "dam-plan/v1") {
-    return SavedPlanFile{ ok: false, error: strings.format(arena, "unrecognized plan file format '{}' (expected dam-plan/v1)", fmt) }
+  if !bytes.equal(fmt, PlanFormat) && !bytes.equal(fmt, "dam-plan/v1") {
+    return SavedPlanFile{ ok: false, error: strings.format(arena, "unrecognized plan file format '{}' (expected {})", fmt, PlanFormat) }
   }
   vars := array.make<KvPair>(arena)
+  enc_vars := array.make<KvPair>(arena)
   va := json.object_get(parsed, "vars")
   if json.is_array(va) {
     it := va.first
     for it != nil {
       if json.is_object(it) {
         k := json.get<str>(it, "key") catch ""
+        sealed := json.get<str>(it, "sealed") catch ""
         v := json.get<str>(it, "value") catch ""
-        if k.len > 0 { array.push(&vars, KvPair{ key: k, value: v }) }
+        if k.len > 0 && sealed.len > 0 {
+          array.push(&enc_vars, KvPair{ key: k, value: sealed })
+        } else if k.len > 0 {
+          array.push(&vars, KvPair{ key: k, value: v })
+        }
+      }
+      it = it.next
+    }
+  }
+  vf := json.object_get(parsed, "vars_file")
+  actions := array.make<SavedPlanAction>(arena)
+  aa := json.object_get(parsed, "actions")
+  if json.is_array(aa) {
+    it := aa.first
+    for it != nil {
+      if json.is_object(it) {
+        array.push(&actions, SavedPlanAction{
+          action: json.get<str>(it, "action") catch "",
+          address: json.get<str>(it, "address") catch "",
+          new_hash: json.get<str>(it, "new_hash") catch "",
+        })
       }
       it = it.next
     }
@@ -199,11 +285,18 @@ pub fn load_plan_file(arena: *mem.Arena, path: str) SavedPlanFile {
   sum := json.object_get(parsed, "summary")
   return SavedPlanFile{
     ok: true,
+    format: fmt,
     stack_path: json.get<str>(parsed, "stack_path") catch "",
     stack_name: json.get<str>(parsed, "stack_name") catch "",
     stack_hash: json.get<str>(parsed, "stack_hash") catch "",
     state_hash: json.get<str>(parsed, "state_hash") catch "",
     vars: vars.items,
+    enc_vars: enc_vars.items,
+    vars_file_path: json.get<str>(vf, "path") catch "",
+    vars_file_sha256: json.get<str>(vf, "sha256") catch "",
+    vars_file_dcf: json.get<str>(vf, "inputs_dcf") catch "",
+    vars_file_secret: json.get<str>(vf, "sealed_inputs") catch "",
+    actions: actions.items,
     targets: targets.items,
     replace: replaces.items,
     creates: json.get<i64>(sum, "creates") catch 0,
@@ -222,6 +315,81 @@ pub fn verify_saved_plan(arena: *mem.Arena, pf: *const SavedPlanFile, stack: *co
   cur_fp := compute_state_fingerprint(arena, store)
   if !bytes.equal(pf.state_hash, cur_fp) {
     return strings.format(arena, "stale plan file: live state drifted since plan (expected {}, current {}) — re-run `dam plan`", pf.state_hash, cur_fp)
+  }
+  return ""
+}
+
+fn input_is_sensitive(stack: *const StackSpec, name: str) bool {
+  for decl in stack.inputs {
+    if bytes.equal(decl.name, name) { return decl.sensitive }
+  }
+  return false
+}
+
+fn plan_var_aad(arena: *mem.Arena, key: str) str {
+  return strings.format(arena, "dam-plan:var:{}", key)
+}
+
+// Unseals the plan's sensitive inputs with the state master key and rebuilds
+// the --vars-file table the plan was made with. Returns "" or an error.
+pub fn resolve_saved_plan_inputs(arena: *mem.Arena, pf: *SavedPlanFile, store: *const StateStore) str {
+  vars := array.make<KvPair>(arena)
+  for v in pf.vars { array.push(&vars, v) }
+  for ev in pf.enc_vars {
+    plain := decrypt_secret(arena, &store.master_key, plan_var_aad(arena, ev.key), ev.value) catch {
+      return strings.format(arena, "cannot decrypt sensitive input '{}' in the saved plan (was it made against this state's master key?)", ev.key)
+    }
+    array.push(&vars, KvPair{ key: ev.key, value: plain })
+  }
+  pf.vars = vars.items
+  pf.enc_vars = []
+  text := pf.vars_file_dcf
+  if pf.vars_file_secret.len > 0 {
+    secret := decrypt_secret(arena, &store.master_key, "dam-plan:vars-file", pf.vars_file_secret) catch {
+      return "cannot decrypt the sensitive --vars-file inputs in the saved plan (was it made against this state's master key?)"
+    }
+    text = strings.format(arena, "{}\n{}", text, secret)
+  }
+  pf.vars_file = nil
+  if trim_ascii(text).len > 0 {
+    problem: dcf.Problem
+    _ = problem
+    v := dcf.parse_tree(arena, text, &problem) catch {
+      return "saved plan holds unreadable --vars-file inputs"
+    }
+    pf.vars_file = v
+  }
+  return ""
+}
+
+// Compares the actions apply is about to take with the ones the saved plan
+// recorded. Returns "" when they match, else a description of the first difference.
+pub fn compare_plan_actions(arena: *mem.Arena, expected: []const SavedPlanAction, plan: *const StackPlan) str {
+  for it in plan.items {
+    name := plan_action_name(it.kind)
+    found := false
+    for ex in expected {
+      if !bytes.equal(ex.address, it.address) || bytes.equal(ex.action, "move") != (it.kind == .Move) { continue }
+      found = true
+      if !bytes.equal(ex.action, name) {
+        return strings.format(arena, "'{}' was planned as {} but would now be {}", it.address, ex.action, name)
+      }
+      if !bytes.equal(ex.new_hash, it.new_hash) {
+        return strings.format(arena, "'{}' would be applied with different props than planned (hash {} -> {})", it.address, ex.new_hash, it.new_hash)
+      }
+    }
+    if !found {
+      return strings.format(arena, "'{}' would now be {}, but the saved plan has no action for it", it.address, name)
+    }
+  }
+  for ex in expected {
+    found := false
+    for it in plan.items {
+      if bytes.equal(ex.address, it.address) && bytes.equal(ex.action, "move") == (it.kind == .Move) { found = true }
+    }
+    if !found {
+      return strings.format(arena, "the saved plan has {} '{}', which apply would no longer do", ex.action, ex.address)
+    }
   }
   return ""
 }

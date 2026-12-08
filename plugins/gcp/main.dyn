@@ -127,6 +127,24 @@ fn handle_health(res: *http.Response, _req: *const http.Request, _app: *GcpApp) 
   try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"gcp\",\"resources\":[\"gcp.storage_bucket\",\"gcp.compute_instance\",\"gcp.sql_instance\",\"gcp.network\",\"gcp.firewall\"]}")
 }
 
+fn gcp_failure_detail(arena: *mem.Arena, r: *const GcpResp) str {
+  if r.status == 0 { return strings.format(arena, "GCP API unreachable: {}", trim_ascii(r.body)) }
+  body := trim_ascii(r.body)
+  if body.len > 512 { body = body[..512] }
+  return strings.format(arena, "GCP returned HTTP {}: {}", r.status, body)
+}
+
+// Answers a failed /read: `exists:false` only for a definite HTTP 404; any
+// other failure (network, 401/403, 429, 5xx) is an HTTP 502 error, so dam
+// stops instead of creating a duplicate of an object it could not see.
+fn send_read_missing(res: *http.Response, arena: *mem.Arena, r: *const GcpResp, kind: str, id: str) !io.IoErr {
+  if r.status == 404 {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, id)))
+    return
+  }
+  try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: {}", kind, id, gcp_failure_detail(arena, r))))
+}
+
 fn handle_read(res: *http.Response, req: *const http.Request, app: *GcpApp) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
@@ -149,7 +167,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *GcpApp) !io.
       try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"bucket\":{}}}}}", json.write_string(arena, bname), json.write_string(arena, bname)))
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_read_missing(res, arena, &r, kind, pid)
     return
   }
 
@@ -165,7 +183,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *GcpApp) !io.
       try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, zone)))
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_read_missing(res, arena, &r, kind, pid)
     return
   }
 
@@ -180,7 +198,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *GcpApp) !io.
       try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name)))
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_read_missing(res, arena, &r, kind, pid)
     return
   }
 
@@ -196,7 +214,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *GcpApp) !io.
       try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"self_link\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, sl)))
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_read_missing(res, arena, &r, kind, pid)
     return
   }
 
@@ -211,7 +229,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *GcpApp) !io.
       try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, name)))
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    try send_read_missing(res, arena, &r, kind, pid)
     return
   }
 
@@ -434,32 +452,38 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *GcpApp) !i
   props := json.object_get(parsed, "props")
   tok := resolve_gcp_token(arena, props)
   base := json.get<str>(props, "api_base") catch ""
+  // A failure other than "already gone" (404) keeps the object in dam's state.
+  del := GcpResp{ ok: true, status: 200 }
 
   if bytes.equal(kind, "gcp.storage_bucket") && pid.len > 0 {
     url := strings.format(arena, "https://storage.googleapis.com/storage/v1/b/{}", pid)
     if base.len > 0 { url = strings.format(arena, "{}/storage/v1/b/{}", base, pid) }
-    _ = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
+    del = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
   } else if bytes.equal(kind, "gcp.compute_instance") && pid.len > 0 {
     proj := json.get<str>(props, "project") catch ""
     zone := json.get<str>(props, "zone") catch "us-central1-a"
     url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", proj, zone, pid)
     if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}", base, proj, zone, pid) }
-    _ = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
+    del = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
   } else if bytes.equal(kind, "gcp.sql_instance") && pid.len > 0 {
     proj := json.get<str>(props, "project") catch ""
     url := strings.format(arena, "https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", proj, pid)
     if base.len > 0 { url = strings.format(arena, "{}/sql/v1/projects/{}/instances/{}", base, proj, pid) }
-    _ = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
+    del = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
   } else if bytes.equal(kind, "gcp.network") && pid.len > 0 {
     proj := json.get<str>(props, "project") catch ""
     url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", proj, pid)
     if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/global/networks/{}", base, proj, pid) }
-    _ = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
+    del = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
   } else if bytes.equal(kind, "gcp.firewall") && pid.len > 0 {
     proj := json.get<str>(props, "project") catch ""
     url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, pid)
     if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, pid) }
-    _ = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
+    del = gcp_call(arena, app.curl_bin, "DELETE", url, tok, "")
+  }
+  if !del.ok && del.status != 404 {
+    try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: {}", kind, pid, gcp_failure_detail(arena, &del))))
+    return
   }
   try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
 }

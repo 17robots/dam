@@ -24,6 +24,9 @@ pub struct ProviderResult {
   outputs: *const dcf.Value,
   // Optional sensitive outputs available ONLY in RAM during `dam apply` (NEVER persisted into `.dam/state.db`).
   ephemeral_outputs: *const dcf.Value,
+  // Optional (read only): the prop keys whose live value differs from the
+  // desired one. Lets `lifecycle.ignore_changes` skip drift on ignored keys only.
+  drifted_keys: []str,
   ok: bool,
   error: str,
 }
@@ -261,7 +264,14 @@ fn local_read(arena: *mem.Arena, base_dir: str, state: *const ResourceState, _de
     sz := mem.push<dcf.Value>(arena)
     sz.* = dcf.Value{ kind: .Integer, magnitude: live_bytes.len }
     table_add(out, "size", sz)
-    return ProviderResult{ exists: true, drifted: drifted, provider_id: path, outputs: out, ok: true }
+    dkeys: []str
+    if drifted {
+      // Only the file body is compared, so drift is always in the rendered content.
+      dkeys = mem.push_array<str>(arena, 2)
+      dkeys[0] = "content"
+      dkeys[1] = "data"
+    }
+    return ProviderResult{ exists: true, drifted: drifted, provider_id: path, outputs: out, drifted_keys: dkeys, ok: true }
   }
 
   if bytes.equal(rtype, "exec") {
@@ -525,11 +535,33 @@ fn http_provider_call(
     }
   }
 
-  parsed := json.parse(arena, resp.body) catch {
+  return parse_provider_response(arena, prov.name, verb_path, provider_id, resp.body)
+}
+
+fn malformed_response(arena: *mem.Arena, prov_name: str, verb_path: str, why: str) ProviderResult {
+  return ProviderResult{
+    ok: false,
+    error: strings.format(arena, "provider '{}' returned a malformed provider response to {}: {}", prov_name, verb_path, why),
+  }
+}
+
+// Decodes a provider plugin's 2xx JSON reply to `verb_path` (/read, /create,
+// /update or /delete). /create and /update must return a JSON object with a
+// non-empty string `provider_id` and `exists` not false; /read must return an
+// object. Anything else fails instead of recording a resource with no id.
+pub fn parse_provider_response(arena: *mem.Arena, prov_name: str, verb_path: str, req_provider_id: str, body: str) ProviderResult {
+  parsed := json.parse(arena, body) catch {
     return ProviderResult{
       ok: false,
-      error: strings.format(arena, "provider '{}' returned invalid JSON", prov.name),
+      error: strings.format(arena, "provider '{}' returned invalid JSON", prov_name),
     }
+  }
+
+  is_delete := bytes.equal(verb_path, "/delete")
+  is_mutation := bytes.equal(verb_path, "/create") || bytes.equal(verb_path, "/update")
+  if !json.is_object(parsed) {
+    if is_delete { return ProviderResult{ exists: false, provider_id: req_provider_id, outputs: make_table_val(arena), ok: true } }
+    return malformed_response(arena, prov_name, verb_path, "expected a JSON object")
   }
 
   err_v := json.object_get(parsed, "error")
@@ -545,9 +577,22 @@ fn http_provider_call(
   dr_v := json.object_get(parsed, "drifted")
   if json.is_bool(dr_v) { drifted = dr_v.boolean }
 
-  pid := provider_id
+  pid := req_provider_id
   pid_v := json.object_get(parsed, "provider_id")
-  if json.is_string(pid_v) { pid = pid_v.text }
+  has_pid := json.is_string(pid_v)
+  if has_pid { pid = pid_v.text }
+
+  if is_mutation {
+    if !exists { return malformed_response(arena, prov_name, verb_path, "\"exists\" is false") }
+    if !has_pid && !dcf_json_missing(pid_v) {
+      return malformed_response(arena, prov_name, verb_path, "\"provider_id\" must be a string")
+    }
+    // /update may omit provider_id to keep the current one; /create must name the new object.
+    if bytes.equal(verb_path, "/create") && !has_pid {
+      return malformed_response(arena, prov_name, verb_path, "missing \"provider_id\"")
+    }
+    if pid.len == 0 { return malformed_response(arena, prov_name, verb_path, "empty \"provider_id\"") }
+  }
 
   outs_val: *const dcf.Value = make_table_val(arena)
   outs_v := json.object_get(parsed, "outputs")
@@ -561,12 +606,27 @@ fn http_provider_call(
     eph_val = json_to_dcf(arena, eph_v)
   }
 
+  dkeys := array.make<str>(arena)
+  dk_v := json.object_get(parsed, "drifted_keys")
+  if json.is_array(dk_v) {
+    it := dk_v.first
+    for it != nil {
+      if json.is_string(it) && it.text.len > 0 { array.push(&dkeys, it.text) }
+      it = it.next
+    }
+  }
+
   return ProviderResult{
     exists: exists,
     drifted: drifted,
     provider_id: pid,
     outputs: outs_val,
     ephemeral_outputs: eph_val,
+    drifted_keys: dkeys.items,
     ok: true,
   }
+}
+
+fn dcf_json_missing(v: *const json.Value) bool {
+  return v == nil || v.kind == .Missing || v.kind == .Null
 }

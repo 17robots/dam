@@ -28,6 +28,9 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `cloudfl
 # Build & install dam + all 6 plugins to ~/.local/bin (+ install schemas for dcf lsp)
 just install
 
+# Upgrade later to the newest release (SHA-256 verified; mise installs use `mise upgrade`)
+dam self-update            # or: dam self-update --check, dam self-update 1.2.3
+
 # Scaffold a starter stack (podman | aws | gcp)
 dam init infra.dcf --cloud podman
 # or: dam init aws-infra.dcf --cloud aws

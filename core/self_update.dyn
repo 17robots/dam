@@ -1,0 +1,355 @@
+// `<tool> self-update`: replace the running binary with a GitHub release.
+//
+// Shared verbatim by dam, draw, desk, dial and door (each repo carries a copy in
+// core/self_update.dyn), so keep it free of repo-specific code: callers pass the
+// repo, binary name and their own version.
+//
+// What it does:
+//   1. finds the newest release via GitHub's /releases/latest redirect, or takes
+//      the version the user asked for (downgrades are allowed when explicit);
+//   2. locates the running binary (/proc/self/exe on Linux, argv[0] or PATH
+//      elsewhere), follows symlinks, and refuses to touch installs owned by a
+//      package manager (mise, Nix, Homebrew, asdf) unless --force is given;
+//   3. downloads `<bin>-<ver>-<label>.tar.gz`, checks it against the release's
+//      SHA256SUMS.txt, and confirms the new binary reports the expected version;
+//   4. stages every file from the archive's bin/ beside the running binary and
+//      renames them into place, so a failure before the swap leaves nothing
+//      changed. Extra files (dam's provider plugins) land next to the binary.
+//
+// Needs curl, tar and sha256sum or shasum. Linux and macOS only.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+// The install step lives in a plain shell script so it can be read and linted on its own.
+const InstallScript: []const u8 = #load("self_update.sh")
+
+pub struct SelfUpdate {
+  ok: bool,
+  /// Nothing to do: the running binary already is the target release.
+  up_to_date: bool,
+  current: str,
+  target: str,
+  /// Resolved path of the running binary.
+  path: str,
+  /// Files written, one per line.
+  installed: str,
+  error: str,
+}
+
+fn su_trim(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn su_strip_v(s: []const u8) []const u8 {
+  t := su_trim(s)
+  if t.len > 1 && t[0] == 'v' { return t[1..] }
+  return t
+}
+
+fn su_dir(path: str) str {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return "."
+}
+
+/// Compares dotted numeric versions; non-numeric parts compare as 0. Returns -1, 0 or 1.
+pub fn self_update_compare(a: str, b: str) i32 {
+  i: usize = 0
+  j: usize = 0
+  for i < a.len || j < b.len {
+    na: u64 = 0
+    for i < a.len && a[i] != '.' {
+      if a[i] >= '0' && a[i] <= '9' { na = na * 10 + (a[i] - '0') }
+      i += 1
+    }
+    nb: u64 = 0
+    for j < b.len && b[j] != '.' {
+      if b[j] >= '0' && b[j] <= '9' { nb = nb * 10 + (b[j] - '0') }
+      j += 1
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    if i < a.len { i += 1 }
+    if j < b.len { j += 1 }
+  }
+  return 0
+}
+
+fn su_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  keys: [11]str = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+  ]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return array.slice(&list)
+}
+
+fn su_sh(arena: *mem.Arena, script: str, timeout_secs: i64) process.Captured!io.IoErr {
+  argv: [3][]const u8 = ["/bin/sh", "-c", script]
+  return try process.capture(
+    arena,
+    "/bin/sh",
+    argv[..],
+    process.Options{ environment: su_env(arena), group: true },
+    process.CaptureOptions{ timeout: timeout_secs * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+  )
+}
+
+fn su_run_install(arena: *mem.Arena, exe: str, bin: str, ver: str, asset: str, base: str) process.Captured!io.IoErr {
+  argv: [9][]const u8 = ["/bin/sh", "-c", InstallScript, "self-update", exe, bin, ver, asset, base]
+  return try process.capture(
+    arena,
+    "/bin/sh",
+    argv[..],
+    process.Options{ environment: su_env(arena), group: true },
+    process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+  )
+}
+
+/// Newest release of `repo` (e.g. "17robots/desk") without the "v", or "" when the
+/// lookup fails. Follows GitHub's /releases/latest redirect; no API token needed.
+pub fn self_update_latest(arena: *mem.Arena, repo: str) str {
+  scratch := mem.arena_alloc(64 * mem.KiB)
+  defer mem.arena_release(scratch)
+  script := strings.format(
+    scratch,
+    "command -v curl >/dev/null 2>&1 || exit 1; curl -fsSI --max-time 10 {} | tr -d '\\r' | sed -n 's#^[Ll]ocation: .*/releases/tag/v\\{{0,1\\}}\\([^/[:space:]]*\\).*#\\1#p' | head -n 1",
+    process.shell_quote(scratch, strings.format(scratch, "https://github.com/{}/releases/latest", repo)),
+  )
+  cap := su_sh(scratch, script, 20) catch { return "" }
+  if !cap.exit.finished || cap.exit.code != 0 { return "" }
+  return strings.clone(arena, su_strip_v(cap.output))
+}
+
+/// Absolute path of the running binary with symlinks followed, or "" when unknown.
+pub fn self_executable(arena: *mem.Arena, bin: str) str {
+  // Linux knows exactly which file is running; elsewhere fall back to argv[0] / PATH.
+  p: str = fs.read_link(arena, "/proc/self/exe") catch {
+    return su_resolve(arena, su_from_argv(arena, bin))
+  }
+  // A binary replaced while running shows up as "<path> (deleted)".
+  if bytes.ends_with(p, " (deleted)") { p = p[..p.len - 10] }
+  return su_resolve(arena, p)
+}
+
+fn su_from_argv(arena: *mem.Arena, bin: str) str {
+  empty: []u8
+  args := process.arguments(arena) catch { return "" }
+  a0: str = bin
+  if args.len > 0 && args[0].len > 0 { a0 = args[0] }
+  if a0[0] == '/' { return a0 }
+  if bytes.contains(a0, "/") {
+    cwd := process.current_directory(arena) catch empty
+    if cwd.len == 0 { return "" }
+    return strings.format(arena, "{}/{}", cwd, a0)
+  }
+  found := process.find_executable(arena, a0) catch empty
+  if found.len == 0 { found = process.find_executable(arena, bin) catch empty }
+  return found
+}
+
+fn su_resolve(arena: *mem.Arena, start: str) str {
+  if start.len == 0 { return "" }
+  p := start
+  for _ in 0..32 {
+    target := fs.read_link(arena, p) catch { break }
+    if target.len == 0 { break }
+    if target[0] == '/' {
+      p = target
+    } else {
+      p = strings.format(arena, "{}/{}", su_dir(p), target)
+    }
+  }
+  return p
+}
+
+/// Package manager that owns `path` ("mise", "nix", "homebrew", "asdf"), or "".
+pub fn self_update_manager(path: str) str {
+  if bytes.contains(path, "/mise/installs/") { return "mise" }
+  if bytes.contains(path, "/nix/store/") { return "nix" }
+  if bytes.contains(path, "/Cellar/") || bytes.contains(path, "/homebrew/") || bytes.contains(path, "/linuxbrew/") { return "homebrew" }
+  if bytes.contains(path, "/.asdf/installs/") || bytes.contains(path, "/asdf/installs/") { return "asdf" }
+  return ""
+}
+
+fn su_manager_hint(arena: *mem.Arena, manager: str, repo: str, bin: str) str {
+  if bytes.equal(manager, "mise") {
+    return strings.format(arena, "run `mise upgrade` (or `mise use -g github:{}@latest`)", repo)
+  }
+  if bytes.equal(manager, "homebrew") { return strings.format(arena, "run `brew upgrade {}`", bin) }
+  if bytes.equal(manager, "asdf") { return strings.format(arena, "use `asdf install {} latest`", bin) }
+  return "update it through Nix"
+}
+
+// Returns a string literal, so the probe runs in its own scratch arena.
+fn su_label() str {
+  scratch := mem.arena_alloc(64 * mem.KiB)
+  defer mem.arena_release(scratch)
+  cap := su_sh(scratch, "printf '%s-%s' \"$(uname -s)\" \"$(uname -m)\"", 5) catch { return "" }
+  s := su_trim(cap.output)
+  if bytes.equal(s, "Linux-x86_64") || bytes.equal(s, "Linux-amd64") { return "linux-x86_64" }
+  if bytes.equal(s, "Linux-aarch64") || bytes.equal(s, "Linux-arm64") { return "linux-aarch64" }
+  if bytes.equal(s, "Darwin-arm64") || bytes.equal(s, "Darwin-aarch64") { return "macos-aarch64" }
+  return ""
+}
+
+/// Upgrades (or with an explicit `want`, re-pins) the running binary.
+/// `want` is "" / "latest" or a version like "1.2.3"; `check_only` stops after the lookup.
+pub fn self_update(arena: *mem.Arena, repo: str, bin: str, current: str, want: str, check_only: bool, force: bool) SelfUpdate {
+  res := SelfUpdate{ current: current }
+  w := su_strip_v(want)
+  latest := w.len == 0 || bytes.equal(w, "latest")
+  if latest {
+    res.target = self_update_latest(arena, repo)
+    if res.target.len == 0 {
+      res.error = strings.format(arena, "could not look up the latest {} release (offline, or curl missing?); pass a version to install a specific one", bin)
+      return res
+    }
+  } else {
+    res.target = w
+  }
+  // "latest" never downgrades (a dev build can be ahead of the newest release);
+  // naming an older version explicitly does.
+  cmp := self_update_compare(res.target, current)
+  if !force && (bytes.equal(res.target, current) || (latest && cmp < 0)) {
+    res.ok = true
+    res.up_to_date = true
+    return res
+  }
+  if check_only {
+    res.ok = true
+    return res
+  }
+  exe := self_executable(arena, bin)
+  if exe.len == 0 || exe[0] != '/' {
+    res.error = strings.format(arena, "could not locate the running {} binary", bin)
+    return res
+  }
+  res.path = exe
+  manager := self_update_manager(exe)
+  if manager.len > 0 && !force {
+    res.error = strings.format(
+      arena,
+      "{} is managed by {}; {}, or pass --force to overwrite it anyway",
+      exe,
+      manager,
+      su_manager_hint(arena, manager, repo, bin),
+    )
+    return res
+  }
+  label := su_label()
+  if label.len == 0 {
+    res.error = "no release build for this OS/CPU"
+    return res
+  }
+  asset := strings.format(arena, "{}-{}-{}", bin, res.target, label)
+  base := strings.format(arena, "https://github.com/{}/releases/download/v{}", repo, res.target)
+  cap := su_run_install(arena, exe, bin, res.target, asset, base) catch {
+    res.error = "failed to run the install script"
+    return res
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    msg := su_trim(cap.errors)
+    if msg.len == 0 { msg = "install failed" }
+    res.error = strings.format(arena, "{} {}: {}", bin, res.target, msg)
+    return res
+  }
+  res.ok = true
+  res.installed = su_trim(cap.output)
+  return res
+}
+
+/// Implements `<bin> self-update [VERSION] [--check] [--force]`. `restart_note` is printed
+/// after a successful swap (e.g. to remind that running servers keep the old binary).
+pub fn run_self_update(arena: *mem.Arena, repo: str, bin: str, current: str, args: [][]const u8, restart_note: str) i32 {
+  want: str = ""
+  check_only := false
+  force := false
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if bytes.equal(a, "--check") {
+      check_only = true
+    } else if bytes.equal(a, "--force") {
+      force = true
+    } else if bytes.equal(a, "--version") && i + 1 < args.len {
+      i += 1
+      want = args[i]
+    } else if bytes.equal(a, "-h") || bytes.equal(a, "--help") {
+      console.println("usage: {} self-update [VERSION] [--check] [--force]", bin)
+      console.println("  Replaces this {} binary with the latest GitHub release (or VERSION),", bin)
+      console.println("  verified against the release's SHA256SUMS.txt.")
+      console.println("  --check  only report whether a newer release exists")
+      console.println("  --force  reinstall the same version, or overwrite a package-managed install")
+      return 0
+    } else if a.len > 0 && a[0] != '-' && want.len == 0 {
+      want = a
+    } else {
+      console.eprintln("{} self-update: unknown argument '{}'", bin, a)
+      return 2
+    }
+    i += 1
+  }
+  res := self_update(arena, repo, bin, current, want, check_only, force)
+  if !res.ok {
+    console.eprintln("{} self-update: {}", bin, res.error)
+    return 1
+  }
+  if res.up_to_date {
+    if bytes.equal(res.target, current) {
+      console.println("{} {} is up to date", bin, current)
+    } else {
+      console.println("{} {} is up to date (newest release is {})", bin, current, res.target)
+    }
+    return 0
+  }
+  if check_only {
+    if self_update_compare(res.target, current) > 0 {
+      console.println("{} {} is available (running {}); run `{} self-update`", bin, res.target, current, bin)
+    } else {
+      console.println("{} {} is installed; {} {} would be a downgrade", bin, current, bin, res.target)
+    }
+    return 0
+  }
+  verb := "updated"
+  if self_update_compare(res.target, current) < 0 { verb = "downgraded" }
+  console.println("{} {} {} -> {} ({})", verb, bin, current, res.target, res.path)
+  extra: usize = 0
+  for line in strings.split(arena, res.installed, "\n") {
+    if line.len > 0 && !bytes.equal(line, res.path) { extra += 1 }
+  }
+  if extra > 0 { console.println("  plus {} companion file(s) in {}", extra, su_dir(res.path)) }
+  if restart_note.len > 0 { console.println("{}", restart_note) }
+  return 0
+}

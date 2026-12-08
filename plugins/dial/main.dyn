@@ -1,0 +1,437 @@
+// dam-provider-dial: Pure-Dyn HTTP Provider Plugin for `dam` (HashiCorp terraform-provider-vault equivalent).
+// Declaratively configures `dial` right inside `dam`'s DAG with ZERO-PLAINTEXT-IN-STATE semantics:
+//   - dial.transit_key  (name, addr?, token?)
+//   - dial.pki_ca       (common_name, ttl_days?, addr?, token?)
+//   - dial.pki_cert     (common_name, ttl_secs?, addr?, token?)  -> key_pem returned ONLY in ephemeral_outputs!
+//   - dial.token        (subject, policies, ttl_secs?, addr?, token?) -> token returned ONLY in ephemeral_outputs!
+//   - dial.kv_secret    (namespace, path, value?, generate?, length?, ttl_secs?, addr?, token?) -> persists ONLY sha256+version!
+
+use "core/bytes"
+use "core/crypto/sha256"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/crypto/random"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/thread/posix"
+use "std/time"
+use schemas "../../schemas"
+
+struct DialProviderApp {
+  name: str,
+}
+
+const ProviderSchema: []const u8 = schemas.DialProviderSchemaSrc
+
+dial_routes: [6]http.Route<DialProviderApp> = [
+  http.get("/health", handle_health),
+  http.get("/schema", handle_schema),
+  http.post("/read", handle_read),
+  http.post("/create", handle_create),
+  http.post("/update", handle_update),
+  http.post("/delete", handle_delete),
+]
+
+fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
+  d: [32]u8
+  _ = sha256.sum(d[..], data)
+  digits := "0123456789abcdef"
+  out := mem.push_bytes(arena, 64)
+  for i in 0..32 {
+    out[i * 2] = digits[(d[i] >> 4) & 0x0F]
+    out[i * 2 + 1] = digits[d[i] & 0x0F]
+  }
+  return out
+}
+
+fn gen_password(arena: *mem.Arena, n: usize) str {
+  len := n
+  if len < 12 { len = 32 }
+  if len > 128 { len = 128 }
+  alpha := "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+  rb := mem.push_bytes(arena, len)
+  random.fill(rb) catch {}
+  out := mem.push_bytes(arena, len)
+  for i in 0..len { out[i] = alpha[#cast(usize, rb[i]) % alpha.len] }
+  return out
+}
+
+fn env_str(arena: *mem.Arena, k: str, fallback: str) str {
+  empty_e: []u8
+  v := trim_ascii(process.environment(arena, k) catch empty_e)
+  if v.len > 0 { return v }
+  return fallback
+}
+
+fn prop_str(arena: *mem.Arena, props: *const json.Value, key: str, fallback: str) str {
+  s := json.get<str>(props, key) catch ""
+  if s.len > 0 { return s }
+  v := json.object_get(props, key)
+  if v == nil { return fallback }
+  if json.is_string(v) { return v.text }
+  if json.is_number(v) { return strings.format(arena, "{}", json.get<i64>(props, key) catch 0) }
+  if json.is_bool(v) {
+    if json.get<bool>(props, key) catch false { return "true" }
+    return "false"
+  }
+  return fallback
+}
+
+fn prop_bool(arena: *mem.Arena, props: *const json.Value, key: str, fallback: bool) bool {
+  v := json.object_get(props, key)
+  if v == nil { return fallback }
+  if json.is_bool(v) { return json.get<bool>(props, key) catch fallback }
+  s := prop_str(arena, props, key, "")
+  if bytes.equal(s, "true") || bytes.equal(s, "1") { return true }
+  if bytes.equal(s, "false") || bytes.equal(s, "0") { return false }
+  return fallback
+}
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{ status: status, content_type: "application/json" })
+}
+
+fn json_err(arena: *mem.Arena, msg: str) str {
+  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+struct DialResp {
+  status: u16,
+  body: []u8,
+  ok: bool,
+}
+
+fn dial_http(arena: *mem.Arena, addr: str, tok: str, method: str, path: str, body: str) DialResp!io.IoErr {
+  req_arena := mem.arena_alloc(0)
+  defer mem.arena_release(req_arena)
+  base := addr
+  if bytes.ends_with(base, "/") { base = base[..base.len - 1] }
+  url := strings.format(req_arena, "{}{}", base, path)
+  hdrs := array.make<http.Header>(req_arena)
+  if tok.len > 0 {
+    array.push(&hdrs, http.Header{ name: "X-Vault-Token", value: strings.clone(req_arena, tok) })
+  }
+  if body.len > 0 {
+    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+  }
+  pool := http.ClientPool{ tls_insecure_skip_verify: false, timeout_ns: 15 * time.Second }
+  defer http.pool_close(&pool)
+  r := try http.client_fetch(arena, &pool, url, strings.clone(req_arena, method), hdrs.items, strings.clone(req_arena, body), 5)
+  return DialResp{ status: r.status, body: r.body, ok: r.status >= 200 && r.status < 300 }
+}
+
+fn resolve_conn(arena: *mem.Arena, props: *const json.Value) struct_conn {
+  addr := prop_str(arena, props, "addr", "")
+  if addr.len == 0 { addr = env_str(arena, "DIAL_ADDR", "http://127.0.0.1:8200") }
+  tok := prop_str(arena, props, "token", "")
+  if tok.len == 0 { tok = env_str(arena, "DIAL_TOKEN", "") }
+  return struct_conn{ addr: addr, tok: tok }
+}
+
+struct struct_conn {
+  addr: str,
+  tok: str,
+}
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
+  try send_json(res, 404, "{\"error\":\"not found\"}")
+}
+
+fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
+  try http.respond(res, ProviderSchema, http.ResponseOptions{ status: 200, content_type: "text/plain; charset=utf-8" })
+}
+
+fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"dial\",\"resources\":[\"dial.transit_key\",\"dial.pki_ca\",\"dial.pki_cert\",\"dial.token\",\"dial.kv_secret\"]}")
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  c := resolve_conn(arena, props)
+
+  if bytes.equal(kind, "dial.transit_key") {
+    name := prop_str(arena, props, "name", pid)
+    r := dial_http(arena, c.addr, c.tok, "GET", "/v1/transit/keys", "") catch {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    if !r.ok || !bytes.contains(r.body, strings.format(arena, "\"{}\"", name)) {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name)))
+    return
+  }
+
+  if bytes.equal(kind, "dial.pki_ca") {
+    r := dial_http(arena, c.addr, c.tok, "GET", "/v1/pki/ca", "") catch {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    if !r.ok {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    jp := json.parse(arena, r.body) catch nil
+    cn := json.get<str>(jp, "common_name") catch ""
+    fp := json.get<str>(jp, "fingerprint") catch ""
+    pem := json.get<str>(jp, "cert_pem") catch ""
+    pub_b64 := json.get<str>(jp, "public_key_b64") catch ""
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"common_name\":{},\"fingerprint\":{},\"ca_cert_pem\":{},\"public_key_b64\":{}}}}}", json.write_string(arena, fp), json.write_string(arena, cn), json.write_string(arena, fp), json.write_string(arena, pem), json.write_string(arena, pub_b64)))
+    return
+  }
+
+  if bytes.equal(kind, "dial.kv_secret") {
+    ns := prop_str(arena, props, "namespace", "default")
+    kpath := prop_str(arena, props, "path", "")
+    r := dial_http(arena, c.addr, c.tok, "GET", strings.format(arena, "/v1/kv/get?ns={}&path={}", ns, kpath), "") catch {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    if !r.ok {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    jp := json.parse(arena, r.body) catch nil
+    ver := json.get<i64>(jp, "version") catch 1
+    val := json.get<str>(jp, "value") catch ""
+    vhash := sha256_hex(arena, val)
+    // Persist ONLY metadata + SHA-256 hash; pass raw value ONLY in ephemeral_outputs!
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"namespace\":{},\"path\":{},\"version\":{},\"value_sha256\":{}}},\"ephemeral_outputs\":{{\"value\":{}}}}}", json.write_string(arena, strings.format(arena, "{}/{}", ns, kpath)), json.write_string(arena, ns), json.write_string(arena, kpath), ver, json.write_string(arena, vhash), json.write_string(arena, val)))
+    return
+  }
+
+  if bytes.equal(kind, "dial.token") || bytes.equal(kind, "dial.pki_cert") {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid)))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, app: *DialProviderApp) !io.IoErr {
+  try apply_dial(res, req, app)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, app: *DialProviderApp) !io.IoErr {
+  try apply_dial(res, req, app)
+}
+
+fn apply_dial(res: *http.Response, req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  props := json.object_get(parsed, "props")
+  c := resolve_conn(arena, props)
+
+  if bytes.equal(kind, "dial.transit_key") {
+    name := prop_str(arena, props, "name", "")
+    if name.len == 0 {
+      try send_json(res, 400, json_err(arena, "dial.transit_key requires props.name"))
+      return
+    }
+    r := dial_http(arena, c.addr, c.tok, "POST", strings.format(arena, "/v1/transit/keys/{}", name), "{}") catch {
+      try send_json(res, 500, json_err(arena, "failed to reach dial server"))
+      return
+    }
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, trim_ascii(r.body)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name)))
+    return
+  }
+
+  if bytes.equal(kind, "dial.pki_ca") {
+    cn := prop_str(arena, props, "common_name", "17robots-homelab-root-ca")
+    ttl_d := parse.value<i64>(prop_str(arena, props, "ttl_days", "3650")) catch 3650
+    body := strings.format(arena, "{{\"common_name\":{},\"ttl_days\":{}}}", json.write_string(arena, cn), ttl_d)
+    r := dial_http(arena, c.addr, c.tok, "POST", "/v1/pki/init", body) catch {
+      try send_json(res, 500, json_err(arena, "failed to reach dial server"))
+      return
+    }
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, trim_ascii(r.body)))
+      return
+    }
+    // Fetch full CA metadata (including public_key_b64)
+    ca_r := dial_http(arena, c.addr, c.tok, "GET", "/v1/pki/ca", "") catch r
+    jp := json.parse(arena, ca_r.body) catch nil
+    fp := json.get<str>(jp, "fingerprint") catch "default"
+    pem := json.get<str>(jp, "cert_pem") catch ""
+    pub_b64 := json.get<str>(jp, "public_key_b64") catch ""
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"common_name\":{},\"fingerprint\":{},\"ca_cert_pem\":{},\"public_key_b64\":{}}}}}", json.write_string(arena, fp), json.write_string(arena, cn), json.write_string(arena, fp), json.write_string(arena, pem), json.write_string(arena, pub_b64)))
+    return
+  }
+
+  if bytes.equal(kind, "dial.pki_cert") {
+    cn := prop_str(arena, props, "common_name", "")
+    if cn.len == 0 {
+      try send_json(res, 400, json_err(arena, "dial.pki_cert requires props.common_name"))
+      return
+    }
+    ttl_s := parse.value<i64>(prop_str(arena, props, "ttl_secs", "2592000")) catch 2592000
+    body := strings.format(arena, "{{\"common_name\":{},\"ttl_secs\":{}}}", json.write_string(arena, cn), ttl_s)
+    r := dial_http(arena, c.addr, c.tok, "POST", "/v1/pki/issue", body) catch {
+      try send_json(res, 500, json_err(arena, "failed to reach dial server"))
+      return
+    }
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, trim_ascii(r.body)))
+      return
+    }
+    jp := json.parse(arena, r.body) catch nil
+    ser := json.get<str>(jp, "serial") catch cn
+    cpem := json.get<str>(jp, "cert_pem") catch ""
+    kpem := json.get<str>(jp, "key_pem") catch ""
+    // Private key `key_pem` goes ONLY into ephemeral_outputs (never persisted to `.dam/state.db`!).
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"serial\":{},\"common_name\":{},\"cert_pem\":{}}},\"ephemeral_outputs\":{{\"key_pem\":{}}}}}", json.write_string(arena, ser), json.write_string(arena, ser), json.write_string(arena, cn), json.write_string(arena, cpem), json.write_string(arena, kpem)))
+    return
+  }
+
+  if bytes.equal(kind, "dial.token") {
+    subj := prop_str(arena, props, "subject", "service")
+    pols := prop_str(arena, props, "policies", "read,transit")
+    ttl_s := parse.value<i64>(prop_str(arena, props, "ttl_secs", "0")) catch 0
+    body := strings.format(arena, "{{\"subject\":{},\"policies\":{},\"ttl_secs\":{}}}", json.write_string(arena, subj), json.write_string(arena, pols), ttl_s)
+    r := dial_http(arena, c.addr, c.tok, "POST", "/v1/auth/token/create", body) catch {
+      try send_json(res, 500, json_err(arena, "failed to reach dial server"))
+      return
+    }
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, trim_ascii(r.body)))
+      return
+    }
+    jp := json.parse(arena, r.body) catch nil
+    tid := json.get<str>(jp, "id") catch subj
+    raw_tok := json.get<str>(jp, "token") catch ""
+    // Raw token goes ONLY in ephemeral_outputs (downstream resources can use `${ref.*.token}`, state stores ONLY `token_id` + `token_sha256`!).
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"token_id\":{},\"subject\":{},\"policies\":{},\"token_sha256\":{}}},\"ephemeral_outputs\":{{\"token\":{}}}}}", json.write_string(arena, tid), json.write_string(arena, tid), json.write_string(arena, subj), json.write_string(arena, pols), json.write_string(arena, sha256_hex(arena, raw_tok)), json.write_string(arena, raw_tok)))
+    return
+  }
+
+  if bytes.equal(kind, "dial.kv_secret") {
+    ns := prop_str(arena, props, "namespace", "default")
+    kpath := prop_str(arena, props, "path", "")
+    if kpath.len == 0 {
+      try send_json(res, 400, json_err(arena, "dial.kv_secret requires props.path"))
+      return
+    }
+    val := prop_str(arena, props, "value", "")
+    if val.len == 0 && prop_bool(arena, props, "generate", false) {
+      glen := parse.value<usize>(prop_str(arena, props, "length", "32")) catch 32
+      val = gen_password(arena, glen)
+    }
+    ttl_s := parse.value<i64>(prop_str(arena, props, "ttl_secs", "0")) catch 0
+    body := strings.format(arena, "{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(arena, ns), json.write_string(arena, kpath), json.write_string(arena, val), ttl_s)
+    r := dial_http(arena, c.addr, c.tok, "POST", "/v1/kv", body) catch {
+      try send_json(res, 500, json_err(arena, "failed to reach dial server"))
+      return
+    }
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, trim_ascii(r.body)))
+      return
+    }
+    jp := json.parse(arena, r.body) catch nil
+    ver := json.get<i64>(jp, "version") catch 1
+    vhash := sha256_hex(arena, val)
+    pid := strings.format(arena, "{}/{}", ns, kpath)
+    // ZERO PLAINTEXT IN STATE: state stores ONLY namespace/path/version/value_sha256!
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"namespace\":{},\"path\":{},\"version\":{},\"value_sha256\":{}}},\"ephemeral_outputs\":{{\"value\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, ns), json.write_string(arena, kpath), ver, json.write_string(arena, vhash), json.write_string(arena, val)))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  c := resolve_conn(arena, props)
+
+  no_r := DialResp{}
+  if bytes.equal(kind, "dial.kv_secret") {
+    ns := prop_str(arena, props, "namespace", "default")
+    kpath := prop_str(arena, props, "path", "")
+    if kpath.len > 0 {
+      _ = dial_http(arena, c.addr, c.tok, "POST", "/v1/kv/delete", strings.format(arena, "{{\"namespace\":{},\"path\":{}}}", json.write_string(arena, ns), json.write_string(arena, kpath))) catch no_r
+    }
+  } else if bytes.equal(kind, "dial.token") && pid.len > 0 {
+    _ = dial_http(arena, c.addr, c.tok, "POST", "/v1/auth/token/revoke", strings.format(arena, "{{\"id\":{}}}", json.write_string(arena, pid))) catch no_r
+  } else if bytes.equal(kind, "dial.pki_cert") && pid.len > 0 {
+    _ = dial_http(arena, c.addr, c.tok, "POST", "/v1/pki/revoke", strings.format(arena, "{{\"serial\":{}}}", json.write_string(arena, pid))) catch no_r
+  }
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}
+
+fn dispatch_dial(res: *http.Response, req: *const http.Request, router: *http.Router<DialProviderApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+fn main() i32 {
+  program := process.start()
+  port: u16 = 18938
+  i: usize = 1
+  for i < program.args.len {
+    if bytes.equal(program.args[i], "--schema") {
+      console.print("{}", ProviderSchema)
+      return 0
+    }
+    if bytes.equal(program.args[i], "--port") && i + 1 < program.args.len {
+      port = parse.value<u16>(program.args[i + 1]) catch 18938
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  app := DialProviderApp{ name: "dial" }
+  spawner := posix.spawner()
+  router := http.router(dial_routes[..], &app)
+  router.fallback = handle_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 16
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 256 * mem.KiB
+  config.overflow_send_count = config.connections_per_worker
+
+  workers: [1]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+
+  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_dial, &router) catch { return 1 }
+  return 0
+}

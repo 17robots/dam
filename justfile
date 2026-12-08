@@ -34,6 +34,7 @@ build:
     {{dyn}} build plugins/gcp --output build/dam-provider-gcp
     {{dyn}} build plugins/draw --output build/dam-provider-draw
     {{dyn}} build plugins/desk --output build/dam-provider-desk
+    {{dyn}} build plugins/dial --output build/dam-provider-dial
     {{dyn}} build plugins/tf --output build/dam-provider-tf
     {{dyn}} build plugins/desk_operator --output build/dam-operator-bridge
 
@@ -48,6 +49,7 @@ release:
     {{dyn}} build plugins/gcp --release --output build/dam-provider-gcp
     {{dyn}} build plugins/draw --release --output build/dam-provider-draw
     {{dyn}} build plugins/desk --release --output build/dam-provider-desk
+    {{dyn}} build plugins/dial --release --output build/dam-provider-dial
     {{dyn}} build plugins/tf --release --output build/dam-provider-tf
     {{dyn}} build plugins/desk_operator --release --output build/dam-operator-bridge
 

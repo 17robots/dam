@@ -39,3 +39,34 @@ CREATE TABLE IF NOT EXISTS secrets (
   ciphertext TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS state_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  stack_name TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  resource_count INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_resources (
+  snapshot_id INTEGER NOT NULL,
+  address TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  props_dcf TEXT NOT NULL,
+  props_hash TEXT NOT NULL,
+  outputs_dcf TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (snapshot_id, address)
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_outputs (
+  snapshot_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  value_dcf TEXT NOT NULL,
+  sensitive INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (snapshot_id, name)
+);

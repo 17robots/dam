@@ -47,6 +47,14 @@ pub struct SecretMeta {
   updated_at: i64,
 }
 
+pub struct StateSnapshot {
+  id: i64,
+  stack_name: str,
+  reason: str,
+  resource_count: i64,
+  created_at: i64,
+}
+
 pub struct StateStore {
   db: sq.Database,
   db_path: str,
@@ -322,4 +330,122 @@ pub fn list_secrets(arena: *mem.Arena, store: *const StateStore) []SecretMeta!io
     })
   }
   return rows.items
+}
+
+pub fn create_state_snapshot(store: *const StateStore, stack_name: str, reason: str) i64!io.IoErr {
+  store_begin(store)
+  cnt_prep := try sq.prepare(store.db, "SELECT COUNT(*) FROM resources")
+  cnt: i64 = 0
+  if try sq.next(&cnt_prep.statement) {
+    cnt = sq.integer(&cnt_prep.statement, 0)
+  }
+  sq.finalize(&cnt_prep.statement)
+
+  ins := try sq.prepare(
+    store.db,
+    "INSERT INTO state_snapshots (stack_name, reason, resource_count, created_at) VALUES (?, ?, ?, ?)",
+  )
+  try sq.bind_text(&ins.statement, 1, stack_name)
+  try sq.bind_text(&ins.statement, 2, reason)
+  try sq.bind_i64(&ins.statement, 3, cnt)
+  try sq.bind_i64(&ins.statement, 4, now_unix_secs())
+  _ = try sq.step(&ins.statement)
+  sq.finalize(&ins.statement)
+  snap_id := sq.last_insert_rowid(store.db)
+
+  cp_res := try sq.prepare(
+    store.db,
+    "INSERT INTO snapshot_resources (snapshot_id, address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at) SELECT ?, address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at FROM resources",
+  )
+  try sq.bind_i64(&cp_res.statement, 1, snap_id)
+  _ = try sq.step(&cp_res.statement)
+  sq.finalize(&cp_res.statement)
+
+  cp_out := try sq.prepare(
+    store.db,
+    "INSERT INTO snapshot_outputs (snapshot_id, name, value_dcf, sensitive, updated_at) SELECT ?, name, value_dcf, sensitive, updated_at FROM outputs",
+  )
+  try sq.bind_i64(&cp_out.statement, 1, snap_id)
+  _ = try sq.step(&cp_out.statement)
+  sq.finalize(&cp_out.statement)
+
+  store_commit(store)
+  return snap_id
+}
+
+pub fn list_state_snapshots(arena: *mem.Arena, store: *const StateStore, limit: i64) []StateSnapshot!io.IoErr {
+  prep := try sq.prepare(
+    store.db,
+    "SELECT id, stack_name, reason, resource_count, created_at FROM state_snapshots ORDER BY id DESC LIMIT ?",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_i64(&prep.statement, 1, limit)
+  rows := array.make<StateSnapshot>(arena)
+  for try sq.next(&prep.statement) {
+    array.push(&rows, StateSnapshot{
+      id: sq.integer(&prep.statement, 0),
+      stack_name: sq.text(arena, &prep.statement, 1),
+      reason: sq.text(arena, &prep.statement, 2),
+      resource_count: sq.integer(&prep.statement, 3),
+      created_at: sq.integer(&prep.statement, 4),
+    })
+  }
+  return rows.items
+}
+
+pub fn restore_state_snapshot(arena: *mem.Arena, store: *const StateStore, target_id: i64) StateSnapshot!io.IoErr {
+  snap := StateSnapshot{}
+  if target_id <= 0 {
+    p := try sq.prepare(store.db, "SELECT id, stack_name, reason, resource_count, created_at FROM state_snapshots ORDER BY id DESC LIMIT 1")
+    defer sq.finalize(&p.statement)
+    if !(try sq.next(&p.statement)) { fail .NotFound }
+    snap = StateSnapshot{
+      id: sq.integer(&p.statement, 0),
+      stack_name: sq.text(arena, &p.statement, 1),
+      reason: sq.text(arena, &p.statement, 2),
+      resource_count: sq.integer(&p.statement, 3),
+      created_at: sq.integer(&p.statement, 4),
+    }
+  } else {
+    p := try sq.prepare(store.db, "SELECT id, stack_name, reason, resource_count, created_at FROM state_snapshots WHERE id = ?")
+    defer sq.finalize(&p.statement)
+    try sq.bind_i64(&p.statement, 1, target_id)
+    if !(try sq.next(&p.statement)) { fail .NotFound }
+    snap = StateSnapshot{
+      id: sq.integer(&p.statement, 0),
+      stack_name: sq.text(arena, &p.statement, 1),
+      reason: sq.text(arena, &p.statement, 2),
+      resource_count: sq.integer(&p.statement, 3),
+      created_at: sq.integer(&p.statement, 4),
+    }
+  }
+
+  store_begin(store)
+  d1 := try sq.prepare(store.db, "DELETE FROM resources")
+  _ = try sq.step(&d1.statement)
+  sq.finalize(&d1.statement)
+
+  d2 := try sq.prepare(store.db, "DELETE FROM outputs")
+  _ = try sq.step(&d2.statement)
+  sq.finalize(&d2.statement)
+
+  r1 := try sq.prepare(
+    store.db,
+    "INSERT INTO resources (address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at) SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at FROM snapshot_resources WHERE snapshot_id = ?",
+  )
+  try sq.bind_i64(&r1.statement, 1, snap.id)
+  _ = try sq.step(&r1.statement)
+  sq.finalize(&r1.statement)
+
+  r2 := try sq.prepare(
+    store.db,
+    "INSERT INTO outputs (name, value_dcf, sensitive, updated_at) SELECT name, value_dcf, sensitive, updated_at FROM snapshot_outputs WHERE snapshot_id = ?",
+  )
+  try sq.bind_i64(&r2.statement, 1, snap.id)
+  _ = try sq.step(&r2.statement)
+  sq.finalize(&r2.statement)
+
+  store_commit(store)
+  _ = record_run(store, snap.stack_name, "rollback", strings.format(arena, "restored snapshot {} ({} resources)", snap.id, snap.resource_count)) catch 0
+  return snap
 }

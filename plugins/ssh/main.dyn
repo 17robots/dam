@@ -246,7 +246,7 @@ pub fn render_nfs_export(arena: *mem.Arena, path: str, allowed_cidr: str, option
 //   - clients       : ["aa:bb:cc:11:22:33=443,7443,8200,9200,9202,25565", ...]
 //   - forwards      : ["tcp:25565->10.20.0.21:25565", "udp:19132->10.20.0.21:19132"]
 //   - allow_egress  : ["80", "443"] (optional controlled outbound WAN ports from homelab VLAN)
-pub fn render_nftables_edge(
+pub fn render_nftables_edge_with_vpn(
   arena: *mem.Arena,
   house_iface: str,
   homelab_iface: str,
@@ -255,12 +255,14 @@ pub fn render_nftables_edge(
   clients: []const str,
   forwards: []const str,
   allow_egress: []const str,
+  vpn_iface: str,
+  vpn_ports: []const str,
 ) str {
   b := strings.Builder{}
   strings.append(arena, &b, "# Managed by dam (ssh.nftables_edge) — validated with `nft -c -f` before apply\n")
   strings.append(arena, &b, "table inet homelab_edge {\n")
 
-  // INPUT chain: default DROP; only registered client MACs on their exact allowed ports
+  // INPUT chain: default DROP; only registered client MACs on their exact allowed ports (+ optional Tailscale/VPN iface)
   strings.append(arena, &b, "  chain input {\n")
   strings.append(arena, &b, "    type filter hook input priority 0; policy drop;\n")
   strings.append(arena, &b, "    iifname \"lo\" accept\n")
@@ -285,16 +287,28 @@ pub fn render_nftables_edge(
     )
   }
 
+  // Optional VPN/Tailscale interface ingress (WireGuard-authenticated L3 tunnel)
+  if vpn_iface.len > 0 && vpn_ports.len > 0 {
+    vb := strings.Builder{}
+    for i in 0..vpn_ports.len {
+      if i > 0 { strings.append(arena, &vb, ", ") }
+      strings.append(arena, &vb, trim_ascii(vpn_ports[i]))
+    }
+    vp := strings.bytes(&vb)
+    strings.append(arena, &b, strings.format(arena, "    iifname \"{}\" tcp dport {{ {} }} accept\n", vpn_iface, vp))
+    strings.append(arena, &b, strings.format(arena, "    iifname \"{}\" udp dport {{ {} }} accept\n", vpn_iface, vp))
+  }
+
   // Allow homelab VLAN nodes talking to Root Node services (metrics, health, DNS, proxy)
   strings.append(arena, &b, strings.format(arena, "    iifname \"{}\" ip saddr {} accept\n", homelab_iface, homelab_cidr))
   strings.append(arena, &b, "  }\n\n")
 
-  // FORWARD chain: default DROP; hard-block homelab -> house LAN; allow registered MAC forwards + optional WAN egress
+  // FORWARD chain: default DROP; hard-block homelab -> house LAN; allow registered MAC forwards + optional VPN + optional WAN egress
   strings.append(arena, &b, "  chain forward {\n")
   strings.append(arena, &b, "    type filter hook forward priority 0; policy drop;\n")
   strings.append(arena, &b, "    ct state established,related accept\n")
 
-  // Allow MAC-registered clients to reach explicitly forwarded VLAN 20 ports (e.g. Minecraft 25565)
+  // Allow MAC-registered clients to reach explicitly forwarded VLAN 20 ports (e.g. Minecraft 25565, Valheim 2456-2458)
   for c in clients {
     eq := find_byte(c, '=')
     if eq == 0 || eq + 1 >= c.len { continue }
@@ -313,6 +327,16 @@ pub fn render_nftables_edge(
         strings.format(arena, "    iifname \"{}\" oifname \"{}\" ether saddr {} udp dport {{ {} }} accept\n", house_iface, homelab_iface, mac, ports),
       )
     }
+  }
+  if vpn_iface.len > 0 && vpn_ports.len > 0 && forwards.len > 0 {
+    vb2 := strings.Builder{}
+    for i in 0..vpn_ports.len {
+      if i > 0 { strings.append(arena, &vb2, ", ") }
+      strings.append(arena, &vb2, trim_ascii(vpn_ports[i]))
+    }
+    vp2 := strings.bytes(&vb2)
+    strings.append(arena, &b, strings.format(arena, "    iifname \"{}\" oifname \"{}\" tcp dport {{ {} }} accept\n", vpn_iface, homelab_iface, vp2))
+    strings.append(arena, &b, strings.format(arena, "    iifname \"{}\" oifname \"{}\" udp dport {{ {} }} accept\n", vpn_iface, homelab_iface, vp2))
   }
 
   // NEVER allow homelab VLAN to initiate connections into House LAN!
@@ -343,13 +367,12 @@ pub fn render_nftables_edge(
   strings.append(arena, &b, "  }\n")
   strings.append(arena, &b, "}\n")
 
-  // Optional IPv4 NAT table for L4 forwards (e.g. Minecraft) and controlled WAN egress masquerade
+  // Optional IPv4 NAT table for L4 forwards (e.g. Minecraft, Valheim) and controlled WAN egress masquerade
   if forwards.len > 0 || allow_egress.len > 0 {
     strings.append(arena, &b, "\ntable ip homelab_nat {\n")
     strings.append(arena, &b, "  chain prerouting {\n")
     strings.append(arena, &b, "    type nat hook prerouting priority -100; policy accept;\n")
     for f in forwards {
-      // Format: "tcp:25565->10.20.0.21:25565" or "udp:19132->10.20.0.21:19132"
       arrow := find_sub(f, "->")
       if arrow == f.len || arrow + 2 >= f.len { continue }
       lhs := trim_ascii(f[..arrow])
@@ -362,11 +385,10 @@ pub fn render_nftables_edge(
         ext_port = trim_ascii(lhs[col + 1..])
       }
       if ext_port.len == 0 || rhs.len == 0 { continue }
-      strings.append(
-        arena,
-        &b,
-        strings.format(arena, "    iifname \"{}\" {} dport {} dnat to {}\n", house_iface, proto, ext_port, rhs),
-      )
+      strings.append(arena, &b, strings.format(arena, "    iifname \"{}\" {} dport {} dnat to {}\n", house_iface, proto, ext_port, rhs))
+      if vpn_iface.len > 0 {
+        strings.append(arena, &b, strings.format(arena, "    iifname \"{}\" {} dport {} dnat to {}\n", vpn_iface, proto, ext_port, rhs))
+      }
     }
     strings.append(arena, &b, "  }\n")
     strings.append(arena, &b, "  chain postrouting {\n")
@@ -381,6 +403,20 @@ pub fn render_nftables_edge(
     strings.append(arena, &b, "}\n")
   }
   return strings.bytes(&b)
+}
+
+pub fn render_nftables_edge(
+  arena: *mem.Arena,
+  house_iface: str,
+  homelab_iface: str,
+  house_cidr: str,
+  homelab_cidr: str,
+  clients: []const str,
+  forwards: []const str,
+  allow_egress: []const str,
+) str {
+  empty_v: []const str
+  return render_nftables_edge_with_vpn(arena, house_iface, homelab_iface, house_cidr, homelab_cidr, clients, forwards, allow_egress, "", empty_v)
 }
 
 fn build_install_snippet(arena: *mem.Arena, repo: str, ver: str, bin_name: str) str {
@@ -522,7 +558,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
       try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
       return
     }
-    nft_src := render_nftables_edge(
+    nft_src := render_nftables_edge_with_vpn(
       arena,
       json_str_or_int(arena, props, "house_iface", "eth0.10"),
       json_str_or_int(arena, props, "homelab_iface", "eth0.20"),
@@ -531,6 +567,8 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
       json_str_list(arena, props, "clients"),
       json_str_list(arena, props, "forwards"),
       json_str_list(arena, props, "allow_egress_ports"),
+      json_str_or_int(arena, props, "vpn_iface", ""),
+      json_str_list(arena, props, "vpn_ports"),
     )
     want := sha256_hex(arena, nft_src)
     check := "test -f /etc/nftables.d/homelab-edge.nft && sha256sum /etc/nftables.d/homelab-edge.nft | awk '{print $1}'"
@@ -741,7 +779,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       try send_json(res, 400, json_err(arena, "ssh.nftables_edge requires props.house_iface and props.homelab_iface"))
       return
     }
-    nft_src := render_nftables_edge(
+    nft_src := render_nftables_edge_with_vpn(
       arena,
       house_if,
       lab_if,
@@ -750,15 +788,34 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       json_str_list(arena, props, "clients"),
       json_str_list(arena, props, "forwards"),
       json_str_list(arena, props, "allow_egress_ports"),
+      json_str_or_int(arena, props, "vpn_iface", ""),
+      json_str_list(arena, props, "vpn_ports"),
     )
     b64 := base64.encode(arena, nft_src)
     digest := sha256_hex(arena, nft_src)
-    // Syntax-check candidate file with `nft -c -f` BEFORE touching live tables so bad rules can never lock out the admin!
-    remote := strings.format(
-      arena,
-      "set -e; mkdir -p /etc/nftables.d; printf '%s' '{}' | base64 -d > /etc/nftables.d/homelab-edge.nft.tmp; nft -c -f /etc/nftables.d/homelab-edge.nft.tmp; mv /etc/nftables.d/homelab-edge.nft.tmp /etc/nftables.d/homelab-edge.nft; sysctl -w net.ipv4.ip_forward=1 >/dev/null; nft delete table inet homelab_edge 2>/dev/null || true; nft delete table ip homelab_nat 2>/dev/null || true; nft -f /etc/nftables.d/homelab-edge.nft; grep -q 'homelab-edge.nft' /etc/nftables.conf 2>/dev/null || printf '\\ninclude \"/etc/nftables.d/homelab-edge.nft\"\\n' >> /etc/nftables.conf",
-      b64,
-    )
+    dg_s := json_str_or_int(arena, props, "deadman_guard", "true")
+    use_deadman := !bytes.equal(dg_s, "false") && !bytes.equal(dg_s, "0")
+    dm_secs := parse.value<u32>(json_str_or_int(arena, props, "deadman_secs", "20")) catch 20
+    if dm_secs < 5 { dm_secs = 5 }
+    if dm_secs > 120 { dm_secs = 120 }
+
+    // 1. Validate with `nft -c -f` BEFORE touching live tables; if deadman_guard=true, snapshot live ruleset
+    //    and arm an auto-rollback timer so a bad MAC/port rule can NEVER lock out SSH!
+    remote: str = ""
+    if use_deadman {
+      remote = strings.format(
+        arena,
+        "set -e; mkdir -p /etc/nftables.d; printf '%s' '{}' | base64 -d > /etc/nftables.d/homelab-edge.nft.tmp; nft -c -f /etc/nftables.d/homelab-edge.nft.tmp; nft list ruleset > /tmp/dam-nft-rollback.nft 2>/dev/null || true; (sleep {}; if [ -f /tmp/dam-nft-rollback.nft ]; then nft flush ruleset && nft -f /tmp/dam-nft-rollback.nft; rm -f /tmp/dam-nft-rollback.nft; fi) >/dev/null 2>&1 </dev/null & echo $! > /tmp/dam-nft-deadman.pid; mv /etc/nftables.d/homelab-edge.nft.tmp /etc/nftables.d/homelab-edge.nft; sysctl -w net.ipv4.ip_forward=1 >/dev/null; nft delete table inet homelab_edge 2>/dev/null || true; nft delete table ip homelab_nat 2>/dev/null || true; nft -f /etc/nftables.d/homelab-edge.nft",
+        b64,
+        dm_secs,
+      )
+    } else {
+      remote = strings.format(
+        arena,
+        "set -e; mkdir -p /etc/nftables.d; printf '%s' '{}' | base64 -d > /etc/nftables.d/homelab-edge.nft.tmp; nft -c -f /etc/nftables.d/homelab-edge.nft.tmp; mv /etc/nftables.d/homelab-edge.nft.tmp /etc/nftables.d/homelab-edge.nft; sysctl -w net.ipv4.ip_forward=1 >/dev/null; nft delete table inet homelab_edge 2>/dev/null || true; nft delete table ip homelab_nat 2>/dev/null || true; nft -f /etc/nftables.d/homelab-edge.nft; grep -q 'homelab-edge.nft' /etc/nftables.conf 2>/dev/null || printf '\\ninclude \"/etc/nftables.d/homelab-edge.nft\"\\n' >> /etc/nftables.conf",
+        b64,
+      )
+    }
     cap := run_ssh(arena, app.ssh_bin, host, user, port, key, remote) catch {
       try send_json(res, 500, json_err(arena, "failed to apply ssh.nftables_edge"))
       return
@@ -766,6 +823,19 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
     if !cap.exit.finished || cap.exit.code != 0 {
       try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
       return
+    }
+    // 2. If deadman_guard was armed, open a FRESH SSH connection to confirm admin access still works,
+    //    then disarm the rollback timer and persist `/etc/nftables.conf`!
+    if use_deadman {
+      disarm := "if [ -f /tmp/dam-nft-deadman.pid ]; then kill $(cat /tmp/dam-nft-deadman.pid) 2>/dev/null || true; rm -f /tmp/dam-nft-deadman.pid; fi; rm -f /tmp/dam-nft-rollback.nft; grep -q 'homelab-edge.nft' /etc/nftables.conf 2>/dev/null || printf '\\ninclude \"/etc/nftables.d/homelab-edge.nft\"\\n' >> /etc/nftables.conf"
+      vcap := run_ssh(arena, app.ssh_bin, host, user, port, key, disarm) catch {
+        try send_json(res, 500, json_err(arena, "dead-man guard triggered: fresh SSH verification failed after nftables reload; previous firewall rules will auto-restore"))
+        return
+      }
+      if !vcap.exit.finished || vcap.exit.code != 0 {
+        try send_json(res, 500, json_err(arena, "dead-man guard: SSH verification returned non-zero; previous rules will auto-restore"))
+        return
+      }
     }
     pid := strings.format(arena, "nft-edge-{}", host)
     try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"host\":{},\"sha256\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, host), json.write_string(arena, digest)))

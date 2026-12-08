@@ -62,6 +62,8 @@ Secrets are decrypted only in memory when dispatching provider requests and are 
 ### Ephemeral Outputs & Provider-Agnostic Secret Injection
 
 - **Taint-tracked ephemeral outputs**: Sensitive outputs returned by providers (such as `dial.token`, `dial.pki_cert.key_pem`, or `dial.kv_secret`) are passed to downstream `${ref.<res>.<attr>}` resources in RAM during `dam apply`, and masked as `<ephemeral>` before persisting either the producer or downstream consumer into `.dam/state.db`.
+- **Encrypted carry-over**: The real ephemeral values, and the unmasked props of any resource whose state row was redacted, are kept AEAD-encrypted in the secrets table under `dam-internal:` names. Later plans resolve the same values, so consumers show no perpetual diff. Destroy and replace send the real props, so providers can still authenticate. `dam secret list` hides these entries, and `dam state mv` and resource removal keep them in step.
+- **What gets redacted**: Only tainted values are masked in state rows: `sensitive = true` inputs, `${secret.*}` references, and ephemeral outputs. A plain literal input such as `token = "abc"` is stored as-is. Declare tokens and passwords as `{ default = "...", sensitive = true }` or use `${secret.*}`.
 - **Universal `${secret.*}` resolution**: When a secret isn't in `.dam/state.db`, Dam automatically falls back to `env://`, `file://`, `--secrets-file` (SOPS `.dcf`), `DAM_SECRETS_DIR` / systemd `CREDENTIALS_DIRECTORY`, live `dial` KV, or injected environment variables (`dial run`, `op run`, `doppler run`).
 
 ## Importing Existing Resources & Drift Repair

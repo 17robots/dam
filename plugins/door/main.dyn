@@ -1,0 +1,489 @@
+// dam-provider-door: Pure-Dyn HTTP Provider Plugin for `dam`.
+// Declaratively runs & configures the `door` zero-trust access gateway right inside `dam`'s DAG:
+//   - door.server (host?, bind?, port?, tunnel_port?, ui?, dev?, config?, dial_addr?, admin_token?, state?, version?)
+//   - door.target (server?, token?, name, protocol?, address, description?, allowed_roles?, require_approval?, record_session?, max_session_secs?)
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/thread/posix"
+use "std/time"
+use schemas "../../schemas"
+use svc "../service_host"
+
+struct DoorProviderApp {
+  name: str,
+}
+
+const ProviderSchema: []const u8 = schemas.DoorProviderSchemaSrc
+
+door_routes: [6]http.Route<DoorProviderApp> = [
+  http.get("/health", handle_health),
+  http.get("/schema", handle_schema),
+  http.post("/read", handle_read),
+  http.post("/create", handle_create),
+  http.post("/update", handle_update),
+  http.post("/delete", handle_delete),
+]
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{ status: status, content_type: "application/json" })
+}
+
+fn json_err(arena: *mem.Arena, msg: str) str {
+  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+fn env_str(arena: *mem.Arena, k: str, fallback: str) str {
+  empty_e: []u8
+  v := svc.trim_ascii(process.environment(arena, k) catch empty_e)
+  if v.len > 0 { return v }
+  return fallback
+}
+
+struct DoorResp {
+  status: u16,
+  body: []u8,
+  ok: bool,
+}
+
+fn door_http(arena: *mem.Arena, addr: str, tok: str, method: str, path: str, body: str) DoorResp!io.IoErr {
+  req_arena := mem.arena_alloc(0)
+  defer mem.arena_release(req_arena)
+  base := addr
+  if bytes.ends_with(base, "/") { base = base[..base.len - 1] }
+  url := strings.format(req_arena, "{}{}", base, path)
+  hdrs := array.make<http.Header>(req_arena)
+  if tok.len > 0 {
+    array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(req_arena, "Bearer {}", tok) })
+  }
+  if body.len > 0 {
+    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+  }
+  pool := http.ClientPool{ tls_insecure_skip_verify: true, timeout_ns: 15 * time.Second }
+  defer http.pool_close(&pool)
+  r := try http.client_fetch(arena, &pool, url, strings.clone(req_arena, method), hdrs.items, strings.clone(req_arena, body), 5)
+  return DoorResp{ status: r.status, body: r.body, ok: r.status >= 200 && r.status < 300 }
+}
+
+fn door_server_addr_host(arena: *mem.Arena, props: *const json.Value) str {
+  host := svc.prop_str(arena, props, "host", "")
+  if host.len > 0 { return host }
+  bind := svc.prop_str(arena, props, "bind", "127.0.0.1")
+  if bytes.equal(bind, "0.0.0.0") || bytes.equal(bind, "::") { return "127.0.0.1" }
+  return bind
+}
+
+fn build_door_server_spec(arena: *mem.Arena, base_dir: str, props: *const json.Value) svc.ServiceSpec {
+  host := svc.prop_str(arena, props, "host", "")
+  is_local := host.len == 0
+  unit := svc.sanitize_ident(arena, svc.prop_str(arena, props, "name", "door"))
+  default_bind: str = "0.0.0.0"
+  if is_local { default_bind = "127.0.0.1" }
+  bind := svc.prop_str(arena, props, "bind", default_bind)
+  port := svc.prop_str(arena, props, "port", "9200")
+  tport := svc.prop_str(arena, props, "tunnel_port", "9202")
+  ui := svc.prop_bool(arena, props, "ui", true)
+  dev := svc.prop_bool(arena, props, "dev", false)
+
+  state_raw := svc.prop_str(arena, props, "state", "")
+  state_path: str = "/var/lib/door/gateway.db"
+  if is_local {
+    if state_raw.len > 0 {
+      state_path = svc.resolve_rel(arena, base_dir, state_raw)
+    } else {
+      state_path = svc.resolve_rel(arena, base_dir, ".door/gateway.db")
+    }
+  } else if state_raw.len > 0 {
+    state_path = state_raw
+  }
+
+  args := array.make<str>(arena)
+  array.push(&args, "server")
+  array.push(&args, "--bind")
+  array.push(&args, bind)
+  array.push(&args, "--port")
+  array.push(&args, port)
+  array.push(&args, "--tunnel-port")
+  array.push(&args, tport)
+  array.push(&args, "--state")
+  array.push(&args, state_path)
+  if ui { array.push(&args, "--ui") }
+  if dev { array.push(&args, "--dev") }
+
+  upload_remote: str = ""
+  upload_bytes: []const u8 = ""
+  cfg_prop := svc.prop_str(arena, props, "config", "")
+  if cfg_prop.len > 0 {
+    local_cfg := svc.resolve_rel(arena, base_dir, cfg_prop)
+    if fs.exists(local_cfg) {
+      empty_b: []u8
+      raw_cfg := fs.read_all(arena, local_cfg, 2 * mem.MiB) catch empty_b
+      upload_bytes = raw_cfg
+      if is_local {
+        array.push(&args, "--config")
+        array.push(&args, local_cfg)
+      } else {
+        upload_remote = strings.format(arena, "/etc/door/{}.dcf", unit)
+        array.push(&args, "--config")
+        array.push(&args, upload_remote)
+      }
+    } else {
+      array.push(&args, "--config")
+      array.push(&args, cfg_prop)
+    }
+  }
+
+  dial_addr := svc.prop_str(arena, props, "dial_addr", "")
+  if dial_addr.len > 0 {
+    array.push(&args, "--dial-addr")
+    array.push(&args, dial_addr)
+  }
+  dial_pub := svc.prop_str(arena, props, "dial_ca_pubkey", "")
+  if dial_pub.len > 0 {
+    array.push(&args, "--dial-ca-pubkey")
+    array.push(&args, dial_pub)
+  }
+  admin_tok := svc.prop_str(arena, props, "admin_token", "")
+  if admin_tok.len > 0 {
+    array.push(&args, "--admin-token")
+    array.push(&args, admin_tok)
+  }
+
+  mkdirs := array.make<str>(arena)
+  st_dir := svc.dir_of(state_path)
+  if st_dir.len > 0 { array.push(&mkdirs, st_dir) }
+
+  probe_host := bind
+  if bytes.equal(probe_host, "0.0.0.0") || bytes.equal(probe_host, "::") { probe_host = "127.0.0.1" }
+  hurl: str = ""
+  if is_local {
+    hurl = strings.format(arena, "http://{}:{}/v1/health", probe_host, port)
+  }
+
+  empty_envs: []const str
+  return svc.ServiceSpec{
+    host: host,
+    user: svc.prop_str(arena, props, "user", ""),
+    ssh_port: svc.prop_str(arena, props, "ssh_port", ""),
+    key: svc.prop_str(arena, props, "key", ""),
+    unit_name: unit,
+    description: strings.format(arena, "Door Zero-Trust Access Gateway ({})", unit),
+    tool_repo: "17robots/door",
+    tool_bin_name: "door",
+    tool_version: svc.prop_str(arena, props, "version", ""),
+    bin_override: svc.prop_str(arena, props, "bin", ""),
+    args: args.items,
+    envs: empty_envs,
+    mkdir_paths: mkdirs.items,
+    upload_remote_path: upload_remote,
+    upload_content: upload_bytes,
+    health_url: hurl,
+    health_port: port,
+    health_path: "/v1/health",
+    accept_503: false,
+    base_dir: base_dir,
+  }
+}
+
+fn compile_roles_csv(arena: *mem.Arena, props: *const json.Value) str {
+  items := svc.prop_str_list(arena, props, "allowed_roles")
+  if items.len == 0 { return "admin" }
+  b := strings.Builder{}
+  for i in 0..items.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, items[i])
+  }
+  return strings.bytes(&b)
+}
+
+fn resolve_door_server(arena: *mem.Arena, props: *const json.Value) str {
+  s := svc.prop_str(arena, props, "server", "")
+  if s.len > 0 { return s }
+  return env_str(arena, "DOOR_ADDR", "http://127.0.0.1:9200")
+}
+
+fn resolve_door_token(arena: *mem.Arena, props: *const json.Value) str {
+  t := svc.prop_str(arena, props, "token", "")
+  if t.len > 0 { return t }
+  return env_str(arena, "DOOR_TOKEN", "")
+}
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  try send_json(res, 404, "{\"error\":\"not found\"}")
+}
+
+fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  try http.respond(res, ProviderSchema, http.ResponseOptions{ status: 200, content_type: "text/plain; charset=utf-8" })
+}
+
+fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"door\",\"resources\":[\"door.server\",\"door.target\"]}")
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
+  props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "door.server") {
+    spec := build_door_server_spec(arena, base_dir, props)
+    rr := svc.read_service(arena, &spec, pid)
+    if !rr.exists {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    ah := door_server_addr_host(arena, props)
+    port := svc.prop_str(arena, props, "port", "9200")
+    tport := svc.prop_str(arena, props, "tunnel_port", "9202")
+    addr := strings.format(arena, "http://{}:{}", ah, port)
+    ui_url := strings.format(arena, "{}/ui", addr)
+    drifted_s: str = "false"
+    if rr.drifted { drifted_s = "true" }
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"addr\":{},\"ui_url\":{},\"tunnel_port\":{},\"host\":{},\"port\":{},\"mode\":{},\"unit\":{}}}}}",
+      drifted_s,
+      json.write_string(arena, pid),
+      json.write_string(arena, addr),
+      json.write_string(arena, ui_url),
+      json.write_string(arena, tport),
+      json.write_string(arena, ah),
+      json.write_string(arena, port),
+      json.write_string(arena, rr.mode),
+      json.write_string(arena, spec.unit_name),
+    ),
+    )
+    return
+  }
+
+  if bytes.equal(kind, "door.target") {
+    srv := resolve_door_server(arena, props)
+    tok := resolve_door_token(arena, props)
+    name := svc.prop_str(arena, props, "name", pid)
+    proto := svc.prop_str(arena, props, "protocol", "tcp")
+    addr := svc.prop_str(arena, props, "address", "")
+    r := door_http(arena, srv, tok, "GET", "/v1/targets", "") catch {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    if !r.ok || !bytes.contains(r.body, strings.format(arena, "\"{}\"", name)) {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"protocol\":{},\"address\":{},\"server\":{}}}}}",
+      json.write_string(arena, name),
+      json.write_string(arena, name),
+      json.write_string(arena, proto),
+      json.write_string(arena, addr),
+      json.write_string(arena, srv),
+    ),
+    )
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn apply_door(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
+  props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "door.server") {
+    spec := build_door_server_spec(arena, base_dir, props)
+    ar := svc.apply_service(arena, &spec)
+    if !ar.ok {
+      try send_json(res, 500, json_err(arena, ar.error))
+      return
+    }
+    ah := door_server_addr_host(arena, props)
+    port := svc.prop_str(arena, props, "port", "9200")
+    tport := svc.prop_str(arena, props, "tunnel_port", "9202")
+    addr := strings.format(arena, "http://{}:{}", ah, port)
+    ui_url := strings.format(arena, "{}/ui", addr)
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"addr\":{},\"ui_url\":{},\"tunnel_port\":{},\"host\":{},\"port\":{},\"mode\":{},\"unit\":{},\"config_sha256\":{}}}}}",
+      json.write_string(arena, ar.provider_id),
+      json.write_string(arena, addr),
+      json.write_string(arena, ui_url),
+      json.write_string(arena, tport),
+      json.write_string(arena, ah),
+      json.write_string(arena, port),
+      json.write_string(arena, ar.mode),
+      json.write_string(arena, spec.unit_name),
+      json.write_string(arena, ar.config_sha256),
+    ),
+    )
+    return
+  }
+
+  if bytes.equal(kind, "door.target") {
+    srv := resolve_door_server(arena, props)
+    tok := resolve_door_token(arena, props)
+    name := svc.prop_str(arena, props, "name", "")
+    addr := svc.prop_str(arena, props, "address", "")
+    if name.len == 0 || addr.len == 0 {
+      try send_json(res, 400, json_err(arena, "door.target requires props.name and props.address"))
+      return
+    }
+    proto := svc.prop_str(arena, props, "protocol", "tcp")
+    desc := svc.prop_str(arena, props, "description", "")
+    roles := compile_roles_csv(arena, props)
+    req_app := svc.prop_bool(arena, props, "require_approval", false)
+    rec_sess := svc.prop_bool(arena, props, "record_session", true)
+    max_secs := parse.value<i64>(svc.prop_str(arena, props, "max_session_secs", "3600")) catch 3600
+    ra_s: str = "false"
+    if req_app { ra_s = "true" }
+    rs_s: str = "false"
+    if rec_sess { rs_s = "true" }
+    body := strings.format(
+      arena,
+      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"allowed_roles\":{},\"require_approval\":{},\"record_session\":{},\"max_session_secs\":{}}}",
+      json.write_string(arena, name),
+      json.write_string(arena, proto),
+      json.write_string(arena, addr),
+      json.write_string(arena, desc),
+      json.write_string(arena, roles),
+      ra_s,
+      rs_s,
+      max_secs,
+    )
+    r := door_http(arena, srv, tok, "POST", "/v1/targets", body) catch {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "failed to reach door server at {}", srv)))
+      return
+    }
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, svc.trim_ascii(r.body)))
+      return
+    }
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"protocol\":{},\"address\":{},\"server\":{}}}}}",
+      json.write_string(arena, name),
+      json.write_string(arena, name),
+      json.write_string(arena, proto),
+      json.write_string(arena, addr),
+      json.write_string(arena, srv),
+    ),
+    )
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, app: *DoorProviderApp) !io.IoErr {
+  try apply_door(res, req, app)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, app: *DoorProviderApp) !io.IoErr {
+  try apply_door(res, req, app)
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
+  props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "door.server") {
+    spec := build_door_server_spec(arena, base_dir, props)
+    svc.delete_service(arena, &spec)
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+    return
+  }
+
+  if bytes.equal(kind, "door.target") {
+    srv := resolve_door_server(arena, props)
+    tok := resolve_door_token(arena, props)
+    name := svc.prop_str(arena, props, "name", pid)
+    if name.len > 0 {
+      no_r := DoorResp{}
+      _ = door_http(arena, srv, tok, "POST", "/v1/targets/delete", strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, name))) catch no_r
+    }
+  }
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}
+
+fn dispatch_door(res: *http.Response, req: *const http.Request, router: *http.Router<DoorProviderApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+fn main() i32 {
+  program := process.start()
+  port: u16 = 18939
+  i: usize = 1
+  for i < program.args.len {
+    if bytes.equal(program.args[i], "--schema") {
+      console.print("{}", ProviderSchema)
+      return 0
+    }
+    if bytes.equal(program.args[i], "--port") && i + 1 < program.args.len {
+      port = parse.value<u16>(program.args[i + 1]) catch 18939
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  app := DoorProviderApp{ name: "door" }
+  spawner := posix.spawner()
+  router := http.router(door_routes[..], &app)
+  router.fallback = handle_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 16
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 256 * mem.KiB
+  config.overflow_send_count = config.connections_per_worker
+
+  workers: [1]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+
+  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_door, &router) catch { return 1 }
+  return 0
+}

@@ -29,9 +29,11 @@ providers {
 
 | Plugin Binary | Resource Kinds |
 | --- | --- |
+| `dam-provider-dial` | `dial.server` (local or SSH systemd), `dial.transit_key`, `dial.pki_ca`, `dial.pki_cert`, `dial.token`, `dial.kv_secret` |
+| `dam-provider-desk` | `desk.control_plane` (local or SSH systemd), `desk.agent` (local or SSH systemd), `desk.apply`, `desk.secret` |
+| `dam-provider-door` | `door.server` (local or SSH systemd, auto-uploads `config` over SSH), `door.target` |
+| `dam-provider-draw` | `draw.image`, `draw.bake`, `draw.sbom`, `draw.verify` — invokes [Draw](https://17robots.github.io/draw/) to bake OCI, golden AWS/GCP/QEMU images, and multi-target bakes as first-class DAG nodes, plus SBOM and signature gates. |
 | `dam-provider-ssh` | `ssh.exec`, `ssh.file`, `ssh.systemd_unit`, `ssh.nftables_edge`, `ssh.nfs_export`, `ssh.desk_agent` |
-| `dam-provider-desk` | `desk.apply`, `desk.secret` |
-| `dam-provider-draw` | `draw.image` — invokes [Draw](https://17robots.github.io/draw/) to bake OCI & golden AWS/GCP/QEMU images as first-class DAG nodes. |
 | `dam-provider-podman` | `podman.network`, `podman.volume`, `podman.image`, `podman.container` |
 | `dam-provider-aws` | `aws.vpc`, `aws.subnet`, `aws.security_group`, `aws.iam_role`, `aws.internet_gateway`, `aws.route_table`, `aws.iam_role_policy`, `aws.s3_bucket`, `aws.ec2_instance`, `aws.rds_instance`, `aws.route53_record`, `aws.nat_gateway`, `aws.ecr_repository`, `aws.alb` |
 | `dam-provider-gcp` | `gcp.network`, `gcp.firewall`, `gcp.storage_bucket`, `gcp.compute_instance`, `gcp.sql_instance` |
@@ -82,15 +84,74 @@ Bootstraps a remote Linux box as a `desk` worker node (systemd service with fall
 ### `ssh.exec`
 Generic remote SSH command hook (`create_cmd`, `read_cmd?`, `destroy_cmd?`).
 
-## Dial Provider (`dam-provider-dial`)
+## First-Class 17robots App Providers (Local + Remote SSH)
 
-Declaratively configure a [Dial](https://17robots.github.io/dial/) secrets & PKI server with **taint-tracked ephemeral outputs** (minted tokens, private keys, and generated passwords are handed off to downstream `${ref.*}` resources in RAM only and masked as `<ephemeral>` before writing `.dam/state.db`):
+All four 17robots app servers — **`dial.server`**, **`desk.control_plane`**, **`desk.agent`**, and **`door.server`** — work identically in two modes:
 
-- `dial.transit_key` — create/manage Vault-compatible Transit KMS keys (`name`, `key_type?`)
-- `dial.pki_ca` — initialize internal Ed25519 X.509 v3 Root CA (`common_name`)
-- `dial.pki_cert` — issue leaf TLS/mTLS certificates (`common_name`, `sans?`, `ttl_secs?`; `key_pem` is ephemeral)
-- `dial.token` — mint path-scoped RBAC tokens (`subject`, `policies`, `ttl_secs?`; `token` is ephemeral)
+- **Local mode (omit `host`)**: Launches as a detached background daemon (its own session) tracked under `.dam/services/`, polls HTTP `/health` before returning, and tears down cleanly on `dam destroy`. Stopping a service also stops every process it started in that session, like systemd's `KillMode=control-group`, so a local `desk.agent` leaves no orphaned workloads.
+- **Relative paths** such as `state = ".desk/server.db"` resolve against the stack file's directory.
+- **Remote SSH mode (set `host`)**: Installs the pinned GitHub Release binary when `version` is specified, uploads local config files (like `door.dcf`), writes and enables `/etc/systemd/system/<name>.service`, and checks `systemctl is-active` on `dam drift`.
+
+### Dial Provider (`dam-provider-dial`)
+
+Declaratively run and configure a [Dial](https://17robots.github.io/dial/) secrets & PKI server with **taint-tracked ephemeral outputs** (minted tokens, private keys, and generated passwords are masked as `<ephemeral>` in the plain state rows; the real values are kept AEAD-encrypted in the state store's secrets table so later plans and applies still resolve downstream `${ref.*}` references without a perpetual diff):
+
+- `dial.server` — run `dial server` locally or over SSH (`host?`, `bind?`, `port?`, `ui?`, `dev?`, `state?`, `root_token?`, `auto_unseal_keyfile?`, `auto_unseal_tpm?`, `tpm_handle?`, `version?` → outputs `addr`, `ui_url`)
+- `dial.transit_key` — create/manage Vault-compatible Transit KMS keys (`name`, `addr?`, `token?`)
+- `dial.pki_ca` — initialize internal Ed25519 X.509 v3 Root CA (`common_name`, `ttl_days?`)
+- `dial.pki_cert` — issue leaf TLS/mTLS certificates (`common_name`, `ttl_secs?`; `key_pem` is ephemeral)
+- `dial.token` — mint path-scoped RBAC tokens (`subject`, `policies` map/list, `ttl_secs?`; `token` is ephemeral)
 - `dial.kv_secret` — create/generate versioned KV secrets (`namespace`, `path`, `value?`, `generate?`, `length?`; `value` is ephemeral)
+
+### Desk Provider (`dam-provider-desk`)
+
+- `desk.control_plane` — run `desk server` locally or over SSH (`host?`, `bind?`, `port?`, `ui?`, `token?`, `state?`, `pg_url?`, `dial_addr?`, `dial_token?`, `dial_kms_key?`, `alert_webhook?`, `audit_webhook?`, `version?` → outputs `addr`, `ui_url`)
+- `desk.agent` — join a local or remote Linux worker node (`host?`, `name`, `server`, `token`, `address?`, `labels?` map, `cpu?`, `memory?`, `gpus?`, `gpu_model?`, `dial_addr?`, `dial_token?`, `version?`)
+- `desk.apply` — reconcile a `cluster.dcf` workload manifest (`manifest`, `server?`, `token?`, `locked?`, `env?`, `down_on_destroy?`)
+- `desk.secret` — manage AEAD-encrypted secrets (`name`, `value`, `server?`, `token?`)
+
+### Door Provider (`dam-provider-door`)
+
+- `door.server` — run `door server` locally or over SSH (`host?`, `bind?`, `port?`, `tunnel_port?`, `ui?`, `dev?`, `config?` — auto-uploads local `door.dcf` over SSH with SHA-256 drift detection!, `dial_addr?`, `admin_token?`, `state?`, `version?` → outputs `addr`, `ui_url`, `tunnel_port`)
+- `door.target` — declaratively register zero-trust backend targets via Door's HTTP API (`server?`, `token?`, `name`, `protocol?`, `address`, `description?`, `allowed_roles?`, `require_approval?`, `record_session?`, `max_session_secs?`)
+
+### Draw Provider (`dam-provider-draw`)
+
+- `draw.image` — build an OCI container or golden VM image (`recipe`, `push?`, `sign?`, `sign_key?`, `no_cache?`, `platforms?`, `cache_from?`, `cache_to?`, `args?`, `secrets?`, `emit_dcf?`, `remove_on_destroy?`)
+- `draw.bake` — build multi-target parallel waves from `bake.dcf` (`file?`, `targets?`, `push?`, `sign?`, `sign_key?`, `no_cache?`, `platforms?`, `args?`, `secrets?`, `emit_dcf?`)
+- `draw.sbom` — generate a CycloneDX 1.5 SBOM and enforce a package policy (`recipe`, `out?`, `push?`, `deny_pkgs?`, `max_components?`, `inspect?`, `tls_verify?` → outputs `path`, `components`, `sha256`). A policy violation fails the apply. A changed SBOM file or recipe shows as drift.
+- `draw.verify` — supply-chain gate for an Ed25519 signature or DSSE SLSA v1.0 provenance (`artifact` — `sig.json`, `slsa.intoto.json` or image reference, `provenance?`, `public_key?`, `tls_verify?` → outputs `subject`, `primary_tag`, `digest`, `slsa_verified`). Every plan re-verifies, so a failed check or a re-pointed tag shows as drift.
+
+Put the gates between the build and the deploy so nothing unverified ships:
+
+```dcf
+resources {
+  app_image {
+    kind = "draw.image"
+    recipe = "./app.dcf"    // sign = true, signing_key = "./keys/draw.key"
+  }
+  app_sbom {
+    kind = "draw.sbom"
+    depends_on = ["app_image"]
+    recipe = "./app.dcf"
+    deny_pkgs = ["openssl-legacy"]
+    max_components = 500
+  }
+  app_verify {
+    kind = "draw.verify"
+    depends_on = ["app_image"]
+    artifact = "./.draw/app.sig.json"
+    public_key = "./keys/draw.key.pub"
+  }
+  apps {
+    kind = "desk.apply"
+    depends_on = ["app_sbom", "app_verify"]
+    manifest = "./cluster.dcf"
+  }
+}
+```
+
+> Keep a recipe's `context` out of the stack directory root (for example `context = "./ctx"`). Otherwise `.dam/state.db` lands in the build context and every apply changes the context hash.
 
 > **Tip:** You can also inspect every typed field for any bundled provider right on your machine after running `dam schemas install`:
 > ```bash

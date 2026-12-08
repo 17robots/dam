@@ -1,5 +1,6 @@
 // dam-provider-dial: Pure-Dyn HTTP Provider Plugin for `dam` (HashiCorp terraform-provider-vault equivalent).
-// Declaratively configures `dial` right inside `dam`'s DAG with ZERO-PLAINTEXT-IN-STATE semantics:
+// Declaratively runs & configures `dial` right inside `dam`'s DAG with ZERO-PLAINTEXT-IN-STATE semantics:
+//   - dial.server       (host?, bind?, port?, ui?, dev?, state?, root_token?, auto_unseal_keyfile?, auto_unseal_tpm?, version?)
 //   - dial.transit_key  (name, addr?, token?)
 //   - dial.pki_ca       (common_name, ttl_days?, addr?, token?)
 //   - dial.pki_cert     (common_name, ttl_secs?, addr?, token?)  -> key_pem returned ONLY in ephemeral_outputs!
@@ -23,6 +24,7 @@ use "std/process"
 use "std/thread/posix"
 use "std/time"
 use schemas "../../schemas"
+use svc "../service_host"
 
 struct DialProviderApp {
   name: str,
@@ -240,8 +242,115 @@ fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *DialProv
   try http.respond(res, ProviderSchema, http.ResponseOptions{ status: 200, content_type: "text/plain; charset=utf-8" })
 }
 
+fn build_dial_server_spec(arena: *mem.Arena, base_dir: str, props: *const json.Value) svc.ServiceSpec {
+  host := svc.prop_str(arena, props, "host", "")
+  is_local := host.len == 0
+  unit := svc.sanitize_ident(arena, svc.prop_str(arena, props, "name", "dial"))
+  default_bind: str = "0.0.0.0"
+  if is_local { default_bind = "127.0.0.1" }
+  bind := svc.prop_str(arena, props, "bind", default_bind)
+  port := svc.prop_str(arena, props, "port", "8200")
+  ui := svc.prop_bool(arena, props, "ui", true)
+  dev := svc.prop_bool(arena, props, "dev", false)
+
+  state_raw := svc.prop_str(arena, props, "state", "")
+  state_path: str = "/var/lib/dial/vault.db"
+  if is_local {
+    if state_raw.len > 0 {
+      state_path = svc.resolve_rel(arena, base_dir, state_raw)
+    } else {
+      state_path = svc.resolve_rel(arena, base_dir, ".dial/vault.db")
+    }
+  } else if state_raw.len > 0 {
+    state_path = state_raw
+  }
+
+  args := array.make<str>(arena)
+  array.push(&args, "server")
+  array.push(&args, "--bind")
+  array.push(&args, bind)
+  array.push(&args, "--port")
+  array.push(&args, port)
+  array.push(&args, "--state")
+  array.push(&args, state_path)
+  if ui { array.push(&args, "--ui") }
+  if dev { array.push(&args, "--dev") }
+
+  root_tok := svc.prop_str(arena, props, "root_token", "")
+  if root_tok.len > 0 {
+    array.push(&args, "--root-token")
+    array.push(&args, root_tok)
+  }
+
+  mkdirs := array.make<str>(arena)
+  st_dir := svc.dir_of(state_path)
+  if st_dir.len > 0 { array.push(&mkdirs, st_dir) }
+
+  auto_kf := svc.prop_str(arena, props, "auto_unseal_keyfile", "")
+  if auto_kf.len > 0 {
+    kf_path := auto_kf
+    if is_local { kf_path = svc.resolve_rel(arena, base_dir, auto_kf) }
+    array.push(&args, "--auto-unseal-keyfile")
+    array.push(&args, kf_path)
+    kf_dir := svc.dir_of(kf_path)
+    if kf_dir.len > 0 { array.push(&mkdirs, kf_dir) }
+  }
+
+  if svc.prop_bool(arena, props, "auto_unseal_tpm", false) {
+    array.push(&args, "--auto-unseal-tpm")
+    tpm_h := svc.prop_str(arena, props, "tpm_handle", "")
+    if tpm_h.len > 0 {
+      array.push(&args, "--tpm-handle")
+      array.push(&args, tpm_h)
+    }
+  }
+
+  audit_wh := svc.prop_str(arena, props, "audit_webhook", "")
+  if audit_wh.len > 0 {
+    array.push(&args, "--audit-webhook")
+    array.push(&args, audit_wh)
+  }
+
+  probe_host := bind
+  if bytes.equal(probe_host, "0.0.0.0") || bytes.equal(probe_host, "::") { probe_host = "127.0.0.1" }
+  hurl: str = ""
+  if is_local {
+    hurl = strings.format(arena, "http://{}:{}/v1/sys/health", probe_host, port)
+  }
+
+  empty_envs: []const str
+  return svc.ServiceSpec{
+    host: host,
+    user: svc.prop_str(arena, props, "user", ""),
+    ssh_port: svc.prop_str(arena, props, "ssh_port", ""),
+    key: svc.prop_str(arena, props, "key", ""),
+    unit_name: unit,
+    description: strings.format(arena, "Dial Secrets & KMS Server ({})", unit),
+    tool_repo: "17robots/dial",
+    tool_bin_name: "dial",
+    tool_version: svc.prop_str(arena, props, "version", ""),
+    bin_override: svc.prop_str(arena, props, "bin", ""),
+    args: args.items,
+    envs: empty_envs,
+    mkdir_paths: mkdirs.items,
+    health_url: hurl,
+    health_port: port,
+    health_path: "/v1/sys/health",
+    accept_503: true,
+    base_dir: base_dir,
+  }
+}
+
+fn dial_server_addr_host(arena: *mem.Arena, props: *const json.Value) str {
+  host := svc.prop_str(arena, props, "host", "")
+  if host.len > 0 { return host }
+  bind := svc.prop_str(arena, props, "bind", "127.0.0.1")
+  if bytes.equal(bind, "0.0.0.0") || bytes.equal(bind, "::") { return "127.0.0.1" }
+  return bind
+}
+
 fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"dial\",\"resources\":[\"dial.transit_key\",\"dial.pki_ca\",\"dial.pki_cert\",\"dial.token\",\"dial.kv_secret\"]}")
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"dial\",\"resources\":[\"dial.server\",\"dial.transit_key\",\"dial.pki_ca\",\"dial.pki_cert\",\"dial.token\",\"dial.kv_secret\"]}")
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
@@ -252,7 +361,41 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DialProvide
   }
   kind := json.get<str>(parsed, "kind") catch ""
   pid := json.get<str>(parsed, "provider_id") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
   props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "dial.server") {
+    spec := build_dial_server_spec(arena, base_dir, props)
+    rr := svc.read_service(arena, &spec, pid)
+    if !rr.exists {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    ah := dial_server_addr_host(arena, props)
+    port := svc.prop_str(arena, props, "port", "8200")
+    addr := strings.format(arena, "http://{}:{}", ah, port)
+    ui_url := strings.format(arena, "{}/ui", addr)
+    drifted_s: str = "false"
+    if rr.drifted { drifted_s = "true" }
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"addr\":{},\"ui_url\":{},\"host\":{},\"port\":{},\"mode\":{},\"unit\":{}}}}}",
+      drifted_s,
+      json.write_string(arena, pid),
+      json.write_string(arena, addr),
+      json.write_string(arena, ui_url),
+      json.write_string(arena, ah),
+      json.write_string(arena, port),
+      json.write_string(arena, rr.mode),
+      json.write_string(arena, spec.unit_name),
+    ),
+    )
+    return
+  }
+
   c := resolve_conn(arena, props)
 
   if bytes.equal(kind, "dial.transit_key") {
@@ -330,7 +473,38 @@ fn apply_dial(res: *http.Response, req: *const http.Request, _app: *DialProvider
     return
   }
   kind := json.get<str>(parsed, "kind") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
   props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "dial.server") {
+    spec := build_dial_server_spec(arena, base_dir, props)
+    ar := svc.apply_service(arena, &spec)
+    if !ar.ok {
+      try send_json(res, 500, json_err(arena, ar.error))
+      return
+    }
+    ah := dial_server_addr_host(arena, props)
+    port := svc.prop_str(arena, props, "port", "8200")
+    addr := strings.format(arena, "http://{}:{}", ah, port)
+    ui_url := strings.format(arena, "{}/ui", addr)
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"addr\":{},\"ui_url\":{},\"host\":{},\"port\":{},\"mode\":{},\"unit\":{}}}}}",
+      json.write_string(arena, ar.provider_id),
+      json.write_string(arena, addr),
+      json.write_string(arena, ui_url),
+      json.write_string(arena, ah),
+      json.write_string(arena, port),
+      json.write_string(arena, ar.mode),
+      json.write_string(arena, spec.unit_name),
+    ),
+    )
+    return
+  }
+
   c := resolve_conn(arena, props)
 
   if bytes.equal(kind, "dial.transit_key") {
@@ -461,7 +635,16 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DialProvi
   }
   kind := json.get<str>(parsed, "kind") catch ""
   pid := json.get<str>(parsed, "provider_id") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
   props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "dial.server") {
+    spec := build_dial_server_spec(arena, base_dir, props)
+    svc.delete_service(arena, &spec)
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+    return
+  }
+
   c := resolve_conn(arena, props)
 
   no_r := DialResp{}

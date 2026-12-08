@@ -1,7 +1,9 @@
 // dam-provider-desk: Pure-Dyn HTTP Provider Plugin for `dam`.
-// Manages Desk workload manifests and AEAD-encrypted secrets as first-class DAG resources:
-//   - desk.apply  (props: manifest, server?, token?, state_dir?, env?, down_on_destroy?)
-//   - desk.secret (props: name, value, server?, token?, state_dir?)
+// Manages Desk control planes, worker agents, workload manifests, and secrets as first-class DAG resources:
+//   - desk.control_plane (host?, bind?, port?, ui?, token?, state?, dial_addr?, dial_token?, dial_kms_key?, alert_webhook?, version?)
+//   - desk.agent         (host?, name, server, token, address?, labels?, cpu?, memory?, gpus?, gpu_model?, version?)
+//   - desk.apply         (manifest, server?, token?, state_dir?, locked?, env?, down_on_destroy?)
+//   - desk.secret        (name, value, server?, token?, state_dir?)
 
 use "core/bytes"
 use "core/crypto/sha256"
@@ -20,6 +22,7 @@ use "std/process"
 use "std/thread/posix"
 use "std/time"
 use schemas "../../schemas"
+use svc "../service_host"
 
 struct DeskApp {
   desk_bin: str,
@@ -63,7 +66,19 @@ fn trim_ascii(s: []const u8) []const u8 {
 
 fn inherit_env_with_overrides(arena: *mem.Arena, env_obj: *const json.Value) [][]const u8 {
   list := array.make<[]const u8>(arena)
-  keys: [9]str = ["PATH", "HOME", "USER", "TMPDIR", "XDG_RUNTIME_DIR", "DOCKER_HOST", "CONTAINER_HOST", "DESK_SERVER", "DESK_TOKEN"]
+  keys: [11]str = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "CONTAINER_HOST",
+    "DESK_SERVER",
+    "DESK_TOKEN",
+    "DIAL_ADDR",
+    "DIAL_TOKEN",
+  ]
   for k in keys {
     val := process.environment(arena, k) catch { continue }
     array.push(&list, strings.format(arena, "{}={}", k, val))
@@ -92,15 +107,299 @@ fn json_err(arena: *mem.Arena, msg: str) str {
 }
 
 fn resolve_rel(arena: *mem.Arena, base_dir: str, p: str) str {
-  if p.len == 0 || p[0] == '/' || base_dir.len == 0 || bytes.equal(base_dir, ".") { return p }
-  if bytes.starts_with(p, "./") { return strings.format(arena, "{}/{}", base_dir, p[2..]) }
-  return strings.format(arena, "{}/{}", base_dir, p)
+  return svc.resolve_rel(arena, base_dir, p)
 }
 
-fn append_desk_target_flags(args: *array.Array<[]const u8>, props: *const json.Value) {
-  server := json.get<str>(props, "server") catch ""
-  token := json.get<str>(props, "token") catch ""
-  state_dir := json.get<str>(props, "state_dir") catch ""
+fn format_kms_uri(arena: *mem.Arena, dial_addr: str, dial_kms_key: str) str {
+  if dial_kms_key.len == 0 { return "" }
+  if bytes.contains(dial_kms_key, "://") { return dial_kms_key }
+  prefix: str = "vault+http://"
+  hp := dial_addr
+  if bytes.starts_with(hp, "https://") {
+    prefix = "vault+https://"
+    hp = hp[8..]
+  } else if bytes.starts_with(hp, "http://") {
+    hp = hp[7..]
+  }
+  for hp.len > 0 && hp[hp.len - 1] == '/' { hp = hp[..hp.len - 1] }
+  if hp.len == 0 { hp = "127.0.0.1:8200" }
+  return strings.format(arena, "{}{}/v1/transit/keys/{}", prefix, hp, dial_kms_key)
+}
+
+fn desk_cp_addr_host(arena: *mem.Arena, props: *const json.Value) str {
+  host := svc.prop_str(arena, props, "host", "")
+  if host.len > 0 { return host }
+  bind := svc.prop_str(arena, props, "bind", "127.0.0.1")
+  if bytes.equal(bind, "0.0.0.0") || bytes.equal(bind, "::") { return "127.0.0.1" }
+  return bind
+}
+
+fn build_desk_cp_spec(arena: *mem.Arena, base_dir: str, props: *const json.Value) svc.ServiceSpec {
+  host := svc.prop_str(arena, props, "host", "")
+  is_local := host.len == 0
+  unit := svc.sanitize_ident(arena, svc.prop_str(arena, props, "name", "desk-server"))
+  default_bind: str = "0.0.0.0"
+  if is_local { default_bind = "127.0.0.1" }
+  bind := svc.prop_str(arena, props, "bind", default_bind)
+  port := svc.prop_str(arena, props, "port", "7443")
+  ui := svc.prop_bool(arena, props, "ui", true)
+  tls_cert := svc.prop_str(arena, props, "tls_cert", "")
+  tls_key := svc.prop_str(arena, props, "tls_key", "")
+
+  state_raw := svc.prop_str(arena, props, "state", "")
+  state_path: str = "/var/lib/desk/server.db"
+  if is_local {
+    if state_raw.len > 0 {
+      state_path = svc.resolve_rel(arena, base_dir, state_raw)
+    } else {
+      state_path = svc.resolve_rel(arena, base_dir, ".desk/server.db")
+    }
+  } else if state_raw.len > 0 {
+    state_path = state_raw
+  }
+
+  args := array.make<str>(arena)
+  array.push(&args, "server")
+  array.push(&args, "--bind")
+  array.push(&args, bind)
+  array.push(&args, "--port")
+  array.push(&args, port)
+  array.push(&args, "--state")
+  array.push(&args, state_path)
+  if ui { array.push(&args, "--ui") }
+
+  tok := svc.prop_str(arena, props, "token", "")
+  if tok.len > 0 {
+    array.push(&args, "--token")
+    array.push(&args, tok)
+  }
+  pg_url := svc.prop_str(arena, props, "pg_url", "")
+  if pg_url.len > 0 {
+    array.push(&args, "--pg-url")
+    array.push(&args, pg_url)
+  }
+  pub_url := svc.prop_str(arena, props, "public_url", "")
+  if pub_url.len > 0 {
+    array.push(&args, "--public-url")
+    array.push(&args, pub_url)
+  }
+  alert_wh := svc.prop_str(arena, props, "alert_webhook", "")
+  if alert_wh.len > 0 {
+    array.push(&args, "--alert-webhook")
+    array.push(&args, alert_wh)
+  }
+  audit_wh := svc.prop_str(arena, props, "audit_webhook", "")
+  if audit_wh.len > 0 {
+    array.push(&args, "--audit-webhook")
+    array.push(&args, audit_wh)
+  }
+  otlp := svc.prop_str(arena, props, "otlp_endpoint", "")
+  if otlp.len > 0 {
+    array.push(&args, "--otlp-endpoint")
+    array.push(&args, otlp)
+  }
+  policy := svc.prop_str(arena, props, "policy", "")
+  if policy.len > 0 {
+    if is_local { policy = svc.resolve_rel(arena, base_dir, policy) }
+    array.push(&args, "--policy")
+    array.push(&args, policy)
+  }
+  if tls_cert.len > 0 {
+    array.push(&args, "--tls-cert")
+    array.push(&args, tls_cert)
+  }
+  if tls_key.len > 0 {
+    array.push(&args, "--tls-key")
+    array.push(&args, tls_key)
+  }
+
+  envs := array.make<str>(arena)
+  dial_addr := svc.prop_str(arena, props, "dial_addr", "")
+  dial_tok := svc.prop_str(arena, props, "dial_token", "")
+  dial_kms := svc.prop_str(arena, props, "dial_kms_key", "")
+  if dial_addr.len > 0 {
+    array.push(&envs, strings.format(arena, "DIAL_ADDR={}", dial_addr))
+    array.push(&envs, strings.format(arena, "VAULT_ADDR={}", dial_addr))
+    array.push(&envs, strings.format(arena, "DESK_KMS_VAULT_ADDR={}", dial_addr))
+  }
+  if dial_tok.len > 0 {
+    array.push(&envs, strings.format(arena, "DIAL_TOKEN={}", dial_tok))
+    array.push(&envs, strings.format(arena, "VAULT_TOKEN={}", dial_tok))
+    array.push(&envs, strings.format(arena, "DESK_KMS_VAULT_TOKEN={}", dial_tok))
+  }
+  if dial_kms.len > 0 {
+    kms_uri := format_kms_uri(arena, dial_addr, dial_kms)
+    if kms_uri.len > 0 {
+      array.push(&envs, strings.format(arena, "DESK_KMS_KEY={}", kms_uri))
+    }
+  }
+
+  mkdirs := array.make<str>(arena)
+  st_dir := svc.dir_of(state_path)
+  if st_dir.len > 0 { array.push(&mkdirs, st_dir) }
+
+  scheme: str = "http"
+  if tls_cert.len > 0 && tls_key.len > 0 { scheme = "https" }
+  probe_host := bind
+  if bytes.equal(probe_host, "0.0.0.0") || bytes.equal(probe_host, "::") { probe_host = "127.0.0.1" }
+  hurl: str = ""
+  if is_local {
+    hurl = strings.format(arena, "{}://{}:{}/api/v1/health", scheme, probe_host, port)
+  }
+
+  return svc.ServiceSpec{
+    host: host,
+    user: svc.prop_str(arena, props, "user", ""),
+    ssh_port: svc.prop_str(arena, props, "ssh_port", ""),
+    key: svc.prop_str(arena, props, "key", ""),
+    unit_name: unit,
+    description: strings.format(arena, "Desk Control Plane ({})", unit),
+    tool_repo: "17robots/desk",
+    tool_bin_name: "desk",
+    tool_version: svc.prop_str(arena, props, "version", ""),
+    bin_override: svc.prop_str(arena, props, "bin", ""),
+    args: args.items,
+    envs: envs.items,
+    mkdir_paths: mkdirs.items,
+    health_url: hurl,
+    health_port: port,
+    health_path: "/api/v1/health",
+    accept_503: false,
+    base_dir: base_dir,
+  }
+}
+
+fn build_desk_agent_spec(arena: *mem.Arena, base_dir: str, props: *const json.Value) svc.ServiceSpec {
+  host := svc.prop_str(arena, props, "host", "")
+  is_local := host.len == 0
+  name := svc.prop_str(arena, props, "name", "")
+  sname := svc.sanitize_ident(arena, name)
+  unit := strings.format(arena, "desk-agent-{}", sname)
+  server := svc.prop_str(arena, props, "server", "")
+  tok := svc.prop_str(arena, props, "token", "")
+  default_addr: str = "127.0.0.1"
+  if !is_local { default_addr = host }
+  addr := svc.prop_str(arena, props, "address", default_addr)
+
+  state_raw := svc.prop_str(arena, props, "state", "")
+  state_path: str = strings.format(arena, "/var/lib/desk/agent-{}.db", sname)
+  if is_local {
+    if state_raw.len > 0 {
+      state_path = svc.resolve_rel(arena, base_dir, state_raw)
+    } else {
+      state_path = svc.resolve_rel(arena, base_dir, strings.format(arena, ".desk/agent-{}.db", sname))
+    }
+  } else if state_raw.len > 0 {
+    state_path = state_raw
+  }
+
+  args := array.make<str>(arena)
+  array.push(&args, "agent")
+  array.push(&args, "--server")
+  array.push(&args, server)
+  array.push(&args, "--name")
+  array.push(&args, name)
+  array.push(&args, "--address")
+  array.push(&args, addr)
+  array.push(&args, "--state")
+  array.push(&args, state_path)
+  if tok.len > 0 {
+    array.push(&args, "--token")
+    array.push(&args, tok)
+  }
+
+  labels := svc.prop_labels_csv(arena, props, "labels")
+  if labels.len > 0 {
+    array.push(&args, "--labels")
+    array.push(&args, labels)
+  }
+  cpu := svc.prop_str(arena, props, "cpu", "")
+  if cpu.len > 0 {
+    array.push(&args, "--cpu")
+    array.push(&args, cpu)
+  }
+  memory := svc.prop_str(arena, props, "memory", "")
+  if memory.len > 0 {
+    array.push(&args, "--memory")
+    array.push(&args, memory)
+  }
+  gpus := svc.prop_str(arena, props, "gpus", "")
+  if gpus.len > 0 {
+    array.push(&args, "--gpus")
+    array.push(&args, gpus)
+  }
+  gpu_model := svc.prop_str(arena, props, "gpu_model", "")
+  if gpu_model.len > 0 {
+    array.push(&args, "--gpu-model")
+    array.push(&args, gpu_model)
+  }
+  if svc.prop_bool(arena, props, "enforce_netpol", false) {
+    array.push(&args, "--enforce-netpol")
+  }
+
+  envs := array.make<str>(arena)
+  dial_addr := svc.prop_str(arena, props, "dial_addr", "")
+  dial_tok := svc.prop_str(arena, props, "dial_token", "")
+  if dial_addr.len > 0 {
+    array.push(&envs, strings.format(arena, "DIAL_ADDR={}", dial_addr))
+  }
+  if dial_tok.len > 0 {
+    array.push(&envs, strings.format(arena, "DIAL_TOKEN={}", dial_tok))
+  }
+
+  mkdirs := array.make<str>(arena)
+  st_dir := svc.dir_of(state_path)
+  if st_dir.len > 0 { array.push(&mkdirs, st_dir) }
+
+  return svc.ServiceSpec{
+    host: host,
+    user: svc.prop_str(arena, props, "user", ""),
+    ssh_port: svc.prop_str(arena, props, "ssh_port", ""),
+    key: svc.prop_str(arena, props, "key", ""),
+    unit_name: unit,
+    description: strings.format(arena, "Desk Worker Agent ({})", name),
+    tool_repo: "17robots/desk",
+    tool_bin_name: "desk",
+    tool_version: svc.prop_str(arena, props, "version", ""),
+    bin_override: svc.prop_str(arena, props, "bin", ""),
+    args: args.items,
+    envs: envs.items,
+    mkdir_paths: mkdirs.items,
+    base_dir: base_dir,
+  }
+}
+
+fn wait_agent_registered(server: str, token: str, node_name: str) {
+  if server.len == 0 || node_name.len == 0 { return }
+  base := server
+  if bytes.ends_with(base, "/") { base = base[..base.len - 1] }
+  deadline := time.deadline_after(6 * time.Second)
+  for !time.deadline_expired(&deadline) {
+    req_arena := mem.arena_alloc(0)
+    url := strings.format(req_arena, "{}/api/v1/nodes", base)
+    hdrs := array.make<http.Header>(req_arena)
+    if token.len > 0 {
+      array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(req_arena, "Bearer {}", token) })
+    }
+    pool := http.ClientPool{ tls_insecure_skip_verify: true, timeout_ns: 2 * time.Second }
+    r := http.client_fetch(req_arena, &pool, url, "GET", hdrs.items, "", 2) catch {
+      http.pool_close(&pool)
+      mem.arena_release(req_arena)
+      time.sleep(150 * time.Millisecond)
+      continue
+    }
+    http.pool_close(&pool)
+    found := r.status >= 200 && r.status < 300 && bytes.contains(r.body, strings.format(req_arena, "\"{}\"", node_name))
+    mem.arena_release(req_arena)
+    if found { return }
+    time.sleep(150 * time.Millisecond)
+  }
+}
+
+fn append_desk_target_flags(arena: *mem.Arena, args: *array.Array<[]const u8>, props: *const json.Value) {
+  server := svc.prop_str(arena, props, "server", "")
+  token := svc.prop_str(arena, props, "token", "")
+  state_dir := svc.prop_str(arena, props, "state_dir", "")
   if server.len > 0 {
     array.push(args, "--server")
     array.push(args, server)
@@ -121,7 +420,7 @@ fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DeskAp
 }
 
 fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DeskApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"desk\",\"resources\":[\"desk.apply\",\"desk.secret\"]}")
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"desk\",\"resources\":[\"desk.control_plane\",\"desk.agent\",\"desk.apply\",\"desk.secret\"]}")
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, app: *DeskApp) !io.IoErr {
@@ -134,6 +433,74 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *DeskApp) !io
   pid := json.get<str>(parsed, "provider_id") catch ""
   base_dir := json.get<str>(parsed, "base_dir") catch ""
   props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "desk.control_plane") {
+    spec := build_desk_cp_spec(arena, base_dir, props)
+    rr := svc.read_service(arena, &spec, pid)
+    if !rr.exists {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    ah := desk_cp_addr_host(arena, props)
+    port := svc.prop_str(arena, props, "port", "7443")
+    scheme: str = "http"
+    if svc.prop_str(arena, props, "tls_cert", "").len > 0 && svc.prop_str(arena, props, "tls_key", "").len > 0 {
+      scheme = "https"
+    }
+    addr := strings.format(arena, "{}://{}:{}", scheme, ah, port)
+    ui_url := strings.format(arena, "{}/ui", addr)
+    drifted_s: str = "false"
+    if rr.drifted { drifted_s = "true" }
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"addr\":{},\"ui_url\":{},\"host\":{},\"port\":{},\"mode\":{},\"unit\":{}}}}}",
+      drifted_s,
+      json.write_string(arena, pid),
+      json.write_string(arena, addr),
+      json.write_string(arena, ui_url),
+      json.write_string(arena, ah),
+      json.write_string(arena, port),
+      json.write_string(arena, rr.mode),
+      json.write_string(arena, spec.unit_name),
+    ),
+    )
+    return
+  }
+
+  if bytes.equal(kind, "desk.agent") {
+    spec := build_desk_agent_spec(arena, base_dir, props)
+    rr := svc.read_service(arena, &spec, pid)
+    if !rr.exists {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    name := svc.prop_str(arena, props, "name", "")
+    server := svc.prop_str(arena, props, "server", "")
+    host := svc.prop_str(arena, props, "host", "127.0.0.1")
+    addr := svc.prop_str(arena, props, "address", host)
+    drifted_s: str = "false"
+    if rr.drifted { drifted_s = "true" }
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"name\":{},\"server\":{},\"address\":{},\"host\":{},\"mode\":{},\"unit\":{}}}}}",
+      drifted_s,
+      json.write_string(arena, pid),
+      json.write_string(arena, name),
+      json.write_string(arena, server),
+      json.write_string(arena, addr),
+      json.write_string(arena, host),
+      json.write_string(arena, rr.mode),
+      json.write_string(arena, spec.unit_name),
+    ),
+    )
+    return
+  }
 
   if bytes.equal(kind, "desk.apply") {
     manifest := resolve_rel(arena, base_dir, json.get<str>(props, "manifest") catch "")
@@ -177,7 +544,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *DeskApp) !io
     array.push(&args, app.desk_bin)
     array.push(&args, "secret")
     array.push(&args, "list")
-    append_desk_target_flags(&args, props)
+    append_desk_target_flags(arena, &args, props)
     cap := process.capture(
       arena,
       app.desk_bin,
@@ -225,6 +592,74 @@ fn apply_desk_rpc(res: *http.Response, req: *const http.Request, app: *DeskApp) 
   base_dir := json.get<str>(parsed, "base_dir") catch ""
   props := json.object_get(parsed, "props")
 
+  if bytes.equal(kind, "desk.control_plane") {
+    spec := build_desk_cp_spec(arena, base_dir, props)
+    ar := svc.apply_service(arena, &spec)
+    if !ar.ok {
+      try send_json(res, 500, json_err(arena, ar.error))
+      return
+    }
+    ah := desk_cp_addr_host(arena, props)
+    port := svc.prop_str(arena, props, "port", "7443")
+    scheme: str = "http"
+    if svc.prop_str(arena, props, "tls_cert", "").len > 0 && svc.prop_str(arena, props, "tls_key", "").len > 0 {
+      scheme = "https"
+    }
+    addr := strings.format(arena, "{}://{}:{}", scheme, ah, port)
+    ui_url := strings.format(arena, "{}/ui", addr)
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"addr\":{},\"ui_url\":{},\"host\":{},\"port\":{},\"mode\":{},\"unit\":{}}}}}",
+      json.write_string(arena, ar.provider_id),
+      json.write_string(arena, addr),
+      json.write_string(arena, ui_url),
+      json.write_string(arena, ah),
+      json.write_string(arena, port),
+      json.write_string(arena, ar.mode),
+      json.write_string(arena, spec.unit_name),
+    ),
+    )
+    return
+  }
+
+  if bytes.equal(kind, "desk.agent") {
+    name := svc.prop_str(arena, props, "name", "")
+    server := svc.prop_str(arena, props, "server", "")
+    if name.len == 0 || server.len == 0 {
+      try send_json(res, 400, json_err(arena, "desk.agent requires props.name and props.server"))
+      return
+    }
+    spec := build_desk_agent_spec(arena, base_dir, props)
+    ar := svc.apply_service(arena, &spec)
+    if !ar.ok {
+      try send_json(res, 500, json_err(arena, ar.error))
+      return
+    }
+    tok := svc.prop_str(arena, props, "token", "")
+    wait_agent_registered(server, tok, name)
+    host := svc.prop_str(arena, props, "host", "127.0.0.1")
+    addr := svc.prop_str(arena, props, "address", host)
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"server\":{},\"address\":{},\"host\":{},\"mode\":{},\"unit\":{}}}}}",
+      json.write_string(arena, ar.provider_id),
+      json.write_string(arena, name),
+      json.write_string(arena, server),
+      json.write_string(arena, addr),
+      json.write_string(arena, host),
+      json.write_string(arena, ar.mode),
+      json.write_string(arena, spec.unit_name),
+    ),
+    )
+    return
+  }
+
   if bytes.equal(kind, "desk.apply") {
     manifest := resolve_rel(arena, base_dir, json.get<str>(props, "manifest") catch "")
     server := json.get<str>(props, "server") catch ""
@@ -244,7 +679,10 @@ fn apply_desk_rpc(res: *http.Response, req: *const http.Request, app: *DeskApp) 
     array.push(&args, app.desk_bin)
     array.push(&args, "apply")
     array.push(&args, manifest)
-    append_desk_target_flags(&args, props)
+    append_desk_target_flags(arena, &args, props)
+    if svc.prop_bool(arena, props, "locked", false) {
+      array.push(&args, "--locked")
+    }
     env_obj := json.object_get(props, "env")
 
     cap := process.capture(
@@ -293,7 +731,7 @@ fn apply_desk_rpc(res: *http.Response, req: *const http.Request, app: *DeskApp) 
     array.push(&args, "set")
     array.push(&args, name)
     array.push(&args, val)
-    append_desk_target_flags(&args, props)
+    append_desk_target_flags(arena, &args, props)
 
     cap := process.capture(
       arena,
@@ -347,15 +785,29 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *DeskApp) !
   base_dir := json.get<str>(parsed, "base_dir") catch ""
   props := json.object_get(parsed, "props")
 
+  if bytes.equal(kind, "desk.control_plane") {
+    spec := build_desk_cp_spec(arena, base_dir, props)
+    svc.delete_service(arena, &spec)
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+    return
+  }
+
+  if bytes.equal(kind, "desk.agent") {
+    spec := build_desk_agent_spec(arena, base_dir, props)
+    svc.delete_service(arena, &spec)
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+    return
+  }
+
   if bytes.equal(kind, "desk.apply") {
-    down_on_destroy := json.get<bool>(props, "down_on_destroy") catch true
+    down_on_destroy := svc.prop_bool(arena, props, "down_on_destroy", true)
     manifest := resolve_rel(arena, base_dir, json.get<str>(props, "manifest") catch "")
     if down_on_destroy && manifest.len > 0 && fs.exists(manifest) {
       args := array.make<[]const u8>(arena)
       array.push(&args, app.desk_bin)
       array.push(&args, "down")
       array.push(&args, manifest)
-      append_desk_target_flags(&args, props)
+      append_desk_target_flags(arena, &args, props)
       no_cap := process.Captured{}
       _ = process.capture(
         arena,
@@ -373,7 +825,7 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *DeskApp) !
       array.push(&args, "secret")
       array.push(&args, "rm")
       array.push(&args, name)
-      append_desk_target_flags(&args, props)
+      append_desk_target_flags(arena, &args, props)
       no_cap := process.Captured{}
       _ = process.capture(
         arena,

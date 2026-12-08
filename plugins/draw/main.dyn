@@ -1,10 +1,13 @@
 // dam-provider-draw: Pure-Dyn HTTP Provider Plugin for `dam`.
-// Invokes the standalone `draw` CLI to build OCI containers or golden VM images (AWS AMI / GCP / QEMU)
+// Invokes the standalone `draw` CLI to build OCI containers, golden VM images, or multi-target bakes
 // as first-class DAG resources inside `dam` stacks:
-//   - draw.image (props: recipe, push?, no_cache?, args?, secrets?, emit_dcf?, remove_on_destroy?)
-//   - outputs: image, image_digest, artifact_id, target, recipe_hash, context_hash, pushed
+//   - draw.image (recipe, push?, sign?, sign_key?, no_cache?, platforms?, cache_from?, cache_to?, args?, secrets?, emit_dcf?, remove_on_destroy?)
+//   - draw.bake  (file?, targets?, push?, sign?, sign_key?, no_cache?, platforms?, args?, secrets?, emit_dcf?)
+//   - draw.sbom  (recipe, out?, push?, deny_pkgs?, max_components?, inspect?, tls_verify?)
+//   - draw.verify (artifact, provenance?, public_key?, tls_verify?)
 
 use "core/bytes"
+use "core/crypto/sha256"
 use "core/io"
 use "core/parse"
 use "heap/container/array"
@@ -26,6 +29,7 @@ struct DrawApp {
 }
 
 const ProviderSchema: []const u8 = schemas.DrawProviderSchemaSrc
+const HexChars: []const u8 = "0123456789abcdef"
 
 draw_routes: [6]http.Route<DrawApp> = [
   http.get("/health", handle_health),
@@ -38,6 +42,18 @@ draw_routes: [6]http.Route<DrawApp> = [
 
 fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *DrawApp) !io.IoErr {
   try http.respond(res, ProviderSchema, http.ResponseOptions{ status: 200, content_type: "text/plain; charset=utf-8" })
+}
+
+fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
+  d: [32]u8
+  _ = sha256.sum(d[..], data)
+  buf := mem.push_array<u8>(arena, 64)
+  for i in 0..32 {
+    b := d[i]
+    buf[i * 2] = HexChars[(b >> 4) & 0x0F]
+    buf[i * 2 + 1] = HexChars[b & 0x0F]
+  }
+  return buf
 }
 
 fn trim_ascii(s: []const u8) []const u8 {
@@ -80,6 +96,26 @@ fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
 
 fn json_err(arena: *mem.Arena, msg: str) str {
   return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+fn append_multi_prop(args: *array.Array<[]const u8>, props: *const json.Value, key: str, flag: str) {
+  v := json.object_get(props, key)
+  if v == nil { return }
+  if json.is_string(v) && v.text.len > 0 {
+    array.push(args, flag)
+    array.push(args, v.text)
+    return
+  }
+  if json.is_array(v) {
+    it := v.first
+    for it != nil {
+      if json.is_string(it) && it.text.len > 0 {
+        array.push(args, flag)
+        array.push(args, it.text)
+      }
+      it = it.next
+    }
+  }
 }
 
 fn extract_after_prefix(text: []const u8, prefix: []const u8) []const u8 {
@@ -160,13 +196,299 @@ fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DrawAp
 }
 
 fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DrawApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"draw\",\"resources\":[\"draw.image\"]}")
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"draw\",\"resources\":[\"draw.image\",\"draw.bake\",\"draw.sbom\",\"draw.verify\"]}")
 }
 
 fn resolve_rel(arena: *mem.Arena, base_dir: str, p: str) str {
   if p.len == 0 || p[0] == '/' || base_dir.len == 0 || bytes.equal(base_dir, ".") { return p }
   if bytes.starts_with(p, "./") { return strings.format(arena, "{}/{}", base_dir, p[2..]) }
   return strings.format(arena, "{}/{}", base_dir, p)
+}
+
+fn count_ok_lines(output: []const u8) i64 {
+  n: i64 = 0
+  pos: usize = 0
+  for pos < output.len {
+    nl := pos
+    for nl < output.len && output[nl] != '\n' { nl += 1 }
+    line := trim_ascii(output[pos..nl])
+    pos = nl + 1
+    if bytes.starts_with(line, "[ok]") { n += 1 }
+  }
+  return n
+}
+
+// --- draw.sbom / draw.verify: supply-chain gates -----------------------------
+
+// Bool prop that may also arrive as a string (e.g. from `${input.*}`).
+fn prop_bool(props: *const json.Value, key: str, fallback: bool) bool {
+  v := json.object_get(props, key)
+  if v == nil { return fallback }
+  if json.is_bool(v) { return json.get<bool>(props, key) catch fallback }
+  if json.is_string(v) {
+    if bytes.equal(v.text, "true") { return true }
+    if bytes.equal(v.text, "false") { return false }
+  }
+  return fallback
+}
+
+// Scalar prop as text; numbers are rendered in decimal.
+fn prop_text(arena: *mem.Arena, props: *const json.Value, key: str) str {
+  v := json.object_get(props, key)
+  if v == nil { return "" }
+  if json.is_string(v) { return v.text }
+  if json.is_number(v) { return strings.format(arena, "{}", json.get<i64>(props, key) catch 0) }
+  return ""
+}
+
+fn file_sha256(arena: *mem.Arena, path: str) str {
+  if path.len == 0 || !fs.exists(path) { return "" }
+  empty_b: []u8
+  raw := fs.read_all(arena, path, 64 * mem.MiB) catch empty_b
+  return sha256_hex(arena, raw)
+}
+
+// provider_id = "<tag>|<field1>|<field2>|<field3>"; returns field n (1-based), "" when absent.
+fn pid_field(pid: str, n: usize) str {
+  idx: usize = 0
+  start: usize = 0
+  for i in 0..pid.len + 1 {
+    if i == pid.len || pid[i] == '|' {
+      if idx == n { return pid[start..i] }
+      idx += 1
+      start = i + 1
+    }
+  }
+  return ""
+}
+
+struct DrawRun {
+  ok: bool,
+  output: str,
+  error: str,
+}
+
+fn run_draw(arena: *mem.Arena, app: *const DrawApp, args: [][]const u8, timeout_secs: i64) DrawRun {
+  env_arena := mem.arena_alloc(0)
+  defer mem.arena_release(env_arena)
+  cap := process.capture(
+    arena,
+    app.draw_bin,
+    args,
+    process.Options{ environment: inherit_env(env_arena), group: true },
+    process.CaptureOptions{ timeout: timeout_secs * time.Second, output_limit: 1 * mem.MiB, error_limit: 1 * mem.MiB },
+  ) catch {
+    return DrawRun{ ok: false, error: strings.format(arena, "failed to invoke `{}`", app.draw_bin) }
+  }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = trim_ascii(cap.output) }
+    if cap.timed_out { err = strings.format(arena, "timed out after {}s", timeout_secs) }
+    return DrawRun{ ok: false, output: cap.output, error: err }
+  }
+  return DrawRun{ ok: true, output: cap.output }
+}
+
+struct SbomInfo {
+  path: str,
+  components: str,
+  sha256: str,
+}
+
+// Parses "wrote CycloneDX 1.5 SBOM -> <path> (<n> component(s), sha256=<hex>)".
+fn parse_sbom_line(output: str) SbomInfo {
+  rest := extract_after_prefix(output, "wrote CycloneDX 1.5 SBOM ->")
+  if rest.len == 0 { return SbomInfo{} }
+  paren := bytes.find(rest, " (") catch rest.len
+  info := SbomInfo{ path: trim_ascii(rest[..paren]) }
+  if paren < rest.len {
+    tail := rest[paren + 2..]
+    sp := bytes.find(tail, " ") catch tail.len
+    info.components = tail[..sp]
+    info.sha256 = extract_paren_kv(tail, "sha256=")
+  }
+  return info
+}
+
+fn sbom_outputs_json(arena: *mem.Arena, path: str, components: str, sha: str, recipe_sha: str) str {
+  comps := components
+  if comps.len == 0 { comps = "0" }
+  return strings.format(
+    arena,
+    "{{\"path\":{},\"components\":{},\"sha256\":{},\"recipe_hash\":{}}}",
+    json.write_string(arena, path),
+    comps,
+    json.write_string(arena, sha),
+    json.write_string(arena, recipe_sha),
+  )
+}
+
+fn draw_sbom_apply(res: *http.Response, arena: *mem.Arena, app: *const DrawApp, base_dir: str, props: *const json.Value) !io.IoErr {
+  recipe := resolve_rel(arena, base_dir, prop_text(arena, props, "recipe"))
+  if recipe.len == 0 || !fs.exists(recipe) {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "draw.sbom recipe '{}' not found", recipe)))
+    return
+  }
+  args := array.make<[]const u8>(arena)
+  array.push(&args, app.draw_bin)
+  array.push(&args, "sbom")
+  array.push(&args, recipe)
+  out := prop_text(arena, props, "out")
+  if out.len > 0 {
+    array.push(&args, "--out")
+    array.push(&args, resolve_rel(arena, base_dir, out))
+  }
+  if prop_bool(props, "push", false) { array.push(&args, "--push") }
+  if !prop_bool(props, "inspect", true) { array.push(&args, "--no-inspect") }
+  if !prop_bool(props, "tls_verify", true) { array.push(&args, "--no-tls-verify") }
+  append_multi_prop(&args, props, "deny_pkgs", "--deny-pkg")
+  max_c := prop_text(arena, props, "max_components")
+  if max_c.len > 0 && !bytes.equal(max_c, "0") {
+    array.push(&args, "--max-components")
+    array.push(&args, max_c)
+  }
+
+  run := run_draw(arena, app, args.items, 300)
+  if !run.ok {
+    try send_json(res, 500, json_err(arena, strings.format(arena, "draw sbom failed: {}", run.error)))
+    return
+  }
+  info := parse_sbom_line(run.output)
+  if info.path.len == 0 {
+    try send_json(res, 500, json_err(arena, "draw sbom succeeded but printed no SBOM path"))
+    return
+  }
+  path := resolve_rel(arena, base_dir, info.path)
+  sha := info.sha256
+  if sha.len == 0 { sha = file_sha256(arena, path) }
+  recipe_sha := file_sha256(arena, recipe)
+  pid := strings.format(arena, "draw-sbom|{}|{}|{}", path, sha, recipe_sha)
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"exists\":true,\"provider_id\":{},\"outputs\":{}}}",
+    json.write_string(arena, pid),
+    sbom_outputs_json(arena, path, info.components, sha, recipe_sha),
+  ),
+  )
+}
+
+// Drift when the SBOM file vanished or changed, or the recipe changed since generation.
+fn draw_sbom_read(res: *http.Response, arena: *mem.Arena, base_dir: str, pid: str, props: *const json.Value) !io.IoErr {
+  path := pid_field(pid, 1)
+  want_sha := pid_field(pid, 2)
+  want_recipe := pid_field(pid, 3)
+  if path.len == 0 || !fs.exists(path) {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    return
+  }
+  cur_sha := file_sha256(arena, path)
+  recipe_sha := file_sha256(arena, resolve_rel(arena, base_dir, prop_text(arena, props, "recipe")))
+  drifted_s: str = "false"
+  if !bytes.equal(cur_sha, want_sha) || !bytes.equal(recipe_sha, want_recipe) { drifted_s = "true" }
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{}}}",
+    drifted_s,
+    json.write_string(arena, pid),
+    sbom_outputs_json(arena, path, "0", cur_sha, recipe_sha),
+  ),
+  )
+}
+
+struct VerifyInfo {
+  ok: bool,
+  error: str,
+  subject: str,
+  primary_tag: str,
+  digest: str,
+  slsa: bool,
+}
+
+// Parses "VERIFIED[ (DSSE SLSA v1.0)]: <artifact> [<tag>] digest=<d> (...)".
+fn run_draw_verify(arena: *mem.Arena, app: *const DrawApp, base_dir: str, props: *const json.Value) VerifyInfo {
+  artifact := prop_text(arena, props, "artifact")
+  if artifact.len == 0 { return VerifyInfo{ ok: false, error: "draw.verify requires props.artifact" } }
+  local := resolve_rel(arena, base_dir, artifact)
+  if fs.exists(local) { artifact = local }
+  args := array.make<[]const u8>(arena)
+  array.push(&args, app.draw_bin)
+  array.push(&args, "verify")
+  array.push(&args, artifact)
+  if prop_bool(props, "provenance", false) { array.push(&args, "--provenance") }
+  pubk := prop_text(arena, props, "public_key")
+  if pubk.len > 0 {
+    kp := resolve_rel(arena, base_dir, pubk)
+    if fs.exists(kp) { pubk = kp }
+    array.push(&args, "--pub")
+    array.push(&args, pubk)
+  }
+  if !prop_bool(props, "tls_verify", true) { array.push(&args, "--no-tls-verify") }
+
+  run := run_draw(arena, app, args.items, 120)
+  if !run.ok { return VerifyInfo{ ok: false, error: run.error } }
+  line := extract_after_prefix(run.output, "VERIFIED")
+  info := VerifyInfo{ ok: true, slsa: bytes.starts_with(line, "(DSSE SLSA") }
+  col := bytes.find(line, ": ") catch line.len
+  if col + 2 < line.len {
+    rest := line[col + 2..]
+    lb := bytes.find(rest, " [") catch rest.len
+    info.subject = trim_ascii(rest[..lb])
+    rb := bytes.find(rest, "] ") catch rest.len
+    if lb + 2 < rb && rb < rest.len { info.primary_tag = rest[lb + 2..rb] }
+    info.digest = extract_paren_kv(rest, "digest=")
+  }
+  return info
+}
+
+fn verify_outputs_json(arena: *mem.Arena, v: *const VerifyInfo) str {
+  slsa_s: str = "false"
+  if v.slsa { slsa_s = "true" }
+  return strings.format(
+    arena,
+    "{{\"subject\":{},\"primary_tag\":{},\"digest\":{},\"slsa_verified\":{}}}",
+    json.write_string(arena, v.subject),
+    json.write_string(arena, v.primary_tag),
+    json.write_string(arena, v.digest),
+    slsa_s,
+  )
+}
+
+fn draw_verify_apply(res: *http.Response, arena: *mem.Arena, app: *const DrawApp, base_dir: str, props: *const json.Value) !io.IoErr {
+  v := run_draw_verify(arena, app, base_dir, props)
+  if !v.ok {
+    try send_json(res, 500, json_err(arena, strings.format(arena, "draw verify failed: {}", v.error)))
+    return
+  }
+  pid := strings.format(arena, "draw-verify|{}|{}", prop_text(arena, props, "artifact"), v.digest)
+  try send_json(
+    res,
+    200,
+    strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, pid), verify_outputs_json(arena, &v)),
+  )
+}
+
+// Re-verifies on every plan: a failed check or a changed digest (e.g. a re-pointed tag) is drift.
+fn draw_verify_read(res: *http.Response, arena: *mem.Arena, app: *const DrawApp, base_dir: str, pid: str, props: *const json.Value) !io.IoErr {
+  v := run_draw_verify(arena, app, base_dir, props)
+  drifted_s: str = "false"
+  if !v.ok || !bytes.equal(v.digest, pid_field(pid, 2)) { drifted_s = "true" }
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{}}}",
+    drifted_s,
+    json.write_string(arena, pid),
+    verify_outputs_json(arena, &v),
+  ),
+  )
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, app: *DrawApp) !io.IoErr {
@@ -179,6 +501,46 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *DrawApp) !io
   pid := json.get<str>(parsed, "provider_id") catch ""
   base_dir := json.get<str>(parsed, "base_dir") catch ""
   props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "draw.sbom") {
+    try draw_sbom_read(res, arena, base_dir, pid, props)
+    return
+  }
+  if bytes.equal(kind, "draw.verify") {
+    try draw_verify_read(res, arena, app, base_dir, pid, props)
+    return
+  }
+
+  if bytes.equal(kind, "draw.bake") {
+    raw_file := json.get<str>(props, "file") catch "bake.dcf"
+    if raw_file.len == 0 { raw_file = "bake.dcf" }
+    bake_file := resolve_rel(arena, base_dir, raw_file)
+    if !fs.exists(bake_file) {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      return
+    }
+    empty_b: []u8
+    raw := fs.read_all(arena, bake_file, 2 * mem.MiB) catch empty_b
+    bhash := sha256_hex(arena, raw)
+    expected_pid := strings.format(arena, "draw-bake|{}|{}", bake_file, bhash)
+    drifted := !bytes.equal(pid, expected_pid)
+    drifted_s: str = "false"
+    if drifted { drifted_s = "true" }
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"file\":{},\"bake_hash\":{}}}}}",
+      drifted_s,
+      json.write_string(arena, pid),
+      json.write_string(arena, bake_file),
+      json.write_string(arena, bhash),
+    ),
+    )
+    return
+  }
+
   if !bytes.equal(kind, "draw.image") {
     try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
     return
@@ -262,6 +624,99 @@ fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, app: *DrawA
   kind := json.get<str>(parsed, "kind") catch ""
   base_dir := json.get<str>(parsed, "base_dir") catch ""
   props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "draw.sbom") {
+    try draw_sbom_apply(res, arena, app, base_dir, props)
+    return
+  }
+  if bytes.equal(kind, "draw.verify") {
+    try draw_verify_apply(res, arena, app, base_dir, props)
+    return
+  }
+
+  if bytes.equal(kind, "draw.bake") {
+    raw_file := json.get<str>(props, "file") catch "bake.dcf"
+    if raw_file.len == 0 { raw_file = "bake.dcf" }
+    bake_file := resolve_rel(arena, base_dir, raw_file)
+    if !fs.exists(bake_file) {
+      try send_json(res, 400, json_err(arena, strings.format(arena, "draw bake file '{}' not found", bake_file)))
+      return
+    }
+    empty_b: []u8
+    raw := fs.read_all(arena, bake_file, 2 * mem.MiB) catch empty_b
+    bhash := sha256_hex(arena, raw)
+
+    args := array.make<[]const u8>(arena)
+    array.push(&args, app.draw_bin)
+    array.push(&args, "bake")
+    array.push(&args, bake_file)
+    append_multi_prop(&args, props, "targets", "--target")
+    push_on := json.get<bool>(props, "push") catch false
+    if push_on { array.push(&args, "--push") }
+    if json.get<bool>(props, "sign") catch false { array.push(&args, "--sign") }
+    skey := json.get<str>(props, "sign_key") catch ""
+    if skey.len > 0 {
+      array.push(&args, "--key")
+      array.push(&args, resolve_rel(arena, base_dir, skey))
+    }
+    if json.get<bool>(props, "no_cache") catch false { array.push(&args, "--no-cache") }
+    append_multi_prop(&args, props, "platforms", "--platform")
+    emit_dcf := resolve_rel(arena, base_dir, json.get<str>(props, "emit_dcf") catch "")
+    if emit_dcf.len > 0 {
+      array.push(&args, "--emit-dcf")
+      array.push(&args, emit_dcf)
+    }
+    bargs := json.object_get(props, "args")
+    if json.is_object(bargs) {
+      it := bargs.first
+      for it != nil {
+        if it.key.len > 0 && json.is_string(it) {
+          array.push(&args, "--arg")
+          array.push(&args, strings.format(arena, "{}={}", it.key, it.text))
+        }
+        it = it.next
+      }
+    }
+    append_multi_prop(&args, props, "secrets", "--secret")
+
+    env_arena := mem.arena_alloc(0)
+    defer mem.arena_release(env_arena)
+    cap := process.capture(
+      arena,
+      app.draw_bin,
+      args.items,
+      process.Options{ environment: inherit_env(env_arena), group: true },
+      process.CaptureOptions{ timeout: 900 * time.Second, output_limit: 2 * mem.MiB, error_limit: 1 * mem.MiB },
+    ) catch {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "failed to invoke `{}`", app.draw_bin)))
+      return
+    }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+      err := trim_ascii(cap.errors)
+      if err.len == 0 { err = trim_ascii(cap.output) }
+      try send_json(res, 500, json_err(arena, strings.format(arena, "draw bake failed: {}", err)))
+      return
+    }
+    built_n := count_ok_lines(cap.output)
+    pushed_s: str = "false"
+    if push_on { pushed_s = "true" }
+    pid := strings.format(arena, "draw-bake|{}|{}", bake_file, bhash)
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"file\":{},\"bake_hash\":{},\"targets_built\":{},\"pushed\":{}}}}}",
+      json.write_string(arena, pid),
+      json.write_string(arena, bake_file),
+      json.write_string(arena, bhash),
+      built_n,
+      json.write_string(arena, pushed_s),
+    ),
+    )
+    return
+  }
+
   if !bytes.equal(kind, "draw.image") {
     try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
     return
@@ -279,9 +734,20 @@ fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, app: *DrawA
   if json.get<bool>(props, "push") catch false {
     array.push(&args, "--push")
   }
+  if json.get<bool>(props, "sign") catch false {
+    array.push(&args, "--sign")
+  }
+  skey := json.get<str>(props, "sign_key") catch ""
+  if skey.len > 0 {
+    array.push(&args, "--key")
+    array.push(&args, resolve_rel(arena, base_dir, skey))
+  }
   if json.get<bool>(props, "no_cache") catch false {
     array.push(&args, "--no-cache")
   }
+  append_multi_prop(&args, props, "platforms", "--platform")
+  append_multi_prop(&args, props, "cache_from", "--cache-from")
+  append_multi_prop(&args, props, "cache_to", "--cache-to")
   emit_dcf := resolve_rel(arena, base_dir, json.get<str>(props, "emit_dcf") catch "")
   if emit_dcf.len > 0 {
     array.push(&args, "--emit-dcf")
@@ -298,17 +764,7 @@ fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, app: *DrawA
       it = it.next
     }
   }
-  secs := json.object_get(props, "secrets")
-  if json.is_array(secs) {
-    it := secs.first
-    for it != nil {
-      if json.is_string(it) && it.text.len > 0 {
-        array.push(&args, "--secret")
-        array.push(&args, it.text)
-      }
-      it = it.next
-    }
-  }
+  append_multi_prop(&args, props, "secrets", "--secret")
 
   cap := process.capture(
     arena,
@@ -415,25 +871,28 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DrawApp) 
     try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
     return
   }
+  kind := json.get<str>(parsed, "kind") catch ""
   pid := json.get<str>(parsed, "provider_id") catch ""
   props := json.object_get(parsed, "props")
-  remove_img := json.get<bool>(props, "remove_on_destroy") catch false
-  if remove_img {
-    prev := parse_provider_id(pid)
-    if prev.ok && bytes.equal(prev.target, "oci") && prev.image.len > 0 {
-      empty: []u8
-      cli := process.find_executable(arena, "podman") catch empty
-      if cli.len == 0 { cli = process.find_executable(arena, "docker") catch empty }
-      if cli.len > 0 {
-        rargs: [4][]const u8 = [cli, "rmi", "-f", prev.image]
-        no_cap := process.Captured{}
-        _ = process.capture(
-          arena,
-          cli,
-          rargs[..],
-          process.Options{ environment: inherit_env(arena), group: true },
-          process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
-        ) catch no_cap
+  if bytes.equal(kind, "draw.image") {
+    remove_img := json.get<bool>(props, "remove_on_destroy") catch false
+    if remove_img {
+      prev := parse_provider_id(pid)
+      if prev.ok && bytes.equal(prev.target, "oci") && prev.image.len > 0 {
+        empty: []u8
+        cli := process.find_executable(arena, "podman") catch empty
+        if cli.len == 0 { cli = process.find_executable(arena, "docker") catch empty }
+        if cli.len > 0 {
+          rargs: [4][]const u8 = [cli, "rmi", "-f", prev.image]
+          no_cap := process.Captured{}
+          _ = process.capture(
+            arena,
+            cli,
+            rargs[..],
+            process.Options{ environment: inherit_env(arena), group: true },
+            process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+          ) catch no_cap
+        }
       }
     }
   }

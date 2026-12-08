@@ -155,12 +155,40 @@ fn find_state(list: []const ResourceState, address: str) *const ResourceState {
   return nil
 }
 
-fn build_live_outputs_map(arena: *mem.Arena, states: []const ResourceState) array.Array<ResourceOutputsEntry> {
+// Stores `value` under an internal secret, or drops the secret when `value` is empty.
+fn save_internal_secret(arena: *mem.Arena, store: *const StateStore, kind: str, address: str, value: str) bool {
+  if value.len == 0 {
+    delete_internal_secret(store, kind, address)
+    return true
+  }
+  put_internal_secret(arena, store, kind, address, value) catch { return false }
+  return true
+}
+
+// State keeps a redacted props snapshot when secrets were involved; delete calls
+// need the real values (tokens etc.), which live encrypted in the secrets table.
+fn state_for_delete(arena: *mem.Arena, store: *const StateStore, st: *const ResourceState) *const ResourceState {
+  if st == nil { return st }
+  full := get_internal_secret(arena, store, "props", st.address)
+  if full.len == 0 { return st }
+  cp := mem.push<ResourceState>(arena)
+  cp.* = st.*
+  cp.props_dcf = full
+  return cp
+}
+
+fn build_live_outputs_map(arena: *mem.Arena, store: *const StateStore, states: []const ResourceState) array.Array<ResourceOutputsEntry> {
   out := array.make<ResourceOutputsEntry>(arena)
   for st in states {
+    eph: *const dcf.Value = nil
+    if store != nil {
+      eph_dcf := get_internal_secret(arena, store, "ephemeral", st.address)
+      if eph_dcf.len > 0 { eph = parse_stored_dcf(arena, eph_dcf) }
+    }
     array.push(&out, ResourceOutputsEntry{
       address: st.address,
       outputs: parse_stored_dcf(arena, st.outputs_dcf),
+      ephemeral_outputs: eph,
     })
   }
   return out
@@ -439,7 +467,7 @@ pub fn plan_stack_opts(
     }
   }
   tracked := tracked_arr.items
-  live_outs := build_live_outputs_map(arena, tracked)
+  live_outs := build_live_outputs_map(arena, store, tracked)
   for de in ds_res.entries { array.push(&live_outs, de) }
 
   // 1. Pre-evaluate desired resources in topological order and fan out live `provider_read` calls in parallel.
@@ -748,6 +776,8 @@ struct ApplyTask {
   prev_provider_id: str,
   desired_props: *const dcf.Value,
   props_for_state_dcf: str,
+  // Unmasked props, set only when props_for_state_dcf is redacted.
+  full_props_dcf: str,
   desired_hash: str,
   worker_arena: *mem.Arena,
   ready_lock: sync.Mutex,
@@ -873,7 +903,7 @@ pub fn apply_stack_opts(
   if !graph.ok { return ApplyResult{ plan: plan, ok: false, error: graph.error } }
 
   tracked := list_resources(arena, store) catch []
-  live_outs := build_live_outputs_map(arena, tracked)
+  live_outs := build_live_outputs_map(arena, store, tracked)
   for de in ds_res.entries { array.push(&live_outs, de) }
 
   created: usize = 0
@@ -908,9 +938,13 @@ pub fn apply_stack_opts(
 
       // Redacted snapshot stored in SQLite when sensitive values were used so plaintext secrets stay out of state.
       props_for_state := effective_val
+      full_props_dcf: str = ""
       if eval_res.has_sensitive {
         masked := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, false, true)
-        if masked.ok { props_for_state = masked.value }
+        if masked.ok {
+          props_for_state = masked.value
+          full_props_dcf = dcf.format_value(arena, effective_val)
+        }
       }
       desired_hash := compute_props_hash(arena, spec, effective_val)
 
@@ -941,10 +975,11 @@ pub fn apply_stack_opts(
           is_create: need_create,
           is_replace: need_replace,
           create_before_destroy: spec.lifecycle.create_before_destroy,
-          prev_state: prev,
+          prev_state: state_for_delete(arena, store, prev),
           prev_provider_id: prev_pid,
           desired_props: effective_val,
           props_for_state_dcf: dcf.format_value(arena, props_for_state),
+          full_props_dcf: full_props_dcf,
           desired_hash: desired_hash,
           worker_arena: mem.arena_alloc(0),
           ready_lock: sync.mutex(),
@@ -995,8 +1030,9 @@ pub fn apply_stack_opts(
       outs_dcf := dcf.format_value(arena, t.res.outputs)
       outs_copy := parse_stored_dcf(arena, outs_dcf)
       eph_copy: *const dcf.Value = nil
+      eph_dcf: str = ""
       if t.res.ephemeral_outputs != nil && dcf.kind(t.res.ephemeral_outputs) == .Table {
-        eph_dcf := dcf.format_value(arena, t.res.ephemeral_outputs)
+        eph_dcf = dcf.format_value(arena, t.res.ephemeral_outputs)
         eph_copy = parse_stored_dcf(arena, eph_dcf)
       }
       mem.arena_release(t.worker_arena)
@@ -1015,6 +1051,12 @@ pub fn apply_stack_opts(
       put_resource(store, &rec) catch {
         if layer_err.len == 0 {
           layer_err = strings.format(arena, "failed to save state for '{}'", t.address)
+        }
+        continue
+      }
+      if !save_internal_secret(arena, store, "ephemeral", t.address, eph_dcf) || !save_internal_secret(arena, store, "props", t.address, t.full_props_dcf) {
+        if layer_err.len == 0 {
+          layer_err = strings.format(arena, "failed to save encrypted secrets for '{}'", t.address)
         }
         continue
       }
@@ -1045,7 +1087,7 @@ pub fn apply_stack_opts(
       i -= 1
       st := &tracked[i]
       if find_resource_spec(stack, st.address) == nil {
-        del := provider_delete(arena, stack, st)
+        del := provider_delete(arena, stack, state_for_delete(arena, store, st))
         if !del.ok {
           return ApplyResult{
             plan: plan,
@@ -1186,7 +1228,7 @@ pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *c
       i -= 1
       st := &tracked[i]
       if find_resource_spec(stack, st.address) != nil { continue }
-      del := provider_delete(arena, stack, st)
+      del := provider_delete(arena, stack, state_for_delete(arena, store, st))
       if !del.ok {
         return DestroyResult{
           destroyed: destroyed,
@@ -1210,7 +1252,7 @@ pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *c
         if st == nil { continue }
         array.push(&tasks, DestroyTask{
           stack: stack,
-          state: st,
+          state: state_for_delete(arena, store, st),
           worker_arena: mem.arena_alloc(0),
           ready_lock: sync.mutex(),
         })
@@ -1271,7 +1313,7 @@ pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *c
     for i > 0 {
       i -= 1
       st := &remaining[i]
-      del := provider_delete(arena, stack, st)
+      del := provider_delete(arena, stack, state_for_delete(arena, store, st))
       if !del.ok {
         return DestroyResult{
           destroyed: destroyed,

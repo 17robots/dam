@@ -1,0 +1,645 @@
+// Shared dual-mode (local + remote SSH systemd) service host for dam's 17robots providers
+// (`dial.server`, `desk.control_plane`, `desk.agent`, `door.server`).
+//
+// Omit `host` -> runs locally as a detached background daemon (`setsid`/`nohup`) tracked by PID/log
+//               under `<base_dir>/.dam/services/<unit>.pid` with live HTTP health polling.
+// Set `host`  -> provisions over SSH as a managed systemd service (`/etc/systemd/system/<unit>.service`),
+//               optionally installing the pinned binary from GitHub Releases and uploading config files.
+
+use "core/bytes"
+use "core/crypto/sha256"
+use "core/io"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/time"
+
+pub struct ServiceSpec {
+  host: str,
+  user: str,
+  ssh_port: str,
+  key: str,
+  unit_name: str,
+  description: str,
+  tool_repo: str,
+  tool_bin_name: str,
+  tool_version: str,
+  bin_override: str,
+  args: []const str,
+  envs: []const str,
+  mkdir_paths: []const str,
+  upload_remote_path: str,
+  upload_content: []const u8,
+  health_url: str,
+  health_port: str,
+  health_path: str,
+  accept_503: bool,
+  base_dir: str,
+}
+
+pub struct ServiceApplyResult {
+  ok: bool,
+  error: str,
+  mode: str,
+  provider_id: str,
+  config_sha256: str,
+}
+
+pub struct ServiceReadResult {
+  exists: bool,
+  drifted: bool,
+  mode: str,
+}
+
+pub fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
+  d: [32]u8
+  _ = sha256.sum(d[..], data)
+  hex := "0123456789abcdef"
+  out := mem.push_bytes(arena, 64)
+  for i in 0..32 {
+    out[i * 2] = hex[(d[i] >> 4) & 0x0F]
+    out[i * 2 + 1] = hex[d[i] & 0x0F]
+  }
+  return out
+}
+
+pub fn sanitize_ident(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{}
+  for i in 0..s.len {
+    c := s[i]
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+      strings.append_byte(arena, &b, c)
+    } else {
+      strings.append_byte(arena, &b, '_')
+    }
+  }
+  res := strings.bytes(&b)
+  if res.len == 0 { return "service" }
+  return res
+}
+
+pub fn sh_quote(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{}
+  strings.append_byte(arena, &b, '\'')
+  for i in 0..s.len {
+    if s[i] == '\'' {
+      strings.append(arena, &b, "'\\''")
+    } else {
+      strings.append_byte(arena, &b, s[i])
+    }
+  }
+  strings.append_byte(arena, &b, '\'')
+  return strings.bytes(&b)
+}
+
+pub fn dir_of(path: str) str {
+  if path.len == 0 { return "" }
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return ""
+}
+
+pub fn resolve_rel(arena: *mem.Arena, base_dir: str, p: str) str {
+  if p.len == 0 || p[0] == '/' || base_dir.len == 0 || bytes.equal(base_dir, ".") { return p }
+  if bytes.starts_with(p, "./") { return strings.format(arena, "{}/{}", base_dir, p[2..]) }
+  return strings.format(arena, "{}/{}", base_dir, p)
+}
+
+pub fn prop_str(arena: *mem.Arena, obj: *const json.Value, key: str, fallback: str) str {
+  if obj == nil { return fallback }
+  s := json.get<str>(obj, key) catch ""
+  if s.len > 0 { return s }
+  v := json.object_get(obj, key)
+  if v == nil { return fallback }
+  if json.is_string(v) { return v.text }
+  if json.is_number(v) { return strings.format(arena, "{}", json.get<i64>(obj, key) catch 0) }
+  if json.is_bool(v) {
+    if json.get<bool>(obj, key) catch false { return "true" }
+    return "false"
+  }
+  return fallback
+}
+
+pub fn prop_bool(arena: *mem.Arena, obj: *const json.Value, key: str, fallback: bool) bool {
+  if obj == nil { return fallback }
+  v := json.object_get(obj, key)
+  if v == nil { return fallback }
+  if json.is_bool(v) { return json.get<bool>(obj, key) catch fallback }
+  s := prop_str(arena, obj, key, "")
+  if bytes.equal(s, "true") || bytes.equal(s, "1") { return true }
+  if bytes.equal(s, "false") || bytes.equal(s, "0") { return false }
+  return fallback
+}
+
+pub fn prop_labels_csv(arena: *mem.Arena, obj: *const json.Value, key: str) str {
+  if obj == nil { return "" }
+  v := json.object_get(obj, key)
+  if v != nil && json.is_object(v) {
+    b := strings.Builder{}
+    n: usize = 0
+    it := v.first
+    for it != nil {
+      if it.key.len > 0 && (json.is_string(it) || json.is_number(it) || json.is_bool(it)) {
+        if n > 0 { strings.append(arena, &b, ",") }
+        strings.append(arena, &b, strings.format(arena, "{}={}", it.key, it.text))
+        n += 1
+      }
+      it = it.next
+    }
+    return strings.bytes(&b)
+  }
+  return prop_str(arena, obj, key, "")
+}
+
+pub fn prop_str_list(arena: *mem.Arena, obj: *const json.Value, key: str) []str {
+  out := array.make<str>(arena)
+  if obj == nil { return out.items }
+  v := json.object_get(obj, key)
+  if v == nil { return out.items }
+  if json.is_string(v) && v.text.len > 0 {
+    array.push(&out, v.text)
+    return out.items
+  }
+  if json.is_array(v) {
+    it := v.first
+    for it != nil {
+      if (json.is_string(it) || json.is_number(it)) && it.text.len > 0 {
+        array.push(&out, it.text)
+      }
+      it = it.next
+    }
+  }
+  return out.items
+}
+
+pub fn build_exec_line(arena: *mem.Arena, bin_path: str, args: []const str) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, sh_quote(arena, bin_path))
+  for a in args {
+    strings.append_byte(arena, &b, ' ')
+    strings.append(arena, &b, sh_quote(arena, a))
+  }
+  return strings.bytes(&b)
+}
+
+fn systemd_escape_env(arena: *mem.Arena, kv: str) str {
+  b := strings.Builder{}
+  for i in 0..kv.len {
+    if kv[i] == '"' || kv[i] == '\\' {
+      strings.append_byte(arena, &b, '\\')
+    }
+    strings.append_byte(arena, &b, kv[i])
+  }
+  return strings.bytes(&b)
+}
+
+pub fn render_systemd_unit(
+  arena: *mem.Arena,
+  unit_name: str,
+  desc: str,
+  exec_start: str,
+  envs: []const str,
+) str {
+  d := desc
+  if d.len == 0 { d = strings.format(arena, "dam managed service ({})", unit_name) }
+  b := strings.Builder{}
+  strings.append(arena, &b, "# Managed by dam — do not edit manually\n")
+  strings.append(arena, &b, "[Unit]\n")
+  strings.append(arena, &b, strings.format(arena, "Description={}\n", d))
+  strings.append(arena, &b, "After=network-online.target\nWants=network-online.target\n\n")
+  strings.append(arena, &b, "[Service]\nType=simple\n")
+  for e in envs {
+    if e.len > 0 {
+      strings.append(arena, &b, strings.format(arena, "Environment=\"{}\"\n", systemd_escape_env(arena, e)))
+    }
+  }
+  strings.append(arena, &b, strings.format(arena, "ExecStart={}\n", exec_start))
+  strings.append(arena, &b, "Restart=always\nRestartSec=3\nLimitNOFILE=65536\n\n")
+  strings.append(arena, &b, "[Install]\nWantedBy=multi-user.target\n")
+  return strings.bytes(&b)
+}
+
+pub fn build_install_snippet(arena: *mem.Arena, repo: str, ver: str, bin_name: str) str {
+  if repo.len == 0 || ver.len == 0 || bin_name.len == 0 { return "" }
+  return strings.format(
+    arena,
+    "if [ ! -x /usr/local/bin/{} ] || ! /usr/local/bin/{} version 2>/dev/null | grep -q '{}'; then ARCH=$(uname -m); [ \"$ARCH\" = \"aarch64\" ] && LBL=linux-aarch64 || LBL=linux-x86_64; TMPD=$(mktemp -d); curl -fsSL \"https://github.com/{}/releases/download/v{}/{}-{}-${{LBL}}.tar.gz\" | tar -xz -C \"$TMPD\"; install -m 755 \"$TMPD/{}-{}-${{LBL}}/bin/{}\" /usr/local/bin/{}; rm -rf \"$TMPD\"; fi; ",
+    bin_name,
+    bin_name,
+    ver,
+    repo,
+    ver,
+    bin_name,
+    ver,
+    bin_name,
+    ver,
+    bin_name,
+    bin_name,
+  )
+}
+
+fn inherit_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  keys: [9]str = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "CONTAINER_HOST",
+    "SSL_CERT_FILE",
+  ]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return list.items
+}
+
+fn run_local_sh(arena: *mem.Arena, script: str, detached: bool) process.Captured!io.IoErr {
+  argv: [3][]const u8 = ["/bin/sh", "-c", script]
+  return try process.capture(
+    arena,
+    "/bin/sh",
+    argv[..],
+    process.Options{ environment: inherit_env(arena), group: !detached },
+    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+  )
+}
+
+fn run_ssh(
+  arena: *mem.Arena,
+  host: str,
+  user: str,
+  ssh_port: str,
+  key: str,
+  remote_cmd: str,
+) process.Captured!io.IoErr {
+  empty: []u8
+  ssh_bin: str = process.find_executable(arena, "ssh") catch empty
+  if ssh_bin.len == 0 { ssh_bin = "/usr/bin/ssh" }
+
+  args := array.make<[]const u8>(arena)
+  array.push(&args, ssh_bin)
+  array.push(&args, "-o")
+  array.push(&args, "BatchMode=yes")
+  array.push(&args, "-o")
+  array.push(&args, "StrictHostKeyChecking=accept-new")
+  array.push(&args, "-o")
+  array.push(&args, "ConnectTimeout=10")
+  if ssh_port.len > 0 {
+    array.push(&args, "-p")
+    array.push(&args, ssh_port)
+  }
+  if key.len > 0 {
+    array.push(&args, "-i")
+    array.push(&args, key)
+  }
+  target := host
+  if user.len > 0 { target = strings.format(arena, "{}@{}", user, host) }
+  array.push(&args, target)
+  array.push(&args, remote_cmd)
+
+  return try process.capture(
+    arena,
+    ssh_bin,
+    args.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 },
+  )
+}
+
+fn local_svc_dir(arena: *mem.Arena, base_dir: str) str {
+  if base_dir.len > 0 && !bytes.equal(base_dir, ".") {
+    return strings.format(arena, "{}/.dam/services", base_dir)
+  }
+  return ".dam/services"
+}
+
+fn local_pid_file(arena: *mem.Arena, base_dir: str, unit_name: str) str {
+  return strings.format(arena, "{}/{}.pid", local_svc_dir(arena, base_dir), sanitize_ident(arena, unit_name))
+}
+
+fn local_log_file(arena: *mem.Arena, base_dir: str, unit_name: str) str {
+  return strings.format(arena, "{}/{}.log", local_svc_dir(arena, base_dir), sanitize_ident(arena, unit_name))
+}
+
+fn probe_http_health(url: str, accept_503: bool) bool {
+  if url.len == 0 { return true }
+  req_arena := mem.arena_alloc(0)
+  defer mem.arena_release(req_arena)
+  pool := http.ClientPool{ tls_insecure_skip_verify: true, timeout_ns: 2 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [0]http.Header
+  r := http.client_fetch(req_arena, &pool, strings.clone(req_arena, url), "GET", hdrs[..], "", 2) catch {
+    return false
+  }
+  if r.status >= 200 && r.status < 300 { return true }
+  if accept_503 && r.status == 503 { return true }
+  return false
+}
+
+fn local_pid_alive(arena: *mem.Arena, pid_file: str) bool {
+  if !fs.exists(pid_file) { return false }
+  cmd := strings.format(arena, "P=$(cat {} 2>/dev/null || true); [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null", sh_quote(arena, pid_file))
+  cap := run_local_sh(arena, cmd, false) catch { return false }
+  return cap.exit.finished && cap.exit.code == 0
+}
+
+fn extract_cfg_hash(pid: str) str {
+  // provider_id format: "<mode>|<unit>|<cfg_hash>"
+  first_bar: usize = pid.len
+  second_bar: usize = pid.len
+  for i in 0..pid.len {
+    if pid[i] == '|' {
+      if first_bar == pid.len {
+        first_bar = i
+      } else {
+        second_bar = i
+        break
+      }
+    }
+  }
+  if second_bar + 1 < pid.len { return pid[second_bar + 1..] }
+  return ""
+}
+
+// Shell function `dam_stop PID`: TERM the service, and when it leads its own
+// session (local launches use setsid) everything it spawned in that session,
+// e.g. desk agent workloads. Mirrors systemd's KillMode=control-group so a
+// local stop leaves no orphans. Escalates to KILL after ~2s.
+const StopFnSh := "dam_stop() { P=\"$1\"; S=$(ps -o sid= -p \"$P\" 2>/dev/null | tr -d ' '); G=0; [ \"$S\" = \"$P\" ] && command -v pkill >/dev/null 2>&1 && G=1; kill \"$P\" 2>/dev/null || true; [ $G = 1 ] && pkill -TERM -s \"$P\" 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ $G = 1 ]; then pgrep -s \"$P\" >/dev/null 2>&1 || break; else kill -0 \"$P\" 2>/dev/null || break; fi; sleep 0.1; done; kill -9 \"$P\" 2>/dev/null || true; [ $G = 1 ] && pkill -KILL -s \"$P\" 2>/dev/null; return 0; }; "
+
+pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyResult {
+  unit := sanitize_ident(arena, spec.unit_name)
+  cfg_hash: str = ""
+  if spec.upload_content.len > 0 {
+    cfg_hash = sha256_hex(arena, spec.upload_content)
+  }
+
+  // --- LOCAL MODE ---
+  if spec.host.len == 0 {
+    bin_path := spec.bin_override
+    if bin_path.len == 0 {
+      empty: []u8
+      found := process.find_executable(arena, spec.tool_bin_name) catch empty
+      if found.len > 0 {
+        bin_path = found
+      } else {
+        bin_path = spec.tool_bin_name
+      }
+    }
+
+    sdir := local_svc_dir(arena, spec.base_dir)
+    _ = fs.make_directory_all(sdir) catch {}
+    for mp in spec.mkdir_paths {
+      if mp.len > 0 {
+        _ = fs.make_directory_all(mp) catch {}
+      }
+    }
+
+    pid_file := local_pid_file(arena, spec.base_dir, unit)
+    log_file := local_log_file(arena, spec.base_dir, unit)
+
+    // Build env prefix: `env 'K=V' ...`
+    env_b := strings.Builder{}
+    if spec.envs.len > 0 {
+      strings.append(arena, &env_b, "env ")
+      for e in spec.envs {
+        if e.len > 0 {
+          strings.append(arena, &env_b, sh_quote(arena, e))
+          strings.append_byte(arena, &env_b, ' ')
+        }
+      }
+    }
+    exec_cmd := build_exec_line(arena, bin_path, spec.args)
+    q_pid := sh_quote(arena, pid_file)
+    q_log := sh_quote(arena, log_file)
+
+    // Stop any previous PID cleanly, then launch detached with setsid (Linux) / nohup (macOS).
+    script := strings.format(
+      arena,
+      "{}if [ -f {} ]; then OP=$(cat {} 2>/dev/null || true); if [ -n \"$OP\" ]; then dam_stop \"$OP\"; fi; rm -f {}; fi; : > {}; if command -v setsid >/dev/null 2>&1; then setsid {}{} >>{} 2>&1 </dev/null & else nohup {}{} >>{} 2>&1 </dev/null & fi; echo $! > {}",
+      StopFnSh,
+      q_pid,
+      q_pid,
+      q_pid,
+      q_log,
+      strings.bytes(&env_b),
+      exec_cmd,
+      q_log,
+      strings.bytes(&env_b),
+      exec_cmd,
+      q_log,
+      q_pid,
+    )
+
+    cap := run_local_sh(arena, script, true) catch {
+      return ServiceApplyResult{ ok: false, error: strings.format(arena, "failed to launch local service '{}'", unit), mode: "local" }
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      err := trim_ascii(cap.errors)
+      if err.len == 0 { err = trim_ascii(cap.output) }
+      return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}' failed to start: {}", unit, err), mode: "local" }
+    }
+
+    // Poll health or verify process stays alive
+    if spec.health_url.len > 0 {
+      deadline := time.deadline_after(10 * time.Second)
+      healthy := false
+      for !time.deadline_expired(&deadline) {
+        if probe_http_health(spec.health_url, spec.accept_503) {
+          healthy = true
+          break
+        }
+        if !local_pid_alive(arena, pid_file) { break }
+        time.sleep(100 * time.Millisecond)
+      }
+      if !healthy {
+        empty_b: []u8
+        log_tail := trim_ascii(fs.read_all(arena, log_file, 4096) catch empty_b)
+        if log_tail.len > 0 {
+          return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}' failed health check ({}): {}", unit, spec.health_url, log_tail), mode: "local" }
+        }
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}' did not become healthy at {}", unit, spec.health_url), mode: "local" }
+      }
+    } else {
+      time.sleep(250 * time.Millisecond)
+      if !local_pid_alive(arena, pid_file) {
+        empty_b: []u8
+        log_tail := trim_ascii(fs.read_all(arena, log_file, 4096) catch empty_b)
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}' exited immediately: {}", unit, log_tail), mode: "local" }
+      }
+    }
+
+    pid := strings.format(arena, "local|{}|{}", unit, cfg_hash)
+    return ServiceApplyResult{ ok: true, mode: "local", provider_id: pid, config_sha256: cfg_hash }
+  }
+
+  // --- REMOTE SSH SYSTEMD MODE ---
+  bin_path := spec.bin_override
+  if bin_path.len == 0 {
+    bin_path = strings.format(arena, "/usr/local/bin/{}", spec.tool_bin_name)
+  }
+
+  install_sn := ""
+  if spec.tool_version.len > 0 {
+    install_sn = build_install_snippet(arena, spec.tool_repo, spec.tool_version, spec.tool_bin_name)
+  }
+
+  mkdir_sn := strings.Builder{}
+  for mp in spec.mkdir_paths {
+    if mp.len > 0 {
+      strings.append(arena, &mkdir_sn, strings.format(arena, "mkdir -p {}; ", sh_quote(arena, mp)))
+    }
+  }
+
+  upload_sn := ""
+  if spec.upload_remote_path.len > 0 && spec.upload_content.len > 0 {
+    up_dir := dir_of(spec.upload_remote_path)
+    ub64 := base64.encode(arena, spec.upload_content)
+    if up_dir.len > 0 {
+      upload_sn = strings.format(arena, "mkdir -p {}; printf '%s' '{}' | base64 -d > {}; ", sh_quote(arena, up_dir), ub64, sh_quote(arena, spec.upload_remote_path))
+    } else {
+      upload_sn = strings.format(arena, "printf '%s' '{}' | base64 -d > {}; ", ub64, sh_quote(arena, spec.upload_remote_path))
+    }
+  }
+
+  exec_cmd := build_exec_line(arena, bin_path, spec.args)
+  unit_src := render_systemd_unit(arena, unit, spec.description, exec_cmd, spec.envs)
+  unit_b64 := base64.encode(arena, unit_src)
+
+  // Also build fallback env prefix for non-systemd remote hosts
+  env_b := strings.Builder{}
+  if spec.envs.len > 0 {
+    strings.append(arena, &env_b, "env ")
+    for e in spec.envs {
+      if e.len > 0 {
+        strings.append(arena, &env_b, sh_quote(arena, e))
+        strings.append_byte(arena, &env_b, ' ')
+      }
+    }
+  }
+
+  remote_cmd := strings.format(
+    arena,
+    "set -e; {}{}{}if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '%s' '{}' | base64 -d > '/etc/systemd/system/{}.service' && systemctl daemon-reload && systemctl enable '{}' && systemctl restart '{}'; else if [ -f '/tmp/dam-{}.pid' ]; then kill $(cat '/tmp/dam-{}.pid') 2>/dev/null || true; fi; setsid {}{} >'/tmp/dam-{}.log' 2>&1 </dev/null & echo $! > '/tmp/dam-{}.pid'; fi",
+    install_sn,
+    strings.bytes(&mkdir_sn),
+    upload_sn,
+    unit_b64,
+    unit,
+    unit,
+    unit,
+    unit,
+    unit,
+    strings.bytes(&env_b),
+    exec_cmd,
+    unit,
+    unit,
+  )
+
+  cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, remote_cmd) catch {
+    return ServiceApplyResult{ ok: false, error: strings.format(arena, "failed to provision remote service '{}' on {}", unit, spec.host), mode: "ssh" }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = trim_ascii(cap.output) }
+    return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}' on {} failed: {}", unit, spec.host, err), mode: "ssh" }
+  }
+
+  pid := strings.format(arena, "ssh:{}|{}|{}", spec.host, unit, cfg_hash)
+  return ServiceApplyResult{ ok: true, mode: "ssh", provider_id: pid, config_sha256: cfg_hash }
+}
+
+pub fn read_service(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) ServiceReadResult {
+  unit := sanitize_ident(arena, spec.unit_name)
+  cfg_hash: str = ""
+  if spec.upload_content.len > 0 {
+    cfg_hash = sha256_hex(arena, spec.upload_content)
+  }
+  prev_hash := extract_cfg_hash(prev_pid)
+
+  if spec.host.len == 0 {
+    pid_file := local_pid_file(arena, spec.base_dir, unit)
+    alive := local_pid_alive(arena, pid_file)
+    if !alive { return ServiceReadResult{ exists: false, drifted: true, mode: "local" } }
+    if spec.health_url.len > 0 && !probe_http_health(spec.health_url, spec.accept_503) {
+      return ServiceReadResult{ exists: false, drifted: true, mode: "local" }
+    }
+    drifted := cfg_hash.len > 0 && !bytes.equal(cfg_hash, prev_hash)
+    return ServiceReadResult{ exists: true, drifted: drifted, mode: "local" }
+  }
+
+  chk := strings.format(
+    arena,
+    "if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl is-active --quiet '{}'; else [ -f '/tmp/dam-{}.pid' ] && kill -0 $(cat '/tmp/dam-{}.pid') 2>/dev/null; fi",
+    unit,
+    unit,
+    unit,
+  )
+  cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, chk) catch {
+    return ServiceReadResult{ exists: false, drifted: true, mode: "ssh" }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    return ServiceReadResult{ exists: false, drifted: true, mode: "ssh" }
+  }
+  drifted := cfg_hash.len > 0 && !bytes.equal(cfg_hash, prev_hash)
+  return ServiceReadResult{ exists: true, drifted: drifted, mode: "ssh" }
+}
+
+pub fn delete_service(arena: *mem.Arena, spec: *const ServiceSpec) {
+  unit := sanitize_ident(arena, spec.unit_name)
+  no_cap := process.Captured{}
+
+  if spec.host.len == 0 {
+    pid_file := local_pid_file(arena, spec.base_dir, unit)
+    log_file := local_log_file(arena, spec.base_dir, unit)
+    q_pid := sh_quote(arena, pid_file)
+    q_log := sh_quote(arena, log_file)
+    cmd := strings.format(
+      arena,
+      "{}if [ -f {} ]; then P=$(cat {} 2>/dev/null || true); if [ -n \"$P\" ]; then dam_stop \"$P\"; fi; rm -f {}; fi; rm -f {}",
+      StopFnSh,
+      q_pid,
+      q_pid,
+      q_pid,
+      q_log,
+    )
+    _ = run_local_sh(arena, cmd, false) catch no_cap
+    return
+  }
+
+  stop_cmd := strings.format(
+    arena,
+    "if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl disable --now '{}' 2>/dev/null || true; rm -f '/etc/systemd/system/{}.service' && systemctl daemon-reload 2>/dev/null || true; fi; if [ -f '/tmp/dam-{}.pid' ]; then kill $(cat '/tmp/dam-{}.pid') 2>/dev/null || true; rm -f '/tmp/dam-{}.pid' '/tmp/dam-{}.log'; fi",
+    unit,
+    unit,
+    unit,
+    unit,
+    unit,
+    unit,
+  )
+  _ = run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, stop_cmd) catch no_cap
+}

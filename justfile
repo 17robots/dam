@@ -35,6 +35,7 @@ build:
     {{dyn}} build plugins/draw --output build/dam-provider-draw
     {{dyn}} build plugins/desk --output build/dam-provider-desk
     {{dyn}} build plugins/dial --output build/dam-provider-dial
+    {{dyn}} build plugins/door --output build/dam-provider-door
     {{dyn}} build plugins/tf --output build/dam-provider-tf
     {{dyn}} build plugins/desk_operator --output build/dam-operator-bridge
 
@@ -50,6 +51,7 @@ release:
     {{dyn}} build plugins/draw --release --output build/dam-provider-draw
     {{dyn}} build plugins/desk --release --output build/dam-provider-desk
     {{dyn}} build plugins/dial --release --output build/dam-provider-dial
+    {{dyn}} build plugins/door --release --output build/dam-provider-door
     {{dyn}} build plugins/tf --release --output build/dam-provider-tf
     {{dyn}} build plugins/desk_operator --release --output build/dam-operator-bridge
 
@@ -64,6 +66,8 @@ install: release
     install -m 755 build/dam-provider-gcp ~/.local/bin/dam-provider-gcp
     install -m 755 build/dam-provider-draw ~/.local/bin/dam-provider-draw
     install -m 755 build/dam-provider-desk ~/.local/bin/dam-provider-desk
+    install -m 755 build/dam-provider-dial ~/.local/bin/dam-provider-dial
+    install -m 755 build/dam-provider-door ~/.local/bin/dam-provider-door
     install -m 755 build/dam-provider-tf ~/.local/bin/dam-provider-tf
     install -m 755 build/dam-operator-bridge ~/.local/bin/dam-operator-bridge
     ~/.local/bin/dam schemas
@@ -80,6 +84,9 @@ fmt:
     {{dyn}} fmt plugins/gcp
     {{dyn}} fmt plugins/draw
     {{dyn}} fmt plugins/desk
+    {{dyn}} fmt plugins/dial
+    {{dyn}} fmt plugins/door
+    {{dyn}} fmt plugins/service_host
     {{dyn}} fmt plugins/desk_operator
 
 # Build the static documentation site into build/site

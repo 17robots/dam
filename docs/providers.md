@@ -148,7 +148,7 @@ Declaratively run and configure a [Dial](https://17robots.github.io/dial/) secre
 - `desk.control_plane` — run `desk server` locally or over SSH (`host?`, `bind?`, `port?`, `ui?`, `token?`, `state?`, `pg_url?`, `dial_addr?`, `dial_token?`, `dial_kms_key?`, `alert_webhook?`, `audit_webhook?`, `version?` → outputs `addr`, `ui_url`)
 - `desk.agent` — join a local or remote Linux worker node (`host?`, `name`, `server`, `token`, `address?`, `labels?` map, `cpu?`, `memory?`, `gpus?`, `gpu_model?`, `dial_addr?`, `dial_token?`, `version?`)
 - `desk.apply` — reconcile a `cluster.dcf` workload manifest (`manifest`, `server?`, `token?`, `locked?`, `env?`, `down_on_destroy?`)
-- `desk.secret` — manage AEAD-encrypted secrets (`name`, `value`, `server?`, `token?`)
+- `desk.secret` — manage AEAD-encrypted secrets (`name`, `value`, `server?`, `token?`). With desk 0.19.1 or later the value reaches the desk CLI through an environment variable (`--value-env`), and with 0.19.0 or later `desk.apply` and `desk.secret` pass `token` as `DESK_TOKEN`, so neither shows in `ps`. Older or `installed` desk binaries still get them as arguments.
 
 ### Door Provider (`dam-provider-door`)
 

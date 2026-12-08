@@ -27,15 +27,23 @@ use svc "../service_host"
 struct DeskApp {
   /// desk CLI used for desk.apply / desk.secret: resolved per request from `version`.
   desk_bin: str,
+  /// Resolved release version of desk_bin; "" when unknown (an installed or fallback binary).
+  version: str,
   /// Set when the requested version cannot be resolved.
   error: str,
+}
+
+/// Whether the desk CLI is a known release at or after `min`. An unknown version keeps the
+/// older flag-based calls, since an older binary would ignore the newer environment variables.
+fn desk_at_least(app: *const DeskApp, min: str) bool {
+  return app.version.len > 0 && svc.compare_versions(app.version, min) >= 0
 }
 
 // Picks the desk CLI for one request (newest release by default; see service_host/tools.dyn).
 // When `strict` is false (delete), resolution failures fall back to the startup binary.
 fn request_app(arena: *mem.Arena, base: *const DeskApp, props: *const json.Value, strict: bool) DeskApp {
   tb := svc.resolve_tool(arena, "17robots/desk", "desk", svc.prop_str(arena, props, "version", ""))
-  if tb.ok { return DeskApp{ desk_bin: tb.path } }
+  if tb.ok { return DeskApp{ desk_bin: tb.path, version: tb.version } }
   if !strict { return DeskApp{ desk_bin: base.desk_bin } }
   return DeskApp{ desk_bin: base.desk_bin, error: tb.error }
 }
@@ -76,7 +84,7 @@ fn trim_ascii(s: []const u8) []const u8 {
   return s[a..b]
 }
 
-fn inherit_env_with_overrides(arena: *mem.Arena, env_obj: *const json.Value) [][]const u8 {
+fn inherit_env_with_overrides(arena: *mem.Arena, env_obj: *const json.Value, extra: []const []const u8) [][]const u8 {
   list := array.make<[]const u8>(arena)
   keys: [11]str = [
     "PATH",
@@ -92,9 +100,11 @@ fn inherit_env_with_overrides(arena: *mem.Arena, env_obj: *const json.Value) [][
     "DIAL_TOKEN",
   ]
   for k in keys {
+    if env_list_sets(extra, k) { continue }
     val := process.environment(arena, k) catch { continue }
     array.push(&list, strings.format(arena, "{}={}", k, val))
   }
+  for e in extra { array.push(&list, e) }
   if env_obj != nil && json.is_object(env_obj) {
     it := env_obj.first
     for it != nil {
@@ -105,6 +115,14 @@ fn inherit_env_with_overrides(arena: *mem.Arena, env_obj: *const json.Value) [][
     }
   }
   return list.items
+}
+
+// Whether `entries` (KEY=VALUE) sets `key`.
+fn env_list_sets(entries: []const []const u8, key: str) bool {
+  for e in entries {
+    if e.len > key.len && e[key.len] == '=' && bytes.equal(e[..key.len], key) { return true }
+  }
+  return false
 }
 
 fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
@@ -409,7 +427,9 @@ fn wait_agent_registered(server: str, token: str, node_name: str) {
   }
 }
 
-fn append_desk_target_flags(arena: *mem.Arena, args: *array.Array<[]const u8>, props: *const json.Value) {
+// Adds --server/--state-dir, and the token: as DESK_TOKEN in `envs` for desk >= 0.19.0 (so it
+// stays out of the process arguments), otherwise as --token.
+fn append_desk_target_flags(arena: *mem.Arena, args: *array.Array<[]const u8>, props: *const json.Value, app: *const DeskApp, envs: *array.Array<[]const u8>) {
   server := svc.prop_str(arena, props, "server", "")
   token := svc.prop_str(arena, props, "token", "")
   state_dir := svc.prop_str(arena, props, "state_dir", "")
@@ -418,8 +438,12 @@ fn append_desk_target_flags(arena: *mem.Arena, args: *array.Array<[]const u8>, p
     array.push(args, server)
   }
   if token.len > 0 {
-    array.push(args, "--token")
-    array.push(args, token)
+    if desk_at_least(app, "0.19.0") {
+      array.push(envs, strings.format(arena, "DESK_TOKEN={}", token))
+    } else {
+      array.push(args, "--token")
+      array.push(args, token)
+    }
   }
   if state_dir.len > 0 {
     array.push(args, "--state-dir")
@@ -563,12 +587,13 @@ fn handle_read(res: *http.Response, req: *const http.Request, base_app: *DeskApp
     array.push(&args, app.desk_bin)
     array.push(&args, "secret")
     array.push(&args, "list")
-    append_desk_target_flags(arena, &args, props)
+    xenv := array.make<[]const u8>(arena)
+    append_desk_target_flags(arena, &args, props, app, &xenv)
     cap := process.capture(
       arena,
       app.desk_bin,
       args.items,
-      process.Options{ environment: inherit_env_with_overrides(arena, nil), group: true },
+      process.Options{ environment: inherit_env_with_overrides(arena, nil, xenv.items), group: true },
       process.CaptureOptions{ timeout: 15 * time.Second, output_limit: 64 * 1024, error_limit: 16 * 1024 },
     ) catch {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
@@ -704,7 +729,8 @@ fn apply_desk_rpc(res: *http.Response, req: *const http.Request, base_app: *Desk
     array.push(&args, app.desk_bin)
     array.push(&args, "apply")
     array.push(&args, manifest)
-    append_desk_target_flags(arena, &args, props)
+    xenv := array.make<[]const u8>(arena)
+    append_desk_target_flags(arena, &args, props, app, &xenv)
     if svc.prop_bool(arena, props, "locked", false) {
       array.push(&args, "--locked")
     }
@@ -714,7 +740,7 @@ fn apply_desk_rpc(res: *http.Response, req: *const http.Request, base_app: *Desk
       arena,
       app.desk_bin,
       args.items,
-      process.Options{ environment: inherit_env_with_overrides(arena, env_obj), group: true },
+      process.Options{ environment: inherit_env_with_overrides(arena, env_obj, xenv.items), group: true },
       process.CaptureOptions{ timeout: 300 * time.Second, output_limit: 512 * 1024, error_limit: 256 * 1024 },
     ) catch {
       try send_json(res, 500, json_err(arena, strings.format(arena, "failed to invoke `{}`", app.desk_bin)))
@@ -755,14 +781,22 @@ fn apply_desk_rpc(res: *http.Response, req: *const http.Request, base_app: *Desk
     array.push(&args, "secret")
     array.push(&args, "set")
     array.push(&args, name)
-    array.push(&args, val)
-    append_desk_target_flags(arena, &args, props)
+    xenv := array.make<[]const u8>(arena)
+    // desk >= 0.19.1 reads the value from the environment, keeping it out of `ps`.
+    if desk_at_least(app, "0.19.1") {
+      array.push(&args, "--value-env")
+      array.push(&args, "DAM_DESK_SECRET_VALUE")
+      array.push(&xenv, strings.format(arena, "DAM_DESK_SECRET_VALUE={}", val))
+    } else {
+      array.push(&args, val)
+    }
+    append_desk_target_flags(arena, &args, props, app, &xenv)
 
     cap := process.capture(
       arena,
       app.desk_bin,
       args.items,
-      process.Options{ environment: inherit_env_with_overrides(arena, nil), group: true },
+      process.Options{ environment: inherit_env_with_overrides(arena, nil, xenv.items), group: true },
       process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
     ) catch {
       try send_json(res, 500, json_err(arena, strings.format(arena, "failed to invoke `{}`", app.desk_bin)))
@@ -834,13 +868,14 @@ fn handle_delete(res: *http.Response, req: *const http.Request, base_app: *DeskA
       array.push(&args, app.desk_bin)
       array.push(&args, "down")
       array.push(&args, manifest)
-      append_desk_target_flags(arena, &args, props)
+      xenv := array.make<[]const u8>(arena)
+      append_desk_target_flags(arena, &args, props, app, &xenv)
       no_cap := process.Captured{}
       _ = process.capture(
         arena,
         app.desk_bin,
         args.items,
-        process.Options{ environment: inherit_env_with_overrides(arena, nil), group: true },
+        process.Options{ environment: inherit_env_with_overrides(arena, nil, xenv.items), group: true },
         process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
       ) catch no_cap
     }
@@ -852,13 +887,14 @@ fn handle_delete(res: *http.Response, req: *const http.Request, base_app: *DeskA
       array.push(&args, "secret")
       array.push(&args, "rm")
       array.push(&args, name)
-      append_desk_target_flags(arena, &args, props)
+      xenv := array.make<[]const u8>(arena)
+      append_desk_target_flags(arena, &args, props, app, &xenv)
       no_cap := process.Captured{}
       _ = process.capture(
         arena,
         app.desk_bin,
         args.items,
-        process.Options{ environment: inherit_env_with_overrides(arena, nil), group: true },
+        process.Options{ environment: inherit_env_with_overrides(arena, nil, xenv.items), group: true },
         process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 16 * 1024, error_limit: 16 * 1024 },
       ) catch no_cap
     }

@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import posixpath
-import re
 import shutil
 import subprocess
 import sys
@@ -66,10 +65,11 @@ class PageInspector(HTMLParser):
 
 
 def current_version():
-    text = (ROOT / "cli/cli.dyn").read_text(encoding="utf-8")
-    m = re.search(r'pub const Version:\s*str\s*=\s*"([^"]+)"', text)
-    assert m, "could not find Version constant in cli/cli.dyn"
-    return m.group(1)
+    version = (ROOT / "core/VERSION").read_text(encoding="utf-8").strip()
+    if version.startswith("v"):
+        version = version[1:]
+    assert version, "core/VERSION is empty"
+    return version
 
 
 def main():

@@ -19,12 +19,12 @@ echo "==> 1. version / validate / graph"
 "$DAM" version
 "$DAM" validate examples/local_stack.dcf
 "$DAM" validate examples/prod_stack.dcf
-"$DAM" graph examples/local_stack.dcf | grep -q '1. root_dir'
-"$DAM" graph examples/local_stack.dcf --dot | grep -q '"root_dir" -> "app_banner"'
+"$DAM" graph examples/local_stack.dcf | grep '1. root_dir' >/dev/null
+"$DAM" graph examples/local_stack.dcf --dot | grep '"root_dir" -> "app_banner"' >/dev/null
 
 echo "==> 2. encrypted secrets"
 "$DAM" secret set deploy_token "tok-super-secret" --state "$STATE_DB"
-"$DAM" secret list --state "$STATE_DB" | grep -q 'deploy_token'
+"$DAM" secret list --state "$STATE_DB" | grep 'deploy_token' >/dev/null
 GOT="$("$DAM" secret get deploy_token --state "$STATE_DB")"
 [[ "$GOT" == "tok-super-secret" ]]
 
@@ -165,7 +165,7 @@ outputs {
 DCF
 
 echo "==> 4. plan & apply (with --vars-file + --var override + HTTP provider)"
-"$DAM" plan "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB" | grep -q '5 create'
+"$DAM" plan "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB" | grep '5 create' >/dev/null
 "$DAM" apply "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB"
 
 grep -q 'vpc_id = cloud-vpc-vpc-01' "$TMP_DIR/out/prod/nodes.dcf"
@@ -175,23 +175,25 @@ grep -q 'token=tok-super-secret' "$TMP_DIR/out/prod/token.txt"
 echo "==> 5. verify outputs --dcf is valid DCF and state never leaks secrets"
 "$DAM" output --dcf --state "$STATE_DB" > "$TMP_DIR/exported.dcf"
 grep -q 'vm_ip = "10.0.1.42"' "$TMP_DIR/exported.dcf"
-"$DAM" state list --state "$STATE_DB" | grep -q 'app_vm.*cloud.vm.*ready'
-"$DAM" state show token_file --state "$STATE_DB" | grep -qv 'tok-super-secret'
+"$DAM" state list --state "$STATE_DB" | grep 'app_vm.*cloud.vm.*ready' >/dev/null
+if "$DAM" state show token_file --state "$STATE_DB" | grep 'tok-super-secret' >/dev/null; then
+  echo "secret value leaked into state show" >&2; exit 1
+fi
 
 echo "==> 6. idempotent plan (0 changes)"
-"$DAM" plan "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB" | grep -q '0 create, 0 update, 0 drift, 0 destroy, 5 unchanged'
+"$DAM" plan "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB" | grep '0 create, 0 update, 0 drift, 0 destroy, 5 unchanged' >/dev/null
 
 echo "==> 7. external drift detection & repair"
 echo "drifted-content" > "$TMP_DIR/out/prod/token.txt"
-"$DAM" refresh "$TMP_DIR/stack.dcf" --state "$STATE_DB" | grep -q '1 drifted'
-"$DAM" plan "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB" | grep -q '1 drift'
+"$DAM" refresh "$TMP_DIR/stack.dcf" --state "$STATE_DB" | grep '1 drifted' >/dev/null
+"$DAM" plan "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB" | grep '1 drift' >/dev/null
 "$DAM" apply "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB"
 grep -q 'token=tok-super-secret' "$TMP_DIR/out/prod/token.txt"
 
 echo "==> 8. reverse-DAG destroy"
-"$DAM" destroy "$TMP_DIR/stack.dcf" --state "$STATE_DB" | grep -q 'destroyed 5 resource'
+"$DAM" destroy "$TMP_DIR/stack.dcf" --state "$STATE_DB" | grep 'destroyed 5 resource' >/dev/null
 [[ ! -e "$TMP_DIR/out/prod" ]]
-"$DAM" state list --state "$STATE_DB" | grep -q 'State is empty.'
-"$DAM" history --state "$STATE_DB" | grep -q 'action=destroy'
+"$DAM" state list --state "$STATE_DB" | grep 'State is empty.' >/dev/null
+"$DAM" history --state "$STATE_DB" | grep 'action=destroy' >/dev/null
 
 echo "DAM SMOKE TEST PASSED!"

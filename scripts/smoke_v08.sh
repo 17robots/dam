@@ -80,9 +80,9 @@ sleep 0.4
 
 echo "==> [2/5] Testing saved plan (--out plan.json -> apply plan.json) + stale plan rejection + workspaces"
 cd "$TMP"
-"$DAM" workspace new staging | grep -q "switched to workspace 'staging'"
-"$DAM" workspace show | grep -q "staging"
-"$DAM" workspace list | grep -q "\* staging"
+"$DAM" workspace new staging | grep "switched to workspace 'staging'" >/dev/null
+"$DAM" workspace show | grep "staging" >/dev/null
+"$DAM" workspace list | grep "\* staging" >/dev/null
 
 cat > "$TMP/stack.dcf" <<EOF
 name = v08-demo
@@ -150,9 +150,9 @@ resources {
   }
 }
 EOF
-"$DAM" plan "$TMP/stack_moved.dcf" | grep -q "1 move"
-"$DAM" apply "$TMP/stack_moved.dcf" | grep -q "created 0, updated 0, destroyed 0"
-"$DAM" state list | grep -q "root_dir"
+"$DAM" plan "$TMP/stack_moved.dcf" | grep "1 move" >/dev/null
+"$DAM" apply "$TMP/stack_moved.dcf" | grep "created 0, updated 0, destroyed 0" >/dev/null
+"$DAM" state list | grep "root_dir" >/dev/null
 echo "PASS: Declarative moved block migrated state with zero destroy/recreate"
 
 echo "==> [4/5] Testing S3-compatible remote state backend (SigV4 lock + pull + push)"
@@ -230,11 +230,11 @@ EOF
 AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" apply "$TMP/aws_core.dcf" --state "$TMP/aws.db"
 OUTS="$("$DAM" output --dcf --state "$TMP/aws.db")"
 echo "$OUTS"
-echo "$OUTS" | grep -q 'ami_id = .*ami-ubuntu-2404'
-echo "$OUTS" | grep -q 'vpc_id = .*vpc-12345'
-echo "$OUTS" | grep -q 'subnet_id = .*subnet-abc'
-echo "$OUTS" | grep -q 'sg_id = .*sg-999'
-echo "$OUTS" | grep -q 'role_arn = .*arn:aws:iam::123456789012:role/app-role'
+echo "$OUTS" | grep 'ami_id = .*ami-ubuntu-2404' >/dev/null
+echo "$OUTS" | grep 'vpc_id = .*vpc-12345' >/dev/null
+echo "$OUTS" | grep 'subnet_id = .*subnet-abc' >/dev/null
+echo "$OUTS" | grep 'sg_id = .*sg-999' >/dev/null
+echo "$OUTS" | grep 'role_arn = .*arn:aws:iam::123456789012:role/app-role' >/dev/null
 AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" destroy "$TMP/aws_core.dcf" --state "$TMP/aws.db"
 echo "PASS: AWS VPC + Subnet + Security Group + IAM Role + data aws.ami verified!"
 echo ""

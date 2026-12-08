@@ -198,15 +198,15 @@ for _ in $(seq 1 100); do
   sleep 0.2
 done
 [ $ok = 1 ] || fail "desk workload not serving"
-echo "$out" | grep -q '"has_secret": true' || fail "workload did not get its dial secret: $out"
+echo "$out" | grep '"has_secret": true' >/dev/null || fail "workload did not get its dial secret: $out"
 echo "workload: $out"
 if command -v sqlite3 >/dev/null 2>&1; then
-  if sqlite3 .dam/state.db .dump | grep -q "v019-dial-root\|v019-desk-tok\|v019-door-tok"; then
+  if sqlite3 .dam/state.db .dump | grep "v019-dial-root\|v019-desk-tok\|v019-door-tok" >/dev/null; then
     fail "sensitive input stored in plain text"
   fi
   echo "state: no plaintext tokens"
 fi
-plan_changes | grep -q "0 create, 0 update, 0 drift, 0 destroy" || fail "re-plan not idempotent: $(plan_changes)"
+plan_changes | grep "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || fail "re-plan not idempotent: $(plan_changes)"
 dam destroy ./infra.dcf | tail -1
 for p in 18200 19200 17443 18088; do
   if curl -fsS --max-time 1 "http://127.0.0.1:$p/" >/dev/null 2>&1; then fail "port $p still listening after destroy"; fi
@@ -272,9 +272,9 @@ EOF
   sed -i.bak "s|@VERSION@|$VERSION_LINE|" infra.dcf && rm -f infra.dcf.bak
   dam validate ./infra.dcf
   dam apply ./infra.dcf | tail -1
-  plan_changes | grep -q "0 create, 0 update, 0 drift, 0 destroy" || fail "draw re-plan not idempotent"
+  plan_changes | grep "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || fail "draw re-plan not idempotent"
   echo " " >> sbom/app.cdx.json
-  dam plan ./infra.dcf | grep -q "app_sbom" || fail "tampered SBOM not detected"
+  dam plan ./infra.dcf | grep "app_sbom" >/dev/null || fail "tampered SBOM not detected"
   dam apply ./infra.dcf | tail -1
   cp keys/draw.key.pub keys/good.pub
   sed -e 's/gate-demo/other/; s#./keys/draw.key#./keys/other.key#' app.dcf > other.dcf
@@ -282,11 +282,11 @@ EOF
   "$dam_draw" build other.dcf --dry-run >/dev/null 2>&1 || true
   cp keys/other.key.pub keys/draw.key.pub
   out=$(dam apply ./infra.dcf --replace app_verify 2>&1 || true)
-  echo "$out" | grep -q "draw verify failed" || fail "verify gate did not block a wrong key"
+  echo "$out" | grep "draw verify failed" >/dev/null || fail "verify gate did not block a wrong key"
   cp keys/good.pub keys/draw.key.pub
   sed -i.bak 's/max_components = 500/max_components = 1/' infra.dcf
   out=$(dam apply ./infra.dcf 2>&1 || true)
-  echo "$out" | grep -q "draw sbom failed" || fail "sbom gate did not block"
+  echo "$out" | grep "draw sbom failed" >/dev/null || fail "sbom gate did not block"
   sed -i.bak 's/max_components = 1/max_components = 500/' infra.dcf && rm -f infra.dcf.bak
   dam destroy ./infra.dcf | tail -1
   echo "draw gates OK"
@@ -318,15 +318,15 @@ EOF
   [ -n "$latest" ] || fail "cannot look up the latest dial release"
   older=$(curl -fsSL "https://api.github.com/repos/17robots/dial/releases?per_page=5" | python3 -c 'import json,sys; t=[r["tag_name"].lstrip("v") for r in json.load(sys.stdin)]; print(t[1] if len(t)>1 else t[0])')
   stack "version = \"$older\""; dam apply ./infra.dcf | tail -1
-  running | grep -q "/dial/$older/dial" || fail "pinned $older is not the running binary: $(running)"
+  running | grep "/dial/$older/dial" >/dev/null || fail "pinned $older is not the running binary: $(running)"
   stack ""
-  dam plan ./infra.dcf | grep -q "dial" || fail "unpinning did not show drift"
+  dam plan ./infra.dcf | grep "dial" >/dev/null || fail "unpinning did not show drift"
   dam apply ./infra.dcf | tail -1
-  running | grep -q "/dial/$latest/dial" || fail "latest $latest is not the running binary: $(running)"
-  plan_changes | grep -q "0 create, 0 update, 0 drift, 0 destroy" || fail "versions re-plan not idempotent"
+  running | grep "/dial/$latest/dial" >/dev/null || fail "latest $latest is not the running binary: $(running)"
+  plan_changes | grep "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || fail "versions re-plan not idempotent"
   stack 'version = "0.0.1"'
   out=$(dam apply ./infra.dcf 2>&1 || true)
-  echo "$out" | grep -q "unavailable" || fail "bad pin did not fail clearly: $out"
+  echo "$out" | grep "unavailable" >/dev/null || fail "bad pin did not fail clearly: $out"
   stack ""; dam destroy ./infra.dcf | tail -1
   echo "versions OK ($older -> $latest)"
 fi

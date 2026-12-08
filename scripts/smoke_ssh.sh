@@ -91,7 +91,7 @@ ${3:-}
 EOF
 }
 plan_tail() { dam plan ./infra.dcf 2>&1 | tail -1; }
-idempotent() { plan_tail | grep -q "0 create, 0 update, 0 drift, 0 destroy" || fail "$1: re-plan not idempotent: $(plan_tail)"; }
+idempotent() { plan_tail | grep "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || fail "$1: re-plan not idempotent: $(plan_tail)"; }
 healthy() { curl -fsS "http://127.0.0.1:$1$2" >/dev/null || fail "port $1 not healthy"; }
 
 echo "### 1. dial.server as root"
@@ -104,11 +104,11 @@ idempotent "root"
 older=$(curl -fsSL "https://api.github.com/repos/17robots/dial/releases?per_page=5" |
   python3 -c 'import json,sys; t=[r["tag_name"].lstrip("v") for r in json.load(sys.stdin)]; print(t[1])')
 stack root "version = \"$older\""
-plan_tail | grep -q "1 drift" || fail "version pin did not show drift"
+plan_tail | grep "1 drift" >/dev/null || fail "version pin did not show drift"
 dam apply ./infra.dcf | tail -1
-on_host '/usr/local/bin/dial version' | grep -q " $older" || fail "remote dial was not changed to $older"
+on_host '/usr/local/bin/dial version' | grep " $older" >/dev/null || fail "remote dial was not changed to $older"
 on_host 'systemctl stop dial'
-plan_tail | grep -q "1 drift" || fail "stopped service did not show drift"
+plan_tail | grep "1 drift" >/dev/null || fail "stopped service did not show drift"
 dam apply ./infra.dcf | tail -1
 on_host 'systemctl is-active --quiet dial' || fail "apply did not restart the stopped service"
 dam destroy ./infra.dcf | tail -1
@@ -155,10 +155,10 @@ on_host 'systemctl is-active --quiet desk-server && systemctl is-active --quiet 
 nodes=""
 for _ in $(seq 1 20); do
   nodes=$(curl -fsS -H "Authorization: Bearer smoke-desk-token" http://127.0.0.1:17600/api/v1/nodes 2>/dev/null || true)
-  echo "$nodes" | grep -q edge-1 && break
+  echo "$nodes" | grep edge-1 >/dev/null && break
   sleep 1
 done
-echo "$nodes" | grep -q edge-1 || fail "remote desk agent did not register: $nodes"
+echo "$nodes" | grep edge-1 >/dev/null || fail "remote desk agent did not register: $nodes"
 idempotent "deploy"
 on_host 'systemctl restart dial'
 sleep 2
@@ -204,8 +204,8 @@ resources {
 }
 EOF
 dam apply ./infra.dcf | tail -1
-on_host 'stat -c %U /home/deploy/notes.txt' | grep -q '^deploy$' || fail "ssh.file without sudo should be owned by the login user"
-on_host 'cat /etc/dam-banner' | grep -q 'managed by dam' || fail "ssh.file with sudo = true did not write /etc"
+on_host 'stat -c %U /home/deploy/notes.txt' | grep '^deploy$' >/dev/null || fail "ssh.file without sudo should be owned by the login user"
+on_host 'cat /etc/dam-banner' | grep 'managed by dam' >/dev/null || fail "ssh.file with sudo = true did not write /etc"
 on_host 'systemctl is-active --quiet dam-ticker' || fail "ssh.systemd_unit not active"
 idempotent "ssh kinds"
 dam destroy ./infra.dcf | tail -1
@@ -216,8 +216,8 @@ echo "### 4. sudo that needs a password"
 on_host 'rm /etc/sudoers.d/deploy'
 stack deploy ''
 out=$(dam apply ./infra.dcf 2>&1 || true)
-echo "$out" | grep -q "a password is required" || fail "expected a clear sudo error, got: $(echo "$out" | tail -1)"
-echo "$out" | grep -q "post-quantum" && fail "ssh notices leaked into the error"
+echo "$out" | grep "a password is required" >/dev/null || fail "expected a clear sudo error, got: $(echo "$out" | tail -1)"
+echo "$out" | grep "post-quantum" >/dev/null && fail "ssh notices leaked into the error"
 rm -f infra.dcf
 echo "sudo error OK"
 

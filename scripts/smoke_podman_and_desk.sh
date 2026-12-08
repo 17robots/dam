@@ -103,7 +103,7 @@ grep -q "PODMAN_NETWORK = $NET_NAME" "$TMP_DIR/handoff/infra_env.dcf"
 
 echo "==> 3. Real Podman drift detection & auto-repair (delete volume externally via podman)"
 podman volume rm -f "$VOL_NAME" >/dev/null
-"$DAM" plan "$TMP_DIR/infra.dcf" --state "$DAM_DB" | grep -q '1 drift'
+"$DAM" plan "$TMP_DIR/infra.dcf" --state "$DAM_DB" | grep '1 drift' >/dev/null
 "$DAM" apply "$TMP_DIR/infra.dcf" --state "$DAM_DB"
 podman volume exists "$VOL_NAME"
 
@@ -126,12 +126,12 @@ workloads = [
 DCF
 
 "$DESK" apply "$TMP_DIR/cluster.dcf" --state "$DESK_DB"
-"$DESK" logs prod/app --state "$DESK_DB" | grep -q "net=$NET_NAME vol=$VOL_NAME"
-"$DESK" ui --once --state "$DESK_DB" | grep -q 'prod/app'
+"$DESK" logs prod/app --state "$DESK_DB" | grep "net=$NET_NAME vol=$VOL_NAME" >/dev/null
+"$DESK" ui --once --state "$DESK_DB" | grep 'prod/app' >/dev/null
 
 echo "==> 5. Clean teardown of BOTH desk workloads and dam Podman infrastructure"
-"$DESK" down --state "$DESK_DB" | grep -q 'stopped 1 managed instance'
-"$DAM" destroy "$TMP_DIR/infra.dcf" --state "$DAM_DB" | grep -q 'destroyed 4 resource'
+"$DESK" down --state "$DESK_DB" | grep 'stopped 1 managed instance' >/dev/null
+"$DAM" destroy "$TMP_DIR/infra.dcf" --state "$DAM_DB" | grep 'destroyed 4 resource' >/dev/null
 ! podman volume exists "$VOL_NAME"
 ! podman network exists "$NET_NAME"
 

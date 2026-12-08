@@ -37,12 +37,12 @@ grep -q "AcmeWidget" "$TMP/home/.dam/schemas/resource.schema.dcf"
 grep -q "resource_meta.schema.dcf" "$TMP/home/.dam/schemas/providers/acme.schema.dcf"
 
 echo "[2/5] Checking built-in plugin --schema output..."
-"$ROOT/build/dam-provider-aws" --schema | grep -q 'kind: "aws.vpc"'
-"$ROOT/build/dam-provider-gcp" --schema | grep -q 'kind: "gcp.network"'
-"$ROOT/build/dam-provider-cloudflare" --schema | grep -q 'kind: "cloudflare.r2_bucket"'
-"$ROOT/build/dam-provider-podman" --schema | grep -q 'kind: "podman.container"'
-"$ROOT/build/dam-provider-ssh" --schema | grep -q 'kind: "ssh.desk_agent"'
-"$ROOT/build/dam-provider-draw" --schema | grep -q 'kind: "draw.image"'
+"$ROOT/build/dam-provider-aws" --schema | grep 'kind: "aws.vpc"' >/dev/null
+"$ROOT/build/dam-provider-gcp" --schema | grep 'kind: "gcp.network"' >/dev/null
+"$ROOT/build/dam-provider-cloudflare" --schema | grep 'kind: "cloudflare.r2_bucket"' >/dev/null
+"$ROOT/build/dam-provider-podman" --schema | grep 'kind: "podman.container"' >/dev/null
+"$ROOT/build/dam-provider-ssh" --schema | grep 'kind: "ssh.desk_agent"' >/dev/null
+"$ROOT/build/dam-provider-draw" --schema | grep 'kind: "draw.image"' >/dev/null
 
 echo "[3/5] Validating typed + third-party + fallback stacks with dcf check..."
 cat > "$TMP/work/good.dcf" <<'EOF'

@@ -533,8 +533,25 @@ pub struct AgentPlan {
   env_src: str,
   shell_line: str,
   install_sn: str,
+  /// The token goes to the agent as DESK_TOKEN instead of `--token` (agent_secrets_via_env).
+  secrets_env: bool,
   error: str,
 }
+
+/// Whether an ssh.desk_agent passes its join token as DESK_TOKEN rather than `--token`: only
+/// when dam installs a known desk release (`desk_version`) new enough to read it, at the
+/// default `desk_bin`. Without `desk_version` dam runs whatever desk the host has, which may
+/// be older and would start without its token.
+pub fn agent_secrets_via_env(arena: *mem.Arena, props: *const json.Value) bool {
+  desk_ver := json_str_or_int(arena, props, "desk_version", "")
+  if desk_ver.len == 0 { desk_ver = "installed" }
+  desk_bin := json_str_or_int(arena, props, "desk_bin", DefaultDeskBin)
+  bin_override := ""
+  if !bytes.equal(desk_bin, DefaultDeskBin) { bin_override = desk_bin }
+  return svc.secrets_via_env("desk", desk_ver, "", bin_override)
+}
+
+const DefaultDeskBin := "/usr/local/bin/desk"
 
 // The ssh.desk_agent node name (`name`, else `node_name`, else `fallback`).
 fn agent_name(arena: *mem.Arena, props: *const json.Value, fallback: str) str {
@@ -551,8 +568,9 @@ pub fn agent_unit(arena: *mem.Arena, name: str) str {
 }
 
 /// Validates an ssh.desk_agent and builds its unit and launch line. The join token goes to the
-/// 0600 environment file as DAM_SECRET_1 and is referenced from ExecStart, never written to
-/// the unit or sent in an argv.
+/// 0600 environment file, never to the unit or an ssh argv: as DESK_TOKEN, which desk reads
+/// itself (agent_secrets_via_env), or else as DAM_SECRET_1, referenced from ExecStart as
+/// `--token ${DAM_SECRET_1}`.
 pub fn plan_desk_agent(arena: *mem.Arena, props: *const json.Value, host: str) AgentPlan {
   name := agent_name(arena, props, "")
   server := json_str_or_int(arena, props, "server", "")
@@ -568,7 +586,7 @@ pub fn plan_desk_agent(arena: *mem.Arena, props: *const json.Value, host: str) A
     return AgentPlan{ error: svc.invalid(arena, "props.server", "must be an http:// or https:// URL without control characters") }
   }
   if svc.has_control(token) { return AgentPlan{ error: svc.invalid(arena, "props.token", OneLineRule) } }
-  desk_bin := json_str_or_int(arena, props, "desk_bin", "/usr/local/bin/desk")
+  desk_bin := json_str_or_int(arena, props, "desk_bin", DefaultDeskBin)
   if !svc.valid_line(desk_bin) { return AgentPlan{ error: svc.invalid(arena, "props.desk_bin", OneLineRule) } }
   desk_ver := json_str_or_int(arena, props, "desk_version", "")
   if desk_ver.len > 0 && !svc.valid_version(desk_ver) {
@@ -589,8 +607,14 @@ pub fn plan_desk_agent(arena: *mem.Arena, props: *const json.Value, host: str) A
   array.push(&args, "agent")
   array.push(&args, "--server")
   array.push(&args, server)
-  array.push(&args, "--token")
-  array.push(&args, token)
+  via_env := agent_secrets_via_env(arena, props)
+  envs := array.make<str>(arena)
+  if via_env {
+    array.push(&envs, strings.format(arena, "DESK_TOKEN={}", token))
+  } else {
+    array.push(&args, "--token")
+    array.push(&args, token)
+  }
   array.push(&args, "--name")
   array.push(&args, name)
   array.push(&args, "--address")
@@ -615,15 +639,14 @@ pub fn plan_desk_agent(arena: *mem.Arena, props: *const json.Value, host: str) A
     array.push(&args, "--gpu-model")
     array.push(&args, gpu_model)
   }
-  empty_envs: []const str
-  ex := svc.plan_exec(arena, desk_bin, args.items, empty_envs, "props")
+  ex := svc.plan_exec(arena, desk_bin, args.items, envs.items, "props")
   if ex.error.len > 0 { return AgentPlan{ error: ex.error } }
   env_src := svc.render_env_file(arena, ex.env_entries)
   env_file := strings.format(arena, "/etc/dam/env/{}.env", unit)
   unit_src := render_systemd_unit(arena, unit, strings.format(arena, "Desk worker agent ({})", name), ex.systemd_line, "", "", env_file, "always", "network-online.target")
   install_sn := ""
   if desk_ver.len > 0 { install_sn = svc.build_install_snippet(arena, "17robots/desk", desk_ver, "desk") }
-  return AgentPlan{ name: name, unit: unit, unit_src: unit_src, env_src: env_src, shell_line: ex.shell_line, install_sn: install_sn }
+  return AgentPlan{ name: name, unit: unit, unit_src: unit_src, env_src: env_src, shell_line: ex.shell_line, install_sn: install_sn, secrets_env: via_env }
 }
 
 /// Installs the agent as a systemd unit, or on hosts without systemd starts it with nohup,
@@ -656,13 +679,16 @@ pub fn agent_apply_script(arena: *mem.Arena, p: *const AgentPlan) str {
   )
 }
 
+/// Exits non-zero unless the agent runs. When it does, prints `secrets=env` if its environment
+/// file passes the token as DESK_TOKEN, else `secrets=flags` (never the token itself).
 pub fn agent_check_script(arena: *mem.Arena, unit: str) str {
   return strings.format(
     arena,
-    "{}dam_paths\nsystemctl is-active --quiet -- {} 2>/dev/null || dam_pid_alive \"$RD\"/{}\n",
+    "{}dam_paths\nif systemctl is-active --quiet -- {} 2>/dev/null || dam_pid_alive \"$RD\"/{}; then if grep -q '^DESK_TOKEN=' \"$ED\"/{} 2>/dev/null; then echo secrets=env; else echo secrets=flags; fi; else exit 1; fi\n",
     svc.RemoteHelpersSh,
     svc.sh_quote(arena, unit),
     svc.sh_quote(arena, strings.format(arena, "{}.pid", unit)),
+    svc.sh_quote(arena, strings.format(arena, "{}.env", unit)),
   )
 }
 
@@ -1111,7 +1137,11 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
       return
     }
     if cap.exit.finished && cap.exit.code == 0 {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"host\":{},\"running\":true}}}}", json.write_string(arena, pid), json.write_string(arena, name), json.write_string(arena, host)))
+      // A token still passed as --token where desk_version now reads DESK_TOKEN (or the
+      // reverse) is drift once; the update rewrites the unit and environment file.
+      dstr: str = "false"
+      if bytes.contains(cap.output, "secrets=env") != agent_secrets_via_env(arena, props) { dstr = "true" }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"name\":{},\"host\":{},\"running\":true}}}}", dstr, json.write_string(arena, pid), json.write_string(arena, name), json.write_string(arena, host)))
       return
     }
     try send_json(res, 200, read_missing(arena, pid))

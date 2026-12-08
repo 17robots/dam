@@ -9,6 +9,9 @@
 // `version` (see tools.dyn): unset/"latest" runs the newest release, "X.Y.Z" pins one, "installed"
 // uses the binary already present. The resolved version is the 4th provider_id field, so a new
 // release shows as drift and the next apply upgrades the service.
+//
+// Secret flags (ServiceSpec.secret_args) become environment variables when that version reads
+// them from the environment (secrets_via_env), so they never show in the process's arguments.
 
 use "core/bytes"
 use "core/crypto/sha256"
@@ -35,6 +38,9 @@ pub struct ServiceSpec {
   tool_version: str,
   bin_override: str,
   args: []const str,
+  /// Secret flags (see SecretArg); apply_service appends them to `args` or moves them into
+  /// the environment, depending on the tool version.
+  secret_args: []const SecretArg,
   envs: []const str,
   mkdir_paths: []const str,
   upload_remote_path: str,
@@ -489,6 +495,97 @@ pub fn is_secret_flag(arg: str) bool {
   return false
 }
 
+// --- Secrets from the environment ---
+//
+// Newer dial, door and desk releases read each secret flag from an environment variable as
+// well (the flag wins when both are set). When the release that will run is known to do
+// that, dam drops the flag and its value from the command and sets the variable instead, so
+// the secret is in neither the unit nor the running process's arguments (`ps`,
+// /proc/<pid>/cmdline). Otherwise the flag stays: an older binary would ignore the variable
+// and start without its secret.
+
+/// A secret flag and its value, kept apart from ServiceSpec.args so apply_service can pass it
+/// as a flag or as an environment variable (see place_secret_args).
+pub struct SecretArg {
+  flag: str,
+  value: str,
+}
+
+/// First release of `bin` (dial, door, desk) that reads its secret flags from the
+/// environment, or "" for a tool that doesn't.
+pub fn env_secrets_since(bin: str) str {
+  if bytes.equal(bin, "dial") || bytes.equal(bin, "door") { return "0.3.0" }
+  if bytes.equal(bin, "desk") { return "0.19.0" }
+  return ""
+}
+
+/// The environment variable `bin` reads `flag`'s value from, or "" when there is none.
+pub fn secret_env_var(bin: str, flag: str) str {
+  if bytes.equal(bin, "dial") {
+    if bytes.equal(flag, "--root-token") { return "DIAL_ROOT_TOKEN" }
+    if bytes.equal(flag, "--audit-webhook") { return "DIAL_AUDIT_WEBHOOK" }
+  } else if bytes.equal(bin, "door") {
+    if bytes.equal(flag, "--admin-token") { return "DOOR_ADMIN_TOKEN" }
+  } else if bytes.equal(bin, "desk") {
+    if bytes.equal(flag, "--token") { return "DESK_TOKEN" }
+    if bytes.equal(flag, "--pg-url") { return "DESK_PG_URL" }
+    if bytes.equal(flag, "--alert-webhook") { return "DESK_ALERT_WEBHOOK" }
+    if bytes.equal(flag, "--audit-webhook") { return "DESK_AUDIT_WEBHOOK" }
+  }
+  return ""
+}
+
+/// Whether `bin` gets its secrets from the environment rather than from flags. `want` is the
+/// `version` prop, `resolved` the release that will actually run ("" when unknown) and
+/// `bin_override` the `bin` prop. Supported means a pinned version, or the release "latest"
+/// resolved to, at or above env_secrets_since(bin). "installed", a `bin` override and a
+/// "latest" that couldn't be resolved (so an older cached or installed binary may run) keep
+/// the flags.
+pub fn secrets_via_env(bin: str, want: str, resolved: str, bin_override: str) bool {
+  since := env_secrets_since(bin)
+  if since.len == 0 || bin_override.len > 0 { return false }
+  pref := parse_version_pref(want)
+  if pref.installed { return false }
+  ver := pref.pinned
+  if ver.len == 0 { ver = resolved }
+  if ver.len == 0 { return false }
+  return compare_versions(ver, since) >= 0
+}
+
+/// A command's arguments and environment once its secrets are placed.
+pub struct PlacedArgs {
+  args: []str,
+  envs: []str,
+}
+
+/// Appends each secret to `args` as `flag value`, or, when `via_env` and `bin` has a variable
+/// for the flag, to `envs` as `VAR=value`.
+pub fn place_secret_args(
+  arena: *mem.Arena,
+  bin: str,
+  via_env: bool,
+  args: []const str,
+  envs: []const str,
+  secrets: []const SecretArg,
+) PlacedArgs {
+  out_args := array.make<str>(arena)
+  out_envs := array.make<str>(arena)
+  for a in args { array.push(&out_args, a) }
+  for e in envs { array.push(&out_envs, e) }
+  for s in secrets {
+    if s.value.len == 0 { continue }
+    env_var := ""
+    if via_env { env_var = secret_env_var(bin, s.flag) }
+    if env_var.len > 0 {
+      array.push(&out_envs, strings.format(arena, "{}={}", env_var, s.value))
+    } else {
+      array.push(&out_args, s.flag)
+      array.push(&out_args, s.value)
+    }
+  }
+  return PlacedArgs{ args: out_args.items, envs: out_envs.items }
+}
+
 /// A service command line in both syntaxes, with secret flag values moved out of it.
 pub struct ExecPlan {
   /// ExecStart= value: systemd-quoted words, secrets as `${DAM_SECRET_N}`.
@@ -834,13 +931,20 @@ fn inherit_env(arena: *mem.Arena) [][]const u8 {
   return list.items
 }
 
-fn run_local_sh(arena: *mem.Arena, script: str, detached: bool) process.Captured!io.IoErr {
+// Runs `script` with /bin/sh -c. `extra_env` (`KEY=VALUE` entries) is added to the inherited
+// environment, so values a launched service needs never appear in the script (sh's argv).
+fn run_local_sh(arena: *mem.Arena, script: str, detached: bool, extra_env: []const str) process.Captured!io.IoErr {
   argv: [3][]const u8 = ["/bin/sh", "-c", script]
+  env := array.make<[]const u8>(arena)
+  for e in inherit_env(arena) { array.push(&env, e) }
+  for e in extra_env {
+    if e.len > 0 { array.push(&env, e) }
+  }
   return try process.capture(
     arena,
     "/bin/sh",
     argv[..],
-    process.Options{ environment: inherit_env(arena), group: !detached },
+    process.Options{ environment: env.items, group: !detached },
     process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
   )
 }
@@ -929,12 +1033,13 @@ fn probe_http_health(url: str, accept_503: bool) bool {
 fn local_pid_alive(arena: *mem.Arena, pid_file: str) bool {
   if !fs.exists(pid_file) { return false }
   cmd := strings.format(arena, "P=$(cat {} 2>/dev/null || true); [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null", sh_quote(arena, pid_file))
-  cap := run_local_sh(arena, cmd, false) catch { return false }
+  no_env: []const str
+  cap := run_local_sh(arena, cmd, false, no_env) catch { return false }
   return cap.exit.finished && cap.exit.code == 0
 }
 
-// provider_id format: "<mode>|<unit>|<cfg_hash>|<version>"; returns field n (0-based) or "".
-// Older provider_ids have no version field.
+// provider_id format: "<mode>|<unit>|<cfg_hash>|<version>|<secrets>" (secrets: "env" or "");
+// returns field n (0-based) or "". Older provider_ids lack the trailing fields.
 pub fn pid_field(pid: str, n: usize) str {
   idx: usize = 0
   start: usize = 0
@@ -966,17 +1071,28 @@ fn desired_version(arena: *mem.Arena, spec: *const ServiceSpec) str {
   return resolve_remote_version(arena, spec.tool_repo, spec.tool_bin_name, spec.tool_version)
 }
 
-// Drift when a known desired version differs from the one recorded at apply time.
-// A provider_id without a version field (made by older dam) never drifts on version.
+// provider_id field 4: "env" when the service got its secrets from the environment
+// (secrets_via_env), "" when they were passed as flags (and in provider_ids of older dam).
+fn secrets_mode(via_env: bool) str {
+  if via_env { return "env" }
+  return ""
+}
+
+// Drift when a known desired version differs from the one recorded at apply time, or when
+// that version moves the secrets between flags and environment (a one-time update after
+// upgrading dam or the tool: the next apply records the new mode). A provider_id without a
+// version field (made by older dam) never drifts on version.
 fn version_drifted(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) bool {
+  want := desired_version(arena, spec)
+  if want.len == 0 { return false }
   bars: usize = 0
   for c in prev_pid {
     if c == '|' { bars += 1 }
   }
-  if bars < 3 { return false }
-  want := desired_version(arena, spec)
-  if want.len == 0 { return false }
-  return !bytes.equal(want, pid_field(prev_pid, 3))
+  if bars >= 3 && !bytes.equal(want, pid_field(prev_pid, 3)) { return true }
+  if spec.secret_args.len == 0 { return false }
+  via_env := secrets_via_env(spec.tool_bin_name, spec.tool_version, want, spec.bin_override)
+  return !bytes.equal(secrets_mode(via_env), pid_field(prev_pid, 4))
 }
 
 // Shell function `dam_stop PID`: TERM the service, and when it leads its own
@@ -1004,6 +1120,8 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
       bin_path = tb.path
       run_ver = tb.version
     }
+    via_env := secrets_via_env(spec.tool_bin_name, spec.tool_version, run_ver, spec.bin_override)
+    placed := place_secret_args(arena, spec.tool_bin_name, via_env, spec.args, spec.envs, spec.secret_args)
 
     sdir := local_svc_dir(arena, spec.base_dir)
     _ = fs.make_directory_all(sdir) catch {}
@@ -1016,40 +1134,29 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
     pid_file := local_pid_file(arena, spec.base_dir, unit)
     log_file := local_log_file(arena, spec.base_dir, unit)
 
-    // Build env prefix: `env 'K=V' ...`
-    env_b := strings.Builder{}
-    if spec.envs.len > 0 {
-      strings.append(arena, &env_b, "env ")
-      for e in spec.envs {
-        if e.len > 0 {
-          strings.append(arena, &env_b, sh_quote(arena, e))
-          strings.append_byte(arena, &env_b, ' ')
-        }
-      }
-    }
-    exec_cmd := build_exec_line(arena, bin_path, spec.args)
+    // The service's environment (envs and, with secrets_via_env, its secrets) is passed to
+    // the launching shell's environment, which the service inherits, never in the script.
+    exec_cmd := build_exec_line(arena, bin_path, placed.args)
     q_pid := sh_quote(arena, pid_file)
     q_log := sh_quote(arena, log_file)
 
     // Stop any previous PID cleanly, then launch detached with setsid (Linux) / nohup (macOS).
     script := strings.format(
       arena,
-      "{}if [ -f {} ]; then OP=$(cat {} 2>/dev/null || true); if [ -n \"$OP\" ]; then dam_stop \"$OP\"; fi; rm -f {}; fi; : > {}; if command -v setsid >/dev/null 2>&1; then setsid {}{} >>{} 2>&1 </dev/null & else nohup {}{} >>{} 2>&1 </dev/null & fi; echo $! > {}",
+      "{}if [ -f {} ]; then OP=$(cat {} 2>/dev/null || true); if [ -n \"$OP\" ]; then dam_stop \"$OP\"; fi; rm -f {}; fi; : > {}; if command -v setsid >/dev/null 2>&1; then setsid {} >>{} 2>&1 </dev/null & else nohup {} >>{} 2>&1 </dev/null & fi; echo $! > {}",
       StopFnSh,
       q_pid,
       q_pid,
       q_pid,
       q_log,
-      strings.bytes(&env_b),
       exec_cmd,
       q_log,
-      strings.bytes(&env_b),
       exec_cmd,
       q_log,
       q_pid,
     )
 
-    cap := run_local_sh(arena, script, true) catch {
+    cap := run_local_sh(arena, script, true, placed.envs) catch {
       return ServiceApplyResult{ ok: false, error: strings.format(arena, "failed to launch local service '{}'", unit), mode: "local" }
     }
     if !cap.exit.finished || cap.exit.code != 0 {
@@ -1087,7 +1194,7 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
       }
     }
 
-    pid := strings.format(arena, "local|{}|{}|{}", unit, cfg_hash, run_ver)
+    pid := strings.format(arena, "local|{}|{}|{}|{}", unit, cfg_hash, run_ver, secrets_mode(via_env))
     return ServiceApplyResult{ ok: true, mode: "local", provider_id: pid, config_sha256: cfg_hash }
   }
 
@@ -1134,9 +1241,13 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
     }
   }
 
-  // Secret flag values and all envs go to /etc/dam/env/<unit>.env (0600, root) — never into
-  // the world-readable unit, `systemctl show`, or ssh's argv (the script travels on stdin).
-  plan := plan_exec(arena, bin_path, spec.args, spec.envs, "props")
+  // Secrets go to /etc/dam/env/<unit>.env (0600, root) with all envs — never into the
+  // world-readable unit, `systemctl show`, or ssh's argv (the script travels on stdin). With
+  // secrets_via_env they are plain variables the tool reads, so they are not in its argv
+  // either; otherwise plan_exec references them from ExecStart as ${DAM_SECRET_N}.
+  via_env := secrets_via_env(spec.tool_bin_name, spec.tool_version, remote_ver, spec.bin_override)
+  placed := place_secret_args(arena, spec.tool_bin_name, via_env, spec.args, spec.envs, spec.secret_args)
+  plan := plan_exec(arena, bin_path, placed.args, placed.envs, "props")
   if plan.error.len > 0 {
     return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, plan.error), mode: "ssh" }
   }
@@ -1186,7 +1297,7 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
     return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}' on {} failed: {}", unit, spec.host, err), mode: "ssh" }
   }
 
-  pid := strings.format(arena, "ssh:{}|{}|{}|{}", spec.host, unit, cfg_hash, remote_ver)
+  pid := strings.format(arena, "ssh:{}|{}|{}|{}|{}", spec.host, unit, cfg_hash, remote_ver, secrets_mode(via_env))
   return ServiceApplyResult{ ok: true, mode: "ssh", provider_id: pid, config_sha256: cfg_hash }
 }
 
@@ -1247,7 +1358,8 @@ pub fn delete_service(arena: *mem.Arena, spec: *const ServiceSpec) {
       q_pid,
       q_log,
     )
-    _ = run_local_sh(arena, cmd, false) catch no_cap
+    no_env: []const str
+    _ = run_local_sh(arena, cmd, false, no_env) catch no_cap
     return
   }
 

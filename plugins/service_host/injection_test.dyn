@@ -122,3 +122,70 @@ fn test_validators_for_network_values() {
   testing.expect(valid_restart("on-failure") && !valid_restart("always\nExecStartPre=/bin/id"), "restart")
   testing.expect(!valid_line("ok\\") && !valid_line("a\rb") && valid_line("50% $x `y`"), "one line")
 }
+
+fn test_secrets_via_env_needs_a_known_new_enough_release() {
+  // Pinned: compared with the first release that reads secrets from the environment.
+  testing.expect(secrets_via_env("dial", "0.3.0", "", ""), "dial pinned at the minimum")
+  testing.expect(secrets_via_env("dial", "v0.10.1", "", ""), "dial pinned above, leading v")
+  testing.expect(!secrets_via_env("dial", "0.2.4", "", ""), "dial pinned below keeps flags")
+  testing.expect(secrets_via_env("door", "0.3.0", "", "") && !secrets_via_env("door", "0.2.3", "", ""), "door minimum 0.3.0")
+  testing.expect(secrets_via_env("desk", "0.19.0", "", "") && !secrets_via_env("desk", "0.18.3", "", ""), "desk minimum 0.19.0")
+  // Unset / "latest": the release it resolved to.
+  testing.expect(secrets_via_env("dial", "", "0.3.1", "") && secrets_via_env("desk", "latest", "0.19.0", ""), "latest resolving to a new release")
+  testing.expect(!secrets_via_env("dial", "latest", "0.2.4", ""), "latest resolving to an old release keeps flags")
+  testing.expect(!secrets_via_env("dial", "", "", ""), "unresolved latest (offline fallback) keeps flags")
+  // An unknown binary keeps flags.
+  testing.expect(!secrets_via_env("dial", "installed", "", "") && !secrets_via_env("dial", "installed", "0.3.0", ""), "installed keeps flags")
+  testing.expect(!secrets_via_env("dial", "0.3.0", "0.3.0", "/opt/dial/bin/dial"), "bin override keeps flags")
+  testing.expect(!secrets_via_env("draw", "9.9.9", "", ""), "tools without env secrets keep flags")
+  testing.expect(bytes.equal(secret_env_var("desk", "--pg-url"), "DESK_PG_URL") && secret_env_var("door", "--token").len == 0, "per-tool flag mapping")
+}
+
+fn test_env_secrets_leave_every_command_line() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  args: [3]str = ["server", "--state", "/var/lib/dial/vault.db"]
+  secrets: [2]SecretArg = [SecretArg{ flag: "--root-token", value: "s3cr3t'$(id)" }, SecretArg{ flag: "--audit-webhook", value: "https://hooks/x?k=1" }]
+  no_envs: []const str
+
+  placed := place_secret_args(arena, "dial", secrets_via_env("dial", "0.3.0", "", ""), args[..], no_envs, secrets[..])
+  p := plan_exec(arena, "/usr/local/bin/dial", placed.args, placed.envs, "props")
+  testing.expect(p.error.len == 0, "plan ok")
+  testing.expect(!bytes.contains(p.systemd_line, "s3cr3t") && !bytes.contains(p.shell_line, "s3cr3t"), "token in neither command line")
+  testing.expect(!bytes.contains(p.systemd_line, "--root-token") && !bytes.contains(p.shell_line, "--root-token"), "flag dropped")
+  testing.expect(!bytes.contains(p.systemd_line, "DAM_SECRET") && !bytes.contains(p.shell_line, "hooks"), "no ExecStart expansion left to put it back")
+  testing.expect(p.env_entries.len == 2 && bytes.equal(p.env_entries[0], "DIAL_ROOT_TOKEN=s3cr3t'$(id)") && bytes.equal(p.env_entries[1], "DIAL_AUDIT_WEBHOOK=https://hooks/x?k=1"), "env entries hold the variables")
+  env := render_env_file(arena, p.env_entries)
+  testing.expect(bytes.contains(env, "DIAL_ROOT_TOKEN=\"s3cr3t'\\$(id)\"\n"), "env file escapes the value")
+
+  old := place_secret_args(arena, "dial", secrets_via_env("dial", "0.2.4", "", ""), args[..], no_envs, secrets[..])
+  q := plan_exec(arena, "/usr/local/bin/dial", old.args, old.envs, "props")
+  testing.expect(bytes.contains(q.systemd_line, "\"--root-token\" ${DAM_SECRET_1}") && bytes.contains(q.shell_line, "'--root-token' \"$DAM_SECRET_1\""), "pinned old version keeps the flag")
+  testing.expect(!bytes.contains(q.systemd_line, "s3cr3t") && bytes.equal(q.env_entries[0], "DAM_SECRET_1=s3cr3t'$(id)"), "old version still keeps the value out of the unit")
+}
+
+fn test_secrets_mode_change_drifts_once() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  empty: []const str
+  secrets: [1]SecretArg = [SecretArg{ flag: "--root-token", value: "t" }]
+  spec := ServiceSpec{
+    host: "10.0.0.5",
+    unit_name: "dial",
+    tool_repo: "17robots/dial",
+    tool_bin_name: "dial",
+    tool_version: "0.3.0",
+    args: empty,
+    secret_args: secrets[..],
+    envs: empty,
+    mkdir_paths: empty,
+  }
+  testing.expect(version_drifted(arena, &spec, "ssh:10.0.0.5|dial||0.3.0|"), "applied with flags, now env: drift")
+  testing.expect(version_drifted(arena, &spec, "ssh:10.0.0.5|dial|"), "provider_id from older dam: drift")
+  testing.expect(!version_drifted(arena, &spec, "ssh:10.0.0.5|dial||0.3.0|env"), "after the update: no more drift")
+  spec.tool_version = "0.2.4"
+  testing.expect(!version_drifted(arena, &spec, "ssh:10.0.0.5|dial||0.2.4|"), "old pinned version with flags: no drift")
+  testing.expect(!version_drifted(arena, &spec, "ssh:10.0.0.5|dial||0.2.4"), "four-field provider_id with flags: no drift")
+  spec.tool_version = "installed"
+  testing.expect(!version_drifted(arena, &spec, "ssh:10.0.0.5|dial||0.3.0|env"), "unknown version never drifts")
+}

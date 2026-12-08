@@ -2,7 +2,7 @@
 // Declaratively runs & configures `dial` right inside `dam`'s DAG with ZERO-PLAINTEXT-IN-STATE semantics:
 //   - dial.server       (host?, bind?, port?, ui?, dev?, state?, root_token?, auto_unseal_keyfile?, auto_unseal_tpm?, version?)
 //   - dial.transit_key  (name, addr?, token?)
-//   - dial.pki_ca       (common_name, ttl_days?, addr?, token?)
+//   - dial.pki_ca       (common_name, ttl_days?, replace_existing?, addr?, token?)
 //   - dial.pki_cert     (common_name, ttl_secs?, addr?, token?)  -> key_pem returned ONLY in ephemeral_outputs!
 //   - dial.token        (subject, policies, ttl_secs?, addr?, token?) -> token returned ONLY in ephemeral_outputs!
 //   - dial.kv_secret    (namespace, path, value?, generate?, length?, ttl_secs?, addr?, token?) -> persists ONLY sha256+version!
@@ -194,6 +194,13 @@ fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
 
 fn json_err(arena: *mem.Arena, msg: str) str {
   return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+}
+
+// dial's `/v1/pki/ca` names the key `pub_key_b64`; accept the older spelling too.
+fn ca_pub_key(jp: *const json.Value) str {
+  k := json.get<str>(jp, "pub_key_b64") catch ""
+  if k.len > 0 { return k }
+  return json.get<str>(jp, "public_key_b64") catch ""
 }
 
 struct DialResp {
@@ -423,10 +430,13 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DialProvide
     }
     jp := json.parse(arena, r.body) catch nil
     cn := json.get<str>(jp, "common_name") catch ""
+    want_cn := prop_str(arena, props, "common_name", "17robots-homelab-root-ca")
+    drifted_s: str = "false"
+    if !bytes.equal(cn, want_cn) { drifted_s = "true" }
     fp := json.get<str>(jp, "fingerprint") catch ""
     pem := json.get<str>(jp, "cert_pem") catch ""
-    pub_b64 := json.get<str>(jp, "public_key_b64") catch ""
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"common_name\":{},\"fingerprint\":{},\"ca_cert_pem\":{},\"public_key_b64\":{}}}}}", json.write_string(arena, fp), json.write_string(arena, cn), json.write_string(arena, fp), json.write_string(arena, pem), json.write_string(arena, pub_b64)))
+    pub_b64 := ca_pub_key(jp)
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"common_name\":{},\"fingerprint\":{},\"ca_cert_pem\":{},\"public_key_b64\":{}}}}}", drifted_s, json.write_string(arena, fp), json.write_string(arena, cn), json.write_string(arena, fp), json.write_string(arena, pem), json.write_string(arena, pub_b64)))
     return
   }
 
@@ -528,21 +538,32 @@ fn apply_dial(res: *http.Response, req: *const http.Request, _app: *DialProvider
   if bytes.equal(kind, "dial.pki_ca") {
     cn := prop_str(arena, props, "common_name", "17robots-homelab-root-ca")
     ttl_d := parse.value<i64>(prop_str(arena, props, "ttl_days", "3650")) catch 3650
-    body := strings.format(arena, "{{\"common_name\":{},\"ttl_days\":{}}}", json.write_string(arena, cn), ttl_d)
+    // Replacing a root CA breaks every certificate it issued, so dial refuses unless asked.
+    force_s: str = "false"
+    if prop_bool(arena, props, "replace_existing", false) { force_s = "true" }
+    body := strings.format(arena, "{{\"common_name\":{},\"ttl_days\":{},\"force\":{}}}", json.write_string(arena, cn), ttl_d, force_s)
     r := dial_http(arena, c.addr, c.tok, "POST", "/v1/pki/init", body) catch {
       try send_json(res, 500, json_err(arena, "failed to reach dial server"))
       return
     }
-    if !r.ok {
+    if !r.ok && r.status != 409 {
       try send_json(res, 500, json_err(arena, trim_ascii(r.body)))
       return
     }
-    // Fetch full CA metadata (including public_key_b64)
+    // Fetch full CA metadata (including the public key)
     ca_r := dial_http(arena, c.addr, c.tok, "GET", "/v1/pki/ca", "") catch r
     jp := json.parse(arena, ca_r.body) catch nil
+    if r.status == 409 {
+      // A CA already exists: adopt it when it is the one this resource describes.
+      have_cn := json.get<str>(jp, "common_name") catch ""
+      if !bytes.equal(have_cn, cn) {
+        try send_json(res, 500, json_err(arena, strings.format(arena, "dial already has a root CA '{}'; set replace_existing = true to replace it with '{}' (certificates the old CA issued stop chaining)", have_cn, cn)))
+        return
+      }
+    }
     fp := json.get<str>(jp, "fingerprint") catch "default"
     pem := json.get<str>(jp, "cert_pem") catch ""
-    pub_b64 := json.get<str>(jp, "public_key_b64") catch ""
+    pub_b64 := ca_pub_key(jp)
     try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"common_name\":{},\"fingerprint\":{},\"ca_cert_pem\":{},\"public_key_b64\":{}}}}}", json.write_string(arena, fp), json.write_string(arena, cn), json.write_string(arena, fp), json.write_string(arena, pem), json.write_string(arena, pub_b64)))
     return
   }

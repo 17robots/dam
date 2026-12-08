@@ -115,7 +115,7 @@ Declaratively run and configure a [Dial](https://17robots.github.io/dial/) secre
 
 - `dial.server` — run `dial server` locally or over SSH (`host?`, `bind?`, `port?`, `ui?`, `dev?`, `state?`, `root_token?`, `auto_unseal_keyfile?`, `auto_unseal_tpm?`, `tpm_handle?`, `version?` → outputs `addr`, `ui_url`)
 - `dial.transit_key` — create/manage Vault-compatible Transit KMS keys (`name`, `addr?`, `token?`)
-- `dial.pki_ca` — initialize internal Ed25519 X.509 v3 Root CA (`common_name`, `ttl_days?`)
+- `dial.pki_ca` — initialize internal Ed25519 X.509 v3 Root CA (`common_name`, `ttl_days?`, `replace_existing?`). The token needs `admin`. An existing CA with the same common name is adopted; a different one fails the apply unless `replace_existing = true`, because replacing a root CA breaks every certificate it issued.
 - `dial.pki_cert` — issue leaf TLS/mTLS certificates (`common_name`, `ttl_secs?`; `key_pem` is ephemeral)
 - `dial.token` — mint path-scoped RBAC tokens (`subject`, `policies` map/list, `ttl_secs?`; `token` is ephemeral)
 - `dial.kv_secret` — create/generate versioned KV secrets (`namespace`, `path`, `value?`, `generate?`, `length?`; `value` is ephemeral)

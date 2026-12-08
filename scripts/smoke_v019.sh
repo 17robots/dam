@@ -279,7 +279,10 @@ EOF
   cp keys/draw.key.pub keys/good.pub
   sed -e 's/gate-demo/other/; s#./keys/draw.key#./keys/other.key#' app.dcf > other.dcf
   dam_draw="$(command -v draw || ls -d "$DAM_TOOLS_DIR"/draw/*/draw 2>/dev/null | tail -1)"
-  "$dam_draw" build other.dcf --dry-run >/dev/null 2>&1 || true
+  # A real signed build creates a second key pair; a dry run no longer signs (draw 0.11+).
+  "$dam_draw" build other.dcf >/dev/null 2>&1 || true
+  podman rmi -f localhost/dam-other:v1 >/dev/null 2>&1 || true
+  [ -f keys/other.key.pub ] || fail "draw did not create a second signing key"
   cp keys/other.key.pub keys/draw.key.pub
   out=$(dam apply ./infra.dcf --replace app_verify 2>&1 || true)
   echo "$out" | grep "draw verify failed" >/dev/null || fail "verify gate did not block a wrong key"

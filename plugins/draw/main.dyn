@@ -1,10 +1,10 @@
 // dam-provider-draw: Pure-Dyn HTTP Provider Plugin for `dam`.
 // Invokes the standalone `draw` CLI to build OCI containers, golden VM images, or multi-target bakes
 // as first-class DAG resources inside `dam` stacks:
-//   - draw.image (recipe, push?, sign?, sign_key?, no_cache?, platforms?, cache_from?, cache_to?, args?, secrets?, emit_dcf?, remove_on_destroy?)
-//   - draw.bake  (file?, targets?, push?, sign?, sign_key?, no_cache?, platforms?, args?, secrets?, emit_dcf?)
+//   - draw.image (recipe, push?, sign?, sign_key?, no_cache?, platforms?, cache_from?, cache_to?, args?, secrets?, emit_dcf?, allow_unenforced_policy?, remove_on_destroy?)
+//   - draw.bake  (file?, targets?, push?, sign?, sign_key?, no_cache?, platforms?, args?, secrets?, emit_dcf?, allow_unenforced_policy?)
 //   - draw.sbom  (recipe, out?, push?, deny_pkgs?, max_components?, inspect?, tls_verify?)
-//   - draw.verify (artifact, provenance?, public_key?, tls_verify?)
+//   - draw.verify (artifact, public_key, provenance?, skip_sbom?, tls_verify?)
 
 use "core/bytes"
 use "core/crypto/sha256"
@@ -81,7 +81,7 @@ fn trim_ascii(s: []const u8) []const u8 {
 
 fn inherit_env(arena: *mem.Arena) [][]const u8 {
   list := array.make<[]const u8>(arena)
-  keys: [12]str = [
+  keys: [13]str = [
     "PATH",
     "HOME",
     "USER",
@@ -94,6 +94,7 @@ fn inherit_env(arena: *mem.Arena) [][]const u8 {
     "AWS_SESSION_TOKEN",
     "AWS_REGION",
     "GCP_ACCESS_TOKEN",
+    "DRAW_PUB_KEY",
   ]
   for k in keys {
     val := process.environment(arena, k) catch { continue }
@@ -131,6 +132,33 @@ fn append_multi_prop(args: *array.Array<[]const u8>, props: *const json.Value, k
       it = it.next
     }
   }
+}
+
+// Flags that change what `draw build` produces, and so what `draw inspect` must hash to report the
+// same cache status: platforms, cache sources/targets, emitted DCF, build args and secrets.
+fn append_build_input_flags(arena: *mem.Arena, args: *array.Array<[]const u8>, props: *const json.Value, base_dir: str, with_cache: bool) {
+  append_multi_prop(args, props, "platforms", "--platform")
+  if with_cache {
+    append_multi_prop(args, props, "cache_from", "--cache-from")
+    append_multi_prop(args, props, "cache_to", "--cache-to")
+  }
+  emit_dcf := resolve_rel(arena, base_dir, json.get<str>(props, "emit_dcf") catch "")
+  if emit_dcf.len > 0 {
+    array.push(args, "--emit-dcf")
+    array.push(args, emit_dcf)
+  }
+  bargs := json.object_get(props, "args")
+  if json.is_object(bargs) {
+    it := bargs.first
+    for it != nil {
+      if it.key.len > 0 && json.is_string(it) {
+        array.push(args, "--arg")
+        array.push(args, strings.format(arena, "{}={}", it.key, it.text))
+      }
+      it = it.next
+    }
+  }
+  append_multi_prop(args, props, "secrets", "--secret")
 }
 
 fn extract_after_prefix(text: []const u8, prefix: []const u8) []const u8 {
@@ -436,13 +464,21 @@ fn run_draw_verify(arena: *mem.Arena, app: *const DrawApp, base_dir: str, props:
   array.push(&args, "verify")
   array.push(&args, artifact)
   if prop_bool(props, "provenance", false) { array.push(&args, "--provenance") }
+  // draw trusts only a key the caller names, never the one embedded in the signature.
   pubk := prop_text(arena, props, "public_key")
   if pubk.len > 0 {
     kp := resolve_rel(arena, base_dir, pubk)
     if fs.exists(kp) { pubk = kp }
     array.push(&args, "--pub")
     array.push(&args, pubk)
+  } else {
+    empty_k: str = ""
+    envk := trim_ascii(process.environment(arena, "DRAW_PUB_KEY") catch empty_k)
+    if envk.len == 0 {
+      return VerifyInfo{ ok: false, error: "draw.verify requires props.public_key (or DRAW_PUB_KEY in dam's environment): draw never trusts the key inside a signature" }
+    }
   }
+  if prop_bool(props, "skip_sbom", false) { array.push(&args, "--skip-sbom") }
   if !prop_bool(props, "tls_verify", true) { array.push(&args, "--no-tls-verify") }
 
   run := run_draw(arena, app, args.items, 120)
@@ -572,11 +608,15 @@ fn handle_read(res: *http.Response, req: *const http.Request, base_app: *DrawApp
     return
   }
 
-  iargs: [3][]const u8 = [app.draw_bin, "inspect", recipe]
+  iargs := array.make<[]const u8>(arena)
+  array.push(&iargs, app.draw_bin)
+  array.push(&iargs, "inspect")
+  array.push(&iargs, recipe)
+  append_build_input_flags(arena, &iargs, props, base_dir, true)
   cap := process.capture(
     arena,
     app.draw_bin,
-    iargs[..],
+    iargs.items,
     process.Options{ environment: inherit_env(arena), group: true },
     process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
   ) catch {
@@ -687,24 +727,8 @@ fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, base_app: *
       array.push(&args, resolve_rel(arena, base_dir, skey))
     }
     if json.get<bool>(props, "no_cache") catch false { array.push(&args, "--no-cache") }
-    append_multi_prop(&args, props, "platforms", "--platform")
-    emit_dcf := resolve_rel(arena, base_dir, json.get<str>(props, "emit_dcf") catch "")
-    if emit_dcf.len > 0 {
-      array.push(&args, "--emit-dcf")
-      array.push(&args, emit_dcf)
-    }
-    bargs := json.object_get(props, "args")
-    if json.is_object(bargs) {
-      it := bargs.first
-      for it != nil {
-        if it.key.len > 0 && json.is_string(it) {
-          array.push(&args, "--arg")
-          array.push(&args, strings.format(arena, "{}={}", it.key, it.text))
-        }
-        it = it.next
-      }
-    }
-    append_multi_prop(&args, props, "secrets", "--secret")
+    if prop_bool(props, "allow_unenforced_policy", false) { array.push(&args, "--allow-unenforced-policy") }
+    append_build_input_flags(arena, &args, props, base_dir, false)
 
     env_arena := mem.arena_alloc(0)
     defer mem.arena_release(env_arena)
@@ -772,26 +796,8 @@ fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, base_app: *
   if json.get<bool>(props, "no_cache") catch false {
     array.push(&args, "--no-cache")
   }
-  append_multi_prop(&args, props, "platforms", "--platform")
-  append_multi_prop(&args, props, "cache_from", "--cache-from")
-  append_multi_prop(&args, props, "cache_to", "--cache-to")
-  emit_dcf := resolve_rel(arena, base_dir, json.get<str>(props, "emit_dcf") catch "")
-  if emit_dcf.len > 0 {
-    array.push(&args, "--emit-dcf")
-    array.push(&args, emit_dcf)
-  }
-  bargs := json.object_get(props, "args")
-  if json.is_object(bargs) {
-    it := bargs.first
-    for it != nil {
-      if it.key.len > 0 && json.is_string(it) {
-        array.push(&args, "--arg")
-        array.push(&args, strings.format(arena, "{}={}", it.key, it.text))
-      }
-      it = it.next
-    }
-  }
-  append_multi_prop(&args, props, "secrets", "--secret")
+  if prop_bool(props, "allow_unenforced_policy", false) { array.push(&args, "--allow-unenforced-policy") }
+  append_build_input_flags(arena, &args, props, base_dir, true)
 
   cap := process.capture(
     arena,

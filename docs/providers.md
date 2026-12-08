@@ -105,7 +105,7 @@ Every draw, desk, dial and door resource accepts `version`, which picks the rele
 - **Local mode**: dam downloads the release into `~/.dam/tools/<tool>/<version>/` (change with `DAM_TOOLS_DIR`) and checks it against the release's `SHA256SUMS.txt` before use.
 - **SSH mode**: the host installs the same release into `/usr/local/bin`, with the same checksum check.
 - **Upgrades**: servers record the version they run. When a newer release appears, `dam plan` shows the server as drifted and `dam apply` restarts it on the new release. Pin `version` to hold a server back.
-- **Images and draw upgrades**: `draw.image` and `draw.bake` rebuild when the recipe or build context changes, or when a newer draw renders the recipe to a different Containerfile (draw 0.10.3+ stamps a `draw.render_hash` label and its build cache checks it). An upgrade that renders the same file keeps every image cached, so a tool upgrade doesn't churn images that wouldn't change. Images built by older draw versions rebuild once. Run `dam apply stack.dcf --replace app_image` to force a rebuild. A recipe's `sbom { ... }` package gate is enforced by every build, and by `draw.sbom` together with its `deny_pkgs` and `max_components` props.
+- **Images and draw upgrades**: `draw.image` and `draw.bake` rebuild when the recipe or build context changes, or when a newer draw renders the recipe to a different Containerfile (draw 0.11+ stamps a `draw.render_hash` label and its build cache checks it). An upgrade that renders the same file keeps every image cached, so a tool upgrade doesn't churn images that wouldn't change. Images built by older draw versions rebuild once. Run `dam apply stack.dcf --replace app_image` to force a rebuild. A recipe's `sbom { ... }` package gate is enforced by every build, and by `draw.sbom` together with its `deny_pkgs` and `max_components` props.
 - **Offline**: with `DAM_OFFLINE=1`, or when GitHub is unreachable, `"latest"` uses the newest cached release, then the installed binary.
 - A `bin` prop on a server overrides all of this with an explicit path.
 
@@ -134,10 +134,10 @@ Declaratively run and configure a [Dial](https://17robots.github.io/dial/) secre
 
 ### Draw Provider (`dam-provider-draw`)
 
-- `draw.image` — build an OCI container or golden VM image (`recipe`, `push?`, `sign?`, `sign_key?`, `no_cache?`, `platforms?`, `cache_from?`, `cache_to?`, `args?`, `secrets?`, `emit_dcf?`, `remove_on_destroy?`)
-- `draw.bake` — build multi-target parallel waves from `bake.dcf` (`file?`, `targets?`, `push?`, `sign?`, `sign_key?`, `no_cache?`, `platforms?`, `args?`, `secrets?`, `emit_dcf?`)
+- `draw.image` — build an OCI container or golden VM image (`recipe`, `push?`, `sign?`, `sign_key?`, `no_cache?`, `platforms?`, `cache_from?`, `cache_to?`, `args?`, `secrets?`, `emit_dcf?`, `allow_unenforced_policy?`, `remove_on_destroy?`). Build args, platforms, cache and secrets also feed the drift check, so changing one rebuilds the image.
+- `draw.bake` — build multi-target parallel waves from `bake.dcf` (`file?`, `targets?`, `push?`, `sign?`, `sign_key?`, `no_cache?`, `platforms?`, `args?`, `secrets?`, `emit_dcf?`, `allow_unenforced_policy?`)
 - `draw.sbom` — generate a CycloneDX 1.5 SBOM and enforce a package policy (`recipe`, `out?`, `push?`, `deny_pkgs?`, `max_components?`, `inspect?`, `tls_verify?` → outputs `path`, `components`, `sha256`). A policy violation fails the apply. A changed SBOM file or recipe shows as drift.
-- `draw.verify` — supply-chain gate for an Ed25519 signature or DSSE SLSA v1.0 provenance (`artifact` — `sig.json`, `slsa.intoto.json` or image reference, `provenance?`, `public_key?`, `tls_verify?` → outputs `subject`, `primary_tag`, `digest`, `slsa_verified`). Every plan re-verifies, so a failed check or a re-pointed tag shows as drift.
+- `draw.verify` — supply-chain gate for an Ed25519 signature or DSSE SLSA v1.0 provenance (`artifact` — `sig.json`, `slsa.intoto.json` or image reference, `public_key`, `provenance?`, `skip_sbom?`, `tls_verify?` → outputs `subject`, `primary_tag`, `digest`, `slsa_verified`). `public_key` is required unless `DRAW_PUB_KEY` is set in dam's environment, because draw 0.11+ never trusts the key embedded in a signature. A signature without its signed SBOM fails unless `skip_sbom = true`. Every plan re-verifies, so a failed check or a re-pointed tag shows as drift.
 
 Put the gates between the build and the deploy so nothing unverified ships:
 

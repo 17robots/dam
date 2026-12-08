@@ -105,6 +105,7 @@ Every draw, desk, dial and door resource accepts `version`, which picks the rele
 - **Local mode**: dam downloads the release into `~/.dam/tools/<tool>/<version>/` (change with `DAM_TOOLS_DIR`) and checks it against the release's `SHA256SUMS.txt` before use.
 - **SSH mode**: the host installs the same release into `/usr/local/bin`, with the same checksum check.
 - **Upgrades**: servers record the version they run. When a newer release appears, `dam plan` shows the server as drifted and `dam apply` restarts it on the new release. Pin `version` to hold a server back.
+- **Images are not rebuilt on a draw upgrade**: `draw.image` and `draw.bake` rebuild when the recipe or build context changes, not when a newer draw is released, so a tool upgrade never churns every image. Run `dam apply stack.dcf --replace app_image` to rebuild one with the new draw. A recipe's `sbom { ... }` package gate is enforced by every build, and by `draw.sbom` together with its `deny_pkgs` and `max_components` props.
 - **Offline**: with `DAM_OFFLINE=1`, or when GitHub is unreachable, `"latest"` uses the newest cached release, then the installed binary.
 - A `bin` prop on a server overrides all of this with an explicit path.
 

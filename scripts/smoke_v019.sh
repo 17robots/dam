@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# dam v0.19 end-to-end smoke: the 17robots tools as first-class resources.
+#
+#   1. a zero-exec stack: dial server + transit key + PKI CA + scoped token + generated
+#      secret, door gateway + target, desk control plane + agent + an applied workload
+#      that reads its secret from dial; checks the services, that no sensitive input
+#      reaches the state DB in plain text, an idempotent re-plan and a clean destroy;
+#   2. draw supply-chain gates (draw.image -> draw.sbom + draw.verify), including a
+#      tampered SBOM showing as drift and both gates blocking (skipped without podman);
+#   3. tool versions: pin, unpin (drift + upgrade), "installed" and a bad pin.
+#
+# Tools come from GitHub releases into a throwaway DAM_TOOLS_DIR. Set
+# DAM_SMOKE_TOOLS=installed to use desk/dial/door/draw from PATH instead (offline);
+# that also skips section 3. Needs curl and python3; sqlite3 enables the leak check.
+#
+# Usage: scripts/smoke_v019.sh [path/to/dam]   (default: build/dam; providers beside it)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DAM_BIN="$(realpath "${1:-$ROOT/build/dam}")"
+export PATH="$(dirname "$DAM_BIN"):$PATH"
+TMPD="$(mktemp -d "${TMPDIR:-/tmp}/dam-smoke-v019.XXXXXX")"
+export DAM_TOOLS_DIR="$TMPD/tools"
+MODE="${DAM_SMOKE_TOOLS:-latest}"
+if [ "$MODE" = installed ]; then VERSION_LINE='version = "installed"'; else VERSION_LINE=''; fi
+
+cleanup() {
+  for d in "$TMPD/stack" "$TMPD/draw" "$TMPD/versions"; do
+    [ -f "$d/infra.dcf" ] && (cd "$d" && dam destroy ./infra.dcf >/dev/null 2>&1) || true
+  done
+  for f in "$TMPD"/*/.dam/services/*.pid; do
+    [ -f "$f" ] && kill "$(cut -d'|' -f1 "$f" 2>/dev/null)" 2>/dev/null || true
+  done
+  [ "${KEEP:-0}" = 1 ] && echo "kept $TMPD" || rm -rf "$TMPD"
+}
+trap cleanup EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+plan_changes() { dam plan ./infra.dcf | tail -1; }
+
+# ---------------------------------------------------------------------------
+echo "### 1. zero-exec stack (tools: $MODE)"
+mkdir -p "$TMPD/stack"; cd "$TMPD/stack"
+cat > demo_app.py << 'EOF'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import os, json
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"app": "v019-demo", "has_secret": len(os.environ.get("DB_PASS", "")) >= 16}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+HTTPServer(("127.0.0.1", 18088), H).serve_forever()
+EOF
+cat > cluster.dcf << EOF
+name = "v019-demo"
+namespace = "demo"
+workloads {
+  web {
+    runtime = process
+    cmd = "python3 $TMPD/stack/demo_app.py"
+    port = 18088
+    health = "/"
+    env {
+      DB_PASS = "dial://demo/db_pass"
+    }
+  }
+}
+EOF
+cat > infra.dcf << 'EOF'
+//@schema $dam/stack
+name = "zero-exec-v019"
+state = ".dam/state.db"
+inputs {
+  dial_root_token { default = "v019-dial-root"
+    sensitive = true }
+  desk_token { default = "v019-desk-tok"
+    sensitive = true }
+  door_token { default = "v019-door-tok"
+    sensitive = true }
+}
+resources {
+  dial {
+    kind = "dial.server"
+    @VERSION@
+    port = 18200
+    ui = true
+    auto_unseal_keyfile = ".dial/unseal.key"
+    root_token = "${input.dial_root_token}"
+    state = ".dial/vault.db"
+  }
+  desk_kms {
+    kind = "dial.transit_key"
+    depends_on = ["dial"]
+    addr = "${ref.dial.addr}"
+    token = "${input.dial_root_token}"
+    name = "desk-root"
+  }
+  root_ca {
+    kind = "dial.pki_ca"
+    depends_on = ["dial"]
+    addr = "${ref.dial.addr}"
+    token = "${input.dial_root_token}"
+    common_name = "v019-root-ca"
+  }
+  desk_dial_token {
+    kind = "dial.token"
+    depends_on = ["desk_kms"]
+    addr = "${ref.dial.addr}"
+    token = "${input.dial_root_token}"
+    subject = "desk-cp"
+    policies {
+      transit = [read, write]
+      kv = [read]
+    }
+  }
+  db_pass {
+    kind = "dial.kv_secret"
+    depends_on = ["dial"]
+    addr = "${ref.dial.addr}"
+    token = "${input.dial_root_token}"
+    namespace = "demo"
+    path = "db_pass"
+    generate = true
+    length = 24
+  }
+  door {
+    kind = "door.server"
+    @VERSION@
+    depends_on = ["root_ca"]
+    port = 19200
+    tunnel_port = 19202
+    ui = true
+    dial_addr = "${ref.dial.addr}"
+    admin_token = "${input.door_token}"
+    state = ".door/gateway.db"
+  }
+  web_target {
+    kind = "door.target"
+    depends_on = ["door"]
+    server = "${ref.door.addr}"
+    token = "${input.door_token}"
+    name = "demo-web"
+    protocol = "http"
+    address = "127.0.0.1:18088"
+    description = "Demo app managed by desk"
+    allowed_roles = ["admin"]
+    record_session = true
+  }
+  desk {
+    kind = "desk.control_plane"
+    @VERSION@
+    depends_on = ["desk_dial_token"]
+    port = 17443
+    ui = true
+    token = "${input.desk_token}"
+    dial_addr = "${ref.dial.addr}"
+    dial_token = "${ref.desk_dial_token.token}"
+    dial_kms_key = "desk-root"
+    state = ".desk/server.db"
+  }
+  worker {
+    kind = "desk.agent"
+    @VERSION@
+    depends_on = ["desk"]
+    name = "local-worker"
+    server = "${ref.desk.addr}"
+    token = "${input.desk_token}"
+    labels { role = "demo" }
+    dial_addr = "${ref.dial.addr}"
+    dial_token = "${ref.desk_dial_token.token}"
+    state = ".desk/agent.db"
+  }
+  apps {
+    kind = "desk.apply"
+    @VERSION@
+    depends_on = ["worker", "db_pass"]
+    manifest = "./cluster.dcf"
+    server = "${ref.desk.addr}"
+    token = "${input.desk_token}"
+  }
+}
+outputs {
+  dial_ui = "${ref.dial.ui_url}"
+  door_ui = "${ref.door.ui_url}"
+  desk_ui = "${ref.desk.ui_url}"
+}
+EOF
+sed -i.bak "s|@VERSION@|$VERSION_LINE|" infra.dcf && rm -f infra.dcf.bak
+
+dam validate ./infra.dcf
+dam apply ./infra.dcf | tail -2
+dam output
+curl -fsS http://127.0.0.1:18200/v1/sys/health >/dev/null || fail "dial not healthy"
+curl -fsS -H "Authorization: Bearer v019-door-tok" http://127.0.0.1:19200/v1/targets | grep -q demo-web || fail "door target missing"
+curl -fsS http://127.0.0.1:17443/api/v1/health >/dev/null || fail "desk not healthy"
+ok=0; out=""
+for _ in $(seq 1 100); do
+  if out=$(curl -fsS http://127.0.0.1:18088/ 2>/dev/null); then ok=1; break; fi
+  sleep 0.2
+done
+[ $ok = 1 ] || fail "desk workload not serving"
+echo "$out" | grep -q '"has_secret": true' || fail "workload did not get its dial secret: $out"
+echo "workload: $out"
+if command -v sqlite3 >/dev/null 2>&1; then
+  if sqlite3 .dam/state.db .dump | grep -q "v019-dial-root\|v019-desk-tok\|v019-door-tok"; then
+    fail "sensitive input stored in plain text"
+  fi
+  echo "state: no plaintext tokens"
+fi
+plan_changes | grep -q "0 create, 0 update, 0 drift, 0 destroy" || fail "re-plan not idempotent: $(plan_changes)"
+dam destroy ./infra.dcf | tail -1
+for p in 18200 19200 17443 18088; do
+  if curl -fsS --max-time 1 "http://127.0.0.1:$p/" >/dev/null 2>&1; then fail "port $p still listening after destroy"; fi
+done
+echo "stack OK"
+
+# ---------------------------------------------------------------------------
+echo "### 2. draw supply-chain gates"
+if ! command -v podman >/dev/null 2>&1; then
+  echo "skipped: podman not found"
+else
+  mkdir -p "$TMPD/draw/keys" "$TMPD/draw/ctx"; cd "$TMPD/draw"; echo data > ctx/data.txt
+  cat > app.dcf << 'EOF'
+name = gate-demo
+target = oci
+tags = ["localhost/dam-gate-demo:v1"]
+context = "./ctx"
+sign = true
+signing_key = "./keys/draw.key"
+stages = [
+  {
+    name = runtime
+    from = "docker.io/library/alpine:3.20"
+    run = ["echo hi > /hello.txt"]
+    cmd = ["/bin/sh", "-c", "cat /hello.txt"]
+  }
+]
+EOF
+  cat > infra.dcf << 'EOF'
+//@schema $dam/stack
+name = "draw-gates"
+state = ".dam/state.db"
+resources {
+  app_image {
+    kind = "draw.image"
+    @VERSION@
+    recipe = "./app.dcf"
+    remove_on_destroy = true
+  }
+  app_sbom {
+    kind = "draw.sbom"
+    @VERSION@
+    depends_on = ["app_image"]
+    recipe = "./app.dcf"
+    out = "./sbom/app.cdx.json"
+    deny_pkgs = ["openssl-legacy"]
+    max_components = 500
+  }
+  app_verify {
+    kind = "draw.verify"
+    @VERSION@
+    depends_on = ["app_image"]
+    artifact = "./.draw/gate-demo.sig.json"
+    public_key = "./keys/draw.key.pub"
+  }
+}
+outputs {
+  sbom = "${ref.app_sbom.path}"
+  components = "${ref.app_sbom.components}"
+  digest = "${ref.app_verify.digest}"
+}
+EOF
+  sed -i.bak "s|@VERSION@|$VERSION_LINE|" infra.dcf && rm -f infra.dcf.bak
+  dam validate ./infra.dcf
+  dam apply ./infra.dcf | tail -1
+  plan_changes | grep -q "0 create, 0 update, 0 drift, 0 destroy" || fail "draw re-plan not idempotent"
+  echo " " >> sbom/app.cdx.json
+  dam plan ./infra.dcf | grep -q "app_sbom" || fail "tampered SBOM not detected"
+  dam apply ./infra.dcf | tail -1
+  cp keys/draw.key.pub keys/good.pub
+  sed -e 's/gate-demo/other/; s#./keys/draw.key#./keys/other.key#' app.dcf > other.dcf
+  dam_draw="$(command -v draw || ls -d "$DAM_TOOLS_DIR"/draw/*/draw 2>/dev/null | tail -1)"
+  "$dam_draw" build other.dcf --dry-run >/dev/null 2>&1 || true
+  cp keys/other.key.pub keys/draw.key.pub
+  out=$(dam apply ./infra.dcf --replace app_verify 2>&1 || true)
+  echo "$out" | grep -q "draw verify failed" || fail "verify gate did not block a wrong key"
+  cp keys/good.pub keys/draw.key.pub
+  sed -i.bak 's/max_components = 500/max_components = 1/' infra.dcf
+  out=$(dam apply ./infra.dcf 2>&1 || true)
+  echo "$out" | grep -q "draw sbom failed" || fail "sbom gate did not block"
+  sed -i.bak 's/max_components = 1/max_components = 500/' infra.dcf && rm -f infra.dcf.bak
+  dam destroy ./infra.dcf | tail -1
+  echo "draw gates OK"
+fi
+
+# ---------------------------------------------------------------------------
+echo "### 3. tool versions"
+if [ "$MODE" = installed ]; then
+  echo "skipped: DAM_SMOKE_TOOLS=installed"
+else
+  mkdir -p "$TMPD/versions"; cd "$TMPD/versions"
+  stack() {
+    cat > infra.dcf << EOF
+//@schema \$dam/stack
+name = "tools-smoke"
+state = ".dam/state.db"
+resources {
+  dial {
+    kind = "dial.server"
+    port = 18210
+    dev = true
+    $1
+  }
+}
+EOF
+  }
+  running() { ps -eo args | grep -E "^[^ ]*dial server .*18210" | grep -v grep | awk '{print $1}' | head -1; }
+  latest=$(curl -fsSI https://github.com/17robots/dial/releases/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/v##p')
+  [ -n "$latest" ] || fail "cannot look up the latest dial release"
+  older=$(curl -fsSL "https://api.github.com/repos/17robots/dial/releases?per_page=5" | python3 -c 'import json,sys; t=[r["tag_name"].lstrip("v") for r in json.load(sys.stdin)]; print(t[1] if len(t)>1 else t[0])')
+  stack "version = \"$older\""; dam apply ./infra.dcf | tail -1
+  running | grep -q "/dial/$older/dial" || fail "pinned $older is not the running binary: $(running)"
+  stack ""
+  dam plan ./infra.dcf | grep -q "dial" || fail "unpinning did not show drift"
+  dam apply ./infra.dcf | tail -1
+  running | grep -q "/dial/$latest/dial" || fail "latest $latest is not the running binary: $(running)"
+  plan_changes | grep -q "0 create, 0 update, 0 drift, 0 destroy" || fail "versions re-plan not idempotent"
+  stack 'version = "0.0.1"'
+  out=$(dam apply ./infra.dcf 2>&1 || true)
+  echo "$out" | grep -q "unavailable" || fail "bad pin did not fail clearly: $out"
+  stack ""; dam destroy ./infra.dcf | tail -1
+  echo "versions OK ($older -> $latest)"
+fi
+
+echo "DAM v0.19 SMOKE PASSED"

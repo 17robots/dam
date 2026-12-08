@@ -100,3 +100,11 @@ verify: test build
     ./scripts/smoke.sh ./build/dam
     ./scripts/smoke_v08.sh ./build/dam ./build/dam-provider-aws
     ./scripts/smoke_podman_and_desk.sh ./build/dam ./build/dam-provider-podman ../desk/build/desk
+
+# End-to-end smoke of dial/desk/door/draw resources and tool versions (DAM_SMOKE_TOOLS=installed: offline)
+smoke-tools: build
+    ./scripts/smoke_v019.sh ./build/dam
+
+# Copy core/self_update.* into ../draw ../desk ../dial ../door (pass --check to only compare)
+sync-shared *ARGS:
+    ./scripts/sync_shared.sh {{ARGS}}

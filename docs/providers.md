@@ -43,7 +43,7 @@ providers {
 
 ## Bare-Metal & Homelab SSH Resources (`dam-provider-ssh`)
 
-Every `ssh.*` resource accepts common SSH connection fields: `host` (required), `user` (default `root`), `port` (default `22`), and `key` (private key path).
+Every `ssh.*` resource accepts common SSH connection fields: `host` (required), `user` (default `root`), `port` (default `22`), `key` (private key path) and `sudo`. With `sudo = true`, remote commands run as root: directly when `user` is root, otherwise through passwordless `sudo -n` (a user that needs a password fails at once with "a password is required"). `sudo` defaults to true for the system-level kinds (`ssh.systemd_unit`, `ssh.nftables_edge`, `ssh.nfs_export`, `ssh.desk_agent`) and to false for `ssh.exec` and `ssh.file`, which run as `user`.
 
 ### `ssh.file`
 Pushes a local file or inline content safely over SSH (base64-encoded) with SHA-256 drift detection:
@@ -90,7 +90,7 @@ All four 17robots app servers — **`dial.server`**, **`desk.control_plane`**, *
 
 - **Local mode (omit `host`)**: Launches as a detached background daemon (its own session) tracked under `.dam/services/`, polls HTTP `/health` before returning, and tears down cleanly on `dam destroy`. Stopping a service also stops every process it started in that session, like systemd's `KillMode=control-group`, so a local `desk.agent` leaves no orphaned workloads.
 - **Relative paths** such as `state = ".desk/server.db"` resolve against the stack file's directory.
-- **Remote SSH mode (set `host`)**: Installs the pinned GitHub Release binary when `version` is specified, uploads local config files (like `door.dcf`), writes and enables `/etc/systemd/system/<name>.service`, and checks `systemctl is-active` on `dam drift`.
+- **Remote SSH mode (set `host`)**: Installs the release picked by `version` (see below) into `/usr/local/bin`, uploads local config files (like `door.dcf`), writes and enables `/etc/systemd/system/<name>.service`, and checks `systemctl is-active` on every plan, so a stopped service shows as drift and the next apply restarts it. SSH as root, or as a user with passwordless sudo: dam runs these steps through `sudo -n` when `user` is not root. Hosts without systemd fall back to a `setsid` background process.
 
 ### Tool Versions
 

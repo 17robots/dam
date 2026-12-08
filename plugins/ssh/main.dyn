@@ -25,6 +25,7 @@ use "std/process"
 use "std/thread/posix"
 use "std/time"
 use schemas "../../schemas"
+use svc "../service_host"
 
 struct SshApp {
   ssh_bin: str,
@@ -229,6 +230,15 @@ fn json_err(arena: *mem.Arena, msg: str) str {
   return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
 }
 
+/// Whether a resource's remote commands run as root (directly, or via passwordless `sudo -n`
+/// for a non-root `user`). System-level kinds default to true; `ssh.exec` and `ssh.file` run
+/// as the login user unless `sudo = true`.
+pub fn wants_root(kind: str, sudo_prop: str) bool {
+  if bytes.equal(sudo_prop, "true") { return true }
+  if bytes.equal(sudo_prop, "false") { return false }
+  return !bytes.equal(kind, "ssh.exec") && !bytes.equal(kind, "ssh.file")
+}
+
 fn run_ssh(
   arena: *mem.Arena,
   ssh_bin: str,
@@ -236,6 +246,7 @@ fn run_ssh(
   user: str,
   port: str,
   key: str,
+  as_root: bool,
   remote_cmd: str,
 ) process.Captured!io.IoErr {
   args := array.make<[]const u8>(arena)
@@ -246,6 +257,9 @@ fn run_ssh(
   array.push(&args, "StrictHostKeyChecking=accept-new")
   array.push(&args, "-o")
   array.push(&args, "ConnectTimeout=10")
+  // Keep ssh's own notices (known-hosts additions, key-exchange advisories) out of error text.
+  array.push(&args, "-o")
+  array.push(&args, "LogLevel=ERROR")
   if port.len > 0 {
     array.push(&args, "-p")
     array.push(&args, port)
@@ -257,7 +271,9 @@ fn run_ssh(
   target := host
   if user.len > 0 { target = strings.format(arena, "{}@{}", user, host) }
   array.push(&args, target)
-  array.push(&args, remote_cmd)
+  cmd := remote_cmd
+  if as_root { cmd = svc.as_root_cmd(arena, remote_cmd) }
+  array.push(&args, cmd)
   return try process.capture(
     arena,
     ssh_bin,
@@ -550,6 +566,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
   user := json_str_or_int(arena, props, "user", "")
   port := json_str_or_int(arena, props, "port", "")
   key := json_str_or_int(arena, props, "key", "")
+  root := wants_root(kind, json_str_or_int(arena, props, "sudo", ""))
 
   if bytes.equal(kind, "ssh.exec") {
     read_cmd := json_str_or_int(arena, props, "read_cmd", "")
@@ -557,7 +574,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
       try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
       return
     }
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, read_cmd) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, read_cmd) catch {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
       return
     }
@@ -577,7 +594,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
     }
     want := sha256_hex(arena, resolve_file_content(arena, base_dir, props))
     check := strings.format(arena, "test -f '{}' && sha256sum '{}' | awk '{{print $1}}'", path, path)
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, check) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, check) catch {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
       return
     }
@@ -613,7 +630,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
     want := sha256_hex(arena, unit_src)
     ufile := strings.format(arena, "/etc/systemd/system/{}.service", name)
     check := strings.format(arena, "test -f '{}' && systemctl is-active --quiet '{}' && sha256sum '{}' | awk '{{print $1}}'", ufile, name, ufile)
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, check) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, check) catch {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
       return
     }
@@ -647,7 +664,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
     )
     want := sha256_hex(arena, nft_src)
     check := "test -f /etc/nftables.d/homelab-edge.nft && sha256sum /etc/nftables.d/homelab-edge.nft | awk '{print $1}'"
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, check) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, check) catch {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
       return
     }
@@ -674,7 +691,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
     want := sha256_hex(arena, render_nfs_export(arena, path, cidr, opts))
     efile := strings.format(arena, "/etc/exports.d/dam-{}.exports", name)
     check := strings.format(arena, "test -f '{}' && sha256sum '{}' | awk '{{print $1}}'", efile, efile)
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, check) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, check) catch {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
       return
     }
@@ -698,7 +715,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
     }
     sname := sanitize_ident(arena, name)
     check_cmd := strings.format(arena, "(systemctl is-active --quiet 'desk-agent-{}' 2>/dev/null) || (test -f /tmp/desk-agent-{}.pid && kill -0 $(cat /tmp/desk-agent-{}.pid))", sname, name, name)
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, check_cmd) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, check_cmd) catch {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
       return
     }
@@ -734,6 +751,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
   user := json_str_or_int(arena, props, "user", "")
   port := json_str_or_int(arena, props, "port", "")
   key := json_str_or_int(arena, props, "key", "")
+  root := wants_root(kind, json_str_or_int(arena, props, "sudo", ""))
 
   if host.len == 0 {
     try send_json(res, 400, json_err(arena, "ssh provider requires props.host"))
@@ -747,7 +765,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       try send_json(res, 400, json_err(arena, "ssh.exec requires props.create_cmd"))
       return
     }
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, cmd) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, cmd) catch {
       try send_json(res, 500, json_err(arena, "failed to execute ssh"))
       return
     }
@@ -785,7 +803,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       path,
       reload_part,
     )
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, remote) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, remote) catch {
       try send_json(res, 500, json_err(arena, "failed to push ssh.file"))
       return
     }
@@ -834,7 +852,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       name,
       name,
     )
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, remote) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, remote) catch {
       try send_json(res, 500, json_err(arena, "failed to configure ssh.systemd_unit"))
       return
     }
@@ -891,7 +909,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
         b64,
       )
     }
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, remote) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, remote) catch {
       try send_json(res, 500, json_err(arena, "failed to apply ssh.nftables_edge"))
       return
     }
@@ -903,7 +921,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
     //    then disarm the rollback timer and persist `/etc/nftables.conf`!
     if use_deadman {
       disarm := "if [ -f /tmp/dam-nft-deadman.pid ]; then kill $(cat /tmp/dam-nft-deadman.pid) 2>/dev/null || true; rm -f /tmp/dam-nft-deadman.pid; fi; rm -f /tmp/dam-nft-rollback.nft; grep -q 'homelab-edge.nft' /etc/nftables.conf 2>/dev/null || printf '\\ninclude \"/etc/nftables.d/homelab-edge.nft\"\\n' >> /etc/nftables.conf"
-      vcap := run_ssh(arena, app.ssh_bin, host, user, port, key, disarm) catch {
+      vcap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, disarm) catch {
         try send_json(res, 500, json_err(arena, "dead-man guard triggered: fresh SSH verification failed after nftables reload; previous firewall rules will auto-restore"))
         return
       }
@@ -937,7 +955,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       b64,
       efile,
     )
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, remote) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, remote) catch {
       try send_json(res, 500, json_err(arena, "failed to configure ssh.nfs_export"))
       return
     }
@@ -1008,7 +1026,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       name,
       name,
     )
-    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, remote) catch {
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, remote) catch {
       try send_json(res, 500, json_err(arena, "failed to launch remote desk agent over ssh"))
       return
     }
@@ -1036,28 +1054,29 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !i
   user := json_str_or_int(arena, props, "user", "")
   port := json_str_or_int(arena, props, "port", "")
   key := json_str_or_int(arena, props, "key", "")
+  root := wants_root(kind, json_str_or_int(arena, props, "sudo", ""))
 
   no_cap := process.Captured{}
   if host.len > 0 {
     if bytes.equal(kind, "ssh.exec") {
       dcmd := json_str_or_int(arena, props, "destroy_cmd", "")
-      if dcmd.len > 0 { _ = run_ssh(arena, app.ssh_bin, host, user, port, key, dcmd) catch no_cap }
+      if dcmd.len > 0 { _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, dcmd) catch no_cap }
     } else if bytes.equal(kind, "ssh.file") {
       path := json_str_or_int(arena, props, "path", "")
       if path.len > 0 {
-        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, strings.format(arena, "rm -f '{}'", path)) catch no_cap
+        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, strings.format(arena, "rm -f '{}'", path)) catch no_cap
       }
     } else if bytes.equal(kind, "ssh.systemd_unit") {
       name := sanitize_ident(arena, json_str_or_int(arena, props, "name", pid))
       if name.len > 0 {
-        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, strings.format(arena, "systemctl disable --now '{}' 2>/dev/null || true; rm -f '/etc/systemd/system/{}.service' && systemctl daemon-reload", name, name)) catch no_cap
+        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, strings.format(arena, "systemctl disable --now '{}' 2>/dev/null || true; rm -f '/etc/systemd/system/{}.service' && systemctl daemon-reload", name, name)) catch no_cap
       }
     } else if bytes.equal(kind, "ssh.nftables_edge") {
-      _ = run_ssh(arena, app.ssh_bin, host, user, port, key, "nft delete table inet homelab_edge 2>/dev/null || true; nft delete table ip homelab_nat 2>/dev/null || true; rm -f /etc/nftables.d/homelab-edge.nft") catch no_cap
+      _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, "nft delete table inet homelab_edge 2>/dev/null || true; nft delete table ip homelab_nat 2>/dev/null || true; rm -f /etc/nftables.d/homelab-edge.nft") catch no_cap
     } else if bytes.equal(kind, "ssh.nfs_export") {
       name := sanitize_ident(arena, json_str_or_int(arena, props, "name", pid))
       if name.len > 0 {
-        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, strings.format(arena, "rm -f '/etc/exports.d/dam-{}.exports' && exportfs -ra", name)) catch no_cap
+        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, strings.format(arena, "rm -f '/etc/exports.d/dam-{}.exports' && exportfs -ra", name)) catch no_cap
       }
     } else if bytes.equal(kind, "ssh.desk_agent") {
       name := json_str_or_int(arena, props, "name", pid)
@@ -1065,7 +1084,7 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !i
       if name.len > 0 {
         sname := sanitize_ident(arena, name)
         stop_cmd := strings.format(arena, "systemctl disable --now 'desk-agent-{}' 2>/dev/null || true; rm -f '/etc/systemd/system/desk-agent-{}.service'; if [ -f /tmp/desk-agent-{}.pid ]; then kill $(cat /tmp/desk-agent-{}.pid) 2>/dev/null || true; rm -f /tmp/desk-agent-{}.pid; fi", sname, sname, name, name, name)
-        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, stop_cmd) catch no_cap
+        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, stop_cmd) catch no_cap
       }
     }
   }

@@ -1,0 +1,369 @@
+// do.droplet.
+//
+// In place: name (rename), tags (tag/untag), backups (enable/disable), ipv6
+// (enable only) and size (resize, only with allow_resize = true: the droplet
+// is powered off for it). A change of image, region, vpc_uuid, user_data,
+// ssh_keys, monitoring or droplet_agent, or turning ipv6 off, needs a new
+// droplet: the provider declares these in GET /info, so dam plans them as a
+// replacement (delete + create through /delete and /create) and /update
+// refuses them. user_data and ssh_keys cannot be read back from the API, so
+// the provider id fingerprint holds their digests.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/time"
+
+struct DropletSpec {
+  name: str,
+  region: str,
+  size: str,
+  image: str,
+  vpc_uuid: str,
+  ssh_keys: []str,
+  tags: []str,
+  user_data: str,
+  monitoring: bool,
+  ipv6: bool,
+  backups: bool,
+  agent_set: bool,
+  droplet_agent: bool,
+  graceful_shutdown: bool,
+  allow_resize: bool,
+}
+
+fn droplet_spec(arena: *mem.Arena, p: *const json.Value, err: *str) DropletSpec {
+  bad := false
+  s := DropletSpec{
+    name: prop_str(p, "name"),
+    region: prop_str(p, "region"),
+    size: prop_str(p, "size"),
+    image: prop_str(p, "image"),
+    vpc_uuid: prop_str(p, "vpc_uuid"),
+    ssh_keys: prop_list(arena, p, "ssh_keys"),
+    tags: prop_list(arena, p, "tags"),
+    user_data: prop_str(p, "user_data"),
+    monitoring: prop_bool(p, "monitoring", false, &bad),
+    ipv6: prop_bool(p, "ipv6", false, &bad),
+    backups: prop_bool(p, "backups", false, &bad),
+    agent_set: prop_has(p, "droplet_agent"),
+    droplet_agent: prop_bool(p, "droplet_agent", false, &bad),
+    graceful_shutdown: prop_bool(p, "graceful_shutdown", false, &bad),
+    allow_resize: prop_bool(p, "allow_resize", false, &bad),
+  }
+  if bad {
+    err.* = "do.droplet: monitoring, ipv6, backups, droplet_agent, graceful_shutdown and allow_resize must be true or false"
+    return s
+  }
+  if s.name.len == 0 || s.region.len == 0 || s.size.len == 0 || s.image.len == 0 {
+    err.* = "do.droplet requires name, region, size and image"
+  }
+  return s
+}
+
+// The digests of what cannot be read back.
+fn ud_canon(s: *const DropletSpec) str {
+  return s.user_data
+}
+
+fn keys_canon(arena: *mem.Arena, s: *const DropletSpec) str {
+  return set_canon(arena, s.ssh_keys)
+}
+
+fn agent_canon(s: *const DropletSpec) str {
+  if !s.agent_set { return "default" }
+  return json_bool(s.droplet_agent)
+}
+
+struct DropletLive {
+  id: str,
+  name: str,
+  status: str,
+  size: str,
+  region: str,
+  image: str,
+  image_id: str,
+  vpc_uuid: str,
+  tags: []str,
+  monitoring: bool,
+  ipv6: bool,
+  backups: bool,
+  ipv4_public: str,
+  ipv4_private: str,
+  ipv6_public: str,
+}
+
+fn has_feature(arena: *mem.Arena, d: *const json.Value, f: str) bool {
+  return contains(prop_list(arena, d, "features"), f)
+}
+
+fn droplet_live(arena: *mem.Arena, d: *const json.Value) DropletLive {
+  img := json.object_get(d, "image")
+  l := DropletLive{
+    id: json_id(d, "id"),
+    name: prop_str(d, "name"),
+    status: prop_str(d, "status"),
+    size: prop_str(d, "size_slug"),
+    region: prop_str(json.object_get(d, "region"), "slug"),
+    image: prop_str(img, "slug"),
+    image_id: json_id(img, "id"),
+    vpc_uuid: prop_str(d, "vpc_uuid"),
+    tags: prop_list(arena, d, "tags"),
+    monitoring: has_feature(arena, d, "monitoring"),
+    ipv6: has_feature(arena, d, "ipv6"),
+    backups: has_feature(arena, d, "backups"),
+  }
+  if l.image.len == 0 { l.image = l.image_id }
+  if l.size.len == 0 { l.size = prop_str(json.object_get(d, "size"), "slug") }
+  nets := json.object_get(d, "networks")
+  v4 := json.object_get(nets, "v4")
+  it := v4.first
+  for json_present(v4) && it != nil {
+    t := prop_str(it, "type")
+    if bytes.equal(t, "public") && l.ipv4_public.len == 0 { l.ipv4_public = prop_str(it, "ip_address") }
+    if bytes.equal(t, "private") && l.ipv4_private.len == 0 { l.ipv4_private = prop_str(it, "ip_address") }
+    it = it.next
+  }
+  v6 := json.object_get(nets, "v6")
+  it6 := v6.first
+  for json_present(v6) && it6 != nil {
+    if bytes.equal(prop_str(it6, "type"), "public") && l.ipv6_public.len == 0 { l.ipv6_public = prop_str(it6, "ip_address") }
+    it6 = it6.next
+  }
+  return l
+}
+
+fn image_matches(l: *const DropletLive, want: []const u8) bool {
+  return bytes.equal(l.image, want) || bytes.equal(l.image_id, want)
+}
+
+fn droplet_outputs(arena: *mem.Arena, l: *const DropletLive) str {
+  o := Obj{}
+  obj_str(arena, &o, "id", l.id)
+  obj_str(arena, &o, "urn", strings.format(arena, "do:droplet:{}", l.id))
+  obj_str(arena, &o, "name", l.name)
+  obj_str(arena, &o, "region", l.region)
+  obj_str(arena, &o, "size", l.size)
+  obj_str(arena, &o, "image", l.image)
+  obj_str(arena, &o, "status", l.status)
+  obj_str(arena, &o, "vpc_uuid", l.vpc_uuid)
+  obj_str(arena, &o, "ipv4_address", l.ipv4_public)
+  obj_str(arena, &o, "ipv4_address_private", l.ipv4_private)
+  obj_str(arena, &o, "ipv6_address", l.ipv6_public)
+  return obj_end(arena, &o)
+}
+
+fn droplet_pid(arena: *mem.Arena, l: *const DropletLive, s: *const DropletSpec) str {
+  f := fpb_start(arena, l.id)
+  fpb_hash(arena, &f, "name", l.name)
+  fpb_hash(arena, &f, "size", l.size)
+  fpb_hash(arena, &f, "image", l.image)
+  fpb_hash(arena, &f, "region", l.region)
+  fpb_hash(arena, &f, "vpc_uuid", l.vpc_uuid)
+  fpb_hash(arena, &f, "tags", set_canon(arena, l.tags))
+  fpb_hash(arena, &f, "monitoring", json_bool(l.monitoring))
+  fpb_hash(arena, &f, "ipv6", json_bool(l.ipv6))
+  fpb_hash(arena, &f, "backups", json_bool(l.backups))
+  fpb_hash(arena, &f, "user_data", ud_canon(s))
+  fpb_hash(arena, &f, "ssh_keys", keys_canon(arena, s))
+  fpb_hash(arena, &f, "droplet_agent", agent_canon(s))
+  return fpb_done(&f)
+}
+
+fn droplet_path(arena: *mem.Arena, id: str) str {
+  return strings.format(arena, "/v2/droplets/{}", uri_encode(arena, id, false))
+}
+
+fn droplet_get(arena: *mem.Arena, c: *const Ctx, id: str, r: *Resp) *const json.Value {
+  return api_get(arena, c, droplet_path(arena, id), "droplet", r)
+}
+
+fn droplet_action(arena: *mem.Arena, c: *const Ctx, id: str, body: str, what: str) Resp {
+  return run_action(arena, c, strings.format(arena, "/v2/droplets/{}/actions", uri_encode(arena, id, false)), body, what)
+}
+
+// Polls until the droplet is active.
+fn wait_active(arena: *mem.Arena, c: *const Ctx, id: str, out: **const json.Value) Resp {
+  deadline := time.deadline_after(c.wait_secs * time.Second)
+  for true {
+    r := Resp{}
+    d := droplet_get(arena, c, id, &r)
+    if d == nil { return r }
+    st := prop_str(d, "status")
+    if bytes.equal(st, "active") {
+      out.* = d
+      return r
+    }
+    if time.deadline_expired(&deadline) { return fail_resp(strings.format(arena, "droplet {} is still '{}' after {}s", id, st, c.wait_secs)) }
+    time.sleep(c.poll_ms * time.Millisecond)
+  }
+  return fail_resp("unreachable")
+}
+
+// Shuts the droplet down gracefully when asked to, falling back to a power
+// off. A droplet that is already off is left alone.
+fn power_down(arena: *mem.Arena, c: *const Ctx, id: str, graceful: bool) Resp {
+  r := Resp{}
+  d := droplet_get(arena, c, id, &r)
+  if d == nil { return r }
+  if bytes.equal(prop_str(d, "status"), "off") { return r }
+  if graceful {
+    s := droplet_action(arena, c, id, "{\"type\":\"shutdown\"}", strings.format(arena, "shutting down droplet {}", id))
+    if s.ok { return s }
+  }
+  return droplet_action(arena, c, id, "{\"type\":\"power_off\"}", strings.format(arena, "powering off droplet {}", id))
+}
+
+fn droplet_delete(arena: *mem.Arena, c: *const Ctx, id: str, graceful: bool) Resp {
+  if graceful {
+    // Best effort: a droplet that does not shut down is still deleted.
+    p := power_down(arena, c, id, true)
+    if p.status == 404 { return p }
+  }
+  return api(arena, c, "DELETE", droplet_path(arena, id), "")
+}
+
+fn droplet_create(arena: *mem.Arena, c: *const Ctx, q: *const Req, s: *const DropletSpec) Out {
+  o := Obj{}
+  obj_str(arena, &o, "name", s.name)
+  obj_str(arena, &o, "region", s.region)
+  obj_str(arena, &o, "size", s.size)
+  if is_digits(s.image) {
+    obj_raw(arena, &o, "image", s.image)
+  } else {
+    obj_str(arena, &o, "image", s.image)
+  }
+  if s.vpc_uuid.len > 0 { obj_str(arena, &o, "vpc_uuid", s.vpc_uuid) }
+  obj_raw(arena, &o, "ssh_keys", json_id_or_str_array(arena, s.ssh_keys))
+  obj_raw(arena, &o, "tags", json_str_array(arena, s.tags))
+  if s.user_data.len > 0 { obj_str(arena, &o, "user_data", s.user_data) }
+  obj_raw(arena, &o, "monitoring", json_bool(s.monitoring))
+  obj_raw(arena, &o, "ipv6", json_bool(s.ipv6))
+  obj_raw(arena, &o, "backups", json_bool(s.backups))
+  if s.agent_set { obj_raw(arena, &o, "with_droplet_agent", json_bool(s.droplet_agent)) }
+  r := api(arena, c, "POST", "/v2/droplets", obj_end(arena, &o))
+  if !r.ok { return out_api(arena, "creating", q, &r) }
+  d := body_member(arena, &r, "droplet")
+  if d == nil { return out_api(arena, "creating", q, &r) }
+  id := json_id(d, "id")
+  if id.len == 0 { return out_err(arena, 502, "creating do.droplet: the API answer has no droplet id") }
+  active: *const json.Value = nil
+  w := wait_active(arena, c, id, &active)
+  if active == nil {
+    // Not recorded in state on failure, so do not leave it running.
+    del := api(arena, c, "DELETE", droplet_path(arena, id), "")
+    cleanup := "it was deleted again"
+    if !del.ok && del.status != 404 { cleanup = strings.format(arena, "deleting it failed too ({}); delete droplet {} by hand", resp_detail(arena, &del), id) }
+    return out_err(arena, 502, strings.format(arena, "creating do.droplet '{}': droplet {} did not become active: {}; {}", s.name, id, resp_detail(arena, &w), cleanup))
+  }
+  l := droplet_live(arena, active)
+  return out_apply(arena, droplet_pid(arena, &l, s), droplet_outputs(arena, &l), "")
+}
+
+// Why the change needs a new droplet, or "".
+fn replace_reason(arena: *mem.Arena, fp: *const Fp, l: *const DropletLive, s: *const DropletSpec) str {
+  if !image_matches(l, s.image) { return "image" }
+  if !bytes.equal(l.region, s.region) { return "region" }
+  if s.vpc_uuid.len > 0 && !bytes.equal(l.vpc_uuid, s.vpc_uuid) { return "vpc_uuid" }
+  if fp_has(fp, "user_data") && !bytes.equal(fp_get(fp, "user_data"), short_hash(arena, ud_canon(s))) { return "user_data" }
+  if fp_has(fp, "ssh_keys") && !bytes.equal(fp_get(fp, "ssh_keys"), short_hash(arena, keys_canon(arena, s))) { return "ssh_keys" }
+  if fp_has(fp, "droplet_agent") && !bytes.equal(fp_get(fp, "droplet_agent"), short_hash(arena, agent_canon(s))) { return "droplet_agent" }
+  if l.monitoring != s.monitoring { return "monitoring" }
+  if l.ipv6 && !s.ipv6 { return "ipv6 (it cannot be turned off)" }
+  return ""
+}
+
+fn droplet_update(arena: *mem.Arena, c: *const Ctx, q: *const Req, s: *const DropletSpec) Out {
+  id := q.fp.id
+  r := Resp{}
+  d := droplet_get(arena, c, id, &r)
+  if d == nil { return out_api(arena, "reading", q, &r) }
+  l := droplet_live(arena, d)
+
+  why := replace_reason(arena, &q.fp, &l, s)
+  if why.len > 0 { return out_needs_replace(arena, q, s.name, why) }
+
+  if !bytes.equal(l.size, s.size) {
+    if !s.allow_resize {
+      return out_err(arena, 409, strings.format(arena, "do.droplet '{}': size changes from {} to {}; set allow_resize = true to resize it in place (the droplet is powered off during the resize)", s.name, l.size, s.size))
+    }
+    p := power_down(arena, c, id, s.graceful_shutdown)
+    if !p.ok { return out_api(arena, "powering off for a resize", q, &p) }
+    rz := droplet_action(arena, c, id, strings.format(arena, "{{\"type\":\"resize\",\"size\":{},\"disk\":false}}", json.write_string(arena, s.size)), strings.format(arena, "resizing droplet {}", id))
+    if !rz.ok { return out_api(arena, "resizing", q, &rz) }
+    on := droplet_action(arena, c, id, "{\"type\":\"power_on\"}", strings.format(arena, "powering on droplet {}", id))
+    if !on.ok { return out_api(arena, "powering on after a resize", q, &on) }
+  }
+  if !bytes.equal(l.name, s.name) {
+    a := droplet_action(arena, c, id, strings.format(arena, "{{\"type\":\"rename\",\"name\":{}}}", json.write_string(arena, s.name)), strings.format(arena, "renaming droplet {}", id))
+    if !a.ok { return out_api(arena, "renaming", q, &a) }
+  }
+  if l.backups != s.backups {
+    t := "disable_backups"
+    if s.backups { t = "enable_backups" }
+    a := droplet_action(arena, c, id, strings.format(arena, "{{\"type\":\"{}\"}}", t), strings.format(arena, "{} on droplet {}", t, id))
+    if !a.ok { return out_api(arena, t, q, &a) }
+  }
+  if s.ipv6 && !l.ipv6 {
+    a := droplet_action(arena, c, id, "{\"type\":\"enable_ipv6\"}", strings.format(arena, "enabling IPv6 on droplet {}", id))
+    if !a.ok { return out_api(arena, "enabling IPv6 on", q, &a) }
+  }
+  res_one := strings.format(arena, "{{\"resources\":[{{\"resource_id\":{},\"resource_type\":\"droplet\"}}]}}", json.write_string(arena, id))
+  for t in set_minus(arena, s.tags, l.tags) {
+    e := ensure_tag(arena, c, t)
+    if !e.ok { return out_api(arena, strings.format(arena, "creating tag '{}' for", t), q, &e) }
+    a := api(arena, c, "POST", strings.format(arena, "/v2/tags/{}/resources", uri_encode(arena, t, false)), res_one)
+    if !a.ok { return out_api(arena, strings.format(arena, "tagging '{}'", t), q, &a) }
+  }
+  for t in set_minus(arena, l.tags, s.tags) {
+    a := api(arena, c, "DELETE", strings.format(arena, "/v2/tags/{}/resources", uri_encode(arena, t, false)), res_one)
+    if !a.ok && a.status != 404 { return out_api(arena, strings.format(arena, "untagging '{}'", t), q, &a) }
+  }
+  r2 := Resp{}
+  d2 := droplet_get(arena, c, id, &r2)
+  if d2 == nil { return out_api(arena, "reading back", q, &r2) }
+  l2 := droplet_live(arena, d2)
+  return out_apply(arena, droplet_pid(arena, &l2, s), droplet_outputs(arena, &l2), "")
+}
+
+pub fn droplet_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  if verb == VerbDelete {
+    bad := false
+    graceful := prop_bool(q.props, "graceful_shutdown", false, &bad)
+    r := droplet_delete(arena, c, q.fp.id, graceful)
+    return out_delete_result(arena, q, &r)
+  }
+  if verb == VerbRead {
+    r := Resp{}
+    d := droplet_get(arena, c, q.fp.id, &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if d == nil { return out_api(arena, "reading", q, &r) }
+    l := droplet_live(arena, d)
+    derr: str = ""
+    s := droplet_spec(arena, q.props, &derr)
+    known := derr.len == 0
+    dk := array.make<str>(arena)
+    drift_check(arena, &q.fp, "name", l.name, known, s.name, &dk)
+    drift_check(arena, &q.fp, "size", l.size, known, s.size, &dk)
+    if !fp_has(&q.fp, "image") {
+      // An imported droplet: the image may be named by slug or by id.
+      if known && !image_matches(&l, s.image) { array.push(&dk, "image") }
+    } else {
+      drift_check(arena, &q.fp, "image", l.image, false, "", &dk)
+    }
+    drift_check(arena, &q.fp, "region", l.region, known, s.region, &dk)
+    drift_check(arena, &q.fp, "vpc_uuid", l.vpc_uuid, known && s.vpc_uuid.len > 0, s.vpc_uuid, &dk)
+    drift_check(arena, &q.fp, "tags", set_canon(arena, l.tags), known, set_canon(arena, s.tags), &dk)
+    drift_check(arena, &q.fp, "monitoring", json_bool(l.monitoring), known, json_bool(s.monitoring), &dk)
+    drift_check(arena, &q.fp, "ipv6", json_bool(l.ipv6), known, json_bool(s.ipv6), &dk)
+    drift_check(arena, &q.fp, "backups", json_bool(l.backups), known, json_bool(s.backups), &dk)
+    return out_read(arena, q.pid, dk.items, droplet_outputs(arena, &l))
+  }
+  err: str = ""
+  s := droplet_spec(arena, q.props, &err)
+  if err.len > 0 { return out_err(arena, 400, err) }
+  if verb == VerbCreate { return droplet_create(arena, c, q, &s) }
+  return droplet_update(arena, c, q, &s)
+}

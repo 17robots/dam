@@ -1,0 +1,138 @@
+// AWS Signature Version 4 for the S3-compatible Spaces API, ported from
+// plugins/aws (whose signer is private to that binary) and made generic over
+// the signed headers and the query string so it can be checked against AWS's
+// published examples.
+
+use "core/bytes"
+use "core/crypto/hmac"
+use "core/sort"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/time"
+
+pub struct SigHeader {
+  // Lowercase header name.
+  name: str,
+  value: str,
+}
+
+pub struct Signed {
+  authorization: str,
+  amz_date: str,
+  payload_hash: str,
+}
+
+// RFC 3986 unreserved characters stay, everything else is %XX (uppercase), as
+// SigV4 requires. `keep_slash` keeps `/` for the canonical URI.
+pub fn uri_encode(arena: *mem.Arena, s: []const u8, keep_slash: bool) str {
+  hexu: str = "0123456789ABCDEF"
+  b := strings.Builder{}
+  for ch in s {
+    unreserved := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~'
+    if unreserved || (keep_slash && ch == '/') {
+      strings.append_byte(arena, &b, ch)
+    } else {
+      esc: [3]u8 = ['%', hexu[(ch >> 4) & 0x0F], hexu[ch & 0x0F]]
+      strings.append(arena, &b, esc[..])
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn sig_less(a: str, b: str) bool {
+  return bytes.compare(a, b) < 0
+}
+
+// The canonical query string: parameters sorted by name, each `name=value`
+// URI-encoded (a bare `acl` becomes `acl=`). The input holds unencoded names
+// and values.
+pub fn canonical_query(arena: *mem.Arena, query: []const u8) str {
+  if query.len == 0 { return "" }
+  parts := array.make<str>(arena)
+  sp := bytes.splitter(query, "&")
+  for bytes.next(&sp) {
+    p := sp.item
+    if p.len == 0 { continue }
+    name: []const u8 = p
+    value: []const u8 = ""
+    eq := bytes.find_byte(p, '=') catch p.len
+    if eq < p.len {
+      name = p[..eq]
+      value = p[eq + 1..]
+    }
+    array.push(&parts, strings.format(arena, "{}={}", uri_encode(arena, name, false), uri_encode(arena, value, false)))
+  }
+  items := parts.items
+  sort.sort_by(items, sig_less)
+  return strings.join(arena, items, "&")
+}
+
+fn pad(arena: *mem.Arena, v: i64, width: usize) str {
+  s := strings.format(arena, "{}", v)
+  for s.len < width { s = strings.format(arena, "0{}", s) }
+  return s
+}
+
+pub fn amz_date_now(arena: *mem.Arena) str {
+  dt := time.date_time(time.realtime_now(), 0)
+  return strings.format(
+    arena,
+    "{}{}{}T{}{}{}Z",
+    pad(arena, dt.year, 4),
+    pad(arena, dt.month, 2),
+    pad(arena, dt.day, 2),
+    pad(arena, dt.hour, 2),
+    pad(arena, dt.minute, 2),
+    pad(arena, dt.second, 2),
+  )
+}
+
+// The Authorization header value for a request. `headers` must be sorted by
+// name and include host, x-amz-content-sha256 and x-amz-date.
+pub fn sigv4_authorization(
+  arena: *mem.Arena,
+  method: str,
+  canon_uri: str,
+  canon_query: str,
+  headers: []const SigHeader,
+  payload_hash: str,
+  amz_date: str,
+  region: str,
+  service: str,
+  access_key: str,
+  secret_key: str,
+) str {
+  ch := strings.Builder{}
+  sh := strings.Builder{}
+  for i in 0..headers.len {
+    strings.append(arena, &ch, strings.format(arena, "{}:{}\n", headers[i].name, headers[i].value))
+    if i > 0 { strings.append(arena, &sh, ";") }
+    strings.append(arena, &sh, headers[i].name)
+  }
+  signed_headers := strings.bytes(&sh)
+  canon_req := strings.format(arena, "{}\n{}\n{}\n{}\n{}\n{}", method, canon_uri, canon_query, strings.bytes(&ch), signed_headers, payload_hash)
+  date_stamp := amz_date[..8]
+  scope := strings.format(arena, "{}/{}/{}/aws4_request", date_stamp, region, service)
+  to_sign := strings.format(arena, "AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, sha256_hex(arena, canon_req))
+
+  k_secret := strings.format(arena, "AWS4{}", secret_key)
+  k_date: [32]u8
+  k_region: [32]u8
+  k_service: [32]u8
+  k_signing: [32]u8
+  sig: [32]u8
+  _ = hmac.sha256(k_date[..], k_secret, date_stamp)
+  _ = hmac.sha256(k_region[..], k_date[..], region)
+  _ = hmac.sha256(k_service[..], k_region[..], service)
+  _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
+  _ = hmac.sha256(sig[..], k_signing[..], to_sign)
+  return strings.format(
+    arena,
+    "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+    access_key,
+    scope,
+    signed_headers,
+    hex_encode(arena, sig[..]),
+  )
+}

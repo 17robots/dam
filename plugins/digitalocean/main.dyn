@@ -1,0 +1,326 @@
+// dam-provider-do: native DigitalOcean provider plugin for dam.
+//
+// Resource kinds (prefix `do.`, so dam auto-discovers this binary as
+// `dam-provider-do`): do.project, do.project_resources, do.vpc, do.tag,
+// do.firewall, do.droplet, do.reserved_ip, do.reserved_ip_assignment,
+// do.spaces_bucket, do.spaces_key, and the read-only lookup do.ssh_key (a data
+// source, or a resource that never creates or deletes a key).
+//
+// Auth: DIGITALOCEAN_TOKEN (or the sensitive `token` prop) for the API and
+// SPACES_ACCESS_KEY_ID / SPACES_SECRET_ACCESS_KEY for Spaces buckets. The API
+// endpoint can be overridden with DO_API_ENDPOINT or `endpoint` and Spaces
+// with DO_SPACES_ENDPOINT or `spaces_endpoint` (tests). Secrets reach curl on
+// stdin only.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/thread/posix"
+use schemas "../../schemas"
+
+struct DoApp {
+  curl_bin: str,
+}
+
+const ProviderSchema: []const u8 = schemas.DigitalOceanProviderSchemaSrc
+
+// Props whose change cannot be applied in place, per kind (`GET /info`). dam
+// plans such a change as a replacement (`-/+`): it deletes the old object and
+// creates a new one (or the other way round with create_before_destroy), so
+// the update handlers below only ever change things in place.
+const ProviderInfo: []const u8 = "{\"provider\":\"do\",\"replace_on\":{\"do.droplet\":[\"image\",\"region\",{\"key\":\"vpc_uuid\",\"set_only\":true},\"user_data\",{\"key\":\"ssh_keys\",\"unordered\":true},\"droplet_agent\",{\"key\":\"monitoring\",\"default\":false},{\"key\":\"ipv6\",\"from\":true,\"to\":false,\"default\":false}],\"do.vpc\":[\"region\",{\"key\":\"ip_range\",\"set_only\":true}],\"do.tag\":[\"name\"],\"do.reserved_ip\":[\"region\"],\"do.reserved_ip_assignment\":[\"ip_address\"],\"do.spaces_bucket\":[\"name\",\"region\"],\"do.spaces_key\":[\"*\"]}}"
+
+do_routes: [7]http.Route<DoApp> = [
+  http.get("/health", handle_health),
+  http.get("/info", handle_info),
+  http.get("/schema", handle_schema),
+  http.post("/read", handle_read),
+  http.post("/create", handle_create),
+  http.post("/update", handle_update),
+  http.post("/delete", handle_delete),
+]
+
+pub struct Req {
+  kind: str,
+  pid: str,
+  props: *const json.Value,
+  fp: Fp,
+}
+
+pub struct Out {
+  status: u16,
+  body: str,
+}
+
+pub fn out_err(arena: *mem.Arena, status: u16, msg: str) Out {
+  return Out{ status: status, body: strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg)) }
+}
+
+// A failed API call while doing `verb` ("reading", "creating", ...).
+pub fn out_api(arena: *mem.Arena, verb: str, q: *const Req, r: *const Resp) Out {
+  id := q.fp.id
+  if id.len == 0 { id = prop_str(q.props, "name") }
+  return out_err(arena, 502, strings.format(arena, "{} {} '{}' failed: {}", verb, q.kind, id, resp_detail(arena, r)))
+}
+
+pub fn out_read(arena: *mem.Arena, pid: str, drifted: []const str, outputs: str) Out {
+  return Out{
+    status: 200,
+    body: strings.format(
+      arena,
+      "{{\"exists\":true,\"drifted\":{},\"drifted_keys\":{},\"provider_id\":{},\"outputs\":{}}}",
+      json_bool(drifted.len > 0),
+      json_str_array(arena, drifted),
+      json.write_string(arena, pid),
+      outputs,
+    ),
+  }
+}
+
+// /read of an object the API definitely reports as gone (HTTP 404).
+pub fn out_gone(arena: *mem.Arena, pid: str) Out {
+  return Out{ status: 200, body: strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)) }
+}
+
+pub fn out_apply(arena: *mem.Arena, pid: str, outputs: str, ephemeral: str) Out {
+  if ephemeral.len > 0 {
+    return Out{ status: 200, body: strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{},\"ephemeral_outputs\":{}}}", json.write_string(arena, pid), outputs, ephemeral) }
+  }
+  return Out{ status: 200, body: strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, pid), outputs) }
+}
+
+// An /update that needs a new object. dam plans these changes as replacements
+// (GET /info), so this only happens when something bypassed that, such as an
+// older dam or a provider declared without /info reachable.
+pub fn out_needs_replace(arena: *mem.Arena, q: *const Req, name: str, what: str) Out {
+  return out_err(arena, 409, strings.format(arena, "{} '{}': {} cannot change in place; it needs a new object, which dam plans as a replacement (`-/+`). Run `dam plan` with this provider's /info reachable, or `dam apply --replace <address>`", q.kind, name, what))
+}
+
+pub fn out_deleted() Out {
+  return Out{ status: 200, body: "{\"exists\":false,\"outputs\":{}}" }
+}
+
+// A /delete answer: 2xx and 404 (already gone) are success, anything else an
+// error so dam keeps the object in state.
+pub fn out_delete_result(arena: *mem.Arena, q: *const Req, r: *const Resp) Out {
+  if r.ok || r.status == 404 { return out_deleted() }
+  return out_api(arena, "deleting", q, r)
+}
+
+fn send_out(res: *http.Response, o: Out) !io.IoErr {
+  try http.respond(res, o.body, http.ResponseOptions{ status: o.status, content_type: "application/json" })
+}
+
+fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *DoApp) !io.IoErr {
+  try http.respond(res, ProviderSchema, http.ResponseOptions{ status: 200, content_type: "text/plain; charset=utf-8" })
+}
+
+fn handle_info(res: *http.Response, _req: *const http.Request, _app: *DoApp) !io.IoErr {
+  try http.respond(res, ProviderInfo, http.ResponseOptions{ status: 200, content_type: "application/json" })
+}
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DoApp) !io.IoErr {
+  arena := evented.arena(res)
+  try send_out(res, out_err(arena, 404, "not found"))
+}
+
+const Kinds: [11]str = [
+  "do.project",
+  "do.project_resources",
+  "do.vpc",
+  "do.tag",
+  "do.firewall",
+  "do.droplet",
+  "do.reserved_ip",
+  "do.reserved_ip_assignment",
+  "do.spaces_bucket",
+  "do.spaces_key",
+  "do.ssh_key",
+]
+
+fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DoApp) !io.IoErr {
+  arena := evented.arena(res)
+  try send_out(res, Out{ status: 200, body: strings.format(arena, "{{\"status\":\"ok\",\"provider\":\"do\",\"resources\":{}}}", json_str_array(arena, Kinds[..])) })
+}
+
+fn known_kind(kind: str) bool {
+  for k in Kinds {
+    if bytes.equal(k, kind) { return true }
+  }
+  return false
+}
+
+// The API context for a request: credentials and endpoints from props, then
+// the environment.
+fn make_ctx(arena: *mem.Arena, app: *const DoApp, kind: str, props: *const json.Value, err: *str) Ctx {
+  c := Ctx{ curl_bin: app.curl_bin }
+  ctx_tuning(arena, &c)
+  c.token = prop_str(props, "token")
+  if c.token.len == 0 { c.token = env_str(arena, "DIGITALOCEAN_TOKEN") }
+  if c.token.len == 0 { c.token = env_str(arena, "DIGITALOCEAN_ACCESS_TOKEN") }
+  c.endpoint = prop_str(props, "endpoint")
+  if c.endpoint.len == 0 { c.endpoint = env_str(arena, "DO_API_ENDPOINT") }
+  if c.endpoint.len == 0 { c.endpoint = DefaultEndpoint }
+  for c.endpoint.len > 0 && c.endpoint[c.endpoint.len - 1] == '/' { c.endpoint = c.endpoint[..c.endpoint.len - 1] }
+  c.spaces_access_key = prop_str(props, "spaces_access_key_id")
+  if c.spaces_access_key.len == 0 { c.spaces_access_key = env_str(arena, "SPACES_ACCESS_KEY_ID") }
+  c.spaces_secret_key = prop_str(props, "spaces_secret_access_key")
+  if c.spaces_secret_key.len == 0 { c.spaces_secret_key = env_str(arena, "SPACES_SECRET_ACCESS_KEY") }
+  c.spaces_endpoint = prop_str(props, "spaces_endpoint")
+  if c.spaces_endpoint.len == 0 { c.spaces_endpoint = env_str(arena, "DO_SPACES_ENDPOINT") }
+  for c.spaces_endpoint.len > 0 && c.spaces_endpoint[c.spaces_endpoint.len - 1] == '/' { c.spaces_endpoint = c.spaces_endpoint[..c.spaces_endpoint.len - 1] }
+
+  if !bytes.starts_with(c.endpoint, "https://") && !bytes.starts_with(c.endpoint, "http://") {
+    err.* = strings.format(arena, "endpoint '{}' must be an http(s) URL", c.endpoint)
+    return c
+  }
+  if c.spaces_endpoint.len > 0 && !bytes.starts_with(c.spaces_endpoint, "https://") && !bytes.starts_with(c.spaces_endpoint, "http://") {
+    err.* = strings.format(arena, "spaces_endpoint '{}' must be an http(s) URL", c.spaces_endpoint)
+    return c
+  }
+  if bytes.equal(kind, "do.spaces_bucket") {
+    if c.spaces_access_key.len == 0 || c.spaces_secret_key.len == 0 {
+      err.* = "do.spaces_bucket needs Spaces credentials: set SPACES_ACCESS_KEY_ID and SPACES_SECRET_ACCESS_KEY"
+    }
+    return c
+  }
+  if c.token.len == 0 {
+    err.* = strings.format(arena, "{} needs a DigitalOcean API token: set DIGITALOCEAN_TOKEN (or the sensitive `token` prop)", kind)
+  }
+  return c
+}
+
+const VerbRead: u8 = 0
+const VerbCreate: u8 = 1
+const VerbUpdate: u8 = 2
+const VerbDelete: u8 = 3
+
+fn run(arena: *mem.Arena, app: *const DoApp, body: []const u8, verb: u8) Out {
+  parsed := json.parse(arena, body) catch { return out_err(arena, 400, "invalid JSON") }
+  q := Req{
+    kind: prop_str(parsed, "kind"),
+    pid: prop_str(parsed, "provider_id"),
+    props: json.object_get(parsed, "props"),
+  }
+  q.fp = fp_parse(arena, q.pid)
+  if !known_kind(q.kind) { return out_err(arena, 400, strings.format(arena, "unsupported resource kind '{}'", q.kind)) }
+  // Every verb but create (and a data lookup) acts on an existing object.
+  data_lookup := verb == VerbRead && bytes.equal(q.kind, "do.ssh_key")
+  if (verb == VerbUpdate || verb == VerbDelete || (verb == VerbRead && !data_lookup)) && q.fp.id.len == 0 {
+    return out_err(arena, 400, strings.format(arena, "cannot {} {}: empty provider_id", verb_name(verb), q.kind))
+  }
+  cerr: str = ""
+  c := make_ctx(arena, app, q.kind, q.props, &cerr)
+  if cerr.len > 0 { return out_err(arena, 400, cerr) }
+  k := q.kind
+  if bytes.equal(k, "do.tag") { return tag_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.vpc") { return vpc_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.firewall") { return firewall_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.reserved_ip") { return rip_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.reserved_ip_assignment") { return ripa_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.project") { return project_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.project_resources") { return pres_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.ssh_key") { return sshkey_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.droplet") { return droplet_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.spaces_bucket") { return bucket_verb(arena, &c, &q, verb) }
+  if bytes.equal(k, "do.spaces_key") { return skey_verb(arena, &c, &q, verb) }
+  return out_err(arena, 400, strings.format(arena, "unsupported resource kind '{}'", q.kind))
+}
+
+fn verb_name(verb: u8) str {
+  if verb == VerbRead { return "read" }
+  if verb == VerbCreate { return "create" }
+  if verb == VerbUpdate { return "update" }
+  return "delete"
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, app: *DoApp) !io.IoErr {
+  try send_out(res, run(evented.arena(res), app, req.body, VerbRead))
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, app: *DoApp) !io.IoErr {
+  try send_out(res, run(evented.arena(res), app, req.body, VerbCreate))
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, app: *DoApp) !io.IoErr {
+  try send_out(res, run(evented.arena(res), app, req.body, VerbUpdate))
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, app: *DoApp) !io.IoErr {
+  try send_out(res, run(evented.arena(res), app, req.body, VerbDelete))
+}
+
+fn dispatch_do(res: *http.Response, req: *const http.Request, router: *http.Router<DoApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+
+// Requests over the 1 MiB body limit (plus head room) get a JSON error dam
+// can show, instead of a bare 413.
+fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
+  try http.respond(res, "{\"error\":\"request too large: provider requests are limited to 1 MiB\"}", http.ResponseOptions{ status: 413, content_type: "application/json" })
+}
+
+fn main() i32 {
+  program := process.start()
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  port: u16 = 18950
+  i: usize = 1
+  for i < program.args.len {
+    if bytes.equal(program.args[i], "--schema") {
+      console.print("{}", ProviderSchema)
+      return 0
+    }
+    if bytes.equal(program.args[i], "--port") && i + 1 < program.args.len {
+      port = parse.value<u16>(program.args[i + 1]) catch 18950
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  empty: []u8
+  found_curl := process.find_executable(arena, "curl") catch empty
+  curl_bin: str = found_curl
+  if curl_bin.len == 0 { curl_bin = "curl" }
+
+  app := DoApp{ curl_bin: curl_bin }
+  spawner := posix.spawner()
+  router := http.router(do_routes[..], &app)
+  router.fallback = handle_fallback
+
+  config := evented.default_config()
+  config.spawner = &spawner
+  config.connections_per_worker = 16
+  config.send_size = 16 * mem.KiB
+  config.overflow_send_size = 256 * mem.KiB
+  config.overflow_send_count = 8
+  // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
+  // receive buffer hands bigger ones to an upload block.
+  config.upload_size = 1 * mem.MiB + 64 * mem.KiB
+  config.upload_count = 2
+  config.request_arena_size = 16 * mem.MiB
+  config.on_too_large = handle_too_large
+
+  workers: [1]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+
+  console.println("dam-provider-do listening on http://127.0.0.1:{}", port)
+  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_do, &router) catch {
+    console.eprintln("error: dam-provider-do server failed")
+    return 1
+  }
+  return 0
+}

@@ -1,0 +1,247 @@
+// do.project, do.project_resources, do.ssh_key.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+
+// ---- do.project ------------------------------------------------------------
+// Every attribute changes in place (PATCH).
+
+const DefaultPurpose: str = "Web Application"
+
+fn project_outputs(arena: *mem.Arena, p: *const json.Value) str {
+  o := Obj{}
+  id := prop_str(p, "id")
+  obj_str(arena, &o, "id", id)
+  obj_str(arena, &o, "urn", strings.format(arena, "do:project:{}", id))
+  obj_str(arena, &o, "name", prop_str(p, "name"))
+  obj_str(arena, &o, "purpose", prop_str(p, "purpose"))
+  obj_str(arena, &o, "environment", prop_str(p, "environment"))
+  return obj_end(arena, &o)
+}
+
+fn project_live_default(p: *const json.Value) str {
+  v := json.object_get(p, "is_default")
+  if v != nil && v.kind == .Bool && v.boolean { return "true" }
+  return "false"
+}
+
+fn project_pid(arena: *mem.Arena, p: *const json.Value) str {
+  f := fpb_start(arena, prop_str(p, "id"))
+  fpb_hash(arena, &f, "name", prop_str(p, "name"))
+  fpb_hash(arena, &f, "description", prop_str(p, "description"))
+  fpb_hash(arena, &f, "purpose", prop_str(p, "purpose"))
+  fpb_hash(arena, &f, "environment", prop_str(p, "environment"))
+  fpb_hash(arena, &f, "is_default", project_live_default(p))
+  return fpb_done(&f)
+}
+
+fn want_purpose(props: *const json.Value) str {
+  p := prop_str(props, "purpose")
+  if p.len == 0 { return DefaultPurpose }
+  return p
+}
+
+fn project_body(arena: *mem.Arena, props: *const json.Value, with_default: bool, is_default: bool) str {
+  o := Obj{}
+  obj_str(arena, &o, "name", prop_str(props, "name"))
+  obj_str(arena, &o, "description", prop_str(props, "description"))
+  obj_str(arena, &o, "purpose", want_purpose(props))
+  env := prop_str(props, "environment")
+  if env.len > 0 { obj_str(arena, &o, "environment", env) }
+  if with_default { obj_raw(arena, &o, "is_default", json_bool(is_default)) }
+  return obj_end(arena, &o)
+}
+
+pub fn project_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  path := strings.format(arena, "/v2/projects/{}", uri_encode(arena, q.fp.id, false))
+  if verb == VerbDelete {
+    r := api(arena, c, "DELETE", path, "")
+    return out_delete_result(arena, q, &r)
+  }
+  bad := false
+  is_default := prop_bool(q.props, "is_default", false, &bad)
+  if verb == VerbRead {
+    r := Resp{}
+    p := api_get(arena, c, path, "project", &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if p == nil { return out_api(arena, "reading", q, &r) }
+    dk := array.make<str>(arena)
+    drift_check(arena, &q.fp, "name", prop_str(p, "name"), true, prop_str(q.props, "name"), &dk)
+    drift_check(arena, &q.fp, "description", prop_str(p, "description"), true, prop_str(q.props, "description"), &dk)
+    drift_check(arena, &q.fp, "purpose", prop_str(p, "purpose"), true, want_purpose(q.props), &dk)
+    drift_check(arena, &q.fp, "environment", prop_str(p, "environment"), prop_has(q.props, "environment"), prop_str(q.props, "environment"), &dk)
+    drift_check(arena, &q.fp, "is_default", project_live_default(p), !bad, json_bool(is_default), &dk)
+    return out_read(arena, q.pid, dk.items, project_outputs(arena, p))
+  }
+  if prop_str(q.props, "name").len == 0 { return out_err(arena, 400, "do.project requires name") }
+  if bad { return out_err(arena, 400, "do.project: is_default must be true or false") }
+  r: Resp = Resp{}
+  if verb == VerbCreate {
+    r = api(arena, c, "POST", "/v2/projects", project_body(arena, q.props, false, false))
+    if !r.ok { return out_api(arena, "creating", q, &r) }
+    p := body_member(arena, &r, "project")
+    if p == nil { return out_api(arena, "creating", q, &r) }
+    if !is_default { return out_apply(arena, project_pid(arena, p), project_outputs(arena, p), "") }
+    // is_default can only be set on an existing project.
+    path = strings.format(arena, "/v2/projects/{}", uri_encode(arena, prop_str(p, "id"), false))
+  }
+  r = api(arena, c, "PATCH", path, project_body(arena, q.props, true, is_default))
+  if !r.ok { return out_api(arena, "updating", q, &r) }
+  p := body_member(arena, &r, "project")
+  if p == nil { return out_api(arena, "updating", q, &r) }
+  return out_apply(arena, project_pid(arena, p), project_outputs(arena, p), "")
+}
+
+// ---- do.project_resources ---------------------------------------------------
+// Assigns URNs to a project. The provider id is `<project id>|r=<urns>`: the
+// URNs dam assigned, so a URN dropped from the list goes back to the default
+// project and one moved out of the project in the console reads as drift.
+// Destroying it moves every URN it assigned back to the default project.
+
+fn pres_project(props: *const json.Value) str {
+  p := prop_str(props, "project_id")
+  if p.len == 0 { p = prop_str(props, "project") }
+  return p
+}
+
+fn split_urns(arena: *mem.Arena, s: []const u8) []str {
+  out := array.make<str>(arena)
+  sp := bytes.splitter(s, ",")
+  for bytes.next(&sp) {
+    if sp.item.len > 0 { array.push(&out, sp.item) }
+  }
+  return out.items
+}
+
+fn valid_urn(s: []const u8) bool {
+  if !bytes.starts_with(s, "do:") { return false }
+  for ch in s {
+    if ch == ',' || ch == ';' || ch == '|' || ch <= ' ' { return false }
+  }
+  return true
+}
+
+fn pres_outputs(arena: *mem.Arena, project: str, urns: []const str) str {
+  o := Obj{}
+  obj_str(arena, &o, "id", project)
+  obj_str(arena, &o, "project_id", project)
+  obj_raw(arena, &o, "resources", json_str_array(arena, urns))
+  return obj_end(arena, &o)
+}
+
+fn assign(arena: *mem.Arena, c: *const Ctx, project: str, urns: []const str) Resp {
+  return api(arena, c, "POST", strings.format(arena, "/v2/projects/{}/resources", uri_encode(arena, project, false)), strings.format(arena, "{{\"resources\":{}}}", json_str_array(arena, urns)))
+}
+
+// Moves URNs back to the default project, one at a time so a resource that is
+// already gone (404) does not stop the others.
+fn release_urns(arena: *mem.Arena, c: *const Ctx, urns: []const str) Resp {
+  for u in urns {
+    one: [1]str = [u]
+    r := assign(arena, c, "default", one[..])
+    if !r.ok && r.status != 404 { return r }
+  }
+  return Resp{ status: 200, ok: true }
+}
+
+pub fn pres_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  applied := split_urns(arena, fp_get(&q.fp, "r"))
+  if !fp_has(&q.fp, "r") { applied = sorted_set(arena, prop_list(arena, q.props, "resources")) }
+  if verb == VerbDelete {
+    r := release_urns(arena, c, applied)
+    return out_delete_result(arena, q, &r)
+  }
+  if verb == VerbRead {
+    r := Resp{}
+    p := api_get(arena, c, strings.format(arena, "/v2/projects/{}", uri_encode(arena, q.fp.id, false)), "project", &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if p == nil { return out_api(arena, "reading", q, &r) }
+    items := array.make<*const json.Value>(arena)
+    lr := api_list(arena, c, strings.format(arena, "/v2/projects/{}/resources?per_page=200", uri_encode(arena, q.fp.id, false)), "resources", &items)
+    if !lr.ok { return out_api(arena, "listing the resources of", q, &lr) }
+    live := array.make<str>(arena)
+    for it in items.items { array.push(&live, prop_str(it, "urn")) }
+    dk := array.make<str>(arena)
+    if set_minus(arena, applied, live.items).len > 0 { array.push(&dk, "resources") }
+    return out_read(arena, q.pid, dk.items, pres_outputs(arena, q.fp.id, applied))
+  }
+  project := pres_project(q.props)
+  want := sorted_set(arena, prop_list(arena, q.props, "resources"))
+  if project.len == 0 { return out_err(arena, 400, "do.project_resources requires project_id") }
+  for u in want {
+    if !valid_urn(u) { return out_err(arena, 400, strings.format(arena, "do.project_resources: '{}' is not a DigitalOcean URN (do:<type>:<id>)", u)) }
+  }
+  if want.len > 0 {
+    r := assign(arena, c, project, want)
+    if !r.ok { return out_api(arena, "assigning resources for", q, &r) }
+  }
+  if verb == VerbUpdate {
+    gone := set_minus(arena, applied, want)
+    rr := release_urns(arena, c, gone)
+    if !rr.ok { return out_api(arena, "moving removed resources back to the default project for", q, &rr) }
+  }
+  f := fpb_start(arena, project)
+  fpb_list(arena, &f, "r", want)
+  return out_apply(arena, fpb_done(&f), pres_outputs(arena, project, want), "")
+}
+
+// ---- do.ssh_key --------------------------------------------------------------
+// A lookup of an existing account SSH key by name (or fingerprint). As a data
+// source it is read with an empty provider id; as a resource, create and
+// update look the key up and delete leaves it alone.
+
+fn sshkey_outputs(arena: *mem.Arena, k: *const json.Value) str {
+  o := Obj{}
+  obj_str(arena, &o, "id", json_id(k, "id"))
+  obj_str(arena, &o, "name", prop_str(k, "name"))
+  obj_str(arena, &o, "fingerprint", prop_str(k, "fingerprint"))
+  obj_str(arena, &o, "public_key", prop_str(k, "public_key"))
+  return obj_end(arena, &o)
+}
+
+fn sshkey_find(arena: *mem.Arena, c: *const Ctx, q: *const Req, found: **const json.Value) Out {
+  name := prop_str(q.props, "name")
+  fpr := prop_str(q.props, "fingerprint")
+  if name.len == 0 && fpr.len == 0 { return out_err(arena, 400, "do.ssh_key requires name (or fingerprint)") }
+  items := array.make<*const json.Value>(arena)
+  r := api_list(arena, c, "/v2/account/keys?per_page=200", "ssh_keys", &items)
+  if !r.ok { return out_api(arena, "listing SSH keys for", q, &r) }
+  n: usize = 0
+  for k in items.items {
+    hit := (name.len == 0 || bytes.equal(prop_str(k, "name"), name)) && (fpr.len == 0 || bytes.equal(prop_str(k, "fingerprint"), fpr))
+    if hit {
+      n += 1
+      found.* = k
+    }
+  }
+  if n == 0 {
+    what := name
+    if what.len == 0 { what = fpr }
+    return out_err(arena, 404, strings.format(arena, "do.ssh_key: no SSH key '{}' in the account", what))
+  }
+  if n > 1 { return out_err(arena, 409, strings.format(arena, "do.ssh_key: {} SSH keys are named '{}'; add fingerprint to pick one", n, name)) }
+  return Out{ status: 200 }
+}
+
+pub fn sshkey_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  if verb == VerbDelete { return out_deleted() }
+  if verb == VerbRead && q.fp.id.len > 0 {
+    r := Resp{}
+    k := api_get(arena, c, strings.format(arena, "/v2/account/keys/{}", uri_encode(arena, q.fp.id, false)), "ssh_key", &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if k == nil { return out_api(arena, "reading", q, &r) }
+    no: []str
+    return out_read(arena, q.pid, no, sshkey_outputs(arena, k))
+  }
+  k: *const json.Value = nil
+  o := sshkey_find(arena, c, q, &k)
+  if o.status != 200 { return o }
+  if verb == VerbRead {
+    no: []str
+    return out_read(arena, json_id(k, "id"), no, sshkey_outputs(arena, k))
+  }
+  return out_apply(arena, json_id(k, "id"), sshkey_outputs(arena, k), "")
+}

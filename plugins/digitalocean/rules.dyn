@@ -1,0 +1,183 @@
+// Firewall rules: read from props or from the DigitalOcean API into one shape,
+// compared as sets (rule order, and the order of addresses or tags inside a
+// rule, never counts), and written back as API JSON.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+
+pub struct Rule {
+  protocol: str,
+  // Canonical: "all" for every port (also "0", "1-65535" or empty), "" for icmp.
+  ports: str,
+  addresses: []str,
+  tags: []str,
+  droplet_ids: []str,
+  lb_uids: []str,
+  k8s_ids: []str,
+}
+
+pub fn canon_ports(protocol: str, ports: []const u8) str {
+  if bytes.equal(protocol, "icmp") { return "" }
+  p := trim_ascii(ports)
+  if p.len == 0 || bytes.equal(p, "0") || bytes.equal(p, "all") || bytes.equal(p, "1-65535") { return "all" }
+  return p
+}
+
+fn valid_port_number(s: []const u8) bool {
+  if !is_digits(s) || s.len > 5 { return false }
+  n: u32 = 0
+  for c in s { n = n * 10 + (c - '0') }
+  return n >= 1 && n <= 65535
+}
+
+// "443", "8000-9000" or "all".
+pub fn valid_ports(p: []const u8) bool {
+  if bytes.equal(p, "all") { return true }
+  dash := bytes.find_byte(p, '-') catch p.len
+  if dash == p.len { return valid_port_number(p) }
+  return valid_port_number(p[..dash]) && valid_port_number(p[dash + 1..])
+}
+
+fn first_list(arena: *mem.Arena, r: *const json.Value, a: str, b: str) []str {
+  if prop_has(r, a) { return prop_list(arena, r, a) }
+  return prop_list(arena, r, b)
+}
+
+// Rules from a props list. Inbound rules name `source_*` lists, outbound rules
+// `destination_*` lists; `ports` may also be spelled `port_range` (the
+// Terraform name). A problem is reported in `err`.
+pub fn rules_from_props(arena: *mem.Arena, v: *const json.Value, inbound: bool, err: *str) []Rule {
+  out := array.make<Rule>(arena)
+  if !json_present(v) { return out.items }
+  which := "outbound_rules"
+  pre := "destination_"
+  if inbound {
+    which = "inbound_rules"
+    pre = "source_"
+  }
+  if v.kind != .Array {
+    err.* = strings.format(arena, "{} must be a list of rules", which)
+    return out.items
+  }
+  it := v.first
+  idx: usize = 0
+  for it != nil {
+    if it.kind != .Object {
+      err.* = strings.format(arena, "{}[{}] must be a table", which, idx)
+      return out.items
+    }
+    proto := strings.ascii_lower(arena, prop_str(it, "protocol"))
+    if !bytes.equal(proto, "tcp") && !bytes.equal(proto, "udp") && !bytes.equal(proto, "icmp") {
+      err.* = strings.format(arena, "{}[{}].protocol must be tcp, udp or icmp", which, idx)
+      return out.items
+    }
+    raw_ports := prop_str(it, "ports")
+    if raw_ports.len == 0 { raw_ports = prop_str(it, "port_range") }
+    ports := canon_ports(proto, raw_ports)
+    if !bytes.equal(proto, "icmp") {
+      if trim_ascii(raw_ports).len == 0 {
+        err.* = strings.format(arena, "{}[{}].ports is required for {} (a port, a range such as 8000-9000, or \"all\")", which, idx, proto)
+        return out.items
+      }
+      if !valid_ports(ports) {
+        err.* = strings.format(arena, "{}[{}].ports '{}' must be a port, a range such as 8000-9000, or \"all\"", which, idx, raw_ports)
+        return out.items
+      }
+    }
+    r := Rule{
+      protocol: proto,
+      ports: ports,
+      addresses: prop_list(arena, it, strings.format(arena, "{}addresses", pre)),
+      tags: prop_list(arena, it, strings.format(arena, "{}tags", pre)),
+      droplet_ids: prop_list(arena, it, strings.format(arena, "{}droplet_ids", pre)),
+      lb_uids: prop_list(arena, it, strings.format(arena, "{}load_balancer_uids", pre)),
+      k8s_ids: prop_list(arena, it, strings.format(arena, "{}kubernetes_ids", pre)),
+    }
+    for d in r.droplet_ids {
+      if !is_digits(d) {
+        err.* = strings.format(arena, "{}[{}].{}droplet_ids: '{}' is not a droplet id", which, idx, pre, d)
+        return out.items
+      }
+    }
+    if r.addresses.len + r.tags.len + r.droplet_ids.len + r.lb_uids.len + r.k8s_ids.len == 0 {
+      err.* = strings.format(arena, "{}[{}] names no {}addresses, {}tags or {}droplet_ids", which, idx, pre, pre, pre)
+      return out.items
+    }
+    array.push(&out, r)
+    it = it.next
+    idx += 1
+  }
+  return out.items
+}
+
+// Rules as the API returns them (`sources` / `destinations` objects).
+pub fn rules_from_api(arena: *mem.Arena, v: *const json.Value, inbound: bool) []Rule {
+  out := array.make<Rule>(arena)
+  if !json_present(v) || v.kind != .Array { return out.items }
+  side := "destinations"
+  if inbound { side = "sources" }
+  it := v.first
+  for it != nil {
+    proto := strings.ascii_lower(arena, prop_str(it, "protocol"))
+    s := json.object_get(it, side)
+    array.push(&out, Rule{
+      protocol: proto,
+      ports: canon_ports(proto, prop_str(it, "ports")),
+      addresses: prop_list(arena, s, "addresses"),
+      tags: prop_list(arena, s, "tags"),
+      droplet_ids: prop_list(arena, s, "droplet_ids"),
+      lb_uids: prop_list(arena, s, "load_balancer_uids"),
+      k8s_ids: prop_list(arena, s, "kubernetes_ids"),
+    })
+    it = it.next
+  }
+  return out.items
+}
+
+pub fn rule_canon(arena: *mem.Arena, r: *const Rule) str {
+  return strings.format(
+    arena,
+    "{} {} a={} t={} d={} l={} k={}",
+    r.protocol,
+    r.ports,
+    strings.join(arena, sorted_set(arena, r.addresses), ","),
+    strings.join(arena, sorted_set(arena, r.tags), ","),
+    strings.join(arena, sorted_set(arena, r.droplet_ids), ","),
+    strings.join(arena, sorted_set(arena, r.lb_uids), ","),
+    strings.join(arena, sorted_set(arena, r.k8s_ids), ","),
+  )
+}
+
+// The canonical text of a rule set: equal for equal sets, whatever the order.
+pub fn rules_canon(arena: *mem.Arena, rules: []const Rule) str {
+  items := mem.push_array<str>(arena, rules.len)
+  for i in 0..rules.len { items[i] = rule_canon(arena, &rules[i]) }
+  return set_canon(arena, items)
+}
+
+pub fn rules_api_json(arena: *mem.Arena, rules: []const Rule, inbound: bool) str {
+  side := "destinations"
+  if inbound { side = "sources" }
+  b := strings.Builder{}
+  strings.append(arena, &b, "[")
+  for i in 0..rules.len {
+    r := &rules[i]
+    if i > 0 { strings.append(arena, &b, ",") }
+    o := Obj{}
+    obj_str(arena, &o, "protocol", r.protocol)
+    if r.ports.len > 0 { obj_str(arena, &o, "ports", r.ports) }
+    s := Obj{}
+    if r.addresses.len > 0 { obj_raw(arena, &s, "addresses", json_str_array(arena, r.addresses)) }
+    if r.tags.len > 0 { obj_raw(arena, &s, "tags", json_str_array(arena, r.tags)) }
+    if r.droplet_ids.len > 0 { obj_raw(arena, &s, "droplet_ids", json_num_array(arena, r.droplet_ids)) }
+    if r.lb_uids.len > 0 { obj_raw(arena, &s, "load_balancer_uids", json_str_array(arena, r.lb_uids)) }
+    if r.k8s_ids.len > 0 { obj_raw(arena, &s, "kubernetes_ids", json_str_array(arena, r.k8s_ids)) }
+    obj_raw(arena, &o, side, obj_end(arena, &s))
+    strings.append(arena, &b, obj_end(arena, &o))
+  }
+  strings.append(arena, &b, "]")
+  return strings.bytes(&b)
+}

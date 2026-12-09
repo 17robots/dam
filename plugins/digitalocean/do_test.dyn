@@ -1,0 +1,209 @@
+use "core/bytes"
+use json "heap/encoding/json"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+fn test_md5_known_vectors() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(hex_encode(arena, md5_sum(arena, "")), "d41d8cd98f00b204e9800998ecf8427e"), "md5 of empty")
+  testing.expect(bytes.equal(hex_encode(arena, md5_sum(arena, "abc")), "900150983cd24fb0d6963f7d28e17f72"), "md5 of abc")
+  testing.expect(
+    bytes.equal(hex_encode(arena, md5_sum(arena, "12345678901234567890123456789012345678901234567890123456789012345678901234567890")), "57edf4a22be3c955ac49da2e2107b67a"),
+    "md5 across two blocks",
+  )
+  // 56 bytes: the length no longer fits the first padding block.
+  testing.expect(
+    bytes.equal(hex_encode(arena, md5_sum(arena, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "8215ef0796a20bcaaae116d3876c664a"),
+    "md5 padding spill",
+  )
+  testing.expect(bytes.equal(content_md5(arena, "abc"), "kAFQmDzST7DWlj99KOF/cg=="), "Content-MD5 is base64 of the digest")
+}
+
+// AWS's documented S3 SigV4 examples (GET Object with a Range header, and
+// GET Bucket Lifecycle with a sub-resource query).
+fn test_sigv4_matches_aws_examples() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  empty_hash := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  h1: [4]SigHeader = [
+    SigHeader{ name: "host", value: "examplebucket.s3.amazonaws.com" },
+    SigHeader{ name: "range", value: "bytes=0-9" },
+    SigHeader{ name: "x-amz-content-sha256", value: empty_hash },
+    SigHeader{ name: "x-amz-date", value: "20130524T000000Z" },
+  ]
+  auth := sigv4_authorization(arena, "GET", "/test.txt", "", h1[..], empty_hash, "20130524T000000Z", "us-east-1", "s3", "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+  testing.expect(bytes.ends_with(auth, "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"), "GET object signature")
+  testing.expect(bytes.contains(auth, "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date"), "signed headers")
+
+  h2: [3]SigHeader = [
+    SigHeader{ name: "host", value: "examplebucket.s3.amazonaws.com" },
+    SigHeader{ name: "x-amz-content-sha256", value: empty_hash },
+    SigHeader{ name: "x-amz-date", value: "20130524T000000Z" },
+  ]
+  q := canonical_query(arena, "lifecycle")
+  testing.expect(bytes.equal(q, "lifecycle="), "bare sub-resource gets an empty value")
+  auth2 := sigv4_authorization(arena, "GET", "/", q, h2[..], empty_hash, "20130524T000000Z", "us-east-1", "s3", "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+  testing.expect(bytes.ends_with(auth2, "Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"), "GET lifecycle signature")
+  testing.expect(bytes.equal(canonical_query(arena, "prefix=J&max-keys=2"), "max-keys=2&prefix=J"), "query params sorted")
+  testing.expect(bytes.equal(uri_encode(arena, "a b/c", true), "a%20b/c"), "path encoding keeps slashes")
+}
+
+fn parse_or_die(arena: *mem.Arena, src: str) *const json.Value {
+  v := json.parse(arena, src) catch {
+    testing.expect(false, "test JSON parses")
+    return nil
+  }
+  return v
+}
+
+fn test_firewall_rules_compare_as_sets() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  err: str = ""
+  a := parse_or_die(arena, "[{\"protocol\":\"tcp\",\"ports\":\"22\",\"source_tags\":[\"b\",\"a\"]},{\"protocol\":\"udp\",\"port_range\":\"53\",\"source_addresses\":[\"0.0.0.0/0\",\"::/0\"]}]")
+  b := parse_or_die(arena, "[{\"protocol\":\"UDP\",\"ports\":53,\"source_addresses\":[\"::/0\",\"0.0.0.0/0\"]},{\"protocol\":\"tcp\",\"ports\":\"22\",\"source_tags\":[\"a\",\"b\",\"a\"]}]")
+  ra := rules_from_props(arena, a, true, &err)
+  testing.expect(err.len == 0, "rules a parse")
+  rb := rules_from_props(arena, b, true, &err)
+  testing.expect(err.len == 0, "rules b parse")
+  testing.expect(bytes.equal(rules_canon(arena, ra), rules_canon(arena, rb)), "rule order, list order, duplicates and case do not matter")
+
+  // The API spells sources differently and reports "0" for all ports.
+  api := parse_or_die(arena, "[{\"protocol\":\"tcp\",\"ports\":\"0\",\"sources\":{\"tags\":[\"x\"]}},{\"protocol\":\"icmp\",\"sources\":{\"addresses\":[\"10.0.0.0/8\"]}}]")
+  want := parse_or_die(arena, "[{\"protocol\":\"icmp\",\"source_addresses\":[\"10.0.0.0/8\"]},{\"protocol\":\"tcp\",\"ports\":\"all\",\"source_tags\":[\"x\"]}]")
+  rw := rules_from_props(arena, want, true, &err)
+  testing.expect(err.len == 0, "want parses")
+  testing.expect(bytes.equal(rules_canon(arena, rules_from_api(arena, api, true)), rules_canon(arena, rw)), "API rules equal props rules")
+
+  changed := parse_or_die(arena, "[{\"protocol\":\"tcp\",\"ports\":\"2222\",\"source_tags\":[\"a\",\"b\"]},{\"protocol\":\"udp\",\"ports\":\"53\",\"source_addresses\":[\"0.0.0.0/0\",\"::/0\"]}]")
+  rc := rules_from_props(arena, changed, true, &err)
+  testing.expect(!bytes.equal(rules_canon(arena, ra), rules_canon(arena, rc)), "a changed port is a different set")
+
+  // Round trip through the API JSON the plugin sends.
+  sent := parse_or_die(arena, rules_api_json(arena, ra, true))
+  testing.expect(bytes.equal(rules_canon(arena, rules_from_api(arena, sent, true)), rules_canon(arena, ra)), "API JSON round trip")
+}
+
+fn test_firewall_rule_validation() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cases: [5]str = [
+    "[{\"protocol\":\"gre\",\"ports\":\"1\",\"source_tags\":[\"a\"]}]",
+    "[{\"protocol\":\"tcp\",\"source_tags\":[\"a\"]}]",
+    "[{\"protocol\":\"tcp\",\"ports\":\"70000\",\"source_tags\":[\"a\"]}]",
+    "[{\"protocol\":\"tcp\",\"ports\":\"22\"}]",
+    "[{\"protocol\":\"tcp\",\"ports\":\"22\",\"source_droplet_ids\":[\"abc\"]}]",
+  ]
+  for c in cases {
+    err: str = ""
+    _ = rules_from_props(arena, parse_or_die(arena, c), true, &err)
+    testing.expect(err.len > 0, strings.format(arena, "rejected: {}", c))
+  }
+  ok: str = ""
+  _ = rules_from_props(arena, parse_or_die(arena, "[{\"protocol\":\"tcp\",\"ports\":\"8000-9000\",\"source_addresses\":\"10.0.0.0/8\"}]"), true, &ok)
+  testing.expect(ok.len == 0, "a range and a single-string address list are accepted")
+}
+
+fn test_fingerprint_round_trip_and_drift() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  f := fpb_start(arena, "12345")
+  fpb_hash(arena, &f, "name", "web-1")
+  fpb_hash(arena, &f, "tags", set_canon(arena, ["b", "a"]))
+  pid := fpb_done(&f)
+  testing.expect(bytes.starts_with(pid, "12345|name="), "id first, then the fingerprint")
+  fp := fp_parse(arena, pid)
+  testing.expect(bytes.equal(fp.id, "12345"), "id parsed")
+  testing.expect(fp_has(&fp, "tags") && !fp_has(&fp, "size"), "keys parsed")
+
+  dk := array.make<str>(arena)
+  // Same live value: no drift, even though the desired value differs (an edit).
+  drift_check(arena, &fp, "name", "web-1", true, "web-2", &dk)
+  drift_check(arena, &fp, "tags", set_canon(arena, ["a", "b"]), true, "x", &dk)
+  testing.expect(dk.items.len == 0, "live equals the applied fingerprint: no drift")
+  // Changed outside dam.
+  drift_check(arena, &fp, "name", "renamed", true, "web-1", &dk)
+  testing.expect(dk.items.len == 1 && bytes.equal(dk.items[0], "name"), "live differs from the fingerprint: drift")
+  // No fingerprint for the key (an imported id): compare with desired.
+  drift_check(arena, &fp, "size", "s-1vcpu-1gb", true, "s-1vcpu-1gb", &dk)
+  drift_check(arena, &fp, "region", "nyc3", true, "ams3", &dk)
+  testing.expect(dk.items.len == 2 && bytes.equal(dk.items[1], "region"), "without a fingerprint the desired value counts")
+
+  bare := fp_parse(arena, "abc-def")
+  testing.expect(bytes.equal(bare.id, "abc-def") && bare.keys.len == 0, "a bare id has no fingerprint")
+
+  u := fpb_start(arena, "proj-1")
+  urns: [2]str = ["do:droplet:1", "do:floatingip:1.2.3.4"]
+  fpb_list(arena, &u, "r", urns[..])
+  up := fp_parse(arena, fpb_done(&u))
+  testing.expect(bytes.equal(fp_get(&up, "r"), "do:droplet:1,do:floatingip:1.2.3.4"), "URN lists kept verbatim")
+}
+
+fn test_sets_and_props() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(set_canon(arena, ["c", "a", "c", "b"]), "a\nb\nc"), "sorted unique")
+  m := set_minus(arena, ["a", "b", "c"], ["b"])
+  testing.expect(m.len == 2 && bytes.equal(m[0], "a") && bytes.equal(m[1], "c"), "set difference")
+  p := parse_or_die(arena, "{\"a\":true,\"b\":\"false\",\"c\":\"maybe\",\"n\":42,\"l\":[\"x\",7],\"s\":\"one\"}")
+  bad := false
+  testing.expect(prop_bool(p, "a", false, &bad) && !prop_bool(p, "b", true, &bad) && !bad, "bools and bool strings")
+  _ = prop_bool(p, "c", false, &bad)
+  testing.expect(bad, "a non-bool string is rejected")
+  testing.expect(bytes.equal(prop_str(p, "n"), "42"), "numbers read as text")
+  l := prop_list(arena, p, "l")
+  testing.expect(l.len == 2 && bytes.equal(l[1], "7"), "list of scalars")
+  testing.expect(prop_list(arena, p, "s").len == 1, "a single string is a one-element list")
+  testing.expect(bytes.equal(json_id_or_str_array(arena, ["123", "aa:bb"]), "[123,\"aa:bb\"]"), "ssh key ids and fingerprints")
+}
+
+// GET /info: the props dam must replace instead of updating in place.
+fn test_provider_info_declares_replacements() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  v := json.parse(arena, ProviderInfo) catch {
+    testing.expect(false, "ProviderInfo is JSON")
+    return
+  }
+  ro := json.object_get(v, "replace_on")
+  testing.expect(json.is_object(ro), "replace_on table")
+  droplet := json.object_get(ro, "do.droplet")
+  testing.expect(json.is_array(droplet), "droplet rules")
+  names := array.make<str>(arena)
+  it := droplet.first
+  for it != nil {
+    if json.is_string(it) { array.push(&names, it.text) } else { array.push(&names, prop_str(it, "key")) }
+    it = it.next
+  }
+  want: [8]str = ["image", "region", "vpc_uuid", "user_data", "ssh_keys", "droplet_agent", "monitoring", "ipv6"]
+  for w in want {
+    testing.expect(contains(names.items, w), strings.format(arena, "droplet declares {}", w))
+  }
+  kinds: [6]str = ["do.vpc", "do.tag", "do.reserved_ip", "do.reserved_ip_assignment", "do.spaces_bucket", "do.spaces_key"]
+  for k in kinds {
+    testing.expect(json.is_array(json.object_get(ro, k)), strings.format(arena, "{} declares its replacement props", k))
+  }
+}
+
+// /update only changes things in place: a replace-only change is refused
+// before any API call (the endpoint here is unreachable).
+fn test_update_refuses_replace_only_changes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  c := Ctx{ curl_bin: "/nonexistent/curl", token: "t", endpoint: "http://127.0.0.1:9", max_attempts: 1 }
+  tag_props := json.parse(arena, "{\"name\":\"new-tag\"}") catch nil
+  tq := Req{ kind: "do.tag", pid: "old-tag", props: tag_props, fp: fp_parse(arena, "old-tag") }
+  o := tag_verb(arena, &c, &tq, VerbUpdate)
+  testing.expect(o.status == 409 && bytes.contains(o.body, "name cannot change in place"), o.body)
+  key_props := json.parse(arena, "{\"name\":\"k\",\"grants\":[{\"bucket\":\"b\",\"permission\":\"read\"}]}") catch nil
+  kq := Req{ kind: "do.spaces_key", pid: "AKEY|name=x", props: key_props, fp: fp_parse(arena, "AKEY|name=x") }
+  ko := skey_verb(arena, &c, &kq, VerbUpdate)
+  testing.expect(ko.status == 409 && bytes.contains(ko.body, "cannot change in place"), ko.body)
+  ra_props := json.parse(arena, "{\"ip_address\":\"203.0.113.9\",\"droplet_id\":\"42\"}") catch nil
+  rq := Req{ kind: "do.reserved_ip_assignment", pid: "203.0.113.1|droplet_id=x", props: ra_props, fp: fp_parse(arena, "203.0.113.1|droplet_id=x") }
+  ro := ripa_verb(arena, &c, &rq, VerbUpdate)
+  testing.expect(ro.status == 409 && bytes.contains(ro.body, "ip_address cannot change in place"), ro.body)
+}

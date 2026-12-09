@@ -1,0 +1,367 @@
+// do.tag, do.vpc, do.firewall, do.reserved_ip, do.reserved_ip_assignment.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+
+fn esc(arena: *mem.Arena, s: []const u8) str {
+  return uri_encode(arena, s, false)
+}
+
+// ---- do.tag ----------------------------------------------------------------
+// The tag name is the id. A name change is a replacement (declared in GET
+// /info): dam deletes the old tag and creates the new one.
+
+fn tag_outputs(arena: *mem.Arena, name: str) str {
+  o := Obj{}
+  obj_str(arena, &o, "id", name)
+  obj_str(arena, &o, "name", name)
+  obj_str(arena, &o, "urn", strings.format(arena, "do:tag:{}", name))
+  return obj_end(arena, &o)
+}
+
+// Creates the tag unless it exists (DigitalOcean tags are shared by name).
+pub fn ensure_tag(arena: *mem.Arena, c: *const Ctx, name: str) Resp {
+  r := api(arena, c, "GET", strings.format(arena, "/v2/tags/{}", esc(arena, name)), "")
+  if r.ok || r.status != 404 { return r }
+  return api(arena, c, "POST", "/v2/tags", strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, name)))
+}
+
+fn valid_tag_name(s: []const u8) bool {
+  if s.len == 0 || s.len > 255 { return false }
+  for ch in s {
+    ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ':' || ch == '-' || ch == '_'
+    if !ok { return false }
+  }
+  return true
+}
+
+pub fn tag_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  if verb == VerbRead {
+    r := api(arena, c, "GET", strings.format(arena, "/v2/tags/{}", esc(arena, q.fp.id)), "")
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if !r.ok { return out_api(arena, "reading", q, &r) }
+    no: []str
+    return out_read(arena, q.pid, no, tag_outputs(arena, q.fp.id))
+  }
+  if verb == VerbDelete {
+    r := api(arena, c, "DELETE", strings.format(arena, "/v2/tags/{}", esc(arena, q.fp.id)), "")
+    return out_delete_result(arena, q, &r)
+  }
+  name := prop_str(q.props, "name")
+  if !valid_tag_name(name) { return out_err(arena, 400, "do.tag: name must be 1 to 255 letters, digits, ':', '-' or '_'") }
+  if verb == VerbUpdate && !bytes.equal(q.fp.id, name) { return out_needs_replace(arena, q, q.fp.id, "name") }
+  r := ensure_tag(arena, c, name)
+  if !r.ok { return out_api(arena, "creating", q, &r) }
+  return out_apply(arena, name, tag_outputs(arena, name), "")
+}
+
+// ---- do.vpc ----------------------------------------------------------------
+// name and description change in place; region or ip_range need a new VPC
+// (a replacement, declared in GET /info).
+
+fn vpc_outputs(arena: *mem.Arena, v: *const json.Value) str {
+  o := Obj{}
+  id := prop_str(v, "id")
+  obj_str(arena, &o, "id", id)
+  urn := prop_str(v, "urn")
+  if urn.len == 0 { urn = strings.format(arena, "do:vpc:{}", id) }
+  obj_str(arena, &o, "urn", urn)
+  obj_str(arena, &o, "name", prop_str(v, "name"))
+  obj_str(arena, &o, "region", prop_str(v, "region"))
+  obj_str(arena, &o, "ip_range", prop_str(v, "ip_range"))
+  return obj_end(arena, &o)
+}
+
+fn vpc_pid(arena: *mem.Arena, v: *const json.Value) str {
+  f := fpb_start(arena, prop_str(v, "id"))
+  fpb_hash(arena, &f, "name", prop_str(v, "name"))
+  fpb_hash(arena, &f, "description", prop_str(v, "description"))
+  return fpb_done(&f)
+}
+
+fn vpc_create(arena: *mem.Arena, c: *const Ctx, q: *const Req) Out {
+  o := Obj{}
+  obj_str(arena, &o, "name", prop_str(q.props, "name"))
+  obj_str(arena, &o, "region", prop_str(q.props, "region"))
+  if prop_str(q.props, "ip_range").len > 0 { obj_str(arena, &o, "ip_range", prop_str(q.props, "ip_range")) }
+  if prop_has(q.props, "description") { obj_str(arena, &o, "description", prop_str(q.props, "description")) }
+  r := api(arena, c, "POST", "/v2/vpcs", obj_end(arena, &o))
+  if !r.ok { return out_api(arena, "creating", q, &r) }
+  v := body_member(arena, &r, "vpc")
+  if v == nil { return out_api(arena, "creating", q, &r) }
+  return out_apply(arena, vpc_pid(arena, v), vpc_outputs(arena, v), "")
+}
+
+pub fn vpc_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  path := strings.format(arena, "/v2/vpcs/{}", esc(arena, q.fp.id))
+  if verb == VerbRead {
+    r := Resp{}
+    v := api_get(arena, c, path, "vpc", &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if v == nil { return out_api(arena, "reading", q, &r) }
+    dk := array.make<str>(arena)
+    drift_check(arena, &q.fp, "name", prop_str(v, "name"), prop_has(q.props, "name"), prop_str(q.props, "name"), &dk)
+    drift_check(arena, &q.fp, "description", prop_str(v, "description"), true, prop_str(q.props, "description"), &dk)
+    return out_read(arena, q.pid, dk.items, vpc_outputs(arena, v))
+  }
+  if verb == VerbDelete {
+    r := api(arena, c, "DELETE", path, "")
+    return out_delete_result(arena, q, &r)
+  }
+  if prop_str(q.props, "name").len == 0 || prop_str(q.props, "region").len == 0 { return out_err(arena, 400, "do.vpc requires name and region") }
+  if verb == VerbCreate { return vpc_create(arena, c, q) }
+
+  r := Resp{}
+  live := api_get(arena, c, path, "vpc", &r)
+  if live == nil { return out_api(arena, "reading", q, &r) }
+  want_range := prop_str(q.props, "ip_range")
+  if !bytes.equal(prop_str(live, "region"), prop_str(q.props, "region")) { return out_needs_replace(arena, q, prop_str(q.props, "name"), "region") }
+  if want_range.len > 0 && !bytes.equal(want_range, prop_str(live, "ip_range")) { return out_needs_replace(arena, q, prop_str(q.props, "name"), "ip_range") }
+  o := Obj{}
+  obj_str(arena, &o, "name", prop_str(q.props, "name"))
+  obj_str(arena, &o, "description", prop_str(q.props, "description"))
+  u := api(arena, c, "PATCH", path, obj_end(arena, &o))
+  if !u.ok { return out_api(arena, "updating", q, &u) }
+  v := body_member(arena, &u, "vpc")
+  if v == nil { return out_api(arena, "updating", q, &u) }
+  return out_apply(arena, vpc_pid(arena, v), vpc_outputs(arena, v), "")
+}
+
+// ---- do.firewall ----------------------------------------------------------
+// Everything changes in place (PUT of the whole firewall). Rules and tags are
+// compared as sets.
+
+struct FwSpec {
+  name: str,
+  tags: []str,
+  droplet_ids: []str,
+  inbound: []Rule,
+  outbound: []Rule,
+}
+
+fn fw_spec(arena: *mem.Arena, props: *const json.Value, err: *str) FwSpec {
+  s := FwSpec{
+    name: prop_str(props, "name"),
+    tags: prop_list(arena, props, "tags"),
+    droplet_ids: prop_list(arena, props, "droplet_ids"),
+  }
+  if s.name.len == 0 {
+    err.* = "do.firewall requires name"
+    return s
+  }
+  for d in s.droplet_ids {
+    if !is_digits(d) {
+      err.* = strings.format(arena, "do.firewall droplet_ids: '{}' is not a droplet id", d)
+      return s
+    }
+  }
+  s.inbound = rules_from_props(arena, json.object_get(props, "inbound_rules"), true, err)
+  if err.len > 0 { return s }
+  s.outbound = rules_from_props(arena, json.object_get(props, "outbound_rules"), false, err)
+  return s
+}
+
+fn fw_body(arena: *mem.Arena, s: *const FwSpec) str {
+  o := Obj{}
+  obj_str(arena, &o, "name", s.name)
+  obj_raw(arena, &o, "inbound_rules", rules_api_json(arena, s.inbound, true))
+  obj_raw(arena, &o, "outbound_rules", rules_api_json(arena, s.outbound, false))
+  obj_raw(arena, &o, "droplet_ids", json_num_array(arena, s.droplet_ids))
+  obj_raw(arena, &o, "tags", json_str_array(arena, s.tags))
+  return obj_end(arena, &o)
+}
+
+struct FwLive {
+  name: str,
+  tags: str,
+  droplet_ids: str,
+  inbound: str,
+  outbound: str,
+}
+
+fn fw_live(arena: *mem.Arena, f: *const json.Value) FwLive {
+  return FwLive{
+    name: prop_str(f, "name"),
+    tags: set_canon(arena, prop_list(arena, f, "tags")),
+    droplet_ids: set_canon(arena, prop_list(arena, f, "droplet_ids")),
+    inbound: rules_canon(arena, rules_from_api(arena, json.object_get(f, "inbound_rules"), true)),
+    outbound: rules_canon(arena, rules_from_api(arena, json.object_get(f, "outbound_rules"), false)),
+  }
+}
+
+fn fw_pid(arena: *mem.Arena, f: *const json.Value) str {
+  l := fw_live(arena, f)
+  b := fpb_start(arena, prop_str(f, "id"))
+  fpb_hash(arena, &b, "name", l.name)
+  fpb_hash(arena, &b, "tags", l.tags)
+  fpb_hash(arena, &b, "droplet_ids", l.droplet_ids)
+  fpb_hash(arena, &b, "inbound_rules", l.inbound)
+  fpb_hash(arena, &b, "outbound_rules", l.outbound)
+  return fpb_done(&b)
+}
+
+fn fw_outputs(arena: *mem.Arena, f: *const json.Value) str {
+  o := Obj{}
+  obj_str(arena, &o, "id", prop_str(f, "id"))
+  obj_str(arena, &o, "name", prop_str(f, "name"))
+  obj_str(arena, &o, "status", prop_str(f, "status"))
+  obj_raw(arena, &o, "tags", json_str_array(arena, sorted_set(arena, prop_list(arena, f, "tags"))))
+  return obj_end(arena, &o)
+}
+
+pub fn firewall_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  path := strings.format(arena, "/v2/firewalls/{}", esc(arena, q.fp.id))
+  if verb == VerbDelete {
+    r := api(arena, c, "DELETE", path, "")
+    return out_delete_result(arena, q, &r)
+  }
+  if verb == VerbRead {
+    r := Resp{}
+    f := api_get(arena, c, path, "firewall", &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if f == nil { return out_api(arena, "reading", q, &r) }
+    l := fw_live(arena, f)
+    derr: str = ""
+    want := fw_spec(arena, q.props, &derr)
+    known := derr.len == 0
+    dk := array.make<str>(arena)
+    drift_check(arena, &q.fp, "name", l.name, known, want.name, &dk)
+    drift_check(arena, &q.fp, "tags", l.tags, known, set_canon(arena, want.tags), &dk)
+    drift_check(arena, &q.fp, "droplet_ids", l.droplet_ids, known, set_canon(arena, want.droplet_ids), &dk)
+    drift_check(arena, &q.fp, "inbound_rules", l.inbound, known, rules_canon(arena, want.inbound), &dk)
+    drift_check(arena, &q.fp, "outbound_rules", l.outbound, known, rules_canon(arena, want.outbound), &dk)
+    return out_read(arena, q.pid, dk.items, fw_outputs(arena, f))
+  }
+  err: str = ""
+  s := fw_spec(arena, q.props, &err)
+  if err.len > 0 { return out_err(arena, 400, err) }
+  r: Resp = Resp{}
+  if verb == VerbCreate {
+    r = api(arena, c, "POST", "/v2/firewalls", fw_body(arena, &s))
+  } else {
+    r = api(arena, c, "PUT", path, fw_body(arena, &s))
+  }
+  if !r.ok { return out_api(arena, verb_name(verb), q, &r) }
+  f := body_member(arena, &r, "firewall")
+  if f == nil { return out_api(arena, verb_name(verb), q, &r) }
+  return out_apply(arena, fw_pid(arena, f), fw_outputs(arena, f), "")
+}
+
+// ---- do.reserved_ip --------------------------------------------------------
+// The address is the id. A region change needs a new address (a replacement,
+// declared in GET /info).
+
+fn rip_outputs(arena: *mem.Arena, ip: str, region: str) str {
+  o := Obj{}
+  obj_str(arena, &o, "id", ip)
+  obj_str(arena, &o, "ip_address", ip)
+  obj_str(arena, &o, "urn", strings.format(arena, "do:floatingip:{}", ip))
+  obj_str(arena, &o, "region", region)
+  return obj_end(arena, &o)
+}
+
+fn rip_region(v: *const json.Value) str {
+  return prop_str(json.object_get(v, "region"), "slug")
+}
+
+fn rip_create(arena: *mem.Arena, c: *const Ctx, q: *const Req) Out {
+  region := prop_str(q.props, "region")
+  r := api(arena, c, "POST", "/v2/reserved_ips", strings.format(arena, "{{\"region\":{}}}", json.write_string(arena, region)))
+  if !r.ok { return out_api(arena, "creating", q, &r) }
+  v := body_member(arena, &r, "reserved_ip")
+  if v == nil { return out_api(arena, "creating", q, &r) }
+  ip := prop_str(v, "ip")
+  return out_apply(arena, ip, rip_outputs(arena, ip, region), "")
+}
+
+pub fn rip_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  path := strings.format(arena, "/v2/reserved_ips/{}", esc(arena, q.fp.id))
+  if verb == VerbDelete {
+    r := api(arena, c, "DELETE", path, "")
+    return out_delete_result(arena, q, &r)
+  }
+  if verb == VerbRead {
+    r := Resp{}
+    v := api_get(arena, c, path, "reserved_ip", &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if v == nil { return out_api(arena, "reading", q, &r) }
+    no: []str
+    return out_read(arena, q.pid, no, rip_outputs(arena, prop_str(v, "ip"), rip_region(v)))
+  }
+  if prop_str(q.props, "region").len == 0 { return out_err(arena, 400, "do.reserved_ip requires region") }
+  if verb == VerbCreate { return rip_create(arena, c, q) }
+  r := Resp{}
+  live := api_get(arena, c, path, "reserved_ip", &r)
+  if live == nil { return out_api(arena, "reading", q, &r) }
+  if !bytes.equal(rip_region(live), prop_str(q.props, "region")) { return out_needs_replace(arena, q, q.fp.id, "region") }
+  return out_apply(arena, q.fp.id, rip_outputs(arena, q.fp.id, rip_region(live)), "")
+}
+
+// ---- do.reserved_ip_assignment ----------------------------------------------
+// The id is the address; the fingerprint holds the droplet it was assigned to.
+// An address assigned to nothing reads as gone; assigned elsewhere, as drift.
+
+fn ripa_pid(arena: *mem.Arena, ip: str, droplet: str) str {
+  f := fpb_start(arena, ip)
+  fpb_hash(arena, &f, "droplet_id", droplet)
+  return fpb_done(&f)
+}
+
+fn ripa_outputs(arena: *mem.Arena, ip: str, droplet: str) str {
+  o := Obj{}
+  obj_str(arena, &o, "id", strings.format(arena, "{}:{}", ip, droplet))
+  obj_str(arena, &o, "ip_address", ip)
+  obj_str(arena, &o, "droplet_id", droplet)
+  return obj_end(arena, &o)
+}
+
+fn rip_droplet(v: *const json.Value) str {
+  return json_id(json.object_get(v, "droplet"), "id")
+}
+
+fn ripa_action(arena: *mem.Arena, c: *const Ctx, ip: str, body: str, what: str) Resp {
+  return run_action(arena, c, strings.format(arena, "/v2/reserved_ips/{}/actions", esc(arena, ip)), body, what)
+}
+
+// Unassigns `ip` if it is assigned; a missing address counts as done.
+fn ripa_unassign(arena: *mem.Arena, c: *const Ctx, ip: str) Resp {
+  r := Resp{}
+  v := api_get(arena, c, strings.format(arena, "/v2/reserved_ips/{}", esc(arena, ip)), "reserved_ip", &r)
+  if r.status == 404 { return Resp{ status: 200, ok: true } }
+  if v == nil { return r }
+  if rip_droplet(v).len == 0 { return Resp{ status: 200, ok: true } }
+  return ripa_action(arena, c, ip, "{\"type\":\"unassign\"}", strings.format(arena, "unassigning {}", ip))
+}
+
+pub fn ripa_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  if verb == VerbDelete {
+    r := ripa_unassign(arena, c, q.fp.id)
+    return out_delete_result(arena, q, &r)
+  }
+  if verb == VerbRead {
+    r := Resp{}
+    v := api_get(arena, c, strings.format(arena, "/v2/reserved_ips/{}", esc(arena, q.fp.id)), "reserved_ip", &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if v == nil { return out_api(arena, "reading", q, &r) }
+    live := rip_droplet(v)
+    if live.len == 0 { return out_gone(arena, q.pid) }
+    dk := array.make<str>(arena)
+    drift_check(arena, &q.fp, "droplet_id", live, true, prop_str(q.props, "droplet_id"), &dk)
+    return out_read(arena, q.pid, dk.items, ripa_outputs(arena, q.fp.id, live))
+  }
+  ip := prop_str(q.props, "ip_address")
+  droplet := prop_str(q.props, "droplet_id")
+  if ip.len == 0 || !is_digits(droplet) { return out_err(arena, 400, "do.reserved_ip_assignment requires ip_address and a numeric droplet_id") }
+  if verb == VerbUpdate && !bytes.equal(q.fp.id, ip) { return out_needs_replace(arena, q, q.fp.id, "ip_address") }
+  r := Resp{}
+  v := api_get(arena, c, strings.format(arena, "/v2/reserved_ips/{}", esc(arena, ip)), "reserved_ip", &r)
+  if v == nil { return out_api(arena, "reading", q, &r) }
+  if !bytes.equal(rip_droplet(v), droplet) {
+    a := ripa_action(arena, c, ip, strings.format(arena, "{{\"type\":\"assign\",\"droplet_id\":{}}}", droplet), strings.format(arena, "assigning {} to droplet {}", ip, droplet))
+    if !a.ok { return out_api(arena, "assigning", q, &a) }
+  }
+  return out_apply(arena, ripa_pid(arena, ip, droplet), ripa_outputs(arena, ip, droplet), "")
+}

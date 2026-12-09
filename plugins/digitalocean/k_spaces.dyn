@@ -1,0 +1,411 @@
+// do.spaces_bucket (S3-compatible API with SigV4) and do.spaces_key (API).
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+
+// ---- do.spaces_bucket ------------------------------------------------------
+// acl, versioning and lifecycle_rules change in place; a name or region
+// change is a replacement (declared in GET /info; deleting the old bucket
+// fails while it holds objects: dam never deletes objects).
+
+struct LcRule {
+  id: str,
+  enabled: bool,
+  prefix: str,
+  expiration_days: str,
+  noncurrent_days: str,
+  abort_days: str,
+}
+
+struct BucketSpec {
+  name: str,
+  region: str,
+  acl: str,
+  versioning: bool,
+  rules: []LcRule,
+}
+
+fn valid_bucket_name(s: []const u8) bool {
+  if s.len < 3 || s.len > 63 { return false }
+  for i in 0..s.len {
+    ch := s[i]
+    alnum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+    if !alnum && !(ch == '-' && i > 0 && i < s.len - 1) { return false }
+  }
+  return true
+}
+
+fn days_ok(s: []const u8) bool {
+  return s.len == 0 || (is_digits(s) && s.len <= 5 && !bytes.equal(s, "0"))
+}
+
+fn bucket_spec(arena: *mem.Arena, p: *const json.Value, err: *str) BucketSpec {
+  bad := false
+  s := BucketSpec{
+    name: prop_str(p, "name"),
+    region: prop_str(p, "region"),
+    acl: prop_str(p, "acl"),
+    versioning: prop_bool(p, "versioning", false, &bad),
+  }
+  if s.acl.len == 0 { s.acl = "private" }
+  if bad {
+    err.* = "do.spaces_bucket: versioning must be true or false"
+    return s
+  }
+  fd := false
+  if prop_bool(p, "force_destroy", false, &fd) || fd {
+    err.* = "do.spaces_bucket: force_destroy = true is not supported (dam never deletes objects); empty the bucket first"
+    return s
+  }
+  if !valid_bucket_name(s.name) {
+    err.* = "do.spaces_bucket: name must be 3 to 63 lowercase letters, digits or inner hyphens"
+    return s
+  }
+  if s.region.len == 0 {
+    err.* = "do.spaces_bucket requires region"
+    return s
+  }
+  if !bytes.equal(s.acl, "private") && !bytes.equal(s.acl, "public-read") {
+    err.* = "do.spaces_bucket: acl must be private or public-read"
+    return s
+  }
+  rules := array.make<LcRule>(arena)
+  lv := json.object_get(p, "lifecycle_rules")
+  if json_present(lv) {
+    if lv.kind != .Array {
+      err.* = "do.spaces_bucket: lifecycle_rules must be a list of tables"
+      return s
+    }
+    it := lv.first
+    idx: usize = 0
+    for it != nil {
+      eb := false
+      r := LcRule{
+        id: prop_str(it, "id"),
+        enabled: prop_bool(it, "enabled", true, &eb),
+        prefix: prop_str(it, "prefix"),
+        expiration_days: prop_str(it, "expiration_days"),
+        noncurrent_days: prop_str(it, "noncurrent_version_expiration_days"),
+        abort_days: prop_str(it, "abort_incomplete_multipart_upload_days"),
+      }
+      if r.id.len == 0 { r.id = strings.format(arena, "rule-{}", idx) }
+      if eb || !days_ok(r.expiration_days) || !days_ok(r.noncurrent_days) || !days_ok(r.abort_days) {
+        err.* = strings.format(arena, "do.spaces_bucket: lifecycle_rules[{}]: enabled is true or false and every *_days is a whole number of days (1 or more)", idx)
+        return s
+      }
+      if r.expiration_days.len + r.noncurrent_days.len + r.abort_days.len == 0 {
+        err.* = strings.format(arena, "do.spaces_bucket: lifecycle_rules[{}] sets no expiration_days, noncurrent_version_expiration_days or abort_incomplete_multipart_upload_days", idx)
+        return s
+      }
+      array.push(&rules, r)
+      it = it.next
+      idx += 1
+    }
+  }
+  s.rules = rules.items
+  return s
+}
+
+fn lc_canon_one(arena: *mem.Arena, r: *const LcRule) str {
+  st := "Disabled"
+  if r.enabled { st = "Enabled" }
+  return strings.format(arena, "{}|{}|{}|{}|{}|{}", r.id, st, r.prefix, r.expiration_days, r.noncurrent_days, r.abort_days)
+}
+
+fn lc_canon(arena: *mem.Arena, rules: []const LcRule) str {
+  items := mem.push_array<str>(arena, rules.len)
+  for i in 0..rules.len { items[i] = lc_canon_one(arena, &rules[i]) }
+  return set_canon(arena, items)
+}
+
+fn lc_xml(arena: *mem.Arena, rules: []const LcRule) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+  for r in rules {
+    st := "Disabled"
+    if r.enabled { st = "Enabled" }
+    strings.append(arena, &b, strings.format(arena, "<Rule><ID>{}</ID><Prefix>{}</Prefix><Status>{}</Status>", xml_escape(arena, r.id), xml_escape(arena, r.prefix), st))
+    if r.expiration_days.len > 0 { strings.append(arena, &b, strings.format(arena, "<Expiration><Days>{}</Days></Expiration>", r.expiration_days)) }
+    if r.noncurrent_days.len > 0 { strings.append(arena, &b, strings.format(arena, "<NoncurrentVersionExpiration><NoncurrentDays>{}</NoncurrentDays></NoncurrentVersionExpiration>", r.noncurrent_days)) }
+    if r.abort_days.len > 0 { strings.append(arena, &b, strings.format(arena, "<AbortIncompleteMultipartUpload><DaysAfterInitiation>{}</DaysAfterInitiation></AbortIncompleteMultipartUpload>", r.abort_days)) }
+    strings.append(arena, &b, "</Rule>")
+  }
+  strings.append(arena, &b, "</LifecycleConfiguration>")
+  return strings.bytes(&b)
+}
+
+pub fn lc_from_xml(arena: *mem.Arena, xml: []const u8) []LcRule {
+  out := array.make<LcRule>(arena)
+  for body in xml_all(arena, xml, "Rule") {
+    exp := xml_text(arena, body, "Expiration")
+    nce := xml_text(arena, body, "NoncurrentVersionExpiration")
+    ab := xml_text(arena, body, "AbortIncompleteMultipartUpload")
+    array.push(&out, LcRule{
+      id: xml_unescape(arena, xml_text(arena, body, "ID")),
+      enabled: bytes.equal(xml_text(arena, body, "Status"), "Enabled"),
+      prefix: xml_unescape(arena, xml_text(arena, body, "Prefix")),
+      expiration_days: trim_ascii(xml_text(arena, exp, "Days")),
+      noncurrent_days: trim_ascii(xml_text(arena, nce, "NoncurrentDays")),
+      abort_days: trim_ascii(xml_text(arena, ab, "DaysAfterInitiation")),
+    })
+  }
+  return out.items
+}
+
+struct BucketLive {
+  acl: str,
+  versioning: bool,
+  lifecycle: str,
+}
+
+// Reads ACL, versioning and lifecycle. r.status is 404 when the bucket is gone.
+fn bucket_live(arena: *mem.Arena, c: *const Ctx, name: str, region: str, r: *Resp) BucketLive {
+  l := BucketLive{}
+  r.* = spaces(arena, c, region, "GET", name, "versioning", "", "", "")
+  if !r.ok { return l }
+  l.versioning = bytes.equal(trim_ascii(xml_text(arena, r.body, "Status")), "Enabled")
+  r.* = spaces(arena, c, region, "GET", name, "acl", "", "", "")
+  if !r.ok { return l }
+  l.acl = "private"
+  for g in xml_all(arena, r.body, "Grant") {
+    if bytes.contains(g, "http://acs.amazonaws.com/groups/global/AllUsers") && bytes.contains(g, "<Permission>READ</Permission>") { l.acl = "public-read" }
+  }
+  lr := spaces(arena, c, region, "GET", name, "lifecycle", "", "", "")
+  if lr.status == 404 {
+    no: []LcRule
+    l.lifecycle = lc_canon(arena, no)
+    r.* = Resp{ status: 200, ok: true }
+    return l
+  }
+  r.* = lr
+  if !r.ok { return l }
+  l.lifecycle = lc_canon(arena, lc_from_xml(arena, r.body))
+  return l
+}
+
+fn bucket_outputs(arena: *mem.Arena, name: str, region: str) str {
+  o := Obj{}
+  obj_str(arena, &o, "id", name)
+  obj_str(arena, &o, "name", name)
+  obj_str(arena, &o, "region", region)
+  obj_str(arena, &o, "urn", strings.format(arena, "do:space:{}", name))
+  obj_str(arena, &o, "endpoint", strings.format(arena, "{}.digitaloceanspaces.com", region))
+  obj_str(arena, &o, "bucket_domain_name", strings.format(arena, "{}.{}.digitaloceanspaces.com", name, region))
+  return obj_end(arena, &o)
+}
+
+// The id keeps the region (needed to reach the bucket) and the fingerprint.
+fn bucket_pid(arena: *mem.Arena, name: str, region: str, l: *const BucketLive) str {
+  f := fpb_start(arena, strings.format(arena, "{}@{}", name, region))
+  fpb_hash(arena, &f, "acl", l.acl)
+  fpb_hash(arena, &f, "versioning", json_bool(l.versioning))
+  fpb_hash(arena, &f, "lifecycle_rules", l.lifecycle)
+  return fpb_done(&f)
+}
+
+fn bucket_id_parts(id: []const u8, name: *str, region: *str) {
+  at := bytes.find_byte(id, '@') catch id.len
+  name.* = id[..at]
+  region.* = ""
+  if at < id.len { region.* = id[at + 1..] }
+}
+
+// Applies acl, versioning and lifecycle where they differ from `l`.
+fn bucket_converge(arena: *mem.Arena, c: *const Ctx, s: *const BucketSpec, l: *const BucketLive) Resp {
+  if !bytes.equal(l.acl, s.acl) {
+    r := spaces(arena, c, s.region, "PUT", s.name, "acl", "", s.acl, "")
+    if !r.ok { return r }
+  }
+  if l.versioning != s.versioning {
+    st := "Suspended"
+    if s.versioning { st = "Enabled" }
+    r := spaces(arena, c, s.region, "PUT", s.name, "versioning", strings.format(arena, "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{}</Status></VersioningConfiguration>", st), "", "")
+    if !r.ok { return r }
+  }
+  if !bytes.equal(l.lifecycle, lc_canon(arena, s.rules)) {
+    if s.rules.len == 0 {
+      r := spaces(arena, c, s.region, "DELETE", s.name, "lifecycle", "", "", "")
+      if !r.ok && r.status != 404 { return r }
+    } else {
+      body := lc_xml(arena, s.rules)
+      r := spaces(arena, c, s.region, "PUT", s.name, "lifecycle", body, "", content_md5(arena, body))
+      if !r.ok { return r }
+    }
+  }
+  return Resp{ status: 200, ok: true }
+}
+
+fn bucket_create(arena: *mem.Arena, c: *const Ctx, q: *const Req, s: *const BucketSpec) Out {
+  body := strings.format(arena, "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>{}</LocationConstraint></CreateBucketConfiguration>", xml_escape(arena, s.region))
+  r := spaces(arena, c, s.region, "PUT", s.name, "", body, s.acl, "")
+  if !r.ok { return out_api(arena, "creating", q, &r) }
+  fresh := BucketLive{ acl: s.acl, versioning: false }
+  no: []LcRule
+  fresh.lifecycle = lc_canon(arena, no)
+  cv := bucket_converge(arena, c, s, &fresh)
+  if !cv.ok { return out_api(arena, "configuring", q, &cv) }
+  rr := Resp{}
+  l := bucket_live(arena, c, s.name, s.region, &rr)
+  if !rr.ok { return out_api(arena, "reading back", q, &rr) }
+  return out_apply(arena, bucket_pid(arena, s.name, s.region, &l), bucket_outputs(arena, s.name, s.region), "")
+}
+
+pub fn bucket_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  name: str = ""
+  region: str = ""
+  bucket_id_parts(q.fp.id, &name, &region)
+  if region.len == 0 { region = prop_str(q.props, "region") }
+  if verb == VerbDelete {
+    r := spaces(arena, c, region, "DELETE", name, "", "", "", "")
+    if r.status == 409 { return out_err(arena, 409, strings.format(arena, "deleting do.spaces_bucket '{}' failed: the bucket is not empty (dam never deletes objects; empty it first)", name)) }
+    return out_delete_result(arena, q, &r)
+  }
+  if verb == VerbRead {
+    r := Resp{}
+    l := bucket_live(arena, c, name, region, &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if !r.ok { return out_api(arena, "reading", q, &r) }
+    derr: str = ""
+    s := bucket_spec(arena, q.props, &derr)
+    known := derr.len == 0
+    dk := array.make<str>(arena)
+    drift_check(arena, &q.fp, "acl", l.acl, known, s.acl, &dk)
+    drift_check(arena, &q.fp, "versioning", json_bool(l.versioning), known, json_bool(s.versioning), &dk)
+    drift_check(arena, &q.fp, "lifecycle_rules", l.lifecycle, known, lc_canon(arena, s.rules), &dk)
+    return out_read(arena, q.pid, dk.items, bucket_outputs(arena, name, region))
+  }
+  err: str = ""
+  s := bucket_spec(arena, q.props, &err)
+  if err.len > 0 { return out_err(arena, 400, err) }
+  if verb == VerbCreate { return bucket_create(arena, c, q, &s) }
+  if !bytes.equal(name, s.name) { return out_needs_replace(arena, q, name, "name") }
+  if !bytes.equal(region, s.region) { return out_needs_replace(arena, q, name, "region") }
+  r := Resp{}
+  l := bucket_live(arena, c, name, region, &r)
+  if !r.ok { return out_api(arena, "reading", q, &r) }
+  cv := bucket_converge(arena, c, &s, &l)
+  if !cv.ok { return out_api(arena, "updating", q, &cv) }
+  l2 := bucket_live(arena, c, name, region, &r)
+  if !r.ok { return out_api(arena, "reading back", q, &r) }
+  return out_apply(arena, bucket_pid(arena, name, region, &l2), bucket_outputs(arena, name, region), "")
+}
+
+// ---- do.spaces_key -----------------------------------------------------------
+// The secret is returned only when a key is created, as an ephemeral output
+// (never in state). So that `secret_key` stays available, every change (a
+// changed name or grants, or drift repair) rotates the key: GET /info declares
+// all of its props ("*"), so dam replaces it (deletes the old key and creates
+// a new one) and /update refuses.
+
+struct Grant {
+  bucket: str,
+  permission: str,
+}
+
+fn grants_spec(arena: *mem.Arena, v: *const json.Value, err: *str) []Grant {
+  out := array.make<Grant>(arena)
+  if !json_present(v) { return out.items }
+  if v.kind != .Array {
+    err.* = "do.spaces_key: grants must be a list of { bucket, permission } tables"
+    return out.items
+  }
+  it := v.first
+  for it != nil {
+    g := Grant{ bucket: prop_str(it, "bucket"), permission: prop_str(it, "permission") }
+    if !bytes.equal(g.permission, "read") && !bytes.equal(g.permission, "readwrite") && !bytes.equal(g.permission, "fullaccess") {
+      err.* = "do.spaces_key: each grant's permission is read, readwrite or fullaccess"
+      return out.items
+    }
+    if g.bucket.len == 0 && !bytes.equal(g.permission, "fullaccess") {
+      err.* = "do.spaces_key: a read or readwrite grant names a bucket"
+      return out.items
+    }
+    array.push(&out, g)
+    it = it.next
+  }
+  return out.items
+}
+
+fn grants_canon(arena: *mem.Arena, gs: []const Grant) str {
+  items := mem.push_array<str>(arena, gs.len)
+  for i in 0..gs.len { items[i] = strings.format(arena, "{}:{}", gs[i].bucket, gs[i].permission) }
+  return set_canon(arena, items)
+}
+
+fn grants_live(arena: *mem.Arena, k: *const json.Value) []Grant {
+  out := array.make<Grant>(arena)
+  v := json.object_get(k, "grants")
+  if !json_present(v) || v.kind != .Array { return out.items }
+  it := v.first
+  for it != nil {
+    array.push(&out, Grant{ bucket: prop_str(it, "bucket"), permission: prop_str(it, "permission") })
+    it = it.next
+  }
+  return out.items
+}
+
+fn grants_json(arena: *mem.Arena, gs: []const Grant) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, "[")
+  for i in 0..gs.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, strings.format(arena, "{{\"bucket\":{},\"permission\":{}}}", json.write_string(arena, gs[i].bucket), json.write_string(arena, gs[i].permission)))
+  }
+  strings.append(arena, &b, "]")
+  return strings.bytes(&b)
+}
+
+fn skey_outputs(arena: *mem.Arena, k: *const json.Value) str {
+  o := Obj{}
+  obj_str(arena, &o, "id", prop_str(k, "access_key"))
+  obj_str(arena, &o, "access_key", prop_str(k, "access_key"))
+  obj_str(arena, &o, "name", prop_str(k, "name"))
+  return obj_end(arena, &o)
+}
+
+fn skey_pid(arena: *mem.Arena, k: *const json.Value) str {
+  f := fpb_start(arena, prop_str(k, "access_key"))
+  fpb_hash(arena, &f, "name", prop_str(k, "name"))
+  fpb_hash(arena, &f, "grants", grants_canon(arena, grants_live(arena, k)))
+  return fpb_done(&f)
+}
+
+fn skey_create(arena: *mem.Arena, c: *const Ctx, q: *const Req, name: str, gs: []const Grant) Out {
+  r := api(arena, c, "POST", "/v2/spaces/keys", strings.format(arena, "{{\"name\":{},\"grants\":{}}}", json.write_string(arena, name), grants_json(arena, gs)))
+  if !r.ok { return out_api(arena, "creating", q, &r) }
+  k := body_member(arena, &r, "key")
+  if k == nil { return out_api(arena, "creating", q, &r) }
+  secret := prop_str(k, "secret_key")
+  if prop_str(k, "access_key").len == 0 || secret.len == 0 { return out_err(arena, 502, "creating do.spaces_key: the API answer has no access_key or secret_key") }
+  e := Obj{}
+  obj_str(arena, &e, "secret_key", secret)
+  return out_apply(arena, skey_pid(arena, k), skey_outputs(arena, k), obj_end(arena, &e))
+}
+
+pub fn skey_verb(arena: *mem.Arena, c: *const Ctx, q: *const Req, verb: u8) Out {
+  path := strings.format(arena, "/v2/spaces/keys/{}", uri_encode(arena, q.fp.id, false))
+  if verb == VerbDelete {
+    r := api(arena, c, "DELETE", path, "")
+    return out_delete_result(arena, q, &r)
+  }
+  err: str = ""
+  gs := grants_spec(arena, json.object_get(q.props, "grants"), &err)
+  name := prop_str(q.props, "name")
+  if verb == VerbRead {
+    r := Resp{}
+    k := api_get(arena, c, path, "key", &r)
+    if r.status == 404 { return out_gone(arena, q.pid) }
+    if k == nil { return out_api(arena, "reading", q, &r) }
+    dk := array.make<str>(arena)
+    drift_check(arena, &q.fp, "name", prop_str(k, "name"), true, name, &dk)
+    drift_check(arena, &q.fp, "grants", grants_canon(arena, grants_live(arena, k)), err.len == 0, grants_canon(arena, gs), &dk)
+    return out_read(arena, q.pid, dk.items, skey_outputs(arena, k))
+  }
+  if err.len > 0 { return out_err(arena, 400, err) }
+  if name.len == 0 { return out_err(arena, 400, "do.spaces_key requires name") }
+  if verb == VerbUpdate { return out_needs_replace(arena, q, name, "a Spaces key") }
+  return skey_create(arena, c, q, name, gs)
+}

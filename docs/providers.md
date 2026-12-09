@@ -276,13 +276,33 @@ Unit values must each be a single line: newlines and other control characters ar
 Configures a default-DROP Root Node edge firewall with MAC+port allowlists, VLAN isolation, and optional TCP/UDP port forwards — syntax-checked with `nft -c -f` **before** applying:
 - `house_iface`, `homelab_iface` — outer House LAN NIC and inner isolated Homelab VLAN NIC
 - `house_cidr`, `homelab_cidr` — House LAN subnet (blocked from homelab-initiated traffic) and Homelab VLAN subnet
-- `clients` — list of `"<mac>=<port1>,<port2>,..."` allowlist rules
-- `forwards?` — list of `"tcp:25565->10.20.0.20:25565"` or `"udp:19132->10.20.0.20:19132"` DNAT forwards
+- `clients` — MAC allowlist: a map from MAC to the ports it may reach (`{ "aa:bb:cc:11:22:33" = [22, 443, "2456-2457"] }`), or a list of `"<mac>=<port1>,<port2>,..."` strings. A client's ports apply to TCP and UDP, on the Root Node and through the forwards.
+- `forwards?` — DNAT forwards into the homelab VLAN, as named entries, a map, or a list (see below)
 - `allow_egress_ports?` — optional outbound TCP ports from homelab VLAN to WAN (e.g. `["80", "443"]`)
 - `deadman_guard?` / `deadman_secs?` — snapshots `nft list ruleset`, reloads rules, opens a fresh SSH verification connection, and auto-reverts if SSH access breaks (prevents firewall lockouts)
 - `vpn_iface?` / `vpn_ports?` — optional WireGuard / Tailscale ingress interface (e.g. `vpn_iface = "tailscale0"`, `vpn_ports = ["443", "2456-2458"]`)
 
-Interface names match `[A-Za-z0-9_.-]{1,15}`. CIDRs are IPv4 addresses with an optional `/0`–`/32` prefix. Client keys are MAC addresses (`aa:bb:cc:11:22:33`). Ports are numbers from 1 to 65535 or `LOW-HIGH` ranges. A forward is `[tcp|udp:]PORT[-PORT]` → `IPv4[:PORT[-PORT]]`. The dead-man guard keeps its ruleset snapshot and timer PID in `/run/dam/`.
+```dcf
+root_firewall {
+  kind          = ssh.nftables_edge
+  host          = "192.168.10.2"
+  house_iface   = "eth0.10"
+  homelab_iface = "eth0.20"
+  house_cidr    = "192.168.10.0/24"
+  homelab_cidr  = "10.20.0.0/24"
+  clients {
+    "aa:bb:cc:11:22:33" = [22, 443, 9200, 9202, "2456-2457", 25565]
+  }
+  forwards {
+    valheim   = { protocol = "udp", port = "2456-2457", to = "10.20.0.20" }
+    minecraft = { port = 25565, to = "10.20.0.20" }
+  }
+}
+```
+
+A named forward takes `port` (a port or `LOW-HIGH` range on the house interface), `to` (the IPv4 target), and optional `protocol` (`"tcp"`, the default, or `"udp"`) and `to_port` (defaults to the same port or range). The name is only a label. The shorter forms are equivalent: a map from `"[tcp|udp:]PORT[-PORT]"` to `"IPv4[:PORT[-PORT]]"` (`{ "udp:2456-2457" = "10.20.0.20" }`), or a list of `"udp:2456-2457->10.20.0.20:2456-2457"` strings. A target without a port keeps the forwarded port(s). A named entry with a missing field or another protocol is rejected, never dropped.
+
+Interface names match `[A-Za-z0-9_.-]{1,15}`. CIDRs are IPv4 addresses with an optional `/0`–`/32` prefix. Client keys are MAC addresses (`aa:bb:cc:11:22:33`). Ports are numbers from 1 to 65535 or `LOW-HIGH` ranges. The dead-man guard keeps its ruleset snapshot and timer PID in `/run/dam/`.
 
 ### `ssh.nfs_export`
 Configures a NAS NFS export under `/etc/exports.d/` locked strictly to your homelab CIDR:

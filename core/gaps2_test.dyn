@@ -1,0 +1,384 @@
+// Regression tests for the second round of port gaps: nested references
+// (`${ref.conn[${each.key}].token}`), outputs of switched-off resources,
+// list/map inputs with `validation` blocks, `plan --refresh=false`, and S3
+// backend settings from outside the stack.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+fn g2_load(arena: *mem.Arena, src: str) StackSpec {
+  loaded := parse_stack_source(arena, src, "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  return loaded.stack
+}
+
+fn g2_expand(arena: *mem.Arena, stack: *const StackSpec, cli: []const KvPair) StackSpec {
+  in_res := resolve_inputs(arena, stack, cli, nil)
+  testing.expect(in_res.ok, in_res.error)
+  no_live: []ResourceOutputsEntry
+  exp := expand_stack_dynamic(arena, stack, in_res.inputs, no_live, nil)
+  testing.expect(exp.ok, exp.error)
+  return exp.stack
+}
+
+fn g2_has_edge(g: *const ResourceGraph, from: str, to: str) bool {
+  for e in g.edges {
+    if bytes.equal(e.from, from) && bytes.equal(e.to, to) { return true }
+  }
+  return false
+}
+
+fn g2_prop(arena: *mem.Arena, stack: *const StackSpec, addr: str, key: str) str {
+  r := find_resource_spec(stack, addr)
+  testing.expect(r != nil, strings.format(arena, "no resource '{}'", addr))
+  if r == nil { return "" }
+  return val_str(dcf.get(r.props, key), "")
+}
+
+// --- GAPS 2: nested references ---
+
+const NestedEachSrc: str = "name = s\nresources {\n  conn {\n    kind = cloud.conn\n    for_each = [a, b]\n  }\n  user {\n    kind = cloud.vm\n    for_each = [a, b]\n    data = \"tok=${ref.conn[${each.key}].token} lit=$${ref.conn[${each.key}].x} esc=$${each.key}\"\n  }\n}\n"
+
+fn test_nested_each_reference_validates_and_expands() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  stack := g2_load(arena, NestedEachSrc)
+  // The reference is one token whose address is `conn[${each.key}]`.
+  refs := extract_resource_refs(arena, stack.resources[1].props)
+  testing.expect(refs.len == 1 && bytes.equal(refs[0], "conn[${each.key}]"), strings.format(arena, "refs: {}", refs.len))
+  no_inputs: []InputValue
+  vg := build_validation_graph(arena, &stack, no_inputs)
+  testing.expect(vg.ok, vg.error)
+  testing.expect(g2_has_edge(&vg, "conn", "user"), "validate graph: conn -> user")
+
+  exp := g2_expand(arena, &stack, [])
+  got := g2_prop(arena, &exp, "user[a]", "data")
+  testing.expect(bytes.equal(got, "tok=${ref.conn[a].token} lit=$${ref.conn[a].x} esc=$${each.key}"), got)
+  g := build_graph(arena, &exp)
+  testing.expect(g.ok, g.error)
+  testing.expect(g2_has_edge(&g, "conn[a]", "user[a]") && g2_has_edge(&g, "conn[b]", "user[b]"), "each instance depends on its own conn")
+  testing.expect(!g2_has_edge(&g, "conn[b]", "user[a]"), "user[a] does not depend on conn[b]")
+
+  // Escapes stay literal: `$${` renders `${`, and is no dependency.
+  live: [2]ResourceOutputsEntry
+  t1 := make_table_val(arena)
+  table_add(t1, "token", make_string_val(arena, "T-A"))
+  live[0] = ResourceOutputsEntry{ address: "conn[a]", outputs: t1 }
+  t2 := make_table_val(arena)
+  table_add(t2, "token", make_string_val(arena, "T-B"))
+  live[1] = ResourceOutputsEntry{ address: "conn[b]", outputs: t2 }
+  no_in: []InputValue
+  ev := eval_value(arena, find_resource_spec(&exp, "user[a]").props, no_in, live[..], nil, false, false)
+  testing.expect(ev.ok, ev.error)
+  rendered := val_str(dcf.get(ev.value, "data"), "")
+  testing.expect(bytes.equal(rendered, "tok=T-A lit=${ref.conn[a].x} esc=${each.key}"), rendered)
+}
+
+fn test_nested_input_reference_is_substituted_before_the_graph() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = s\ninputs {\n  which = b\n}\nresources {\n  conn {\n    kind = cloud.conn\n    for_each = [a, b]\n  }\n  one {\n    kind = cloud.vm\n    token = \"${ref.conn[${input.which}].token}\"\n  }\n}\noutputs {\n  picked = \"${ref.conn[${input.which}].token}\"\n}\n"
+  stack := g2_load(arena, src)
+  exp := g2_expand(arena, &stack, [])
+  got := g2_prop(arena, &exp, "one", "token")
+  testing.expect(bytes.equal(got, "${ref.conn[b].token}"), got)
+  g := build_graph(arena, &exp)
+  testing.expect(g.ok, g.error)
+  testing.expect(g2_has_edge(&g, "conn[b]", "one") && !g2_has_edge(&g, "conn[a]", "one"), "one depends on conn[b] only")
+  no_inputs: []InputValue
+  vg := build_validation_graph(arena, &stack, no_inputs)
+  testing.expect(vg.ok, vg.error)
+
+  // An output keeps the nested token; evaluation resolves it.
+  in_res := resolve_inputs(arena, &stack, [], nil)
+  live: [1]ResourceOutputsEntry
+  t := make_table_val(arena)
+  table_add(t, "token", make_string_val(arena, "T-B"))
+  live[0] = ResourceOutputsEntry{ address: "conn[b]", outputs: t }
+  ev := eval_value(arena, stack.outputs[0].value, in_res.inputs, live[..], nil, false, false)
+  testing.expect(ev.ok && bytes.equal(ev.value.text, "T-B"), ev.error)
+}
+
+fn test_validate_rejects_a_missing_instance_and_keeps_dotted_keys() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = s\nresources {\n  conn {\n    kind = cloud.conn\n    for_each = [a, b]\n  }\n  one {\n    kind = cloud.vm\n    token = \"${ref.conn[c].token}\"\n  }\n}\n"
+  stack := g2_load(arena, src)
+  no_inputs: []InputValue
+  vg := build_validation_graph(arena, &stack, no_inputs)
+  testing.expect(!vg.ok && bytes.contains(vg.error, "conn[c]"), vg.error)
+
+  // A dot inside an instance key is part of the address, not the attribute.
+  src2 := "name = s\nresources {\n  web {\n    kind = cloud.vm\n    for_each = [\"a.example.com\"]\n  }\n  dns {\n    kind = cloud.dns\n    ip = \"${ref.web[a.example.com].ip}\"\n  }\n}\n"
+  s2 := g2_load(arena, src2)
+  attrs := extract_resource_attr_refs(arena, s2.resources[1].props)
+  testing.expect(attrs.len == 1 && bytes.equal(attrs[0].resource, "web[a.example.com]") && bytes.equal(attrs[0].attr, "ip"), "dotted instance key")
+  vg2 := build_validation_graph(arena, &s2, no_inputs)
+  testing.expect(vg2.ok, vg2.error)
+}
+
+// --- GAPS 3: outputs of switched-off resources ---
+
+fn test_output_of_a_switched_off_resource_is_absent() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove("/tmp/dam-gaps2-out/a.txt") catch {}
+    _ = fs.remove_directory("/tmp/dam-gaps2-out") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  src := "name = offout\ninputs {\n  on = false\n}\nresources {\n  a {\n    kind = local.file\n    path = \"/tmp/dam-gaps2-out/a.txt\"\n    content = a\n  }\n  opt {\n    kind = local.file\n    when = \"${input.on}\"\n    path = \"/tmp/dam-gaps2-out/opt.txt\"\n    content = o\n  }\n  many {\n    kind = local.file\n    count = 0\n    path = \"/tmp/dam-gaps2-out/m${each.index}.txt\"\n    content = m\n  }\n}\noutputs {\n  a_path = \"${ref.a.path}\"\n  opt_path = \"${ref.opt.path}\"\n  many_paths = \"${ref.many[*].path}\"\n}\n"
+  stack := g2_load(arena, src)
+  exp := g2_expand(arena, &stack, [])
+  testing.expect(exp.switched_off.len == 2, strings.format(arena, "switched off: {}", exp.switched_off.len))
+  g := build_graph(arena, &exp)
+  testing.expect(g.ok, g.error)
+  testing.expect(value_refs_switched_off(arena, &exp, exp.outputs[1].value), "opt_path names a switched-off resource")
+
+  ap := apply_stack(arena, &store, &stack, [], nil)
+  testing.expect(ap.ok, ap.error)
+  outs := list_outputs(arena, &store, "offout") catch {
+    testing.expect(false, "list_outputs failed")
+    return
+  }
+  testing.expect(outs.len == 3, strings.format(arena, "outputs: {}", outs.len))
+  for o in outs {
+    if bytes.equal(o.name, "a_path") {
+      testing.expect(bytes.contains(o.value_dcf, "a.txt"), o.value_dcf)
+    } else {
+      testing.expect(bytes.equal(o.value_dcf, AbsentOutputValue), strings.format(arena, "{} should be absent, got '{}'", o.name, o.value_dcf))
+    }
+  }
+
+  // A resource (not an output) naming a switched-off one is still an error, with a clear message.
+  src2 := "name = s\nresources {\n  opt {\n    kind = cloud.vm\n    when = false\n  }\n  b {\n    kind = cloud.vm\n    x = \"${ref.opt.id}\"\n  }\n}\n"
+  s2 := g2_load(arena, src2)
+  e2 := g2_expand(arena, &s2, [])
+  g2 := build_graph(arena, &e2)
+  testing.expect(!g2.ok && bytes.contains(g2.error, "switched off"), g2.error)
+}
+
+// --- GAPS 4: list/map inputs and validation ---
+
+fn g4_cidr(arena: *mem.Arena, s: str) Cidr {
+  c := Cidr{}
+  testing.expect(parse_cidr(s, &c), strings.format(arena, "parse {}", s))
+  return c
+}
+
+fn test_cidr_helpers() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ten := g4_cidr(arena, "10.0.0.0/8")
+  vpc := g4_cidr(arena, "10.20.0.0/16")
+  other := g4_cidr(arena, "10.20.128.0/17")
+  host := g4_cidr(arena, "10.20.0.1/16")
+  gw := g4_cidr(arena, "203.0.113.7")
+  testing.expect(cidr_contains(&ten, &vpc) && !cidr_contains(&vpc, &ten), "contains")
+  testing.expect(cidr_overlaps(&vpc, &other) && cidr_overlaps(&other, &vpc), "overlaps")
+  next16 := g4_cidr(arena, "10.21.0.0/16")
+  testing.expect(!cidr_overlaps(&vpc, &next16), "no overlap")
+  testing.expect(cidr_is_network(&vpc) && !cidr_is_network(&host), "network address")
+  testing.expect(gw.prefix == 32 && !gw.v6, "bare address is a /32")
+  v6 := g4_cidr(arena, "fd00::/8")
+  v6b := g4_cidr(arena, "fd12:3456::1/128")
+  testing.expect(v6.v6 && cidr_contains(&v6, &v6b) && !cidr_overlaps(&v6, &ten), "ipv6")
+  bad: [7]str = ["10.0.0/8", "10.0.0.256/8", "10.0.0.0/33", "fd00::1::2", "010.0.0.0/8", "x", "1:2:3:4:5:6:7:8:9"]
+  for b in bad {
+    c := Cidr{}
+    testing.expect(!parse_cidr(b, &c), strings.format(arena, "'{}' must not parse", b))
+  }
+}
+
+fn g4_resolve(arena: *mem.Arena, src: str, cli: []const KvPair) InputResolveResult {
+  stack := g2_load(arena, src)
+  return resolve_inputs(arena, &stack, cli, nil)
+}
+
+const G4Src: str = "name = s\ninputs {\n  region {\n    type = string\n    default = tor1\n    validation {\n      condition { regex = \"[a-z]{3}[0-9]\" }\n      message = \"region must be a slug such as tor1\"\n    }\n  }\n  reserved {\n    type = list\n    default = [\"192.168.1.0/24\"]\n  }\n  vpc {\n    type = string\n    default = \"10.20.0.0/16\"\n    validation = [\n      { condition { cidr_within = [\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"], cidr_network = true, prefix_min = 16, prefix_max = 28 }, message = \"vpc must be a private /16-/28 network\" }\n      { condition { not { cidr_overlaps = \"${input.reserved}\" } }, message = \"vpc overlaps a reserved range\" }\n    ]\n  }\n  port {\n    type = int\n    default = 9201\n    validation {\n      condition { min = 1024, max = 65535 }\n      message = \"port must be 1024-65535\"\n    }\n  }\n  gateway {\n    type = string\n    default = \"gw.example.com:9201\"\n    validation {\n      condition { regex = \"[a-z.]+:${input.port}\" }\n      message = \"gateway must be host:port\"\n    }\n  }\n  pin {\n    type = string\n    sensitive = true\n    default = \"sha256:abc\"\n    validation {\n      condition { regex = \"sha256:[0-9a-f]+\" }\n      message = \"pin must be sha256:<hex>\"\n    }\n  }\n  env {\n    type = string\n    default = dev\n    validation {\n      condition { in = [dev, prod] }\n      message = \"env must be dev or prod\"\n    }\n  }\n  zones {\n    type = list\n    default = [a, b]\n    validation {\n      condition { min_length = 1, max_length = 2, regex = \"[a-z]\" }\n      message = \"zones must list 1-2 letters\"\n    }\n  }\n  tags {\n    type = map\n    default = { team = infra }\n  }\n}\n"
+
+fn test_input_validation_passes_and_names_each_failure() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ok := g4_resolve(arena, G4Src, [])
+  testing.expect(ok.ok, ok.error)
+  for inp in ok.inputs {
+    if bytes.equal(inp.name, "zones") { testing.expect(dcf.kind(inp.value) == .List && inp.value.count == 2, "list input") }
+    if bytes.equal(inp.name, "tags") { testing.expect(dcf.kind(inp.value) == .Table, "map input") }
+  }
+
+  bad: [9]KvPair = [
+    KvPair{ key: "region", value: "Tor1" },
+    KvPair{ key: "vpc", value: "172.32.0.0/16" },
+    KvPair{ key: "port", value: "80" },
+    KvPair{ key: "gateway", value: "gw.example.com:9999" },
+    KvPair{ key: "pin", value: "sha256:NOT-HEX-s3cr3t" },
+    KvPair{ key: "env", value: "qa" },
+    KvPair{ key: "zones", value: "[a, b, c]" },
+    KvPair{ key: "tags", value: "{ a = 1, b = 2 }" },
+    KvPair{ key: "reserved", value: "[]" },
+  ]
+  r := g4_resolve(arena, G4Src, bad[..])
+  testing.expect(!r.ok, "invalid inputs must fail")
+  want: [7]str = [
+    "input 'region': region must be a slug such as tor1",
+    "input 'port': port must be 1024-65535",
+    "input 'gateway': gateway must be host:port",
+    "input 'pin': pin must be sha256:<hex>",
+    "input 'env': env must be dev or prod",
+    "input 'zones': zones must list 1-2 letters",
+    "input 'vpc': vpc must be a private /16-/28 network",
+  ]
+  for w in want { testing.expect(bytes.contains(r.error, w), strings.format(arena, "missing '{}' in:\n{}", w, r.error)) }
+  // The reserved list was emptied, so no overlap error; a sensitive value never shows.
+  testing.expect(!bytes.contains(r.error, "reserved range"), r.error)
+  testing.expect(!bytes.contains(r.error, "s3cr3t"), "sensitive value leaked into the error")
+
+  ov: [1]KvPair = [KvPair{ key: "vpc", value: "192.168.0.0/16" }]
+  r2 := g4_resolve(arena, G4Src, ov[..])
+  testing.expect(!r2.ok && bytes.contains(r2.error, "input 'vpc': vpc overlaps a reserved range"), r2.error)
+  host: [1]KvPair = [KvPair{ key: "vpc", value: "10.20.0.1/16" }]
+  r3 := g4_resolve(arena, G4Src, host[..])
+  testing.expect(!r3.ok && bytes.contains(r3.error, "private /16-/28 network"), "host bits set")
+}
+
+fn test_input_validation_shape_is_checked_at_load() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cases: [6]str = [
+    "condition { matches = x }\n      message = m",
+    "condition { regex = \"\\\\d+\" }\n      message = m",
+    "condition { cidr_within = \"10.0.0/8\" }\n      message = m",
+    "condition { in = \"${secret.x}\" }\n      message = m",
+    "condition { regex = \"[a-z]\" }",
+    "condition { not { not { regex = a } } }\n      message = m",
+  ]
+  wants: [6]str = ["matches", "'\\d' is not supported", "is not a CIDR", "may only reference", "message", "not"]
+  for i in 0..cases.len {
+    src := strings.format(arena, "name = s\ninputs {{\n  x {{\n    type = string\n    default = a\n    validation {{\n      {}\n    }}\n  }}\n}}\n", cases[i])
+    loaded := parse_stack_source(arena, src, "s.dcf")
+    // The stack schema catches some shapes first; dam's own check names the input.
+    testing.expect(!loaded.ok && bytes.contains(loaded.error, wants[i]), strings.format(arena, "case {}: {}", i, loaded.error))
+    if i >= 1 && i <= 3 { testing.expect(bytes.contains(loaded.error, "input 'x'"), loaded.error) }
+  }
+}
+
+// --- GAPS 12: plan from state alone ---
+
+fn test_plan_without_refresh_reads_nothing_and_is_marked() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove("/tmp/dam-gaps2-unrefreshed.json") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  // Nothing listens on port 9 and the secret is never set: a refreshing plan fails.
+  src := "name = norefresh\nproviders = [\n  { kind = http, name = cloud, endpoint = \"http://127.0.0.1:9\" }\n]\nresources {\n  vm {\n    kind = cloud.vm\n    provider = cloud\n    size = small\n    token = \"${secret.gaps2_never_set_token}\"\n  }\n  db {\n    kind = cloud.db\n    provider = cloud\n    size = large\n  }\n}\n"
+  stack := g2_load(arena, src)
+  rec := ResourceState{ address: "vm", kind: "cloud.vm", provider: "cloud", provider_id: "vm-1", props_dcf: "provider = cloud\nsize = small\ntoken = \"<sensitive>\"\n", props_hash: "h-old", status: "ready", stack: "norefresh" }
+  put_resource(&store, &rec) catch {
+    testing.expect(false, "put_resource failed")
+    return
+  }
+  rec2 := ResourceState{ address: "db", kind: "cloud.db", provider: "cloud", provider_id: "db-1", props_dcf: "provider = cloud\nsize = small\n", props_hash: "h-db", status: "ready", stack: "norefresh" }
+  put_resource(&store, &rec2) catch {}
+
+  refreshed := plan_stack(arena, &store, &stack, [], nil)
+  testing.expect(!refreshed.ok, "a refreshing plan needs the provider and the secret")
+
+  opts := EngineOptions{ no_refresh: true }
+  plan := plan_stack_opts(arena, &store, &stack, [], nil, &opts)
+  testing.expect(plan.ok, plan.error)
+  testing.expect(plan.unrefreshed, "plan is marked unrefreshed")
+  testing.expect(plan.unchanged == 1 && plan.updates == 1, strings.format(arena, "unchanged {} updates {}\n{}", plan.unchanged, plan.updates, format_plan(arena, &plan)))
+  testing.expect(bytes.contains(format_plan(arena, &plan), "not refreshed"), "plan output says so")
+
+  save_plan_file(arena, "/tmp/dam-gaps2-unrefreshed.json", "s.dcf", &stack, &store, [], nil, "", &opts, &plan) catch {
+    testing.expect(false, "save_plan_file failed")
+    return
+  }
+  pf := load_plan_file(arena, "/tmp/dam-gaps2-unrefreshed.json")
+  testing.expect(pf.ok && !pf.refreshed, "saved plan records it was not refreshed")
+  empty_b: []u8
+  raw := fs.read_all(arena, "/tmp/dam-gaps2-unrefreshed.json", mem.MiB) catch empty_b
+  testing.expect(bytes.contains(raw, PlanFormatUnrefreshed), "older dam releases refuse the format")
+}
+
+// --- GAPS 13: S3 backend settings from outside the stack ---
+
+fn test_s3_backend_overrides_and_secret_credentials() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove("/tmp/dam-gaps2-ak") catch {}
+    _ = fs.remove("/tmp/dam-gaps2-sk") catch {}
+  }
+  src := "name = s\nstate {\n  driver = s3\n  bucket = stack-bucket\n  region = us-east-1\n  endpoint = \"https://stack.example\"\n  access_key = \"${secret.file:///tmp/dam-gaps2-ak}\"\n  secret_key = \"${secret.file:///tmp/dam-gaps2-sk}\"\n}\n"
+  stack := g2_load(arena, src)
+  testing.expect(bytes.equal(stack.state_s3.access_key_secret, "file:///tmp/dam-gaps2-ak"), stack.state_s3.access_key_secret)
+
+  cfg := stack.state_s3
+  cli: [3]KvPair = [
+    KvPair{ key: "bucket", value: "first" },
+    KvPair{ key: "endpoint", value: "http://127.0.0.1:9000" },
+    KvPair{ key: "bucket", value: "cli-bucket" },
+  ]
+  err := apply_s3_backend_overrides(arena, &cfg, cli[..])
+  testing.expect(err.len == 0, err)
+  testing.expect(bytes.equal(cfg.bucket, "cli-bucket") && bytes.equal(cfg.endpoint, "http://127.0.0.1:9000"), "CLI overrides the stack; a later flag wins")
+  testing.expect(bytes.equal(cfg.region, "us-east-1"), "keys not overridden keep the stack's value")
+
+  no_creds: [1]KvPair = [KvPair{ key: "secret_key", value: "x" }]
+  e2 := apply_s3_backend_overrides(arena, &cfg, no_creds[..])
+  testing.expect(bytes.contains(e2, "can't set secret_key"), e2)
+  unknown: [1]KvPair = [KvPair{ key: "bukket", value: "x" }]
+  testing.expect(bytes.contains(apply_s3_backend_overrides(arena, &cfg, unknown[..]), "unknown --backend-config key"), "unknown key")
+
+  // The state block's secrets are the credentials (no DAM_STATE_S3_* set here).
+  fs.write_all("/tmp/dam-gaps2-ak", "AK-FROM-SECRET\n") catch {}
+  fs.write_all("/tmp/dam-gaps2-sk", "SK-FROM-SECRET\n") catch {}
+  ak: str = ""
+  sk: str = ""
+  why: str = ""
+  testing.expect(s3_resolve_credentials(arena, &cfg, &ak, &sk, &why), why)
+  testing.expect(bytes.equal(ak, "AK-FROM-SECRET") && bytes.equal(sk, "SK-FROM-SECRET"), ak)
+  _ = fs.remove("/tmp/dam-gaps2-sk") catch {}
+  why = ""
+  testing.expect(!s3_resolve_credentials(arena, &cfg, &ak, &sk, &why), "an unresolvable secret fails")
+  testing.expect(bytes.contains(why, "file:///tmp/dam-gaps2-sk") && !bytes.contains(why, "AK-FROM-SECRET"), why)
+
+  // Literal credentials are refused; access_key needs secret_key.
+  lit := parse_stack_source(arena, "name = s\nstate {\n  driver = s3\n  bucket = b\n  access_key = AKIALITERAL\n  secret_key = \"${secret.sk}\"\n}\n", "s.dcf")
+  testing.expect(!lit.ok && bytes.contains(lit.error, "state.access_key must be a ${secret.NAME}"), lit.error)
+  half := parse_stack_source(arena, "name = s\nstate {\n  driver = s3\n  bucket = b\n  access_key = \"${secret.ak}\"\n}\n", "s.dcf")
+  testing.expect(!half.ok && bytes.contains(half.error, "set together"), half.error)
+}
+
+fn test_map_input_keys_are_addressable() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = s\ninputs {\n  tags {\n    type = map\n    default = { team = infra, env { name = dev } }\n  }\n}\nresources {\n  a {\n    kind = cloud.vm\n    team = \"${input.tags.team}\"\n    label = \"t=${input.tags.env.name}\"\n  }\n}\n"
+  stack := g2_load(arena, src)
+  in_res := resolve_inputs(arena, &stack, [], nil)
+  testing.expect(in_res.ok, in_res.error)
+  no_live: []ResourceOutputsEntry
+  ev := eval_value(arena, stack.resources[0].props, in_res.inputs, no_live, nil, false, false)
+  testing.expect(ev.ok, ev.error)
+  testing.expect(bytes.equal(val_str(dcf.get(ev.value, "team"), ""), "infra") && bytes.equal(val_str(dcf.get(ev.value, "label"), ""), "t=dev"), "map keys")
+  bad := parse_stack_source(arena, "name = s\ninputs {\n  tags {\n    type = map\n    default = { team = infra }\n  }\n}\nresources {\n  a {\n    kind = cloud.vm\n    x = \"${input.tags.nope}\"\n  }\n}\n", "s.dcf")
+  in2 := resolve_inputs(arena, &bad.stack, [], nil)
+  ev2 := eval_value(arena, bad.stack.resources[0].props, in2.inputs, no_live, nil, false, false)
+  testing.expect(!ev2.ok && bytes.contains(ev2.error, "has no key 'nope'"), ev2.error)
+}

@@ -58,6 +58,53 @@ Dam acquires an exclusive lock, pulls the latest state snapshot, runs the plan/a
 - **S3 permissions**: the minimum IAM policy is `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the state key and its `.lock` object (`arn:aws:s3:::BUCKET/KEY` and `arn:aws:s3:::BUCKET/KEY.lock`, plus the workspace keys if you use workspaces). `s3:ListBucket` on the bucket is optional. The lock is the conditional `PUT` of `KEY.lock` with `If-None-Match: *`, which fails when another run holds it; the `GET` before it only names the holder. Without `s3:ListBucket`, S3 answers `403` instead of `404` for a missing object, so a `403` on the lock check is not an error. The state object is different: without `s3:ListBucket`, dam cannot tell a missing state object from a denied one, so the first run against a new key needs `s3:ListBucket` (or an existing state object). After that, `GetObject`/`PutObject`/`DeleteObject` are enough.
 - Only a definite "no state yet" starts from an empty state: an S3 `404`. Any other answer to the state GET (`403`, `5xx`, a network error), or a failing PostgreSQL query, stops the command instead of planning every resource as new.
 
+### Backend settings from outside the stack
+
+Several environments can share one stack file and still keep their state apart. The S3
+backend's `endpoint`, `bucket`, `region` and `key` come from, highest precedence first:
+
+1. `--backend-config KEY=VALUE` (repeatable; a later flag for the same key wins);
+2. `DAM_STATE_S3_ENDPOINT`, `DAM_STATE_S3_BUCKET`, `DAM_STATE_S3_REGION`, `DAM_STATE_S3_KEY`;
+3. the stack's `state` block.
+
+```bash
+DAM_STATE_S3_ENDPOINT=https://tor1.digitaloceanspaces.com \
+  dam apply stacks/10-access/stack.dcf --backend-config bucket=cloudlab-state-test
+```
+
+`--backend-config` works on every command that opens the backend (`plan`, `apply`, `destroy`,
+`cost`, `state pull|push|force-unlock`), and is an error on a stack whose state is not on S3;
+the `DAM_STATE_S3_*` variables are ignored there. Credentials can't be passed with
+`--backend-config`: on a command line they would show in `ps` and shell history.
+
+The credentials, highest precedence first:
+
+1. `DAM_STATE_S3_ACCESS_KEY_ID` and `DAM_STATE_S3_SECRET_ACCESS_KEY` (both set);
+2. the `state` block's `access_key` and `secret_key`, written as `${secret.NAME}` (both, or neither);
+3. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+
+The state block's secrets win over the generic `AWS_*` variables, which an AWS provider in the
+same run may need for another account. The encryption key comes from `DAM_STATE_KEY`, then the
+block's `encryption_key = "${secret.NAME}"` (which turns encryption on), then
+`.dam/master.key`.
+
+```dcf
+state {
+  driver = s3
+  bucket = cloudlab-state
+  endpoint = "https://tor1.digitaloceanspaces.com"
+  access_key = "${secret.state_access_key}"
+  secret_key = "${secret.state_secret_key}"
+  encryption_key = "${secret.state_key}"
+}
+```
+
+These secrets resolve from `--secrets-file`, mounted secret files, dial (`DIAL_ADDR` +
+`DIAL_TOKEN`) or `DAM_SECRET_<NAME>`; not from `dam secret set`, whose secrets live in the
+state the credentials are needed to read. A literal value (`access_key = AKIA...`) is refused
+when the stack loads. Resolved credentials stay in memory: they are never written to state,
+plan files or logs, and errors name the secret, never its value.
+
 Commands such as `dam output` read the local copy. To refresh it, or to copy the remote state elsewhere:
 
 ```bash

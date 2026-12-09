@@ -1,0 +1,590 @@
+// Input `validation { condition, message }` blocks: a small, fixed set of
+// predicates (regex, `in`, numeric range, length, CIDR checks) checked when
+// inputs resolve, in validate, plan, apply, cost and policy. There is no
+// expression language: a condition is a table of predicates that must all
+// hold, and its operands may only reference `${input.*}`.
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use regex "heap/text/regex"
+use dcf "../deps/dcf"
+
+pub struct InputValidation {
+  condition: *const dcf.Value,
+  message: str,
+}
+
+// A parsed IPv4 or IPv6 network: the address (IPv4 in the first 4 bytes) and
+// its prefix length. A bare address is a /32 or /128.
+pub struct Cidr {
+  v6: bool,
+  addr: [16]u8,
+  prefix: u8,
+}
+
+fn parse_ipv4_into(s: []const u8, out: *[16]u8) bool {
+  part: usize = 0
+  val: u32 = 0
+  digits: usize = 0
+  for c in s {
+    if c == '.' {
+      if digits == 0 || part >= 3 { return false }
+      out.*[part] = #cast(u8, val)
+      part += 1
+      val = 0
+      digits = 0
+      continue
+    }
+    if c < '0' || c > '9' { return false }
+    // No leading zeros ("010" is ambiguous: octal in some tools).
+    if digits == 1 && val == 0 { return false }
+    val = val * 10 + (c - '0')
+    digits += 1
+    if digits > 3 || val > 255 { return false }
+  }
+  if digits == 0 || part != 3 { return false }
+  out.*[3] = #cast(u8, val)
+  return true
+}
+
+fn hex_val(c: u8) i32 {
+  if c >= '0' && c <= '9' { return c - '0' }
+  if c >= 'a' && c <= 'f' { return #cast(i32, c - 'a') + 10 }
+  if c >= 'A' && c <= 'F' { return #cast(i32, c - 'A') + 10 }
+  return -1
+}
+
+// Parses the `:`-separated hex groups of `s` into `groups`; returns how many,
+// or -1 when malformed.
+fn parse_v6_groups(s: []const u8, groups: *[8]u16) isize {
+  if s.len == 0 { return 0 }
+  n: usize = 0
+  val: u32 = 0
+  digits: usize = 0
+  for c in s {
+    if c == ':' {
+      if digits == 0 || n >= 8 { return -1 }
+      groups.*[n] = #cast(u16, val)
+      n += 1
+      val = 0
+      digits = 0
+      continue
+    }
+    h := hex_val(c)
+    if h < 0 { return -1 }
+    val = val * 16 + #cast(u32, h)
+    digits += 1
+    if digits > 4 { return -1 }
+  }
+  if digits == 0 || n >= 8 { return -1 }
+  groups.*[n] = #cast(u16, val)
+  n += 1
+  return #cast(isize, n)
+}
+
+fn parse_ipv6_into(s: []const u8, out: *[16]u8) bool {
+  dbl := s.len
+  i: usize = 0
+  for i + 1 < s.len {
+    if s[i] == ':' && s[i + 1] == ':' {
+      dbl = i
+      break
+    }
+    i += 1
+  }
+  head: [8]u16
+  tail: [8]u16
+  hn: isize = 0
+  tn: isize = 0
+  if dbl < s.len {
+    rest := s[dbl + 2..]
+    if bytes.contains(rest, "::") { return false }
+    hn = parse_v6_groups(s[..dbl], &head)
+    tn = parse_v6_groups(rest, &tail)
+    if hn < 0 || tn < 0 || hn + tn > 7 { return false }
+  } else {
+    hn = parse_v6_groups(s, &head)
+    if hn != 8 { return false }
+  }
+  for k in 0..16 { out.*[k] = 0 }
+  for k in 0..#cast(usize, hn) {
+    out.*[k * 2] = head[k] >> 8
+    out.*[k * 2 + 1] = head[k] & 0xff
+  }
+  off := 8 - #cast(usize, tn)
+  for k in 0..#cast(usize, tn) {
+    out.*[(off + k) * 2] = tail[k] >> 8
+    out.*[(off + k) * 2 + 1] = tail[k] & 0xff
+  }
+  return true
+}
+
+// Parses `a.b.c.d/n`, an IPv6 `x::y/n`, or a bare address (a /32 or /128).
+pub fn parse_cidr(text: []const u8, out: *Cidr) bool {
+  s := trim_ascii(text)
+  slash := s.len
+  for i in 0..s.len {
+    if s[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  addr_s := s[..slash]
+  c := Cidr{}
+  if bytes.contains(addr_s, ":") {
+    c.v6 = true
+    if !parse_ipv6_into(addr_s, &c.addr) { return false }
+  } else {
+    if !parse_ipv4_into(addr_s, &c.addr) { return false }
+  }
+  max_p: u32 = 32
+  if c.v6 { max_p = 128 }
+  p: u32 = max_p
+  if slash < s.len {
+    ps := s[slash + 1..]
+    if ps.len == 0 || ps.len > 3 { return false }
+    p = 0
+    for ch in ps {
+      if ch < '0' || ch > '9' { return false }
+      p = p * 10 + (ch - '0')
+    }
+    if p > max_p { return false }
+  }
+  c.prefix = #cast(u8, p)
+  out.* = c
+  return true
+}
+
+// Whether the first `bits` bits of `a` and `b` are equal.
+fn same_prefix(a: *const [16]u8, b: *const [16]u8, bits: u32) bool {
+  full := bits / 8
+  for k in 0..#cast(usize, full) {
+    if a.*[k] != b.*[k] { return false }
+  }
+  rem := bits % 8
+  if rem == 0 { return true }
+  mask := #cast(u8, (0xff << (8 - rem)) & 0xff)
+  k := #cast(usize, full)
+  return (a.*[k] & mask) == (b.*[k] & mask)
+}
+
+// Whether network `outer` contains all of network `inner`.
+pub fn cidr_contains(outer: *const Cidr, inner: *const Cidr) bool {
+  if outer.v6 != inner.v6 || outer.prefix > inner.prefix { return false }
+  return same_prefix(&outer.addr, &inner.addr, outer.prefix)
+}
+
+// Whether networks `a` and `b` share any address.
+pub fn cidr_overlaps(a: *const Cidr, b: *const Cidr) bool {
+  if a.v6 != b.v6 { return false }
+  p := a.prefix
+  if b.prefix < p { p = b.prefix }
+  return same_prefix(&a.addr, &b.addr, p)
+}
+
+// Whether `c` is written as its network address (no host bits set).
+pub fn cidr_is_network(c: *const Cidr) bool {
+  total: u32 = 32
+  if c.v6 { total = 128 }
+  for bit in #cast(u32, c.prefix)..total {
+    byte := c.addr[bit / 8]
+    if ((byte >> (7 - #cast(u8, bit % 8))) & 1) != 0 { return false }
+  }
+  return true
+}
+
+const ScalarPredicates: [10]str = ["regex", "in", "min", "max", "cidr", "cidr_network", "cidr_within", "cidr_contains", "cidr_overlaps", "prefix_min"]
+
+fn is_known_predicate(key: str) bool {
+  for k in ScalarPredicates {
+    if bytes.equal(k, key) { return true }
+  }
+  return bytes.equal(key, "prefix_max") || bytes.equal(key, "min_length") || bytes.equal(key, "max_length") || bytes.equal(key, "not")
+}
+
+fn is_length_predicate(key: str) bool {
+  return bytes.equal(key, "min_length") || bytes.equal(key, "max_length")
+}
+
+// `${...}` tokens in a validation operand may only be `${input.NAME}`.
+fn operand_tokens_ok(arena: *mem.Arena, v: *const dcf.Value, why: *str) bool {
+  case dcf.kind(v) {
+    .String => {
+      t := v.text
+      i: usize = 0
+      for i + 1 < t.len {
+        if is_escaped_token(t, i) {
+          i += 3
+          continue
+        }
+        if t[i] == '$' && t[i + 1] == '{' {
+          close := find_close_brace(t, i + 2)
+          if close >= t.len {
+            why.* = strings.format(arena, "unclosed '${{' in '{}'", t)
+            return false
+          }
+          tok := trim_ascii(t[i + 2..close])
+          if !bytes.starts_with(tok, "input.") || bytes.contains(tok, "${") {
+            why.* = strings.format(arena, "operands may only reference ${{input.NAME}}, not '${{{}}}'", tok)
+            return false
+          }
+          i = close + 1
+          continue
+        }
+        i += 1
+      }
+      return true
+    }
+    .List, .Table => {
+      c := v.first
+      for c != nil {
+        if !operand_tokens_ok(arena, c, why) { return false }
+        c = c.next
+      }
+      return true
+    }
+    _ => return true
+  }
+}
+
+fn has_token(v: *const dcf.Value) bool {
+  case dcf.kind(v) {
+    .String => return bytes.contains(v.text, "${")
+    .List, .Table => {
+      c := v.first
+      for c != nil {
+        if has_token(c) { return true }
+        c = c.next
+      }
+      return false
+    }
+    _ => return false
+  }
+}
+
+// Compiles `pattern` so that it must match the whole value.
+fn compile_full(arena: *mem.Arena, pattern: str, prog: *regex.Program) bool {
+  full := strings.format(arena, "^({})$", pattern)
+  p := regex.compile(arena, full) catch { return false }
+  prog.* = p
+  return true
+}
+
+// A regex the engine would read differently from most others: `\d`, `\w`,
+// `\s` and other backslash letters are literal letters here.
+fn regex_class_escape(pattern: str) u8 {
+  i: usize = 0
+  for i + 1 < pattern.len {
+    if pattern[i] == '\\' {
+      n := pattern[i + 1]
+      if (n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') { return n }
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn check_cidr_operand(arena: *mem.Arena, key: str, v: *const dcf.Value) str {
+  if has_token(v) { return "" }
+  case dcf.kind(v) {
+    .String => {
+      c := Cidr{}
+      if !parse_cidr(v.text, &c) { return strings.format(arena, "`{}`: '{}' is not a CIDR or IP address", key, v.text) }
+      return ""
+    }
+    .List => {
+      it := v.first
+      for it != nil {
+        if dcf.kind(it) != .String { return strings.format(arena, "`{}` takes CIDR strings", key) }
+        c := Cidr{}
+        if !parse_cidr(it.text, &c) { return strings.format(arena, "`{}`: '{}' is not a CIDR or IP address", key, it.text) }
+        it = it.next
+      }
+      return ""
+    }
+    _ => return strings.format(arena, "`{}` takes a CIDR or a list of CIDRs", key)
+  }
+}
+
+fn is_number(v: *const dcf.Value) bool {
+  k := dcf.kind(v)
+  return k == .Integer || k == .Float
+}
+
+fn check_condition(arena: *mem.Arena, cond: *const dcf.Value, nested: bool) str {
+  if dcf.kind(cond) != .Table || cond.count == 0 {
+    return "`condition` must be a table of one or more predicates"
+  }
+  c := cond.first
+  for c != nil {
+    key := c.key
+    if !is_known_predicate(key) {
+      return strings.format(arena, "unknown predicate '{}' (known: regex, in, min, max, min_length, max_length, cidr, cidr_network, cidr_within, cidr_contains, cidr_overlaps, prefix_min, prefix_max, not)", key)
+    }
+    why: str = ""
+    if !operand_tokens_ok(arena, c, &why) { return strings.format(arena, "`{}`: {}", key, why) }
+    lit := !has_token(c)
+    if bytes.equal(key, "not") {
+      if nested { return "`not` cannot be nested" }
+      inner := check_condition(arena, c, true)
+      if inner.len > 0 { return strings.format(arena, "in `not`: {}", inner) }
+    } else if bytes.equal(key, "regex") {
+      if dcf.kind(c) != .String { return "`regex` takes a string" }
+      if lit {
+        esc := regex_class_escape(c.text)
+        if esc != 0 {
+          esc_s: [1]u8 = [esc]
+          return strings.format(arena, "`regex`: '\\{}' is not supported (only literal escapes such as '\\.'; write classes as [0-9], [a-z] or [ ])", strings.clone(arena, esc_s[..]))
+        }
+        prog := regex.Program{}
+        if !compile_full(arena, c.text, &prog) { return strings.format(arena, "`regex`: cannot compile '{}'", c.text) }
+      }
+    } else if bytes.equal(key, "in") {
+      if lit && dcf.kind(c) != .List { return "`in` takes a list" }
+    } else if bytes.equal(key, "min") || bytes.equal(key, "max") {
+      if lit && !is_number(c) { return strings.format(arena, "`{}` takes a number", key) }
+    } else if is_length_predicate(key) || bytes.equal(key, "prefix_min") || bytes.equal(key, "prefix_max") {
+      if lit && (dcf.kind(c) != .Integer || c.negative) { return strings.format(arena, "`{}` takes a non-negative integer", key) }
+    } else if bytes.equal(key, "cidr") {
+      t := val_str(c, "")
+      if !bytes.equal(t, "any") && !bytes.equal(t, "ipv4") && !bytes.equal(t, "ipv6") { return "`cidr` takes any, ipv4 or ipv6" }
+    } else if bytes.equal(key, "cidr_network") {
+      if dcf.kind(c) != .Bool { return "`cidr_network` takes true or false" }
+    } else {
+      err := check_cidr_operand(arena, key, c)
+      if err.len > 0 { return err }
+    }
+    c = c.next
+  }
+  return ""
+}
+
+// Decodes the `validation` of input `name` (a table, or a list of tables) and
+// checks its shape; returns "" or an error naming the input.
+pub fn decode_input_validations(arena: *mem.Arena, name: str, node: *const dcf.Value, out: *[]InputValidation) str {
+  list := array.make<InputValidation>(arena)
+  if dcf.is_missing(node) {
+    out.* = list.items
+    return ""
+  }
+  items := array.make<*const dcf.Value>(arena)
+  if dcf.kind(node) == .Table {
+    array.push(&items, node)
+  } else if dcf.kind(node) == .List {
+    it := node.first
+    for it != nil {
+      array.push(&items, it)
+      it = it.next
+    }
+  } else {
+    return strings.format(arena, "input '{}': `validation` must be a block or a list of blocks", name)
+  }
+  for v in items.items {
+    if dcf.kind(v) != .Table {
+      return strings.format(arena, "input '{}': each validation must be a block with `condition` and `message`", name)
+    }
+    ch := v.first
+    for ch != nil {
+      if !bytes.equal(ch.key, "condition") && !bytes.equal(ch.key, "message") {
+        return strings.format(arena, "input '{}': unknown validation key '{}' (expected condition and message)", name, ch.key)
+      }
+      ch = ch.next
+    }
+    cond := dcf.get(v, "condition")
+    msg := dcf.get(v, "message")
+    if dcf.kind(msg) != .String || trim_ascii(msg.text).len == 0 {
+      return strings.format(arena, "input '{}': validation needs a `message`", name)
+    }
+    if dcf.is_missing(cond) {
+      return strings.format(arena, "input '{}': validation needs a `condition`", name)
+    }
+    err := check_condition(arena, cond, false)
+    if err.len > 0 { return strings.format(arena, "input '{}': validation condition: {}", name, err) }
+    array.push(&list, InputValidation{ condition: cond, message: trim_ascii(msg.text) })
+  }
+  out.* = list.items
+  return ""
+}
+
+// The operand as a list of CIDRs (a single string is a list of one).
+fn cidr_operands(arena: *mem.Arena, v: *const dcf.Value, ok: *bool) []Cidr {
+  out := array.make<Cidr>(arena)
+  ok.* = true
+  if dcf.kind(v) == .String {
+    c := Cidr{}
+    if !parse_cidr(v.text, &c) {
+      ok.* = false
+      return out.items
+    }
+    array.push(&out, c)
+    return out.items
+  }
+  if dcf.kind(v) == .List {
+    it := v.first
+    for it != nil {
+      c := Cidr{}
+      if !parse_cidr(value_to_interp_text(arena, it), &c) {
+        ok.* = false
+        return out.items
+      }
+      array.push(&out, c)
+      it = it.next
+    }
+    return out.items
+  }
+  ok.* = false
+  return out.items
+}
+
+fn number_of(v: *const dcf.Value, out: *f64) bool {
+  case dcf.kind(v) {
+    .Integer, .Float => {
+      out.* = dcf.float64(v)
+      return true
+    }
+    .String => {
+      t := trim_ascii(v.text)
+      f := parse.value<f64>(t) catch { return false }
+      out.* = f
+      return true
+    }
+    _ => return false
+  }
+}
+
+// Whether one scalar `v` passes predicate `key` with evaluated operand `op`.
+fn scalar_holds(arena: *mem.Arena, key: str, op: *const dcf.Value, v: *const dcf.Value) bool {
+  text := value_to_interp_text(arena, v)
+  if bytes.equal(key, "regex") {
+    prog := regex.Program{}
+    if !compile_full(arena, value_to_interp_text(arena, op), &prog) { return false }
+    return regex.matches(prog, text)
+  }
+  if bytes.equal(key, "in") {
+    if dcf.kind(op) != .List { return bytes.equal(value_to_interp_text(arena, op), text) }
+    it := op.first
+    for it != nil {
+      if bytes.equal(value_to_interp_text(arena, it), text) { return true }
+      it = it.next
+    }
+    return false
+  }
+  if bytes.equal(key, "min") || bytes.equal(key, "max") {
+    x: f64 = 0.0
+    lim: f64 = 0.0
+    if !number_of(v, &x) || !number_of(op, &lim) { return false }
+    if bytes.equal(key, "min") { return x >= lim }
+    return x <= lim
+  }
+  c := Cidr{}
+  if !parse_cidr(text, &c) { return false }
+  if bytes.equal(key, "cidr") {
+    fam := value_to_interp_text(arena, op)
+    if bytes.equal(fam, "ipv4") { return !c.v6 }
+    if bytes.equal(fam, "ipv6") { return c.v6 }
+    return true
+  }
+  if bytes.equal(key, "cidr_network") {
+    want := dcf.kind(op) == .Bool && op.boolean
+    return cidr_is_network(&c) == want
+  }
+  if bytes.equal(key, "prefix_min") || bytes.equal(key, "prefix_max") {
+    lim: f64 = 0.0
+    if !number_of(op, &lim) { return false }
+    p := #cast(f64, c.prefix)
+    if bytes.equal(key, "prefix_min") { return p >= lim }
+    return p <= lim
+  }
+  ok := true
+  ops := cidr_operands(arena, op, &ok)
+  if !ok { return false }
+  if bytes.equal(key, "cidr_within") {
+    for o in ops {
+      if cidr_contains(&o, &c) { return true }
+    }
+    return false
+  }
+  if bytes.equal(key, "cidr_contains") {
+    for o in ops {
+      if !cidr_contains(&c, &o) { return false }
+    }
+    return true
+  }
+  if bytes.equal(key, "cidr_overlaps") {
+    for o in ops {
+      if cidr_overlaps(&c, &o) { return true }
+    }
+    return false
+  }
+  return false
+}
+
+fn length_of(arena: *mem.Arena, v: *const dcf.Value) u64 {
+  k := dcf.kind(v)
+  if k == .List || k == .Table { return v.count }
+  return value_to_interp_text(arena, v).len
+}
+
+// Whether `value` meets every predicate of the evaluated condition `cond`.
+// On a list (or map) input, value predicates apply to every element (or
+// value) and the length predicates to the list itself.
+fn condition_holds(arena: *mem.Arena, cond: *const dcf.Value, value: *const dcf.Value) bool {
+  c := cond.first
+  for c != nil {
+    key := c.key
+    if bytes.equal(key, "not") {
+      if condition_holds(arena, c, value) { return false }
+    } else if is_length_predicate(key) {
+      lim: f64 = 0.0
+      if !number_of(c, &lim) { return false }
+      n := #cast(f64, length_of(arena, value))
+      if bytes.equal(key, "min_length") && n < lim { return false }
+      if bytes.equal(key, "max_length") && n > lim { return false }
+    } else if dcf.kind(value) == .List || dcf.kind(value) == .Table {
+      it := value.first
+      for it != nil {
+        if !scalar_holds(arena, key, c, it) { return false }
+        it = it.next
+      }
+    } else {
+      if !scalar_holds(arena, key, c, value) { return false }
+    }
+    c = c.next
+  }
+  return true
+}
+
+// Checks every input's validations against the resolved `inputs`. Returns ""
+// or one line per failure: "input 'NAME': MESSAGE". Values are never shown,
+// so a sensitive input's value does not leak into the error.
+pub fn validate_inputs(arena: *mem.Arena, decls: []const InputSpec, inputs: []const InputValue) str {
+  b := strings.Builder{}
+  no_live: []ResourceOutputsEntry
+  for decl in decls {
+    if decl.validations.len == 0 { continue }
+    val: *const dcf.Value = nil
+    for inp in inputs {
+      if bytes.equal(inp.name, decl.name) { val = inp.value }
+    }
+    if val == nil { continue }
+    for v in decl.validations {
+      ev := eval_value(arena, v.condition, inputs, no_live, nil, false, false)
+      held := false
+      if ev.ok && dcf.kind(ev.value) == .Table { held = condition_holds(arena, ev.value, val) }
+      if !held {
+        if strings.bytes(&b).len > 0 { strings.append(arena, &b, "\n") }
+        if ev.ok {
+          strings.append(arena, &b, strings.format(arena, "input '{}': {}", decl.name, v.message))
+        } else {
+          strings.append(arena, &b, strings.format(arena, "input '{}': {} (validation could not be evaluated: {})", decl.name, v.message, ev.error))
+        }
+      }
+    }
+  }
+  return strings.bytes(&b)
+}

@@ -16,6 +16,39 @@ A literal `${` is written `$${`: `"echo $${HOME}"` renders as `echo ${HOME}`, wh
 variables in `user_data` and templates intact. An escaped `$${ref.x.y}` is text, not a
 reference, so it adds no dependency. Other `$` characters are left as they are.
 
+A map input's keys are reachable with dots: `${input.tags.team}`.
+
+### Nested references
+
+The index of a reference may itself be a token, so one `for_each` resource can pick the
+matching instance of another:
+
+```dcf
+resources {
+  conn {
+    kind = door.connector
+    for_each = [a, b]
+    name = "conn-${each.key}"
+  }
+  connector {
+    kind = do.droplet
+    for_each = [a, b]
+    user_data = "TOKEN=${ref.conn[${each.key}].token}"
+  }
+  gateway_route {
+    kind = door.target
+    connector = "${ref.conn[${input.primary}].name}"
+  }
+}
+```
+
+During expansion dam replaces `${each.*}` and every known, non-sensitive `${input.*}` inside
+a reference, so `connector[a]` depends on `conn[a]` alone. `dam validate` checks the stack as
+written (a nested index depends on every instance) and, when `count`, `for_each` and `when`
+expand from the inputs alone, the expanded stack too: `${ref.conn[c].token}` with
+`for_each = [a, b]` fails there. A dot inside an instance key belongs to the address
+(`${ref.web[a.example.com].ip}`). An escape still covers only its own `${`.
+
 ## Dynamic Resources (`count`, `for_each`, `when`), `data` Sources & `moved` Blocks
 
 ```dcf
@@ -48,6 +81,106 @@ resources {
 }
 ```
 
+### Switched-off resources and outputs
+
+A resource that `when = false`, `count = 0` or an empty `for_each` leaves with no instances is
+**switched off**. An output that names a switched-off resource (`opt_path = "${ref.opt.path}"`,
+also `${ref.opt[*].path}`) is **absent**, not an error: DCF has no null value, so absent is the
+closest form, and it composes with `--vars-file`.
+
+- `dam apply` records the output as absent;
+- `dam output` lists it as `# opt_path: absent (...)`, and `dam output opt_path` prints that line
+  and exits 0;
+- `dam output --dcf` leaves the key out and writes `// opt_path: absent (...)` in its place, so a
+  downstream stack reading the file with `--vars-file` gets its input's default. Give such an
+  input a default; without one the downstream stack fails with "missing required input".
+
+The whole output is absent when any reference in it names a switched-off resource. A
+*resource* that references a switched-off resource is still an error, and the message says the
+target is switched off.
+
+## Typed Inputs and Validation
+
+Inputs are `string`, `int`, `float`, `bool`, `duration`, `size`, `list` or `map`:
+
+```dcf
+inputs {
+  zones = [a, b]                                  // shorthand: a list
+  tags { type = map, default = { team = infra } }
+  region {
+    type = string
+    default = tor1
+    validation {
+      condition { regex = "[a-z]{3}[0-9]" }
+      message = "region must be a DigitalOcean region slug such as tor1"
+    }
+  }
+}
+```
+
+On the command line a list is `--var 'zones=[a, b]'` and a map `--var 'tags={ team = web }'`.
+
+`validation` is one block or a list of blocks, each with a `condition` and a `message`. A
+`condition` is a table of predicates that must all hold; there is no expression language.
+
+| Predicate | Holds when the value |
+| --- | --- |
+| `regex = "..."` | matches the regular expression as a whole. Classes are written `[0-9]`, `[a-z]`; `\d`, `\w` and other backslash letters are refused. |
+| `in = [a, b]` | is one of the listed values. |
+| `min = N`, `max = N` | is a number (or numeric string) in the inclusive range. |
+| `min_length = N`, `max_length = N` | has that many list items, map entries or string bytes. |
+| `cidr = any \| ipv4 \| ipv6` | is a CIDR (a bare address counts as a /32 or /128) of that family. |
+| `cidr_network = true` | is written as its network address (no host bits set). |
+| `cidr_within = [ranges]` | lies inside one of the ranges. |
+| `cidr_contains = [addresses]` | contains every listed address or network. |
+| `cidr_overlaps = [ranges]` | overlaps at least one range. |
+| `prefix_min = N`, `prefix_max = N` | has a prefix length in the range. |
+| `not { ... }` | does not meet the inner predicates (no nesting). |
+
+On a list or map input, the value predicates apply to every element (or map value) and the
+`*_length` predicates to the list or map. A CIDR predicate fails on a value that is not a
+CIDR. Operands may reference other inputs, never secrets, refs or data:
+
+```dcf
+inputs {
+  reserved_ranges = ["192.168.1.0/24"]
+  gateway_port = 9201
+  vpc_ip_range {
+    type = string
+    validation = [
+      {
+        condition { cidr_within = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"], cidr_network = true, prefix_min = 16, prefix_max = 28 }
+        message = "vpc_ip_range must be a private /16 to /28 network address"
+      }
+      {
+        condition { not { cidr_overlaps = "${input.reserved_ranges}" } }
+        message = "vpc_ip_range overlaps a reserved range"
+      }
+    ]
+  }
+  gateway_cidr {
+    type = string
+    validation {
+      condition { cidr = ipv4, prefix_min = 32 }
+      message = "gateway_cidr must be one IPv4 address as a /32"
+    }
+  }
+  gateway {
+    type = string
+    validation {
+      condition { regex = "[A-Za-z0-9.-]+:${input.gateway_port}" }
+      message = "gateway must be host:port with gateway_port"
+    }
+  }
+}
+```
+
+Validations run whenever inputs resolve: `dam validate`, `plan`, `apply`, `cost` and
+`policy check`. Every failing validation prints one line, `input 'NAME': MESSAGE`,
+and the command exits 1. The value itself is never printed, so a sensitive input stays hidden.
+Malformed conditions (an unknown predicate, a regex that does not compile, a literal CIDR that
+does not parse, a `${secret.*}` operand) fail when the stack loads.
+
 ## Saved Checksummed Plans (GitOps / PR Safety)
 
 ```bash
@@ -63,6 +196,25 @@ The plan file (format `dam-plan/v2`) records everything apply needs to reproduce
 - every planned action and its props hash. Apply recomputes the plan and refuses to run if any action or hash differs (for example because a `${secret.*}` value changed since review).
 
 `dam-plan/v1` files from older releases still apply; they never recorded `--vars-file`, so pass the same `--vars-file` again.
+
+### Plans from state alone (`--refresh=false`)
+
+`dam plan --refresh=false` diffs the stack against state with no provider reads, so a pull
+request can show a plan without cloud credentials:
+
+- no provider plugin is started and no `data` source is read (`${data.*}` values are unknown);
+- a `${secret.*}` dam can't resolve is unknown, not an error. A resource whose only unknown
+  values are such secrets, and whose redacted props match state, counts as unchanged;
+- drift and provider-side replacements are not shown, and the plan ends with
+  `Note: not refreshed (--refresh=false) ...`; `--json` reports `"refreshed":false`.
+
+The state backend is still read (an S3 or PostgreSQL backend needs its own credentials).
+
+`dam plan --refresh=false --out plan.json` writes a plan of format `dam-plan/v2+unrefreshed`
+with `"refreshed": false`. `dam policy check --plan` and `dam cost --plan` accept it, but
+**`dam apply` refuses it**. Refusing is safer than refreshing first: the reviewed plan never
+saw the live objects, so a refresh could apply changes nobody reviewed. The distinct format
+makes older dam releases refuse it too. Apply a plan made with a refresh instead.
 
 Dam validates the dependency graph at plan time, rejects cycles, applies in topological order, and destroys in reverse topological order. Inspect the graph with `dam graph infra.dcf` (or `--dot` for Graphviz).
 

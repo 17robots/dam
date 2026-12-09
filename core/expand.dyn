@@ -128,6 +128,107 @@ fn subst_each_dcf(arena: *mem.Arena, val: *const dcf.Value, each_key: str, each_
   }
 }
 
+// `text` with each known, non-sensitive `${input.NAME}` nested inside a
+// `${ref....}` or `${data....}` token replaced by its value, so the reference
+// names a concrete address before the graph is built
+// (`${ref.conn[${input.which}].token}` -> `${ref.conn[a].token}`). Escapes
+// (`$${`) and every other token are kept as written.
+fn subst_ref_inputs_str(arena: *mem.Arena, text: str, inputs: []const InputValue) str {
+  if !bytes.contains(text, "${input.") { return text }
+  out := strings.Builder{}
+  changed := false
+  i: usize = 0
+  for i < text.len {
+    if is_escaped_token(text, i) {
+      strings.append(arena, &out, "$${")
+      i += 3
+      continue
+    }
+    if i + 1 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close < text.len {
+        body := text[i + 2..close]
+        tb := trim_ascii(body)
+        if (bytes.starts_with(tb, "ref.") || bytes.starts_with(tb, "data.")) && bytes.contains(tb, "${input.") {
+          nb := subst_known_inputs(arena, tb, inputs)
+          if !bytes.equal(nb, tb) { changed = true }
+          strings.append(arena, &out, "${")
+          strings.append(arena, &out, nb)
+          strings.append(arena, &out, "}")
+        } else {
+          strings.append(arena, &out, text[i..close + 1])
+        }
+        i = close + 1
+        continue
+      }
+    }
+    ch: [1]u8 = [text[i]]
+    strings.append(arena, &out, ch[..])
+    i += 1
+  }
+  if !changed { return text }
+  return strings.bytes(&out)
+}
+
+// `body` with every `${input.NAME}` of a known, non-sensitive input replaced
+// by its text.
+fn subst_known_inputs(arena: *mem.Arena, body: str, inputs: []const InputValue) str {
+  out := strings.Builder{}
+  i: usize = 0
+  for i < body.len {
+    if i + 8 < body.len && bytes.starts_with(body[i..], "${input.") {
+      close := find_close_brace(body, i + 2)
+      if close < body.len {
+        name := trim_ascii(body[i + 8..close])
+        for inp in inputs {
+          if bytes.equal(inp.name, name) && !inp.sensitive {
+            strings.append(arena, &out, inp.as_text)
+            i = close + 1
+            break
+          }
+        }
+        if i == close + 1 { continue }
+      }
+    }
+    ch: [1]u8 = [body[i]]
+    strings.append(arena, &out, ch[..])
+    i += 1
+  }
+  return strings.bytes(&out)
+}
+
+fn subst_ref_inputs_dcf(arena: *mem.Arena, val: *const dcf.Value, inputs: []const InputValue) *const dcf.Value {
+  if val == nil { return nil }
+  case dcf.kind(val) {
+    .String => {
+      t := subst_ref_inputs_str(arena, val.text, inputs)
+      if bytes.equal(t, val.text) { return val }
+      v := make_string_val(arena, t)
+      v.key = val.key
+      return v
+    }
+    .List => {
+      out := make_list_val(arena)
+      it := val.first
+      for it != nil {
+        list_add(out, clone_dcf_node(arena, subst_ref_inputs_dcf(arena, it, inputs)))
+        it = it.next
+      }
+      return out
+    }
+    .Table => {
+      out := make_table_val(arena)
+      ch := val.first
+      for ch != nil {
+        table_add(out, ch.key, clone_dcf_node(arena, subst_ref_inputs_dcf(arena, ch, inputs)))
+        ch = ch.next
+      }
+      return out
+    }
+    _ => return val
+  }
+}
+
 fn eval_bool_cond(v: *const dcf.Value) bool {
   case dcf.kind(v) {
     .Bool => return v.boolean
@@ -151,15 +252,22 @@ pub fn expand_stack_dynamic(
 ) ExpandStackResult {
   out := stack.*
   expanded := array.make<ResourceSpec>(arena)
+  switched_off := array.make<str>(arena)
 
-  for r in stack.resources {
+  for r_in in stack.resources {
+    r := r_in
+    r.props = subst_ref_inputs_dcf(arena, r_in.props, inputs)
+    before := expanded.items.len
     // 1. Evaluate conditional `when`
     if r.when_val != nil {
       ev_w := eval_value(arena, r.when_val, inputs, live_data, store, false, false)
       if !ev_w.ok {
         return ExpandStackResult{ ok: false, error: strings.format(arena, "resource '{}' `when` error: {}", r.address, ev_w.error) }
       }
-      if !eval_bool_cond(ev_w.value) { continue }
+      if !eval_bool_cond(ev_w.value) {
+        array.push(&switched_off, r.address)
+        continue
+      }
     }
 
     if r.count_val != nil && r.for_each_val != nil {
@@ -207,6 +315,8 @@ pub fn expand_stack_dynamic(
         }
         array.push(&expanded, inst)
       }
+      // count = 0 switches the resource off too.
+      if expanded.items.len == before { array.push(&switched_off, r.address) }
       continue
     }
 
@@ -245,6 +355,7 @@ pub fn expand_stack_dynamic(
           idx += 1
           it = it.next
         }
+        if expanded.items.len == before { array.push(&switched_off, r.address) }
         continue
       } else if dcf.kind(fe) == .Table {
         idx: usize = 0
@@ -275,6 +386,7 @@ pub fn expand_stack_dynamic(
           idx += 1
           ch = ch.next
         }
+        if expanded.items.len == before { array.push(&switched_off, r.address) }
         continue
       } else {
         return ExpandStackResult{
@@ -288,6 +400,14 @@ pub fn expand_stack_dynamic(
   }
 
   out.resources = expanded.items
+  out.switched_off = switched_off.items
+  if stack.outputs.len > 0 && inputs.len > 0 {
+    outs := array.make<OutputSpec>(arena)
+    for o in stack.outputs {
+      array.push(&outs, OutputSpec{ name: o.name, value: subst_ref_inputs_dcf(arena, o.value, inputs) })
+    }
+    out.outputs = outs.items
+  }
   return ExpandStackResult{ stack: out, ok: true }
 }
 

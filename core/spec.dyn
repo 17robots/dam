@@ -21,6 +21,8 @@ pub struct InputSpec {
   default_val: *const dcf.Value,
   description: str,
   sensitive: bool,
+  // `validation { condition, message }` blocks, checked when inputs resolve.
+  validations: []InputValidation,
 }
 
 pub struct ProviderSpec {
@@ -79,6 +81,28 @@ pub struct StateS3Config {
   region: str,
   endpoint: str,
   encrypt: bool,
+  // Names of the secrets (`${secret.NAME}` in the state block) holding the
+  // backend's credentials and state encryption key; resolved only when the
+  // backend is opened, never stored.
+  access_key_secret: str,
+  secret_key_secret: str,
+  encryption_key_secret: str,
+}
+
+// The NAME of a state-block credential written as `${secret.NAME}`. Literal
+// credentials are refused: they don't belong in a stack file.
+fn state_secret_ref(arena: *mem.Arena, state_val: *const dcf.Value, field: str, err: *str) str {
+  v := dcf.get(state_val, field)
+  if dcf.is_missing(v) { return "" }
+  t := trim_ascii(val_str(v, ""))
+  if bytes.starts_with(t, "${secret.") && bytes.ends_with(t, "}") && t.len > 10 {
+    name := trim_ascii(t[9..t.len - 1])
+    if name.len > 0 && !bytes.contains(name, "${") && !bytes.contains(name, "}") { return name }
+  }
+  if err.len == 0 {
+    err.* = strings.format(arena, "state.{} must be a ${{secret.NAME}} reference (credentials don't belong in a stack file)", field)
+  }
+  return ""
 }
 
 pub struct OutputSpec {
@@ -98,6 +122,10 @@ pub struct StackSpec {
   moved: []MovedSpec,
   resources: []ResourceSpec,
   outputs: []OutputSpec,
+  // Set by expansion: the declared resources that have no instances
+  // (`when = false`, `count = 0`, an empty `for_each`). An output naming one
+  // is absent rather than an error.
+  switched_off: []str,
   canonical_dcf: str,
   stack_hash: str,
 }
@@ -329,6 +357,7 @@ fn infer_input_type(v: *const dcf.Value) str {
     .Bool => { return "bool" }
     .Duration => { return "duration" }
     .Size => { return "size" }
+    .List => { return "list" }
     _ => { return "string" }
   }
 }
@@ -635,6 +664,14 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) 
         endpoint: val_str(dcf.get(state_val, "endpoint"), ""),
         encrypt: val_bool(dcf.get(state_val, "encrypt"), false),
       }
+      serr: str = ""
+      stack.state_s3.access_key_secret = state_secret_ref(arena, state_val, "access_key", &serr)
+      stack.state_s3.secret_key_secret = state_secret_ref(arena, state_val, "secret_key", &serr)
+      stack.state_s3.encryption_key_secret = state_secret_ref(arena, state_val, "encryption_key", &serr)
+      if serr.len > 0 { return StackLoadResult{ ok: false, error: serr } }
+      if (stack.state_s3.access_key_secret.len > 0) != (stack.state_s3.secret_key_secret.len > 0) {
+        return StackLoadResult{ ok: false, error: "state.access_key and state.secret_key must be set together" }
+      }
       if bytes.equal(stack.state_path, ".dam/state.db") {
         stack.state_path = ".dam/s3-cache.db"
       }
@@ -697,6 +734,9 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) 
     for child != nil {
       if dcf.kind(child) == .Table {
         def := dcf.get(child, "default")
+        vals: []InputValidation
+        verr := decode_input_validations(arena, child.key, dcf.get(child, "validation"), &vals)
+        if verr.len > 0 { return StackLoadResult{ ok: false, error: verr } }
         array.push(&inputs, InputSpec{
           name: child.key,
           type_name: val_str(dcf.get(child, "type"), "string"),
@@ -704,6 +744,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) 
           default_val: def,
           description: val_str(dcf.get(child, "description"), ""),
           sensitive: val_bool(dcf.get(child, "sensitive"), false),
+          validations: vals,
         })
       } else {
         array.push(&inputs, InputSpec{

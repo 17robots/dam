@@ -4,6 +4,7 @@ use "core/bytes"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
+use dcf "../deps/dcf"
 
 pub struct GraphEdge {
   from: str,
@@ -25,6 +26,91 @@ fn index_of_address(resources: []const ResourceSpec, addr: str) isize {
     if bytes.equal(resources[i].address, addr) { return #cast(isize, i) }
   }
   return -1
+}
+
+// The base address of an instance address (`conn` for `conn[a]`), or "" when
+// `addr` has no `[...]` index.
+fn instance_base(addr: str) str {
+  if addr.len < 3 || addr[addr.len - 1] != ']' { return "" }
+  for i in 0..addr.len {
+    if addr[i] == '[' {
+      if i == 0 { return "" }
+      return addr[..i]
+    }
+  }
+  return ""
+}
+
+// The resources a reference to `addr` depends on: the resource of that
+// address; else, for an instance address (`conn[a]`), its unexpanded base
+// resource (`dam validate` graphs the stack as written, before count and
+// for_each expand); else, when the index is still a `${...}` expression,
+// every instance of the base. Empty when nothing matches.
+fn ref_targets(arena: *mem.Arena, resources: []const ResourceSpec, addr: str) []usize {
+  out := array.make<usize>(arena)
+  idx := index_of_address(resources, addr)
+  if idx >= 0 {
+    array.push(&out, #cast(usize, idx))
+    return out.items
+  }
+  base := instance_base(addr)
+  if base.len == 0 { return out.items }
+  bidx := index_of_address(resources, base)
+  if bidx >= 0 {
+    br := &resources[#cast(usize, bidx)]
+    if br.count_val != nil || br.for_each_val != nil {
+      array.push(&out, #cast(usize, bidx))
+    }
+    return out.items
+  }
+  if bytes.contains(addr[base.len..], "${") {
+    pfx := strings.format(arena, "{}[", base)
+    for u in 0..resources.len {
+      if bytes.starts_with(resources[u].address, pfx) && bytes.ends_with(resources[u].address, "]") {
+        array.push(&out, u)
+      }
+    }
+  }
+  return out.items
+}
+
+// The unexpanded resource `base` of a `base[*]` wildcard, when the stack
+// still holds it as written (count/for_each not expanded yet): -1 otherwise.
+fn unexpanded_base(resources: []const ResourceSpec, base: str) isize {
+  bidx := index_of_address(resources, base)
+  if bidx < 0 { return -1 }
+  br := &resources[#cast(usize, bidx)]
+  if br.count_val != nil || br.for_each_val != nil { return bidx }
+  return -1
+}
+
+// Whether a reference to `addr` (`opt`, `opt[a]`, `opt[*]`) names a declared
+// resource that expansion left with no instances.
+pub fn ref_switched_off(stack: *const StackSpec, addr: str) bool {
+  if stack.switched_off.len == 0 { return false }
+  base := addr
+  ib := instance_base(addr)
+  if ib.len > 0 { base = ib }
+  for off in stack.switched_off {
+    if bytes.equal(off, base) { return true }
+  }
+  return false
+}
+
+// Whether value `v` (an output) references a switched-off resource.
+pub fn value_refs_switched_off(arena: *mem.Arena, stack: *const StackSpec, v: *const dcf.Value) bool {
+  if stack.switched_off.len == 0 { return false }
+  for dep in extract_resource_refs(arena, v) {
+    if ref_switched_off(stack, dep) { return true }
+  }
+  return false
+}
+
+fn unknown_ref_error(arena: *mem.Arena, stack: *const StackSpec, who: str, dep: str) str {
+  if ref_switched_off(stack, dep) {
+    return strings.format(arena, "{} references '{}', which is switched off (`when`, `count` or `for_each` gave it no instances)", who, dep)
+  }
+  return strings.format(arena, "{} references unknown resource '{}'", who, dep)
 }
 
 fn str_less(a: str, b: str) bool {
@@ -110,6 +196,18 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
           }
         }
         if !found_any {
+          ub := unexpanded_base(stack.resources, dep[..dep.len - 3])
+          if ub >= 0 && #cast(usize, ub) != i {
+            found_any = true
+            u := #cast(usize, ub)
+            if !adj[u * n + i] {
+              adj[u * n + i] = true
+              indegree[i] += 1
+              array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
+            }
+          }
+        }
+        if !found_any {
           return ResourceGraph{
             ok: false,
             error: strings.format(arena, "resource '{}' depends_on unknown wildcard '{}'", r.address, dep),
@@ -117,24 +215,25 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
         }
         continue
       }
-      dep_idx := index_of_address(stack.resources, dep)
-      if dep_idx < 0 {
+      dep_targets := ref_targets(arena, stack.resources, dep)
+      if dep_targets.len == 0 {
         return ResourceGraph{
           ok: false,
           error: strings.format(arena, "resource '{}' depends_on unknown resource '{}'", r.address, dep),
         }
       }
-      u := #cast(usize, dep_idx)
-      if u == i {
-        return ResourceGraph{
-          ok: false,
-          error: strings.format(arena, "resource '{}' cannot depend on itself", r.address),
+      for u in dep_targets {
+        if u == i {
+          return ResourceGraph{
+            ok: false,
+            error: strings.format(arena, "resource '{}' cannot depend on itself", r.address),
+          }
         }
-      }
-      if !adj[u * n + i] {
-        adj[u * n + i] = true
-        indegree[i] += 1
-        array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
+        if !adj[u * n + i] {
+          adj[u * n + i] = true
+          indegree[i] += 1
+          array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
+        }
       }
     }
 
@@ -158,6 +257,18 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
           }
         }
         if !found_any {
+          ub := unexpanded_base(stack.resources, dep[..dep.len - 3])
+          if ub >= 0 && #cast(usize, ub) != i {
+            found_any = true
+            u := #cast(usize, ub)
+            if !adj[u * n + i] {
+              adj[u * n + i] = true
+              indegree[i] += 1
+              array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
+            }
+          }
+        }
+        if !found_any {
           return ResourceGraph{
             ok: false,
             error: strings.format(arena, "resource '{}' references unknown wildcard '{}'", r.address, dep),
@@ -165,24 +276,25 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
         }
         continue
       }
-      dep_idx := index_of_address(stack.resources, dep)
-      if dep_idx < 0 {
+      ref_us := ref_targets(arena, stack.resources, dep)
+      if ref_us.len == 0 {
         return ResourceGraph{
           ok: false,
-          error: strings.format(arena, "resource '{}' references unknown resource '{}'", r.address, dep),
+          error: unknown_ref_error(arena, stack, strings.format(arena, "resource '{}'", r.address), dep),
         }
       }
-      u := #cast(usize, dep_idx)
-      if u == i {
-        return ResourceGraph{
-          ok: false,
-          error: strings.format(arena, "resource '{}' cannot reference itself", r.address),
+      for u in ref_us {
+        if u == i {
+          return ResourceGraph{
+            ok: false,
+            error: strings.format(arena, "resource '{}' cannot reference itself", r.address),
+          }
         }
-      }
-      if !adj[u * n + i] {
-        adj[u * n + i] = true
-        indegree[i] += 1
-        array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
+        if !adj[u * n + i] {
+          adj[u * n + i] = true
+          indegree[i] += 1
+          array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
+        }
       }
     }
     // Static validation of `${ref.<res>.<attr>}` attribute names for known built-in/provider resource kinds
@@ -205,6 +317,8 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
   for out in stack.outputs {
     refs := extract_resource_refs(arena, out.value)
     for dep in refs {
+      // An output naming a switched-off resource is absent, not an error.
+      if ref_switched_off(stack, dep) { continue }
       if bytes.ends_with(dep, "[*]") && dep.len > 3 {
         pfx := strings.format(arena, "{}[", dep[..dep.len - 3])
         found_any := false
@@ -214,6 +328,7 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
             break
           }
         }
+        if !found_any && unexpanded_base(stack.resources, dep[..dep.len - 3]) >= 0 { found_any = true }
         if !found_any {
           return ResourceGraph{
             ok: false,
@@ -222,7 +337,7 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
         }
         continue
       }
-      if index_of_address(stack.resources, dep) < 0 {
+      if ref_targets(arena, stack.resources, dep).len == 0 {
         return ResourceGraph{
           ok: false,
           error: strings.format(arena, "output '{}' references unknown resource '{}'", out.name, dep),
@@ -358,4 +473,22 @@ pub fn format_graph_dot(arena: *mem.Arena, stack: *const StackSpec, graph: *cons
   }
   strings.append(arena, &b, "}\n")
   return strings.bytes(&b)
+}
+
+// The graph `dam validate` checks: the stack as written, then, when `when`,
+// `count` and `for_each` expand from the inputs alone (no provider or data
+// reads), the expanded stack too, so a reference to an instance that does not
+// exist (`${ref.conn[c].token}` with `for_each = [a, b]`) fails here and not
+// first at plan. The result's counts are those of the stack as written.
+pub fn build_validation_graph(arena: *mem.Arena, stack: *const StackSpec, inputs: []const InputValue) ResourceGraph {
+  base := build_graph(arena, stack)
+  if !base.ok { return base }
+  no_live: []ResourceOutputsEntry
+  exp := expand_stack_dynamic(arena, stack, inputs, no_live, nil)
+  if !exp.ok { return base }
+  expanded := mem.push<StackSpec>(arena)
+  expanded.* = exp.stack
+  eg := build_graph(arena, expanded)
+  if !eg.ok { return eg }
+  return base
 }

@@ -130,6 +130,8 @@ fn dcf_kind_matches_input_type(v: *const dcf.Value, expected: str) bool {
   if bytes.equal(expected, "bool") { return k == .Bool }
   if bytes.equal(expected, "duration") { return k == .Duration }
   if bytes.equal(expected, "size") { return k == .Size }
+  if bytes.equal(expected, "list") { return k == .List }
+  if bytes.equal(expected, "map") { return k == .Table }
   return true
 }
 
@@ -278,6 +280,9 @@ pub fn resolve_inputs(
     })
   }
 
+  verr := validate_inputs(arena, stack.inputs, out.items)
+  if verr.len > 0 { return InputResolveResult{ ok: false, error: verr } }
+
   return InputResolveResult{ inputs: out.items, ok: true }
 }
 
@@ -407,18 +412,38 @@ pub fn is_escaped_token(text: []const u8, i: usize) bool {
   return i + 2 < text.len && text[i] == '$' && text[i + 1] == '$' && text[i + 2] == '{'
 }
 
-fn find_close_brace(text: []const u8, start: usize) usize {
+// The `}` that closes the token whose body starts at `start`. A `${` inside
+// the body opens a nested token (`${ref.conn[${each.key}].token}`), so its
+// `}` does not close the outer one.
+pub fn find_close_brace(text: []const u8, start: usize) usize {
+  depth: usize = 0
   i := start
   for i < text.len {
-    if text[i] == '}' { return i }
+    if text[i] == '$' && i + 1 < text.len && text[i + 1] == '{' {
+      depth += 1
+      i += 2
+      continue
+    }
+    if text[i] == '}' {
+      if depth == 0 { return i }
+      depth -= 1
+    }
     i += 1
   }
   return text.len
 }
 
+// The first `.` outside `[...]`: an instance key may hold dots or a nested
+// token (`conn[${each.key}].token`, `web[a.example.com].ip`).
 fn find_dot(text: []const u8) usize {
+  depth: usize = 0
   for i in 0..text.len {
-    if text[i] == '.' { return i }
+    c := text[i]
+    if c == '[' {
+      depth += 1
+    } else if c == ']' && depth > 0 {
+      depth -= 1
+    } else if c == '.' && depth == 0 { return i }
   }
   return text.len
 }
@@ -593,10 +618,49 @@ fn eval_single_token(
   mask_sensitive: bool,
   secrets: u8,
 ) EvalResult {
+  // A nested token in a reference (`ref.conn[${input.which}].token`): its
+  // value becomes part of the address. Expansion has already replaced
+  // `${each.*}` and known `${input.*}` there; this covers outputs.
+  if bytes.contains(expr, "${") && (bytes.starts_with(expr, "ref.") || bytes.starts_with(expr, "data.")) {
+    inner := eval_string(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    if !inner.ok { return inner }
+    if inner.has_sensitive {
+      return EvalResult{ ok: false, error: strings.format(arena, "reference '${{{}}}' uses a sensitive value as its index", expr) }
+    }
+    if inner.has_unknown {
+      if allow_unknown {
+        return EvalResult{ value: make_string_val(arena, "<known after apply>"), has_unknown: true, ok: true }
+      }
+      return EvalResult{ ok: false, error: strings.format(arena, "reference '${{{}}}' has an index that is not known yet", expr) }
+    }
+    return eval_single_token(arena, value_to_interp_text(arena, inner.value), inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+  }
   if bytes.starts_with(expr, "input.") {
     name := expr[6..]
     inp := lookup_input(inputs, name)
     if inp == nil {
+      // `${input.tags.team}`: a key of a map input.
+      dot := find_dot(name)
+      if dot > 0 && dot < name.len {
+        base := lookup_input(inputs, name[..dot])
+        if base != nil && dcf.kind(base.value) == .Table {
+          cur: *const dcf.Value = base.value
+          path := name[dot + 1..]
+          for path.len > 0 {
+            d2 := find_dot(path)
+            cur = dcf.get(cur, path[..d2])
+            if dcf.is_missing(cur) {
+              return EvalResult{ ok: false, error: strings.format(arena, "input '{}' has no key '{}'", name[..dot], name[dot + 1..]) }
+            }
+            if d2 >= path.len { break }
+            path = path[d2 + 1..]
+          }
+          if base.sensitive && mask_sensitive {
+            return EvalResult{ value: make_string_val(arena, "<sensitive>"), has_sensitive: true, ok: true }
+          }
+          return EvalResult{ value: cur, has_sensitive: base.sensitive, ok: true }
+        }
+      }
       return EvalResult{ ok: false, error: strings.format(arena, "unknown input '{}'", name) }
     }
     if inp.sensitive && mask_sensitive {

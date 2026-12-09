@@ -77,7 +77,7 @@ fn print_usage() {
   console.println("  dam policy    check <stack.dcf> --policy <p.dcf> [--plan F] [--json]  Evaluate Policy-as-Code rules")
   console.println("  dam cost      <stack.dcf>... --prices <p.dcf> [--plan F] [--ceiling N|--approved a.dcf] [--json]  Cost gate")
   console.println("  dam graph     <stack.dcf> [--dot]                           Print resource dependency DAG")
-  console.println("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR]")
+  console.println("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR] [--refresh=false]")
   console.println("  dam drift     <stack.dcf> [--json] [--var k=v] [--state PATH]  Read-only CI drift audit (exit 2 on drift)")
   console.println("  dam apply     <stack.dcf|plan.json> [--policy p.dcf] [--target ADDR] [--replace ADDR] [--allow-other-stacks]")
   console.println("  dam refresh   <stack.dcf> [--state PATH]                    Refresh live state from providers")
@@ -97,6 +97,8 @@ fn print_usage() {
   console.println("  dam init      [infra.dcf] [--cloud podman|aws|gcp]          Scaffold a starter infra.dcf stack")
   console.println("  dam version                                                 Print version")
   console.println("  dam self-update [VERSION] [--check] [--force]               Upgrade dam and its providers to the latest release")
+  console.println("")
+  console.println("S3 state: --backend-config endpoint|bucket|region|key=VALUE (repeatable) overrides DAM_STATE_S3_*, which override the stack.")
 }
 
 fn has_flag(args: [][]const u8, name: str) bool {
@@ -116,7 +118,24 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--state") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack") || bytes.equal(arg, "--plan") || bytes.equal(arg, "--prices") || bytes.equal(arg, "--ceiling") || bytes.equal(arg, "--approved")
+  return bytes.equal(arg, "--state") || bytes.equal(arg, "--backend-config") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack") || bytes.equal(arg, "--plan") || bytes.equal(arg, "--prices") || bytes.equal(arg, "--ceiling") || bytes.equal(arg, "--approved")
+}
+
+// Whether `--refresh=false` was given. `ok` is false for any other
+// `--refresh=` value than true or false (or a bare `--refresh`).
+fn refresh_disabled(args: [][]const u8, ok: *bool) bool {
+  ok.* = true
+  off := false
+  for a in args {
+    if bytes.equal(a, "--refresh=false") {
+      off = true
+    } else if bytes.equal(a, "--refresh=true") {
+      off = false
+    } else if bytes.equal(a, "--refresh") || bytes.starts_with(a, "--refresh=") {
+      ok.* = false
+    }
+  }
+  return off
 }
 
 fn collect_repeated_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
@@ -181,6 +200,37 @@ fn collect_cli_vars(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
   return list.items
 }
 
+// Loads a stack and applies the S3 backend overrides: `DAM_STATE_S3_*` and
+// `--backend-config KEY=VALUE` (see docs/state.md). `--backend-config` on a
+// stack whose state is not on S3 is an error; the environment is ignored there.
+fn load_stack_cli(arena: *mem.Arena, path: str, args: [][]const u8) core.StackLoadResult {
+  loaded := core.load_stack_file(arena, path)
+  if !loaded.ok { return loaded }
+  pairs := array.make<core.KvPair>(arena)
+  for raw in collect_repeated_flag(arena, args, "--backend-config") {
+    eq := raw.len
+    for j in 0..raw.len {
+      if raw[j] == '=' {
+        eq = j
+        break
+      }
+    }
+    if eq == 0 || eq >= raw.len {
+      return core.StackLoadResult{ ok: false, error: strings.format(arena, "--backend-config takes KEY=VALUE, got '{}'", raw) }
+    }
+    array.push(&pairs, core.KvPair{ key: core.trim_ascii(raw[..eq]), value: raw[eq + 1..] })
+  }
+  if !bytes.equal(loaded.stack.state_driver, "s3") {
+    if pairs.items.len > 0 {
+      return core.StackLoadResult{ ok: false, error: strings.format(arena, "--backend-config applies to the S3 state backend, and stack '{}' keeps its state in {}", loaded.stack.name, loaded.stack.state_driver) }
+    }
+    return loaded
+  }
+  err := core.apply_s3_backend_overrides(arena, &loaded.stack.state_s3, pairs.items)
+  if err.len > 0 { return core.StackLoadResult{ ok: false, error: err } }
+  return loaded
+}
+
 // Every `--vars-file`, merged in order: a key in a later file overrides the
 // same key in an earlier one. nil when there are none.
 fn load_optional_vars_file(arena: *mem.Arena, args: [][]const u8, ok_out: *bool) *const dcf.Value {
@@ -241,7 +291,7 @@ fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("usage: dam validate <stack.dcf> [--var k=v] [--vars-file f.dcf]")
     return 2
   }
-  loaded := core.load_stack_file(arena, path)
+  loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
     console.eprintln("invalid stack '{}':\n{}", path, loaded.error)
     return 1
@@ -256,7 +306,7 @@ fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("input error: {}", in_res.error)
     return 1
   }
-  graph := core.build_graph(arena, &loaded.stack)
+  graph := core.build_validation_graph(arena, &loaded.stack, in_res.inputs)
   if !graph.ok {
     console.eprintln("graph error: {}", graph.error)
     return 1
@@ -278,7 +328,7 @@ fn cmd_graph(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("usage: dam graph <stack.dcf> [--dot]")
     return 2
   }
-  loaded := core.load_stack_file(arena, path)
+  loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -418,7 +468,7 @@ fn cmd_policy(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("{}", usage)
     return 2
   }
-  loaded := core.load_stack_file(arena, path)
+  loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -465,7 +515,14 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("usage: dam plan <stack.dcf> [--var k=v] [--vars-file f.dcf] [--state PATH]")
     return 2
   }
-  loaded := core.load_stack_file(arena, path)
+  no_refresh := false
+  rf_ok := true
+  no_refresh = refresh_disabled(args, &rf_ok)
+  if !rf_ok {
+    console.eprintln("error: --refresh takes true or false (--refresh=false)")
+    return 2
+  }
+  loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -512,14 +569,19 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   defer core.close_store(&store)
 
-  plugins := core.start_stack_plugins(arena, &loaded.stack)
-  if !plugins.ok {
-    console.eprintln("plugin error: {}", plugins.error)
-    return 1
+  eng_opts := collect_engine_opts(arena, args)
+  eng_opts.no_refresh = no_refresh
+  // --refresh=false reads nothing through providers, so none are started.
+  plugins := core.PluginRuntime{ ok: true }
+  if !no_refresh {
+    plugins = core.start_stack_plugins(arena, &loaded.stack)
+    if !plugins.ok {
+      console.eprintln("plugin error: {}", plugins.error)
+      return 1
+    }
   }
   defer core.stop_stack_plugins(&plugins)
 
-  eng_opts := collect_engine_opts(arena, args)
   plan := core.plan_stack_opts(arena, &store, &loaded.stack, cli_vars, vars_file, &eng_opts)
   if !plan.ok {
     console.eprintln("plan failed: {}", plan.error)
@@ -540,12 +602,16 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
       console.eprintln("error: failed to write saved plan file '{}'", out_plan)
       return 1
     }
-    console.println("saved verified plan -> {} (apply with: dam apply {})", out_plan, out_plan)
+    if plan.unrefreshed {
+      console.println("saved unrefreshed plan -> {} (for review, policy and cost; dam apply refuses it)", out_plan)
+    } else {
+      console.println("saved verified plan -> {} (apply with: dam apply {})", out_plan, out_plan)
+    }
   }
 
   if has_flag(args, "--json") {
     console.println(
-      "{{\"stack\":\"{}\",\"create\":{},\"update\":{},\"move\":{},\"drift\":{},\"destroy\":{},\"unchanged\":{},\"has_changes\":{}}}",
+      "{{\"stack\":\"{}\",\"create\":{},\"update\":{},\"move\":{},\"drift\":{},\"destroy\":{},\"unchanged\":{},\"has_changes\":{},\"refreshed\":{}}}",
       plan.stack_name,
       plan.creates,
       plan.updates,
@@ -554,6 +620,7 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
       plan.destroys,
       plan.unchanged,
       plan.has_changes,
+      !plan.unrefreshed,
     )
     if has_flag(args, "--detailed-exitcode") && plan.has_changes { return 2 }
     return 0
@@ -569,7 +636,7 @@ fn cmd_drift(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("usage: dam drift <stack.dcf> [--json] [--var k=v] [--vars-file f.dcf] [--state PATH]")
     return 2
   }
-  loaded := core.load_stack_file(arena, path)
+  loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -1041,10 +1108,16 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
       console.eprintln("error: {}", saved_plan.error)
       return 1
     }
+    if !saved_plan.refreshed {
+      // Refusing is safer than refreshing first: the reviewed plan never saw
+      // the live objects, so a refresh could apply changes nobody reviewed.
+      console.eprintln("error: plan file '{}' was made with --refresh=false (from state alone, without provider reads) and can't be applied; run `dam plan --out` without --refresh=false and apply that plan", path)
+      return 1
+    }
     stack_path = saved_plan.stack_path
   }
 
-  loaded := core.load_stack_file(arena, stack_path)
+  loaded := load_stack_cli(arena, stack_path, args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -1195,7 +1268,7 @@ fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("usage: dam import <stack.dcf> <resource_addr> <provider_id> [--generate] [--var k=v] [--state PATH] [--pg-url URL]")
     return 2
   }
-  loaded := core.load_stack_file(arena, pos0)
+  loaded := load_stack_cli(arena, pos0, args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -1250,7 +1323,7 @@ fn cmd_refresh(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("usage: dam refresh <stack.dcf> [--state PATH]")
     return 2
   }
-  loaded := core.load_stack_file(arena, path)
+  loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -1297,7 +1370,7 @@ fn cmd_destroy(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("usage: dam destroy <stack.dcf> [--policy p.dcf] [--policy-json] [--target ADDR] [--var k=v] [--vars-file f.dcf] [--state PATH]")
     return 2
   }
-  loaded := core.load_stack_file(arena, path)
+  loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -1481,6 +1554,12 @@ fn cmd_output(arena: *mem.Arena, args: [][]const u8) i32 {
       o := outs[i]
       if multi && (i == 0 || !bytes.equal(o.stack, last)) { console.println("// stack: {}", stack_label(o.stack)) }
       last = o.stack
+      if bytes.equal(o.value_dcf, core.AbsentOutputValue) {
+        // DCF has no null: the key is left out, so a stack reading this file
+        // with --vars-file gets its input's default.
+        console.println("// {}: absent ({})", o.name, AbsentOutputNote)
+        continue
+      }
       console.println("{}", o.value_dcf)
     }
     return 0
@@ -1499,10 +1578,16 @@ fn cmd_output(arena: *mem.Arena, args: [][]const u8) i32 {
     o := outs[i]
     if multi && (i == 0 || !bytes.equal(o.stack, last)) { console.println("# stack: {}", stack_label(o.stack)) }
     last = o.stack
+    if bytes.equal(o.value_dcf, core.AbsentOutputValue) {
+      console.println("# {}: absent ({})", o.name, AbsentOutputNote)
+      continue
+    }
     console.println("{}", o.value_dcf)
   }
   return 0
 }
+
+const AbsentOutputNote: str = "it names a resource switched off by when, count or for_each"
 
 fn stack_label(stack: str) str {
   if stack.len == 0 { return "(unrecorded)" }
@@ -1624,11 +1709,11 @@ fn cmd_state(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(sub, "force-unlock") {
     // Support unlocking either a stack's S3 remote backend or local SQLite state lock!
     if addr.len > 0 && bytes.ends_with(addr, ".dcf") && fs.exists(addr) {
-      loaded := core.load_stack_file(arena, addr)
+      loaded := load_stack_cli(arena, addr, args)
       if loaded.ok && bytes.equal(loaded.stack.state_driver, "s3") {
         ws := core.current_workspace(arena)
         core.s3_force_unlock(arena, &loaded.stack.state_s3, ws) catch {
-          console.eprintln("error: failed to force-unlock remote S3 state (check AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)")
+          console.eprintln("error: failed to force-unlock remote S3 state (check the S3 state credentials; see docs/state.md)")
           return 1
         }
         console.println("force-unlocked remote S3 state s3://{}/{} (workspace={})", loaded.stack.state_s3.bucket, loaded.stack.state_s3.key, ws)
@@ -1723,7 +1808,7 @@ fn cmd_state_pull(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("  copies the stack's remote state to FILE (default: its local state copy), or to stdout with --out -")
     return 2
   }
-  loaded := core.load_stack_file(arena, pos[0])
+  loaded := load_stack_cli(arena, pos[0], args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -1793,7 +1878,7 @@ fn cmd_state_push(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("  --force overwrites a remote whose history the file does not contain")
     return 2
   }
-  loaded := core.load_stack_file(arena, pos[0])
+  loaded := load_stack_cli(arena, pos[0], args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -2382,7 +2467,7 @@ fn cmd_cost(arena: *mem.Arena, args: [][]const u8) i32 {
   // stack named STACK only.
   stacks := array.make<core.StackSpec>(arena)
   for path in paths {
-    loaded := core.load_stack_file(arena, path)
+    loaded := load_stack_cli(arena, path, args)
     if !loaded.ok {
       console.eprintln("error: {}", loaded.error)
       return 1

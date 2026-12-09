@@ -39,6 +39,15 @@ inputs {
   region = us-east-1
   count = 2
   token { type = string, sensitive = true }   // masked in plan/logs
+  zones = [a, b]                              // list input; `type = map` for tables
+  region_slug {
+    type = string
+    default = tor1
+    validation {                              // regex, in, min/max, *_length, cidr_*, prefix_*, not
+      condition { regex = "[a-z]{3}[0-9]" }
+      message = "region_slug must be a region slug such as tor1"
+    }
+  }
 }
 
 resources {
@@ -54,7 +63,7 @@ outputs {
 ### Interpolation Expressions
 `dam` resolves three expression forms inside `props` and `outputs`:
 - **`${input.<name>}`** — typed stack input (overridable via `--var k=v` or `--vars-file vars.dcf`).
-- **`${ref.<resource>.<attr>}`** — output attribute of another resource; automatically adds a DAG dependency edge and is **statically validated** during `dam validate`!
+- **`${ref.<resource>.<attr>}`** — output attribute of another resource; automatically adds a DAG dependency edge and is **statically validated** during `dam validate`! The index may be a nested token: `${ref.conn[${each.key}].token}`, `${ref.conn[${input.which}].token}`.
 - **`${secret.<name>}`** — AEAD-encrypted secret stored via `dam secret set <name> <value>` (never stored in plaintext in state or outputs).
 
 ---
@@ -162,9 +171,16 @@ state {
   bucket = "my-org-tfstate"
   key = "prod/infra.db"
   region = us-east-1
-  encrypt = true   // ChaCha20-Poly1305 AEAD using DAM_STATE_KEY or .dam/master.key
+  encrypt = true   // ChaCha20-Poly1305 AEAD using DAM_STATE_KEY, encryption_key or .dam/master.key
+  // Optional credentials, as secrets only (see docs/state.md for precedence):
+  // access_key = "${secret.state_ak}"
+  // secret_key = "${secret.state_sk}"
+  // encryption_key = "${secret.state_key}"
 }
 ```
+
+`--backend-config KEY=VALUE` and `DAM_STATE_S3_ENDPOINT|BUCKET|REGION|KEY` override the
+block's `endpoint`, `bucket`, `region` and `key` (flag, then environment, then stack).
 
 ### CLI Reference
 
@@ -173,7 +189,7 @@ dam init [infra.dcf] [--cloud podman|aws|gcp]   # Scaffold stack with //@schema
 dam schemas                                     # Install core + discovered PATH provider schemas for dcf lsp
 dam validate <stack.dcf> [--var k=v]            # Check schemas, inputs, modules, DAG & ${ref.*} attrs
 dam graph <stack.dcf> [--dot]                   # Inspect dependency DAG & parallel waves
-dam plan <stack.dcf> [--out plan.json] [--json] [--detailed-exitcode] [--target ADDR]
+dam plan <stack.dcf> [--out plan.json] [--json] [--detailed-exitcode] [--target ADDR] [--refresh=false]
 dam drift <stack.dcf> [--json] [--var k=v]      # Read-only CI drift audit (exits 2 on drift)
 dam apply <stack.dcf|plan.json> [--target ADDR] [--replace ADDR]
 dam refresh <stack.dcf>                         # Refresh state from live providers

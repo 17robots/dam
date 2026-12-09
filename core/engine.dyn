@@ -51,6 +51,8 @@ pub struct StackPlan {
   // Resources in this state file recorded by other stacks (left untouched).
   foreign: usize,
   has_changes: bool,
+  // Made with --refresh=false: diffed against state only, never applied.
+  unrefreshed: bool,
   ok: bool,
   error: str,
 }
@@ -89,6 +91,10 @@ pub struct EngineOptions {
   // When set, apply evaluates these change rules against the plan it is about
   // to execute and refuses to run when one denies (see docs/policy.md).
   change_policy: *const PolicySet,
+  // `dam plan --refresh=false`: diff the stack against state alone. No
+  // provider or data-source reads, and secrets dam can't resolve are unknown
+  // instead of an error. The plan is marked unrefreshed; apply refuses it.
+  no_refresh: bool,
 }
 
 fn str_in_slice(list: []const str, needle: str) bool {
@@ -842,8 +848,12 @@ pub fn plan_stack_opts(
   if !in_res.ok { return StackPlan{ stack_name: stack_in.name, ok: false, error: in_res.error } }
 
   // 0a. Evaluate read-only `data` sources so `${data.<name>.<attr>}` is available everywhere.
-  ds_res := evaluate_data_sources(arena, stack_in, in_res.inputs, store)
-  if !ds_res.ok { return StackPlan{ stack_name: stack_in.name, ok: false, error: ds_res.error } }
+  // Not with --refresh=false: they read through providers, so their values stay unknown.
+  ds_res := DataEvalResult{ ok: true }
+  if !opts.no_refresh {
+    ds_res = evaluate_data_sources(arena, stack_in, in_res.inputs, store)
+    if !ds_res.ok { return StackPlan{ stack_name: stack_in.name, ok: false, error: ds_res.error } }
+  }
 
   // 0b. Expand dynamic `when`, `count`, and `for_each` resources.
   exp_res := expand_stack_dynamic(arena, stack_in, in_res.inputs, ds_res.entries, store)
@@ -907,7 +917,9 @@ pub fn plan_stack_opts(
     spec := find_resource_spec(stack, addr)
     if spec == nil { continue }
 
-    eval_real := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, true, false)
+    secrets_mode := SecretsRequired
+    if opts.no_refresh { secrets_mode = SecretsOrUnknown }
+    eval_real := eval_value_mode(arena, spec.props, in_res.inputs, live_outs.items, store, true, false, secrets_mode)
     if !eval_real.ok {
       return StackPlan{ stack_name: stack.name, ok: false, error: strings.format(arena, "resource '{}': {}", addr, eval_real.error) }
     }
@@ -920,7 +932,7 @@ pub fn plan_stack_opts(
     desired_hash := compute_props_hash(arena, spec, effective_val)
     forced_replace := prev != nil && targeted(opts.replace, addr)
     ridx: isize = -1
-    if prev != nil && !forced_replace {
+    if prev != nil && !forced_replace && !opts.no_refresh {
       ridx = #cast(isize, read_tasks.items.len)
       array.push(&read_tasks, ReadTask{
         stack: stack,
@@ -1000,6 +1012,51 @@ pub fn plan_stack_opts(
         has_unknown: eval_real.has_unknown,
         has_sensitive: eval_real.has_sensitive,
       })
+      continue
+    }
+
+    if opts.no_refresh {
+      // From state alone: no read, so no drift and no provider replace rules.
+      // A secret dam could not resolve is unknown; with the redacted diff
+      // showing no change, the resource counts as unchanged.
+      nr_diffs := compute_prop_diffs(arena, prev.props_dcf, props_for_diff, spec.sensitive)
+      same_kind := bytes.equal(prev.kind, spec.kind)
+      if same_kind && bytes.equal(prev.props_hash, desired_hash) {
+        unchanged += 1
+        array.push(&items, ResourcePlanItem{
+          kind: .Unchanged,
+          address: addr,
+          resource_kind: spec.kind,
+          summary: strings.format(arena, "unchanged ({})", prev.props_hash),
+          old_hash: prev.props_hash,
+          new_hash: desired_hash,
+          has_sensitive: eval_real.has_sensitive,
+        })
+      } else if same_kind && nr_diffs.len == 0 && eval_real.has_unknown {
+        unchanged += 1
+        array.push(&items, ResourcePlanItem{
+          kind: .Unchanged,
+          address: addr,
+          resource_kind: spec.kind,
+          summary: strings.format(arena, "unchanged ({}; values dam could not resolve without credentials not compared)", prev.props_hash),
+          old_hash: prev.props_hash,
+          new_hash: desired_hash,
+          has_sensitive: eval_real.has_sensitive,
+        })
+      } else {
+        updates += 1
+        array.push(&items, ResourcePlanItem{
+          kind: .Update,
+          address: addr,
+          resource_kind: spec.kind,
+          summary: strings.format(arena, "update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash),
+          diffs: nr_diffs,
+          old_hash: prev.props_hash,
+          new_hash: desired_hash,
+          has_unknown: eval_real.has_unknown,
+          has_sensitive: eval_real.has_sensitive,
+        })
+      }
       continue
     }
 
@@ -1146,6 +1203,7 @@ pub fn plan_stack_opts(
     unchanged: unchanged,
     foreign: split.foreign.len + kept_legacy,
     has_changes: (creates + updates + moves + drifts + destroys) > 0,
+    unrefreshed: opts.no_refresh,
     ok: true,
   }
 }
@@ -1248,6 +1306,9 @@ pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
       plan.unchanged,
     ),
     )
+  }
+  if plan.unrefreshed {
+    strings.append(arena, &b, "Note: not refreshed (--refresh=false): diffed against state only, with no provider reads, so drift and provider-side replacements are not shown. This plan can't be applied.\n")
   }
   if plan.foreign > 0 {
     strings.append(
@@ -1769,6 +1830,13 @@ pub fn apply_stack_opts(
   // 3. Evaluate & persist this stack's outputs (other stacks sharing the file keep theirs).
   _ = clear_outputs(store, stack_in.name, !ambiguous) catch {}
   for out in stack.outputs {
+    // An output naming a resource that `when`/`count`/`for_each` switched off
+    // is absent: recorded with an empty value, which `dam output` reports as
+    // absent and `dam output --dcf` leaves out (DCF has no null).
+    if value_refs_switched_off(arena, stack, out.value) {
+      _ = put_output(store, stack_in.name, out.name, AbsentOutputValue, false) catch {}
+      continue
+    }
     ev := eval_value(arena, out.value, in_res.inputs, live_outs.items, store, false, false)
     if !ev.ok {
       return ApplyResult{ ok: false, error: strings.format(arena, "output '{}': {}", out.name, ev.error) }

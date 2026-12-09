@@ -34,8 +34,15 @@ pub struct S3StateConn {
 // Resolves a 32-byte client-side AEAD key for S3 remote state encryption from `DAM_STATE_KEY`
 // (64-char hex key or passphrase hashed with SHA-256) or falls back to the local `.dam/master.key`.
 pub fn s3_resolve_enc_key(arena: *mem.Arena, local_db_path: str) [32]u8!io.IoErr {
+  return try s3_resolve_enc_key_from(arena, local_db_path, "")
+}
+
+// Like `s3_resolve_enc_key`, with `stack_key` (the resolved `encryption_key`
+// secret of the stack's state block) between `DAM_STATE_KEY` and the local key.
+fn s3_resolve_enc_key_from(arena: *mem.Arena, local_db_path: str, stack_key: str) [32]u8!io.IoErr {
   empty_e: []u8
-  env_k := process.environment(arena, "DAM_STATE_KEY") catch empty_e
+  env_k: str = process.environment(arena, "DAM_STATE_KEY") catch empty_e
+  if env_k.len == 0 && stack_key.len > 0 { env_k = stack_key }
   if env_k.len > 0 {
     trimmed := trim_ascii(env_k)
     if trimmed.len == 64 {
@@ -231,6 +238,98 @@ fn s3_signed_request_opts(arena: *mem.Arena, c: *const S3StateConn, method: str,
   return S3Resp{ status: resp.status, body: resp.body, ok: resp.ok }
 }
 
+// The S3 backend settings that `--backend-config KEY=VALUE` and
+// `DAM_STATE_S3_<KEY>` may set. Credentials are not among them: on a command
+// line they would show in `ps` and shell history.
+const S3OverrideKeys: [4]str = ["endpoint", "bucket", "region", "key"]
+
+fn s3_set_field(cfg: *StateS3Config, key: str, value: str) {
+  if bytes.equal(key, "endpoint") { cfg.endpoint = value }
+  if bytes.equal(key, "bucket") { cfg.bucket = value }
+  if bytes.equal(key, "region") { cfg.region = value }
+  if bytes.equal(key, "key") { cfg.key = value }
+}
+
+fn s3_upper(arena: *mem.Arena, s: str) str {
+  out := mem.push_bytes(arena, s.len)
+  for i in 0..s.len {
+    c := s[i]
+    if c >= 'a' && c <= 'z' { c = c - 32 }
+    out[i] = c
+  }
+  return out
+}
+
+// Applies the backend overrides to the stack's S3 settings, lowest precedence
+// first: the stack's `state` block, then `DAM_STATE_S3_ENDPOINT`, `_BUCKET`,
+// `_REGION` and `_KEY`, then `--backend-config KEY=VALUE` (in order; a later
+// flag wins). Returns "" or an error.
+pub fn apply_s3_backend_overrides(arena: *mem.Arena, cfg: *StateS3Config, cli: []const KvPair) str {
+  empty_e: []u8
+  for k in S3OverrideKeys {
+    v := trim_ascii(process.environment(arena, strings.format(arena, "DAM_STATE_S3_{}", s3_upper(arena, k))) catch empty_e)
+    if v.len > 0 { s3_set_field(cfg, k, v) }
+  }
+  for kv in cli {
+    known := false
+    for k in S3OverrideKeys {
+      if bytes.equal(k, kv.key) { known = true }
+    }
+    if !known {
+      if bytes.equal(kv.key, "access_key") || bytes.equal(kv.key, "secret_key") || bytes.equal(kv.key, "encryption_key") {
+        return strings.format(arena, "--backend-config can't set {}: pass credentials through the environment (DAM_STATE_S3_ACCESS_KEY_ID, DAM_STATE_S3_SECRET_ACCESS_KEY, DAM_STATE_KEY) or ${{secret.NAME}} in the state block", kv.key)
+      }
+      return strings.format(arena, "unknown --backend-config key '{}' (expected endpoint, bucket, region or key)", kv.key)
+    }
+    if trim_ascii(kv.value).len == 0 {
+      return strings.format(arena, "--backend-config {} needs a value", kv.key)
+    }
+    s3_set_field(cfg, kv.key, trim_ascii(kv.value))
+  }
+  return ""
+}
+
+fn s3_secret_value(arena: *mem.Arena, name: str, field: str, why: *str) str {
+  v := dial_resolve_secret_fallback(arena, name) catch {
+    why.* = strings.format(arena, "cannot resolve secret '{}' for state.{} (set it with --secrets-file, DAM_SECRET_<NAME> or dial; `dam secret set` secrets live in the state itself)", name, field)
+    return ""
+  }
+  return v
+}
+
+// The backend credentials, by precedence: `DAM_STATE_S3_ACCESS_KEY_ID` and
+// `DAM_STATE_S3_SECRET_ACCESS_KEY`, then the state block's `access_key` and
+// `secret_key` secrets, then `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+// The values stay in memory; errors name secrets, never values.
+pub fn s3_resolve_credentials(arena: *mem.Arena, cfg: *const StateS3Config, ak: *str, sk: *str, why: *str) bool {
+  empty_e: []u8
+  e_ak := process.environment(arena, "DAM_STATE_S3_ACCESS_KEY_ID") catch empty_e
+  e_sk := process.environment(arena, "DAM_STATE_S3_SECRET_ACCESS_KEY") catch empty_e
+  if e_ak.len > 0 && e_sk.len > 0 {
+    ak.* = e_ak
+    sk.* = e_sk
+    return true
+  }
+  if cfg.access_key_secret.len > 0 {
+    a := s3_secret_value(arena, cfg.access_key_secret, "access_key", why)
+    if a.len == 0 { return false }
+    b := s3_secret_value(arena, cfg.secret_key_secret, "secret_key", why)
+    if b.len == 0 { return false }
+    ak.* = a
+    sk.* = b
+    return true
+  }
+  g_ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
+  g_sk := process.environment(arena, "AWS_SECRET_ACCESS_KEY") catch empty_e
+  if g_ak.len > 0 && g_sk.len > 0 {
+    ak.* = g_ak
+    sk.* = g_sk
+    return true
+  }
+  why.* = "no S3 state credentials: set DAM_STATE_S3_ACCESS_KEY_ID and DAM_STATE_S3_SECRET_ACCESS_KEY, access_key and secret_key secrets in the state block, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+  return false
+}
+
 // Acquires lock object `<key>.lock` and downloads remote S3 state snapshot into `local_db_path`.
 pub fn s3_remote_begin(arena: *mem.Arena, cfg: *const StateS3Config, workspace: str, local_db_path: str) S3StateConn!io.IoErr {
   why: str = ""
@@ -257,9 +356,9 @@ pub fn s3_remote_begin_report(arena: *mem.Arena, cfg: *const StateS3Config, work
   why.* = ""
   if cfg.bucket.len == 0 { return S3StateConn{ enabled: false } }
   empty_e: []u8
-  ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
-  sk := process.environment(arena, "AWS_SECRET_ACCESS_KEY") catch empty_e
-  if ak.len == 0 || sk.len == 0 { fail .PermissionDenied }
+  ak: str = ""
+  sk: str = ""
+  if !s3_resolve_credentials(arena, cfg, &ak, &sk, why) { fail .PermissionDenied }
 
   eff_key := cfg.key
   if eff_key.len == 0 { eff_key = "dam/state.db" }
@@ -270,10 +369,15 @@ pub fn s3_remote_begin_report(arena: *mem.Arena, cfg: *const StateS3Config, work
   if reg.len == 0 { reg = "us-east-1" }
 
   env_state_key := process.environment(arena, "DAM_STATE_KEY") catch empty_e
-  use_enc := cfg.encrypt || env_state_key.len > 0
+  stack_state_key: str = ""
+  if env_state_key.len == 0 && cfg.encryption_key_secret.len > 0 {
+    stack_state_key = s3_secret_value(arena, cfg.encryption_key_secret, "encryption_key", why)
+    if stack_state_key.len == 0 { fail .PermissionDenied }
+  }
+  use_enc := cfg.encrypt || env_state_key.len > 0 || stack_state_key.len > 0
   enc_k: [32]u8
   if use_enc {
-    enc_k = try s3_resolve_enc_key(arena, local_db_path)
+    enc_k = try s3_resolve_enc_key_from(arena, local_db_path, stack_state_key)
   }
 
   conn := S3StateConn{
@@ -379,10 +483,10 @@ pub fn s3_remote_commit_and_unlock(arena: *mem.Arena, conn: *S3StateConn, local_
 // Force-deletes a stale remote S3 `<key>.lock` object (for `dam state force-unlock`).
 pub fn s3_force_unlock(arena: *mem.Arena, cfg: *const StateS3Config, workspace: str) !io.IoErr {
   if cfg.bucket.len == 0 { fail .InvalidInput }
-  empty_e: []u8
-  ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
-  sk := process.environment(arena, "AWS_SECRET_ACCESS_KEY") catch empty_e
-  if ak.len == 0 || sk.len == 0 { fail .PermissionDenied }
+  ak: str = ""
+  sk: str = ""
+  why: str = ""
+  if !s3_resolve_credentials(arena, cfg, &ak, &sk, &why) { fail .PermissionDenied }
 
   eff_key := cfg.key
   if eff_key.len == 0 { eff_key = "dam/state.db" }

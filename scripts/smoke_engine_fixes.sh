@@ -22,6 +22,13 @@
 #  15. an ephemeral output (a one-time token) fed into another resource's props stays
 #      out of state and plan output, and an in-place update of its producer that
 #      returns no ephemeral outputs keeps it
+#  16. nested references (`${ref.conn[${each.key}].token}`) validate, graph and apply
+#  17. an output naming a `when = false` resource is absent in apply, `dam output`
+#      and `dam output --dcf`; a stack reading that file gets its input default
+#  18. list/map inputs and `validation` blocks in validate, plan, apply and cost
+#  19. `dam plan --refresh=false` reads no provider and its saved plan can't be applied
+#  20. S3 backend: --backend-config and DAM_STATE_S3_* overrides, `${secret.*}`
+#      credentials and encryption key, none of them written to state or plans
 #
 # Usage: scripts/smoke_engine_fixes.sh [path/to/dam]
 #   Provider plugins (dam-provider-cloudflare/aws/gcp) are taken from the dam
@@ -629,5 +636,235 @@ creates = [e for e in json.load(open(sys.argv[1])) if e["op"] == "create" and e[
 assert len(creates) >= 2 and creates[-1]["props"]["note"] == sys.argv[2], creates[-1]
 PY
 s15_no_token "after the producer's update"
+
+echo "==> 16. nested references validate, graph and apply"
+mkdir -p "$TMP/s16"
+cat >"$TMP/s16/stack.dcf" <<'EOF'
+name = fixes-nested
+inputs {
+  which = b
+}
+resources {
+  conn {
+    kind = local.file
+    for_each = [a, b]
+    path = "out/conn-${each.key}.txt"
+    content = "tok-${each.key}"
+  }
+  user {
+    kind = local.file
+    for_each = [a, b]
+    path = "out/user-${each.key}.txt"
+    content = "${ref.conn[${each.key}].sha256}"
+  }
+  one {
+    kind = local.file
+    path = "out/one.txt"
+    content = "${ref.conn[${input.which}].path}"
+  }
+}
+outputs {
+  picked = "${ref.conn[${input.which}].path}"
+}
+EOF
+(cd "$TMP/s16" && expect_ok "valid: stack 'fixes-nested'" "$DAM" validate stack.dcf)
+(cd "$TMP/s16" && expect_ok 'conn -> user' "$DAM" graph stack.dcf)
+(cd "$TMP/s16" && expect_ok 'created 5' "$DAM" apply stack.dcf --state s16.db)
+[[ "$(cat "$TMP/s16/out/one.txt")" == "out/conn-b.txt" ]] || fail "nested input reference picked the wrong instance"
+grep -E '^[0-9a-f]{64}$' "$TMP/s16/out/user-a.txt" >/dev/null || fail "nested each reference did not resolve"
+(cd "$TMP/s16" && expect_ok 'picked = out/conn-b.txt' "$DAM" output --state s16.db)
+sed 's/conn\[\${each.key}\]/conn[c]/' "$TMP/s16/stack.dcf" >"$TMP/s16/bad.dcf"
+(cd "$TMP/s16" && expect_fail "references unknown resource 'conn\[c\]'" "$DAM" validate bad.dcf)
+
+echo "==> 17. outputs of switched-off resources are absent"
+mkdir -p "$TMP/s17"
+cat >"$TMP/s17/up.dcf" <<'EOF'
+name = fixes-up
+inputs {
+  on = false
+}
+resources {
+  a {
+    kind = local.file
+    path = "out/a.txt"
+    content = a
+  }
+  opt {
+    kind = local.file
+    when = "${input.on}"
+    path = "out/opt.txt"
+    content = o
+  }
+}
+outputs {
+  a_path = "${ref.a.path}"
+  opt_path = "${ref.opt.path}"
+}
+EOF
+cat >"$TMP/s17/down.dcf" <<'EOF'
+name = fixes-down
+inputs {
+  a_path = none
+  opt_path = none
+}
+resources {
+  d {
+    kind = local.file
+    path = "out/down.txt"
+    content = "${input.a_path} ${input.opt_path}"
+  }
+}
+EOF
+(cd "$TMP/s17" && expect_ok "valid: stack 'fixes-up'" "$DAM" validate up.dcf)
+(cd "$TMP/s17" && expect_ok 'created 1' "$DAM" apply up.dcf --state up.db)
+(cd "$TMP/s17" && expect_ok '# opt_path: absent' "$DAM" output --state up.db)
+(cd "$TMP/s17" && expect_ok '# opt_path: absent' "$DAM" output opt_path --state up.db)
+(cd "$TMP/s17" && "$DAM" output --dcf --state up.db) >"$TMP/s17/up.outputs.dcf"
+grep '^opt_path' "$TMP/s17/up.outputs.dcf" >/dev/null && fail "dam output --dcf wrote the absent output"
+grep '^// opt_path: absent' "$TMP/s17/up.outputs.dcf" >/dev/null || fail "dam output --dcf does not say opt_path is absent"
+grep '^a_path = out/a.txt' "$TMP/s17/up.outputs.dcf" >/dev/null || fail "dam output --dcf lost a_path"
+(cd "$TMP/s17" && expect_ok 'created 1' "$DAM" apply down.dcf --state down.db --vars-file up.outputs.dcf)
+[[ "$(cat "$TMP/s17/out/down.txt")" == "out/a.txt none" ]] || fail "downstream did not get its default for the absent output: $(cat "$TMP/s17/out/down.txt")"
+(cd "$TMP/s17" && expect_ok 'created 1' "$DAM" apply up.dcf --state up.db --var on=true)
+(cd "$TMP/s17" && expect_ok 'opt_path = out/opt.txt' "$DAM" output --dcf --state up.db)
+
+echo "==> 18. list/map inputs and validation blocks"
+mkdir -p "$TMP/s18"
+cat >"$TMP/s18/stack.dcf" <<'EOF'
+name = fixes-valid
+inputs {
+  region {
+    type = string
+    default = tor1
+    validation {
+      condition { regex = "[a-z]{3}[0-9]" }
+      message = "region must be a DigitalOcean region slug such as tor1"
+    }
+  }
+  reserved {
+    type = list
+    default = ["192.168.1.0/24"]
+  }
+  vpc {
+    type = string
+    default = "10.20.0.0/16"
+    validation = [
+      {
+        condition { cidr_within = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"], cidr_network = true, prefix_min = 16, prefix_max = 28 }
+        message = "vpc must be a private /16 to /28 network address"
+      }
+      {
+        condition { not { cidr_overlaps = "${input.reserved}" } }
+        message = "vpc overlaps a reserved range"
+      }
+    ]
+  }
+  zones {
+    type = list
+    default = [a]
+    validation {
+      condition { min_length = 1, max_length = 2 }
+      message = "zones must list one or two zones"
+    }
+  }
+  tags {
+    type = map
+    default = { team = infra }
+  }
+}
+resources {
+  f {
+    kind = local.file
+    for_each = "${input.zones}"
+    path = "out/${each.key}.txt"
+    content = "${input.region} ${input.vpc} ${input.tags.team}"
+  }
+}
+EOF
+(cd "$TMP/s18" && expect_ok "valid: stack 'fixes-valid'" "$DAM" validate stack.dcf --var 'zones=[x, y]' --var 'tags={ team = web }')
+(cd "$TMP/s18" && expect_fail "input 'region': region must be a DigitalOcean region slug" "$DAM" validate stack.dcf --var region=Toronto)
+(cd "$TMP/s18" && expect_fail "input 'vpc': vpc overlaps a reserved range" "$DAM" plan stack.dcf --state s18.db --var vpc=192.168.0.0/16)
+(cd "$TMP/s18" && expect_fail "input 'vpc': vpc must be a private" "$DAM" apply stack.dcf --state s18.db --var vpc=10.20.0.1/16)
+(cd "$TMP/s18" && expect_fail "input 'zones': zones must list one or two zones" "$DAM" cost stack.dcf --prices "$ROOT/core/testdata/policy/prices.dcf" --var 'zones=[a, b, c]')
+(cd "$TMP/s18" && expect_fail "input 'zones' expects type 'list'" "$DAM" validate stack.dcf --var zones=a)
+(cd "$TMP/s18" && expect_ok 'created 2' "$DAM" apply stack.dcf --state s18.db --var 'zones=[x, y]' --var 'tags={ team = web }')
+[[ "$(cat "$TMP/s18/out/y.txt")" == "tor1 10.20.0.0/16 web" ]] || fail "list/map inputs: $(cat "$TMP/s18/out/y.txt")"
+[[ ! -e "$TMP/s18/out/a.txt" ]] || fail "a failed validation still applied"
+
+echo "==> 19. plan --refresh=false reads no provider; its plan can't be applied"
+ST19="$TMP/s19.db"
+cat >"$TMP/s19.dcf" <<EOF
+name = fixes-norefresh
+$PROVIDERS
+resources {
+  vm {
+    kind = cloud.vm
+    size = small
+  }
+}
+EOF
+"$DAM" apply "$TMP/s19.dcf" --state "$ST19" >/dev/null
+sed 's/size = small/size = large/' "$TMP/s19.dcf" >"$TMP/s19-big.dcf"
+ctl "$P_PROV" '{"fail_read": true}'
+expect_fail 'provider read failed' "$DAM" plan "$TMP/s19-big.dcf" --state "$ST19"
+reads_before="$(curl -sS "http://127.0.0.1:$P_PROV/_log" | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["op"] == "read"))')"
+expect_ok 'not refreshed \(--refresh=false\)' "$DAM" plan "$TMP/s19-big.dcf" --state "$ST19" --refresh=false
+expect_ok '"update":1,.*"refreshed":false' "$DAM" plan "$TMP/s19-big.dcf" --state "$ST19" --refresh=false --json
+rc19=0
+"$DAM" plan "$TMP/s19-big.dcf" --state "$ST19" --refresh=false --detailed-exitcode >/dev/null 2>&1 || rc19=$?
+[[ $rc19 -eq 2 ]] || fail "--detailed-exitcode with --refresh=false: exit $rc19, want 2"
+expect_ok 'saved unrefreshed plan' "$DAM" plan "$TMP/s19-big.dcf" --state "$ST19" --refresh=false --out "$TMP/s19.plan.json"
+reads_after="$(curl -sS "http://127.0.0.1:$P_PROV/_log" | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["op"] == "read"))')"
+[[ "$reads_before" == "$reads_after" ]] || fail "--refresh=false read through the provider ($reads_before -> $reads_after)"
+expect_fail 'made with --refresh=false .* can.t be applied' "$DAM" apply "$TMP/s19.plan.json" --state "$ST19"
+expect_fail '--refresh takes true or false' "$DAM" plan "$TMP/s19-big.dcf" --state "$ST19" --refresh=no
+ctl "$P_PROV" '{"fail_read": false}'
+expect_ok '0 create, 0 update, 0 drift, 0 destroy, 1 unchanged' "$DAM" plan "$TMP/s19.dcf" --state "$ST19"
+
+echo "==> 20. S3 backend settings from outside the stack; secret credentials"
+mkdir -p "$TMP/s20"
+cat >"$TMP/s20/stack.dcf" <<'EOF'
+name = fixes-s3cfg
+state {
+  driver = s3
+  bucket = wrong-bucket
+  key = cfg/state.db
+  region = us-east-1
+  endpoint = "http://127.0.0.1:9"
+  access_key = "${secret.state_ak}"
+  secret_key = "${secret.state_sk}"
+  encryption_key = "${secret.state_enc}"
+}
+resources {
+  f {
+    kind = local.file
+    path = "out/f.txt"
+    content = x
+  }
+}
+EOF
+last_key() { curl -sS "http://127.0.0.1:$P_S3/_last_key"; }
+S3EP="http://127.0.0.1:$P_S3"
+(cd "$TMP/s20" && expect_fail "cannot resolve secret 'state_ak' for state.access_key" env DAM_STATE_S3_ENDPOINT="$S3EP" "$DAM" plan stack.dcf --backend-config bucket=st)
+export DAM_SECRET_STATE_AK=AK-FROM-STACK-SECRET DAM_SECRET_STATE_SK=sk-from-stack-s3cret DAM_SECRET_STATE_ENC=enc-passphrase-s3cret
+# The stack's secrets win over the generic AWS_* variables (the AWS provider may use those).
+(cd "$TMP/s20" && expect_ok 'created 1' env DAM_STATE_S3_ENDPOINT="$S3EP" DAM_STATE_S3_BUCKET=wrong-env-bucket AWS_ACCESS_KEY_ID=AK-AWS AWS_SECRET_ACCESS_KEY=x "$DAM" apply stack.dcf --backend-config bucket=st)
+[[ "$(last_key)" == "AK-FROM-STACK-SECRET" ]] || fail "state credentials: used $(last_key), want the stack's secret"
+curl -sS -f -o /dev/null "$S3EP/_has/st/cfg/state.db" || fail "--backend-config bucket did not win over DAM_STATE_S3_BUCKET"
+curl -sS "$S3EP/st/cfg/state.db" | grep '^dam-s3-v1:' >/dev/null || fail "encryption_key secret did not encrypt the state"
+(cd "$TMP/s20" && expect_ok '0 create, 0 update, 0 drift, 0 destroy, 1 unchanged' env DAM_STATE_S3_ENDPOINT="$S3EP" DAM_STATE_S3_BUCKET=st DAM_STATE_S3_ACCESS_KEY_ID=AK-DEDICATED DAM_STATE_S3_SECRET_ACCESS_KEY=y "$DAM" plan stack.dcf --out plan.json)
+[[ "$(last_key)" == "AK-DEDICATED" ]] || fail "DAM_STATE_S3_ACCESS_KEY_ID did not win: $(last_key)"
+(cd "$TMP/s20" && expect_ok 'force-unlocked remote S3 state s3://st/moved.db' env DAM_STATE_S3_ENDPOINT="$S3EP" "$DAM" state force-unlock stack.dcf --backend-config bucket=st --backend-config key=moved.db)
+(cd "$TMP/s20" && expect_fail "can't set access_key" "$DAM" plan stack.dcf --backend-config access_key=AKIA)
+(cd "$TMP/s20" && expect_fail "unknown --backend-config key 'bukket'" "$DAM" plan stack.dcf --backend-config bukket=st)
+expect_fail '--backend-config applies to the S3 state backend' "$DAM" plan "$TMP/s19.dcf" --state "$ST19" --backend-config bucket=st
+for f in "$TMP"/s20/.dam/* "$TMP/s20/plan.json"; do
+  [[ -f "$f" ]] || continue
+  if grep -a -E 'AK-FROM-STACK-SECRET|sk-from-stack-s3cret|enc-passphrase-s3cret|AK-DEDICATED' "$f" >/dev/null; then fail "a state credential was written to $f"; fi
+done
+curl -sS "$S3EP/st/cfg/state.db" | grep -a -E 'sk-from-stack-s3cret|enc-passphrase-s3cret' >/dev/null && fail "a state credential reached the remote state"
+unset DAM_SECRET_STATE_AK DAM_SECRET_STATE_SK DAM_SECRET_STATE_ENC
+printf 'name = lit\nstate {\n  driver = s3\n  bucket = b\n  access_key = AKIALITERAL\n  secret_key = x\n}\n' >"$TMP/s20/literal.dcf"
+expect_fail 'state.access_key must be a \$\{secret.NAME\} reference' "$DAM" validate "$TMP/s20/literal.dcf"
 
 echo "DAM ENGINE FIXES E2E PASSED!"

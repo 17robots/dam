@@ -2,7 +2,8 @@
 # End-to-end regression checks for engine/state fixes that need live HTTP
 # providers or remote state (the core unit tests cover the rest):
 #
-#   1. a failed provider read fails plan/apply (non-zero exit); refresh sends real props
+#   1. a failed provider read fails plan/apply (non-zero exit); refresh sends real props;
+#      a declared credential (GET /info) can rotate without a planned change
 #   2. malformed /create replies are rejected, nothing is recorded
 #   3. create_before_destroy --replace whose old delete fails keeps a "deposed" record,
 #      which later applies retry
@@ -16,7 +17,9 @@
 #  10. podman: an unreachable podman is an error, never "object is gone"
 #  11. aws.route53_record deletes really delete; unhandled deletes are errors
 #  12. plugins keep tokens and request bodies out of curl's argv
-#  13. S3 lock works for credentials without s3:ListBucket
+#  13. S3 lock works for credentials without s3:ListBucket; `dam state lock-test`
+#      passes on an endpoint that answers 412 and fails on one that ignores
+#      If-None-Match, removing its temporary key either way
 #  14. stacks sharing a state file keep their own outputs and rollbacks;
 #      --target on an orphan destroys it
 #  15. an ephemeral output (a one-time token) fed into another resource's props stays
@@ -137,6 +140,20 @@ reads = [e for e in json.load(open(sys.argv[1])) if e["op"] == "read"]
 assert reads and reads[-1]["props"].get("token") == "r34l-t0ken", reads[-1]
 PY
 expect_ok '0 create, 0 update, 0 drift, 0 destroy, 1 unchanged' "$DAM" plan "$TMP/s1.dcf" --var tok=r34l-t0ken --state "$ST1"
+# The provider declares `token` a credential (GET /info): rotating it plans
+# nothing, and the next real update sends the new value.
+expect_ok '0 create, 0 update, 0 drift, 0 destroy, 1 unchanged' "$DAM" plan "$TMP/s1.dcf" --var tok=r0tated-t0ken --state "$ST1"
+sed 's/size = small/size = large/' "$TMP/s1.dcf" >"$TMP/s1b.dcf"
+out="$("$DAM" plan "$TMP/s1b.dcf" --var tok=r0tated-t0ken --state "$ST1" 2>&1)" || { echo "$out" >&2; fail "plan of a real update"; }
+grep -E '0 create, 1 update' >/dev/null <<<"$out" || { echo "$out" >&2; fail "a size change is one update"; }
+grep -F 'token' >/dev/null <<<"$out" && { echo "$out" >&2; fail "a credential shows in the plan's diff"; }
+"$DAM" apply "$TMP/s1b.dcf" --var tok=r0tated-t0ken --state "$ST1" >/dev/null
+curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log1b.json"
+python3 - "$TMP/log1b.json" <<'PY'
+import json, sys
+ups = [e for e in json.load(open(sys.argv[1])) if e["op"] == "update"]
+assert ups and ups[-1]["props"].get("token") == "r0tated-t0ken", ups
+PY
 
 echo "==> 2. malformed create replies are rejected"
 ST2="$TMP/s2.db"
@@ -523,6 +540,18 @@ curl -sS -X PUT -d '{"holder":"dam-pid-4242","ts":1}' "http://127.0.0.1:$P_S3/st
 (cd "$TMP/s3deny" && expect_fail 'locked by dam-pid-4242' "$DAM" plan stack.dcf)
 curl -sS -X DELETE "http://127.0.0.1:$P_S3/st/fixes/deny.db.lock" >/dev/null
 ctl "$P_S3" '{"deny_missing": false}'
+keys_before="$(curl -sS "http://127.0.0.1:$P_S3/_keys")"
+(cd "$TMP/s3deny" && expect_ok 'lock test PASSED' "$DAM" state lock-test stack.dcf)
+(cd "$TMP/s3deny" && expect_ok 'existing object: HTTP 412 \(refused' "$DAM" state lock-test stack.dcf)
+[[ "$(curl -sS "http://127.0.0.1:$P_S3/_keys")" == "$keys_before" ]] || fail "lock-test left its temporary key behind"
+ctl "$P_S3" '{"ignore_if_none_match": true}'
+(cd "$TMP/s3deny" && expect_fail 'lock test FAILED: the endpoint accepted a conditional PUT' "$DAM" state lock-test stack.dcf)
+ctl "$P_S3" '{"ignore_if_none_match": false, "if_none_match_status": 501}'
+(cd "$TMP/s3deny" && expect_fail 'HTTP 501.*not 412' "$DAM" state lock-test stack.dcf)
+ctl "$P_S3" '{"if_none_match_status": 412}'
+[[ "$(curl -sS "http://127.0.0.1:$P_S3/_keys")" == "$keys_before" ]] || fail "a failed lock-test left its temporary key behind"
+(cd "$TMP/s3deny" && unset AWS_ACCESS_KEY_ID && expect_fail 'AWS_ACCESS_KEY_ID' "$DAM" state lock-test stack.dcf)
+expect_fail 'no S3 state backend' "$DAM" state lock-test "$TMP/s1.dcf"
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 
 echo "==> 14. stacks sharing a state file: outputs, rollback, --target on an orphan"

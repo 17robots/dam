@@ -1,0 +1,722 @@
+// Pure EC2 helpers for dam-provider-aws: prop readers, security group rules
+// (from props and from DescribeSecurityGroups XML, compared as sets of
+// canonical one-source rules), the RunInstances / metadata / attribute forms
+// and the SSM GetParameter reply. Everything here is unit tested in
+// aws_test.dyn; main.dyn makes the HTTP calls.
+
+use "core/bytes"
+use "core/sort"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+
+fn aws_present(v: *const json.Value) bool {
+  return v != nil && v.kind != .Missing && v.kind != .Null
+}
+
+// A scalar prop as text: strings as is, numbers by their literal, bools as
+// "true"/"false". Missing, null, lists and tables give "".
+fn aws_scalar(v: *const json.Value) str {
+  if v == nil { return "" }
+  if v.kind == .String || v.kind == .Number { return v.text }
+  if v.kind == .Bool {
+    if v.boolean { return "true" }
+    return "false"
+  }
+  return ""
+}
+
+fn aws_prop(props: *const json.Value, key: str) str {
+  return aws_scalar(json.object_get(props, key))
+}
+
+fn aws_has(props: *const json.Value, key: str) bool {
+  return aws_present(json.object_get(props, key))
+}
+
+// Bools arrive as JSON bools, or as "true"/"false" strings when interpolated.
+// `bad` is set for any other value.
+fn aws_bool(props: *const json.Value, key: str, fallback: bool, bad: *bool) bool {
+  v := json.object_get(props, key)
+  if !aws_present(v) { return fallback }
+  if v.kind == .Bool { return v.boolean }
+  if v.kind == .String {
+    if bytes.equal(v.text, "true") { return true }
+    if bytes.equal(v.text, "false") { return false }
+  }
+  bad.* = true
+  return fallback
+}
+
+fn aws_digits(s: []const u8) bool {
+  if s.len == 0 || s.len > 9 { return false }
+  for c in s {
+    if c < '0' || c > '9' { return false }
+  }
+  return true
+}
+
+fn aws_number(s: []const u8) i64 {
+  n: i64 = 0
+  for c in s { n = n * 10 + (c - '0') }
+  return n
+}
+
+// A list prop of scalars: a list, or a comma-separated string ("sg-1,sg-2").
+fn aws_list(arena: *mem.Arena, props: *const json.Value, key: str) []str {
+  out := array.make<str>(arena)
+  v := json.object_get(props, key)
+  if !aws_present(v) { return out.items }
+  if v.kind == .Array {
+    it := v.first
+    for it != nil {
+      t := trim_ascii(aws_scalar(it))
+      if t.len > 0 { array.push(&out, t) }
+      it = it.next
+    }
+    return out.items
+  }
+  sp := bytes.splitter(aws_scalar(v), ",")
+  for bytes.next(&sp) {
+    t := trim_ascii(sp.item)
+    if t.len > 0 { array.push(&out, t) }
+  }
+  return out.items
+}
+
+fn aws_one_of(s: []const u8, a: str, b: str) bool {
+  return bytes.equal(s, a) || bytes.equal(s, b)
+}
+
+// --- security group rules ------------------------------------------------
+
+// One rule with one source (or destination): the unit AWS authorizes and
+// revokes, so desired and live rules compare as sets of these.
+pub struct SgRule {
+  // tcp, udp, icmp, icmpv6, -1 (all) or an IP protocol number.
+  proto: str,
+  // Port range (icmp: type and code); both "" where the protocol has none.
+  from: str,
+  to: str,
+  // cidr, cidr6, group or prefix.
+  kind: str,
+  value: str,
+}
+
+pub struct SgRules {
+  rules: []SgRule,
+  err: str,
+}
+
+pub fn sg_canon_proto(arena: *mem.Arena, p: []const u8) str {
+  l := strings.ascii_lower(arena, trim_ascii(p))
+  if l.len == 0 { return "tcp" }
+  if bytes.equal(l, "all") || bytes.equal(l, "-1") { return "-1" }
+  if bytes.equal(l, "6") { return "tcp" }
+  if bytes.equal(l, "17") { return "udp" }
+  if bytes.equal(l, "1") { return "icmp" }
+  if bytes.equal(l, "58") { return "icmpv6" }
+  return l
+}
+
+fn sg_has_ports(proto: []const u8) bool {
+  return bytes.equal(proto, "tcp") || bytes.equal(proto, "udp")
+}
+
+fn sg_is_icmp(proto: []const u8) bool {
+  return bytes.equal(proto, "icmp") || bytes.equal(proto, "icmpv6")
+}
+
+fn sg_valid_proto(p: []const u8) bool {
+  if sg_has_ports(p) || sg_is_icmp(p) || bytes.equal(p, "-1") { return true }
+  return aws_digits(p) && aws_number(p) <= 255
+}
+
+pub fn sg_rule_key(arena: *mem.Arena, r: *const SgRule) str {
+  return strings.format(arena, "{}|{}|{}|{}|{}", r.proto, r.from, r.to, r.kind, r.value)
+}
+
+// "443" or "8000-9000" into from/to; false when malformed.
+fn sg_port_range(text: []const u8, from: *str, to: *str) bool {
+  t := trim_ascii(text)
+  dash := bytes.find_byte(t, '-') catch t.len
+  a := trim_ascii(t[..dash])
+  b := a
+  if dash < t.len { b = trim_ascii(t[dash + 1..]) }
+  if !aws_digits(a) || !aws_digits(b) { return false }
+  if aws_number(a) > 65535 || aws_number(b) > 65535 || aws_number(a) > aws_number(b) { return false }
+  from.* = a
+  to.* = b
+  return true
+}
+
+fn sg_push_source(arena: *mem.Arena, out: *array.Array<SgRule>, base: *const SgRule, kind: str, value: []const u8) {
+  array.push(out, SgRule{ proto: base.proto, from: base.from, to: base.to, kind: kind, value: value })
+}
+
+fn sg_push_cidrs(arena: *mem.Arena, out: *array.Array<SgRule>, base: *const SgRule, values: []const str, err: *str, what: str) {
+  for c in values {
+    if (bytes.find_byte(c, '/') catch c.len) == c.len {
+      err.* = strings.format(arena, "{}: '{}' is not a CIDR block (address/prefix)", what, c)
+      return
+    }
+    kind: str = "cidr"
+    if (bytes.find_byte(c, ':') catch c.len) < c.len { kind = "cidr6" }
+    sg_push_source(arena, out, base, kind, c)
+  }
+}
+
+fn sg_append(arena: *mem.Arena, a: []str, b: []str) []str {
+  out := array.make<str>(arena)
+  for s in a { array.push(&out, s) }
+  for s in b { array.push(&out, s) }
+  return out.items
+}
+
+// Rules from an `ingress` / `egress` props list. Each item names a protocol
+// (default tcp), ports (`port` = "443" or "8000-9000", or from_port/to_port;
+// required for tcp and udp; icmp takes type/code, default all) and at least
+// one source: cidr / cidr_blocks (IPv4 or IPv6), ipv6_cidr / ipv6_cidr_blocks,
+// source_security_group_id / security_group_ids, prefix_list_ids, or
+// `self = true` (this group, `self_id`). An item with several sources becomes
+// one rule per source. A rule with no source is an error, never 0.0.0.0/0.
+pub fn sg_rules_from_props(arena: *mem.Arena, v: *const json.Value, which: str, self_id: str) SgRules {
+  out := array.make<SgRule>(arena)
+  if !aws_present(v) { return SgRules{ rules: out.items, err: "" } }
+  if v.kind != .Array {
+    return SgRules{ rules: out.items, err: strings.format(arena, "{} must be a list of rules", which) }
+  }
+  it := v.first
+  idx: usize = 0
+  for it != nil {
+    what := strings.format(arena, "{}[{}]", which, idx)
+    if it.kind != .Object {
+      return SgRules{ rules: out.items, err: strings.format(arena, "{} must be a table", what) }
+    }
+    proto := sg_canon_proto(arena, aws_prop(it, "protocol"))
+    if !sg_valid_proto(proto) {
+      return SgRules{ rules: out.items, err: strings.format(arena, "{}.protocol '{}' must be tcp, udp, icmp, icmpv6, all (-1) or a protocol number", what, proto) }
+    }
+    from: str = ""
+    to: str = ""
+    port := aws_prop(it, "port")
+    fp := aws_prop(it, "from_port")
+    tp := aws_prop(it, "to_port")
+    if sg_has_ports(proto) {
+      if port.len > 0 {
+        if !sg_port_range(port, &from, &to) {
+          return SgRules{ rules: out.items, err: strings.format(arena, "{}.port '{}' must be a port (0-65535) or a range such as 8000-9000", what, port) }
+        }
+      } else if fp.len > 0 {
+        if tp.len == 0 { tp = fp }
+        if !sg_port_range(strings.format(arena, "{}-{}", fp, tp), &from, &to) {
+          return SgRules{ rules: out.items, err: strings.format(arena, "{}: from_port {} / to_port {} must be ports (0-65535), from <= to", what, fp, tp) }
+        }
+      } else {
+        return SgRules{ rules: out.items, err: strings.format(arena, "{} needs `port` (or from_port/to_port) for {}", what, proto) }
+      }
+    } else if sg_is_icmp(proto) {
+      from = "-1"
+      to = "-1"
+      if fp.len > 0 { from = fp }
+      if tp.len > 0 { to = tp }
+      if port.len > 0 {
+        return SgRules{ rules: out.items, err: strings.format(arena, "{}: {} takes from_port (type) and to_port (code), not `port`", what, proto) }
+      }
+    }
+    base := SgRule{ proto: proto, from: from, to: to, kind: "", value: "" }
+    before := out.items.len
+    err: str = ""
+    cidrs := sg_append(arena, sg_append(arena, aws_list(arena, it, "cidr"), aws_list(arena, it, "cidr_block")), aws_list(arena, it, "cidr_blocks"))
+    sg_push_cidrs(arena, &out, &base, cidrs, &err, what)
+    v6 := sg_append(arena, aws_list(arena, it, "ipv6_cidr"), aws_list(arena, it, "ipv6_cidr_blocks"))
+    for c in v6 {
+      if (bytes.find_byte(c, ':') catch c.len) == c.len && err.len == 0 {
+        err = strings.format(arena, "{}: ipv6 source '{}' is not an IPv6 CIDR block", what, c)
+      }
+    }
+    if err.len == 0 { sg_push_cidrs(arena, &out, &base, v6, &err, what) }
+    if err.len > 0 { return SgRules{ rules: out.items, err: err } }
+    groups := sg_append(arena, sg_append(arena, aws_list(arena, it, "source_security_group_id"), aws_list(arena, it, "security_group_id")), aws_list(arena, it, "security_group_ids"))
+    for g in groups { sg_push_source(arena, &out, &base, "group", g) }
+    bad := false
+    if aws_bool(it, "self", false, &bad) { sg_push_source(arena, &out, &base, "group", self_id) }
+    if bad {
+      return SgRules{ rules: out.items, err: strings.format(arena, "{}.self must be true or false", what) }
+    }
+    for p in sg_append(arena, aws_list(arena, it, "prefix_list_id"), aws_list(arena, it, "prefix_list_ids")) {
+      sg_push_source(arena, &out, &base, "prefix", p)
+    }
+    if out.items.len == before {
+      return SgRules{ rules: out.items, err: strings.format(arena, "{} names no source: set cidr, ipv6_cidr, source_security_group_id, prefix_list_ids or self (a rule is never open to 0.0.0.0/0 by default)", what) }
+    }
+    it = it.next
+    idx += 1
+  }
+  return SgRules{ rules: out.items, err: "" }
+}
+
+// A declared `ingress` / `egress` prop (a list, or a list as interpolated
+// JSON text); `declared` is false when the key is absent, so it is left alone.
+pub struct SgDecl {
+  declared: bool,
+  rules: []SgRule,
+  err: str,
+}
+
+pub fn sg_rules_prop(arena: *mem.Arena, props: *const json.Value, key: str, self_id: str) SgDecl {
+  none: []SgRule
+  v := json.object_get(props, key)
+  if !aws_present(v) { return SgDecl{ declared: false, rules: none, err: "" } }
+  if v.kind == .String {
+    if trim_ascii(v.text).len == 0 { return SgDecl{ declared: false, rules: none, err: "" } }
+    parsed := json.parse(arena, v.text) catch { return SgDecl{ declared: true, rules: none, err: strings.format(arena, "{} must be a list of rules", key) } }
+    r := sg_rules_from_props(arena, parsed, key, self_id)
+    return SgDecl{ declared: true, rules: r.rules, err: r.err }
+  }
+  r := sg_rules_from_props(arena, v, key, self_id)
+  return SgDecl{ declared: true, rules: r.rules, err: r.err }
+}
+
+// The text inside the first `<tag>...</tag>`; "" when absent or `<tag/>`.
+pub fn xml_section(xml: []const u8, tag: str, arena: *mem.Arena) []const u8 {
+  open := strings.format(arena, "<{}>", tag)
+  close := strings.format(arena, "</{}>", tag)
+  a := bytes.find(xml, open) catch { return "" }
+  start := a + open.len
+  b := bytes.find(xml[start..], close) catch { return "" }
+  return xml[start..start + b]
+}
+
+// The top-level `<item>` bodies of an EC2 XML list (items nest).
+pub fn xml_items(arena: *mem.Arena, s: []const u8) [][]const u8 {
+  out := array.make<[]const u8>(arena)
+  depth: usize = 0
+  start: usize = 0
+  i: usize = 0
+  for i < s.len {
+    if s[i] == '<' && bytes.starts_with(s[i..], "<item>") {
+      if depth == 0 { start = i + 6 }
+      depth += 1
+      i += 6
+      continue
+    }
+    if s[i] == '<' && bytes.starts_with(s[i..], "</item>") {
+      if depth > 0 {
+        depth -= 1
+        if depth == 0 { array.push(&out, s[start..i]) }
+      }
+      i += 7
+      continue
+    }
+    i += 1
+  }
+  return out.items
+}
+
+fn xml_text(xml: []const u8, tag: str, arena: *mem.Arena) str {
+  return trim_ascii(xml_section(xml, tag, arena))
+}
+
+fn sg_live_sources(arena: *mem.Arena, out: *array.Array<SgRule>, base: *const SgRule, perm: []const u8, list: str, field: str, kind: str) {
+  for item in xml_items(arena, xml_section(perm, list, arena)) {
+    v := xml_text(item, field, arena)
+    if v.len > 0 { sg_push_source(arena, out, base, kind, v) }
+  }
+}
+
+// Rules from an `ipPermissions` / `ipPermissionsEgress` section.
+pub fn sg_rules_from_xml(arena: *mem.Arena, section: []const u8) []SgRule {
+  out := array.make<SgRule>(arena)
+  for perm in xml_items(arena, section) {
+    // Scalars come before the nested source lists; read them from the head
+    // so a nested item can never shadow them.
+    head := perm
+    cut := bytes.find(perm, "<item>") catch perm.len
+    head = perm[..cut]
+    proto := sg_canon_proto(arena, xml_text(head, "ipProtocol", arena))
+    from: str = ""
+    to: str = ""
+    if sg_has_ports(proto) || sg_is_icmp(proto) {
+      from = xml_text(head, "fromPort", arena)
+      to = xml_text(head, "toPort", arena)
+    }
+    base := SgRule{ proto: proto, from: from, to: to, kind: "", value: "" }
+    sg_live_sources(arena, &out, &base, perm, "ipRanges", "cidrIp", "cidr")
+    sg_live_sources(arena, &out, &base, perm, "ipv6Ranges", "cidrIpv6", "cidr6")
+    sg_live_sources(arena, &out, &base, perm, "groups", "groupId", "group")
+    sg_live_sources(arena, &out, &base, perm, "prefixListIds", "prefixListId", "prefix")
+  }
+  return out.items
+}
+
+// The first security group of a DescribeSecurityGroups reply.
+pub struct SgLive {
+  found: bool,
+  group_id: str,
+  vpc_id: str,
+  ingress: []SgRule,
+  egress: []SgRule,
+}
+
+pub fn sg_live_from_describe(arena: *mem.Arena, body: []const u8) SgLive {
+  none: []SgRule
+  groups := xml_items(arena, xml_section(body, "securityGroupInfo", arena))
+  if groups.len == 0 { return SgLive{ found: false, group_id: "", vpc_id: "", ingress: none, egress: none } }
+  g := groups[0]
+  head := g
+  cut := bytes.find(g, "<ipPermissions") catch g.len
+  head = g[..cut]
+  return SgLive{
+    found: true,
+    group_id: xml_text(head, "groupId", arena),
+    vpc_id: xml_text(head, "vpcId", arena),
+    ingress: sg_rules_from_xml(arena, xml_section(g, "ipPermissions", arena)),
+    egress: sg_rules_from_xml(arena, xml_section(g, "ipPermissionsEgress", arena)),
+  }
+}
+
+fn sg_key_in(arena: *mem.Arena, rules: []const SgRule, key: []const u8) bool {
+  for i in 0..rules.len {
+    if bytes.equal(sg_rule_key(arena, &rules[i]), key) { return true }
+  }
+  return false
+}
+
+// Rules of `a` that are not in `b` (each once).
+pub fn sg_rules_minus(arena: *mem.Arena, a: []const SgRule, b: []const SgRule) []SgRule {
+  out := array.make<SgRule>(arena)
+  for i in 0..a.len {
+    k := sg_rule_key(arena, &a[i])
+    if sg_key_in(arena, b, k) || sg_key_in(arena, out.items, k) { continue }
+    array.push(&out, a[i])
+  }
+  return out.items
+}
+
+fn str_less_aws(a: str, b: str) bool {
+  return bytes.compare(a, b) < 0
+}
+
+// The canonical text of a rule set: equal for equal sets, whatever the order.
+pub fn sg_rules_canon(arena: *mem.Arena, rules: []const SgRule) str {
+  keys := mem.push_array<str>(arena, rules.len)
+  for i in 0..rules.len { keys[i] = sg_rule_key(arena, &rules[i]) }
+  sort.sort_by(keys, str_less_aws)
+  out := array.make<str>(arena)
+  for k in keys {
+    if out.items.len > 0 && bytes.equal(out.items[out.items.len - 1], k) { continue }
+    array.push(&out, k)
+  }
+  return strings.join(arena, out.items, "\n")
+}
+
+// `Action=<action>&GroupId=<gid>` plus one IpPermissions.N per rule.
+pub fn sg_permissions_form(arena: *mem.Arena, action: str, gid: str, rules: []const SgRule) str {
+  fb := strings.Builder{}
+  strings.append(arena, &fb, strings.format(arena, "Action={}&GroupId={}&Version=2016-11-15", action, url_encode(arena, gid)))
+  for i in 0..rules.len {
+    r := &rules[i]
+    n := i + 1
+    strings.append(arena, &fb, strings.format(arena, "&IpPermissions.{}.IpProtocol={}", n, url_encode(arena, r.proto)))
+    if r.from.len > 0 {
+      strings.append(arena, &fb, strings.format(arena, "&IpPermissions.{}.FromPort={}&IpPermissions.{}.ToPort={}", n, url_encode(arena, r.from), n, url_encode(arena, r.to)))
+    }
+    if bytes.equal(r.kind, "cidr") {
+      strings.append(arena, &fb, strings.format(arena, "&IpPermissions.{}.IpRanges.1.CidrIp={}", n, url_encode(arena, r.value)))
+    } else if bytes.equal(r.kind, "cidr6") {
+      strings.append(arena, &fb, strings.format(arena, "&IpPermissions.{}.Ipv6Ranges.1.CidrIpv6={}", n, url_encode(arena, r.value)))
+    } else if bytes.equal(r.kind, "group") {
+      strings.append(arena, &fb, strings.format(arena, "&IpPermissions.{}.Groups.1.GroupId={}", n, url_encode(arena, r.value)))
+    } else {
+      strings.append(arena, &fb, strings.format(arena, "&IpPermissions.{}.PrefixListIds.1.PrefixListId={}", n, url_encode(arena, r.value)))
+    }
+  }
+  return strings.bytes(&fb)
+}
+
+// --- EC2 instances -------------------------------------------------------
+
+pub const MetadataKeys: [4]str = ["http_tokens", "http_endpoint", "http_put_response_hop_limit", "instance_metadata_tags"]
+pub const RootVolumeKeys: [6]str = ["size_gb", "type", "encrypted", "kms_key_id", "device_name", "delete_on_termination"]
+pub const VolumeTypes: [7]str = ["gp2", "gp3", "io1", "io2", "st1", "sc1", "standard"]
+
+fn aws_in(list: []const str, s: []const u8) bool {
+  for x in list {
+    if bytes.equal(x, s) { return true }
+  }
+  return false
+}
+
+fn aws_unknown_key(arena: *mem.Arena, v: *const json.Value, allowed: []const str, what: str) str {
+  it := v.first
+  for it != nil {
+    if !aws_in(allowed, it.key) {
+      return strings.format(arena, "{}: unknown key '{}' (known: {})", what, it.key, strings.join(arena, allowed, ", "))
+    }
+    it = it.next
+  }
+  return ""
+}
+
+// metadata_options with its defaults filled in. A new instance is IMDSv2-only
+// (http_tokens = "required") unless the stack says otherwise.
+pub struct Ec2Metadata {
+  tokens: str,
+  endpoint: str,
+  hop_limit: str,
+  tags: str,
+}
+
+pub fn ec2_metadata(arena: *mem.Arena, props: *const json.Value, err: *str) Ec2Metadata {
+  m := Ec2Metadata{ tokens: "required", endpoint: "enabled", hop_limit: "", tags: "" }
+  v := json.object_get(props, "metadata_options")
+  if !aws_present(v) { return m }
+  if v.kind != .Object {
+    err.* = "metadata_options must be a table (http_tokens, http_endpoint, http_put_response_hop_limit, instance_metadata_tags)"
+    return m
+  }
+  bad := aws_unknown_key(arena, v, MetadataKeys[..], "metadata_options")
+  if bad.len > 0 {
+    err.* = bad
+    return m
+  }
+  t := aws_prop(v, "http_tokens")
+  if t.len > 0 { m.tokens = t }
+  if !aws_one_of(m.tokens, "required", "optional") {
+    err.* = strings.format(arena, "metadata_options.http_tokens '{}' must be \"required\" (IMDSv2 only) or \"optional\"", m.tokens)
+    return m
+  }
+  e := aws_prop(v, "http_endpoint")
+  if e.len > 0 { m.endpoint = e }
+  if !aws_one_of(m.endpoint, "enabled", "disabled") {
+    err.* = strings.format(arena, "metadata_options.http_endpoint '{}' must be \"enabled\" or \"disabled\"", m.endpoint)
+    return m
+  }
+  h := aws_prop(v, "http_put_response_hop_limit")
+  if h.len > 0 {
+    if !aws_digits(h) || aws_number(h) < 1 || aws_number(h) > 64 {
+      err.* = strings.format(arena, "metadata_options.http_put_response_hop_limit '{}' must be 1-64", h)
+      return m
+    }
+    m.hop_limit = h
+  }
+  g := aws_prop(v, "instance_metadata_tags")
+  if g.len > 0 {
+    if !aws_one_of(g, "enabled", "disabled") {
+      err.* = strings.format(arena, "metadata_options.instance_metadata_tags '{}' must be \"enabled\" or \"disabled\"", g)
+      return m
+    }
+    m.tags = g
+  }
+  return m
+}
+
+fn ec2_metadata_fields(arena: *mem.Arena, fb: *strings.Builder, prefix: str, m: *const Ec2Metadata) {
+  strings.append(arena, fb, strings.format(arena, "&{}HttpTokens={}&{}HttpEndpoint={}", prefix, m.tokens, prefix, m.endpoint))
+  if m.hop_limit.len > 0 { strings.append(arena, fb, strings.format(arena, "&{}HttpPutResponseHopLimit={}", prefix, m.hop_limit)) }
+  if m.tags.len > 0 { strings.append(arena, fb, strings.format(arena, "&{}InstanceMetadataTags={}", prefix, m.tags)) }
+}
+
+// ModifyInstanceMetadataOptions for an existing instance.
+pub fn ec2_metadata_form(arena: *mem.Arena, iid: str, m: *const Ec2Metadata) str {
+  fb := strings.Builder{}
+  strings.append(arena, &fb, strings.format(arena, "Action=ModifyInstanceMetadataOptions&InstanceId={}&Version=2016-11-15", url_encode(arena, iid)))
+  ec2_metadata_fields(arena, &fb, "", m)
+  return strings.bytes(&fb)
+}
+
+// ModifyInstanceAttribute that sets the instance's security groups.
+pub fn ec2_groups_form(arena: *mem.Arena, iid: str, groups: []const str) str {
+  fb := strings.Builder{}
+  strings.append(arena, &fb, strings.format(arena, "Action=ModifyInstanceAttribute&InstanceId={}&Version=2016-11-15", url_encode(arena, iid)))
+  for i in 0..groups.len {
+    strings.append(arena, &fb, strings.format(arena, "&GroupId.{}={}", i + 1, url_encode(arena, groups[i])))
+  }
+  return strings.bytes(&fb)
+}
+
+pub struct Ec2RootVolume {
+  declared: bool,
+  device: str,
+  size: str,
+  vtype: str,
+  encrypted: bool,
+  kms_key_id: str,
+  delete_on_termination: bool,
+}
+
+// root_volume: encrypted unless `encrypted = false`.
+pub fn ec2_root_volume(arena: *mem.Arena, props: *const json.Value, err: *str) Ec2RootVolume {
+  r := Ec2RootVolume{ declared: false, device: "", size: "", vtype: "", encrypted: true, kms_key_id: "", delete_on_termination: true }
+  v := json.object_get(props, "root_volume")
+  if !aws_present(v) { return r }
+  if v.kind != .Object {
+    err.* = "root_volume must be a table (size_gb, type, encrypted, kms_key_id, device_name, delete_on_termination)"
+    return r
+  }
+  r.declared = true
+  bad := aws_unknown_key(arena, v, RootVolumeKeys[..], "root_volume")
+  if bad.len > 0 {
+    err.* = bad
+    return r
+  }
+  r.device = aws_prop(v, "device_name")
+  r.size = aws_prop(v, "size_gb")
+  if r.size.len > 0 && (!aws_digits(r.size) || aws_number(r.size) < 1 || aws_number(r.size) > 65536) {
+    err.* = strings.format(arena, "root_volume.size_gb '{}' must be a whole number of GiB (1-65536)", r.size)
+    return r
+  }
+  r.vtype = aws_prop(v, "type")
+  if r.vtype.len > 0 && !aws_in(VolumeTypes[..], r.vtype) {
+    err.* = strings.format(arena, "root_volume.type '{}' must be one of {}", r.vtype, strings.join(arena, VolumeTypes[..], ", "))
+    return r
+  }
+  b := false
+  r.encrypted = aws_bool(v, "encrypted", true, &b)
+  r.delete_on_termination = aws_bool(v, "delete_on_termination", true, &b)
+  if b {
+    err.* = "root_volume.encrypted and root_volume.delete_on_termination must be true or false"
+    return r
+  }
+  r.kms_key_id = aws_prop(v, "kms_key_id")
+  if r.kms_key_id.len > 0 && !r.encrypted {
+    err.* = "root_volume.kms_key_id needs encrypted = true"
+    return r
+  }
+  return r
+}
+
+pub struct Ec2Launch {
+  form: str,
+  err: str,
+}
+
+fn ec2_bool_text(b: bool) str {
+  if b { return "true" }
+  return "false"
+}
+
+// The RunInstances form. `root_device` is the AMI's root device name (looked
+// up by the caller when root_volume is set without device_name).
+pub fn ec2_launch_form(arena: *mem.Arena, props: *const json.Value, name: str, ami: str, itype: str, user_data: str, root_device: str) Ec2Launch {
+  err: str = ""
+  meta := ec2_metadata(arena, props, &err)
+  if err.len > 0 { return Ec2Launch{ form: "", err: err } }
+  root := ec2_root_volume(arena, props, &err)
+  if err.len > 0 { return Ec2Launch{ form: "", err: err } }
+  bad := false
+  has_public := aws_has(props, "associate_public_ip")
+  public := aws_bool(props, "associate_public_ip", false, &bad)
+  if bad { return Ec2Launch{ form: "", err: "associate_public_ip must be true or false" } }
+  v6 := aws_prop(props, "ipv6_address_count")
+  if v6.len > 0 && (!aws_digits(v6) || aws_number(v6) > 64) {
+    return Ec2Launch{ form: "", err: strings.format(arena, "ipv6_address_count '{}' must be a whole number (0-64)", v6) }
+  }
+  groups := aws_list(arena, props, "security_group_ids")
+  subnet := aws_prop(props, "subnet_id")
+
+  fb := strings.Builder{}
+  strings.append(arena, &fb, strings.format(arena, "Action=RunInstances&ImageId={}&InstanceType={}&MinCount=1&MaxCount=1&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=Name&TagSpecification.1.Tag.1.Value={}", url_encode(arena, ami), url_encode(arena, itype), url_encode(arena, name)))
+  tags := json.object_get(props, "tags")
+  if aws_present(tags) && tags.kind == .Object {
+    n: usize = 2
+    it := tags.first
+    for it != nil {
+      if it.key.len > 0 && !bytes.equal(it.key, "Name") && it.kind == .String {
+        strings.append(arena, &fb, strings.format(arena, "&TagSpecification.1.Tag.{}.Key={}&TagSpecification.1.Tag.{}.Value={}", n, url_encode(arena, it.key), n, url_encode(arena, it.text)))
+        n += 1
+      }
+      it = it.next
+    }
+  }
+  strings.append(arena, &fb, "&Version=2016-11-15")
+  if has_public || (v6.len > 0 && aws_number(v6) > 0) {
+    // Public IP and IPv6 choices live on the primary network interface, which
+    // then also carries the subnet and the security groups.
+    strings.append(arena, &fb, "&NetworkInterface.1.DeviceIndex=0")
+    if subnet.len > 0 { strings.append(arena, &fb, strings.format(arena, "&NetworkInterface.1.SubnetId={}", url_encode(arena, subnet))) }
+    if has_public { strings.append(arena, &fb, strings.format(arena, "&NetworkInterface.1.AssociatePublicIpAddress={}", ec2_bool_text(public))) }
+    if v6.len > 0 && aws_number(v6) > 0 { strings.append(arena, &fb, strings.format(arena, "&NetworkInterface.1.Ipv6AddressCount={}", v6)) }
+    for i in 0..groups.len {
+      strings.append(arena, &fb, strings.format(arena, "&NetworkInterface.1.SecurityGroupId.{}={}", i + 1, url_encode(arena, groups[i])))
+    }
+  } else {
+    if subnet.len > 0 { strings.append(arena, &fb, strings.format(arena, "&SubnetId={}", url_encode(arena, subnet))) }
+    for i in 0..groups.len {
+      strings.append(arena, &fb, strings.format(arena, "&SecurityGroupId.{}={}", i + 1, url_encode(arena, groups[i])))
+    }
+  }
+  key_name := aws_prop(props, "key_name")
+  if key_name.len > 0 { strings.append(arena, &fb, strings.format(arena, "&KeyName={}", url_encode(arena, key_name))) }
+  ec2_metadata_fields(arena, &fb, "MetadataOptions.", &meta)
+  if root.declared {
+    dev := root.device
+    if dev.len == 0 { dev = root_device }
+    if dev.len == 0 { return Ec2Launch{ form: "", err: "root_volume: the AMI's root device name is unknown; set root_volume.device_name" } }
+    strings.append(arena, &fb, strings.format(arena, "&BlockDeviceMapping.1.DeviceName={}&BlockDeviceMapping.1.Ebs.Encrypted={}&BlockDeviceMapping.1.Ebs.DeleteOnTermination={}", url_encode(arena, dev), ec2_bool_text(root.encrypted), ec2_bool_text(root.delete_on_termination)))
+    if root.size.len > 0 { strings.append(arena, &fb, strings.format(arena, "&BlockDeviceMapping.1.Ebs.VolumeSize={}", root.size)) }
+    if root.vtype.len > 0 { strings.append(arena, &fb, strings.format(arena, "&BlockDeviceMapping.1.Ebs.VolumeType={}", root.vtype)) }
+    if root.kms_key_id.len > 0 { strings.append(arena, &fb, strings.format(arena, "&BlockDeviceMapping.1.Ebs.KmsKeyId={}", url_encode(arena, root.kms_key_id))) }
+  }
+  if user_data.len > 0 { strings.append(arena, &fb, strings.format(arena, "&UserData={}", url_encode(arena, user_data))) }
+  return Ec2Launch{ form: strings.bytes(&fb), err: "" }
+}
+
+// The addresses of a RunInstances / DescribeInstances instance item.
+pub struct Ec2Addrs {
+  private_ip: str,
+  public_ip: str,
+  ipv6: str,
+}
+
+pub fn ec2_addrs(arena: *mem.Arena, body: []const u8) Ec2Addrs {
+  return Ec2Addrs{
+    private_ip: xml_text(body, "privateIpAddress", arena),
+    public_ip: xml_text(body, "ipAddress", arena),
+    ipv6: xml_text(body, "ipv6Address", arena),
+  }
+}
+
+pub fn ec2_addr_outputs(arena: *mem.Arena, a: *const Ec2Addrs) str {
+  ip := a.public_ip
+  if ip.len == 0 { ip = a.private_ip }
+  return strings.format(arena, "\"ip\":{},\"private_ip\":{},\"public_ip\":{},\"ipv6_address\":{}", json.write_string(arena, ip), json.write_string(arena, a.private_ip), json.write_string(arena, a.public_ip), json.write_string(arena, a.ipv6))
+}
+
+// --- SSM parameters (data lookups, such as the latest AMI id) -------------
+
+pub struct SsmParam {
+  ok: bool,
+  err: str,
+  outputs: str,
+}
+
+// The outputs of an SSM GetParameter reply. A SecureString is refused: data
+// outputs are plain state, never a home for secrets.
+pub fn ssm_parameter_outputs(arena: *mem.Arena, name: str, body: []const u8) SsmParam {
+  doc := json.parse(arena, body) catch { return SsmParam{ ok: false, err: "SSM GetParameter returned invalid JSON", outputs: "" } }
+  p := json.object_get(doc, "Parameter")
+  if !aws_present(p) || p.kind != .Object { return SsmParam{ ok: false, err: "SSM GetParameter reply has no Parameter", outputs: "" } }
+  ptype := aws_prop(p, "Type")
+  if bytes.equal(ptype, "SecureString") {
+    return SsmParam{ ok: false, err: strings.format(arena, "SSM parameter '{}' is a SecureString; dam does not read secrets into data outputs (they are stored in plain state)", name), outputs: "" }
+  }
+  value := aws_prop(p, "Value")
+  return SsmParam{
+    ok: true,
+    err: "",
+    outputs: strings.format(
+      arena,
+      "{{\"id\":{},\"value\":{},\"name\":{},\"type\":{},\"version\":{},\"data_type\":{},\"arn\":{}}}",
+      json.write_string(arena, value),
+      json.write_string(arena, value),
+      json.write_string(arena, aws_prop(p, "Name")),
+      json.write_string(arena, ptype),
+      json.write_string(arena, aws_prop(p, "Version")),
+      json.write_string(arena, aws_prop(p, "DataType")),
+      json.write_string(arena, aws_prop(p, "ARN")),
+    ),
+  }
+}

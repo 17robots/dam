@@ -1,0 +1,200 @@
+// Unit tests for dam-provider-aws: security group rules (from props and from
+// DescribeSecurityGroups XML, as sets), the RunInstances / metadata forms, the
+// SSM GetParameter reply and the provider info.
+
+use "core/bytes"
+use json "heap/encoding/json"
+use "heap/mem"
+use "std/testing"
+
+fn props_of(arena: *mem.Arena, text: str) *const json.Value {
+  return json.parse(arena, text) catch { return nil }
+}
+
+fn rules_of(arena: *mem.Arena, text: str) SgRules {
+  return sg_rules_from_props(arena, props_of(arena, text), "ingress", "sg-self")
+}
+
+fn test_sg_rules_from_props_one_rule_per_source() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := rules_of(arena, "[{\"protocol\":\"tcp\",\"port\":22,\"cidr_blocks\":[\"10.0.0.0/8\",\"2001:db8::/32\"]},{\"port\":\"8000-8100\",\"source_security_group_id\":\"sg-lb\"},{\"protocol\":\"all\",\"self\":true},{\"protocol\":\"icmp\",\"cidr\":\"0.0.0.0/0\"},{\"protocol\":\"udp\",\"from_port\":53,\"to_port\":\"53\",\"ipv6_cidr\":\"::/0\"}]")
+  testing.expect(r.err.len == 0, r.err)
+  testing.expect(r.rules.len == 6, "two sources in one item make two rules")
+  testing.expect(bytes.equal(sg_rule_key(arena, &r.rules[0]), "tcp|22|22|cidr|10.0.0.0/8"), sg_rule_key(arena, &r.rules[0]))
+  testing.expect(bytes.equal(sg_rule_key(arena, &r.rules[1]), "tcp|22|22|cidr6|2001:db8::/32"), "an IPv6 block in cidr_blocks is an IPv6 range")
+  testing.expect(bytes.equal(sg_rule_key(arena, &r.rules[2]), "tcp|8000|8100|group|sg-lb"), sg_rule_key(arena, &r.rules[2]))
+  testing.expect(bytes.equal(sg_rule_key(arena, &r.rules[3]), "-1|||group|sg-self"), "all traffic from the group itself")
+  testing.expect(bytes.equal(sg_rule_key(arena, &r.rules[4]), "icmp|-1|-1|cidr|0.0.0.0/0"), "icmp defaults to every type and code")
+  testing.expect(bytes.equal(sg_rule_key(arena, &r.rules[5]), "udp|53|53|cidr6|::/0"), sg_rule_key(arena, &r.rules[5]))
+}
+
+fn test_sg_rule_without_source_is_an_error() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // The old plugin opened such a rule to 0.0.0.0/0.
+  r := rules_of(arena, "[{\"protocol\":\"tcp\",\"port\":22}]")
+  testing.expect(bytes.contains(r.err, "ingress[0] names no source"), r.err)
+  bad_cases: [8]str = [
+    "[{\"port\":22,\"cidr\":\"10.0.0.1\"}]",
+    "[{\"cidr\":\"10.0.0.0/8\"}]",
+    "[{\"port\":\"70000\",\"cidr\":\"10.0.0.0/8\"}]",
+    "[{\"port\":\"90-80\",\"cidr\":\"10.0.0.0/8\"}]",
+    "[{\"protocol\":\"gre\",\"cidr\":\"10.0.0.0/8\"}]",
+    "[{\"port\":22,\"ipv6_cidr\":\"10.0.0.0/8\"}]",
+    "{\"port\":22}",
+    "[{\"protocol\":\"icmp\",\"port\":8,\"cidr\":\"10.0.0.0/8\"}]",
+  ]
+  for c in bad_cases {
+    testing.expect(rules_of(arena, c).err.len > 0, c)
+  }
+}
+
+fn test_sg_rules_prop_declared_and_json_text() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  absent := sg_rules_prop(arena, props_of(arena, "{}"), "egress", "sg-1")
+  testing.expect(!absent.declared, "an absent egress is left alone")
+  empty := sg_rules_prop(arena, props_of(arena, "{\"egress\":[]}"), "egress", "sg-1")
+  testing.expect(empty.declared && empty.rules.len == 0 && empty.err.len == 0, "egress = [] declares no egress at all")
+  text := sg_rules_prop(arena, props_of(arena, "{\"egress\":\"[{\\\"port\\\":443,\\\"cidr\\\":\\\"0.0.0.0/0\\\"}]\"}"), "egress", "sg-1")
+  testing.expect(text.declared && text.rules.len == 1, "an interpolated JSON list is read as a list")
+}
+
+const DescribeReply: str = "<DescribeSecurityGroupsResponse><securityGroupInfo><item><ownerId>1</ownerId><groupId>sg-1</groupId><groupName>web</groupName><vpcId>vpc-9</vpcId><ipPermissions><item><ipProtocol>tcp</ipProtocol><fromPort>22</fromPort><toPort>22</toPort><groups><item><userId>1</userId><groupId>sg-bastion</groupId></item></groups><ipRanges><item><cidrIp>10.0.0.0/8</cidrIp></item><item><cidrIp>192.168.0.0/16</cidrIp><description>office</description></item></ipRanges><ipv6Ranges/><prefixListIds/></item><item><ipProtocol>-1</ipProtocol><groups><item><groupId>sg-1</groupId></item></groups><ipRanges/></item></ipPermissions><ipPermissionsEgress><item><ipProtocol>-1</ipProtocol><ipRanges><item><cidrIp>0.0.0.0/0</cidrIp></item></ipRanges><ipv6Ranges><item><cidrIpv6>::/0</cidrIpv6></item></ipv6Ranges></item></ipPermissionsEgress></item></securityGroupInfo></DescribeSecurityGroupsResponse>"
+
+fn test_sg_live_rules_from_describe() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  live := sg_live_from_describe(arena, DescribeReply)
+  testing.expect(live.found && bytes.equal(live.group_id, "sg-1") && bytes.equal(live.vpc_id, "vpc-9"), live.group_id)
+  testing.expect(live.ingress.len == 4, "a group source, two ranges and the self rule")
+  testing.expect(bytes.equal(sg_rules_canon(arena, live.ingress), "-1|||group|sg-1\ntcp|22|22|cidr|10.0.0.0/8\ntcp|22|22|cidr|192.168.0.0/16\ntcp|22|22|group|sg-bastion"), sg_rules_canon(arena, live.ingress))
+  testing.expect(bytes.equal(sg_rules_canon(arena, live.egress), "-1|||cidr6|::/0\n-1|||cidr|0.0.0.0/0"), sg_rules_canon(arena, live.egress))
+  none := sg_live_from_describe(arena, "<DescribeSecurityGroupsResponse><securityGroupInfo/></DescribeSecurityGroupsResponse>")
+  testing.expect(!none.found, "no group in the reply")
+}
+
+fn test_sg_diff_revokes_extra_and_authorizes_missing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  live := sg_live_from_describe(arena, DescribeReply)
+  want := rules_of(arena, "[{\"port\":22,\"cidr\":\"10.0.0.0/8\",\"source_security_group_id\":\"sg-bastion\"},{\"port\":443,\"cidr_blocks\":[\"0.0.0.0/0\",\"0.0.0.0/0\"]}]")
+  testing.expect(want.err.len == 0, want.err)
+  extra := sg_rules_minus(arena, live.ingress, want.rules)
+  missing := sg_rules_minus(arena, want.rules, live.ingress)
+  testing.expect(extra.len == 2 && missing.len == 1, "revoke the office range and the self rule, add 443 once")
+  testing.expect(bytes.equal(sg_rules_canon(arena, missing), "tcp|443|443|cidr|0.0.0.0/0"), sg_rules_canon(arena, missing))
+
+  revoke := sg_permissions_form(arena, "RevokeSecurityGroupIngress", "sg-1", extra)
+  testing.expect(bytes.contains(revoke, "Action=RevokeSecurityGroupIngress&GroupId=sg-1"), revoke)
+  testing.expect(bytes.contains(revoke, "IpPermissions.1.IpProtocol=tcp&IpPermissions.1.FromPort=22&IpPermissions.1.ToPort=22&IpPermissions.1.IpRanges.1.CidrIp=192.168.0.0%2f16"), revoke)
+  testing.expect(bytes.contains(revoke, "IpPermissions.2.IpProtocol=-1&IpPermissions.2.Groups.1.GroupId=sg-1"), "all-traffic rules carry no ports")
+  egress := rules_of(arena, "[{\"port\":443,\"ipv6_cidr\":\"::/0\"},{\"protocol\":\"tcp\",\"port\":5432,\"prefix_list_ids\":\"pl-1\"}]")
+  form := sg_permissions_form(arena, "AuthorizeSecurityGroupEgress", "sg-1", egress.rules)
+  testing.expect(bytes.contains(form, "IpPermissions.1.Ipv6Ranges.1.CidrIpv6=%3a%3a%2f0"), form)
+  testing.expect(bytes.contains(form, "IpPermissions.2.PrefixListIds.1.PrefixListId=pl-1"), form)
+  testing.expect(bytes.equal(sg_rules_canon(arena, live.ingress), sg_rules_canon(arena, sg_rules_minus(arena, live.ingress, sg_rules_minus(arena, live.ingress, live.ingress)))), "minus nothing is the set itself")
+}
+
+fn test_launch_form_groups_metadata_and_root_volume() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  plain := ec2_launch_form(arena, props_of(arena, "{\"subnet_id\":\"subnet-1\",\"security_group_ids\":[\"sg-a\",\"sg-b\"]}"), "web", "ami-1", "t3.small", "", "")
+  testing.expect(plain.err.len == 0, plain.err)
+  testing.expect(bytes.contains(plain.form, "&SubnetId=subnet-1&SecurityGroupId.1=sg-a&SecurityGroupId.2=sg-b"), plain.form)
+  testing.expect(bytes.contains(plain.form, "&MetadataOptions.HttpTokens=required&MetadataOptions.HttpEndpoint=enabled"), "new instances are IMDSv2-only by default")
+  testing.expect(!bytes.contains(plain.form, "NetworkInterface") && !bytes.contains(plain.form, "BlockDeviceMapping"), plain.form)
+
+  comma := ec2_launch_form(arena, props_of(arena, "{\"security_group_ids\":\"sg-a, sg-b\"}"), "web", "ami-1", "t3.small", "", "")
+  testing.expect(bytes.contains(comma.form, "&SecurityGroupId.1=sg-a&SecurityGroupId.2=sg-b"), "a comma-separated string is a list")
+
+  full := ec2_launch_form(arena, props_of(arena, "{\"subnet_id\":\"subnet-1\",\"security_group_ids\":[\"sg-a\"],\"associate_public_ip\":false,\"ipv6_address_count\":1,\"metadata_options\":{\"http_tokens\":\"required\",\"http_put_response_hop_limit\":2},\"root_volume\":{\"size_gb\":40,\"type\":\"gp3\"},\"tags\":{\"env\":\"prod\"}}"), "web", "ami-1", "t3.small", "dWQ=", "/dev/sda1")
+  testing.expect(full.err.len == 0, full.err)
+  testing.expect(bytes.contains(full.form, "&NetworkInterface.1.DeviceIndex=0&NetworkInterface.1.SubnetId=subnet-1&NetworkInterface.1.AssociatePublicIpAddress=false&NetworkInterface.1.Ipv6AddressCount=1&NetworkInterface.1.SecurityGroupId.1=sg-a"), full.form)
+  testing.expect(!bytes.contains(full.form, "&SubnetId=") && !bytes.contains(full.form, "&SecurityGroupId.1="), "the interface carries subnet and groups (AWS refuses both)")
+  testing.expect(bytes.contains(full.form, "&MetadataOptions.HttpPutResponseHopLimit=2"), full.form)
+  testing.expect(bytes.contains(full.form, "&BlockDeviceMapping.1.DeviceName=%2fdev%2fsda1&BlockDeviceMapping.1.Ebs.Encrypted=true&BlockDeviceMapping.1.Ebs.DeleteOnTermination=true&BlockDeviceMapping.1.Ebs.VolumeSize=40&BlockDeviceMapping.1.Ebs.VolumeType=gp3"), "root volumes are encrypted unless encrypted = false")
+  testing.expect(bytes.contains(full.form, "TagSpecification.1.Tag.2.Key=env&TagSpecification.1.Tag.2.Value=prod"), full.form)
+  testing.expect(bytes.contains(full.form, "&UserData=dWQ%3d"), full.form)
+
+  own := ec2_launch_form(arena, props_of(arena, "{\"root_volume\":{\"device_name\":\"/dev/xvda\",\"encrypted\":false}}"), "web", "ami-1", "t3.small", "", "/dev/sda1")
+  testing.expect(bytes.contains(own.form, "DeviceName=%2fdev%2fxvda&BlockDeviceMapping.1.Ebs.Encrypted=false"), own.form)
+  unknown := ec2_launch_form(arena, props_of(arena, "{\"root_volume\":{\"size_gb\":8}}"), "web", "ami-1", "t3.small", "", "")
+  testing.expect(bytes.contains(unknown.err, "root device name is unknown"), unknown.err)
+}
+
+fn test_launch_form_rejects_bad_props() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  bad_cases: [10]str = [
+    "{\"metadata_options\":{\"http_tokens\":\"maybe\"}}",
+    "{\"metadata_options\":{\"http_put_response_hop_limit\":65}}",
+    "{\"metadata_options\":{\"http_tokenz\":\"required\"}}",
+    "{\"metadata_options\":\"required\"}",
+    "{\"root_volume\":{\"size_gb\":0}}",
+    "{\"root_volume\":{\"type\":\"ssd\"}}",
+    "{\"root_volume\":{\"encrypted\":false,\"kms_key_id\":\"k\"}}",
+    "{\"root_volume\":{\"size\":8}}",
+    "{\"associate_public_ip\":\"yes\"}",
+    "{\"ipv6_address_count\":\"one\"}",
+  ]
+  for c in bad_cases {
+    l := ec2_launch_form(arena, props_of(arena, c), "web", "ami-1", "t3.small", "", "/dev/sda1")
+    testing.expect(l.err.len > 0, c)
+  }
+  opt := ec2_launch_form(arena, props_of(arena, "{\"metadata_options\":{\"http_tokens\":\"optional\"}}"), "web", "ami-1", "t3.small", "", "")
+  testing.expect(bytes.contains(opt.form, "MetadataOptions.HttpTokens=optional"), "IMDSv1 only when asked for")
+}
+
+fn test_update_forms() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  groups: [2]str = ["sg-a", "sg-b"]
+  testing.expect(bytes.equal(ec2_groups_form(arena, "i-1", groups[..]), "Action=ModifyInstanceAttribute&InstanceId=i-1&Version=2016-11-15&GroupId.1=sg-a&GroupId.2=sg-b"), ec2_groups_form(arena, "i-1", groups[..]))
+  err: str = ""
+  m := ec2_metadata(arena, props_of(arena, "{\"metadata_options\":{\"http_endpoint\":\"disabled\"}}"), &err)
+  testing.expect(err.len == 0, err)
+  testing.expect(bytes.equal(ec2_metadata_form(arena, "i-1", &m), "Action=ModifyInstanceMetadataOptions&InstanceId=i-1&Version=2016-11-15&HttpTokens=required&HttpEndpoint=disabled"), ec2_metadata_form(arena, "i-1", &m))
+}
+
+fn test_instance_addresses() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  a := ec2_addrs(arena, "<instancesSet><item><instanceId>i-1</instanceId><privateIpAddress>10.0.1.5</privateIpAddress><ipAddress>203.0.113.9</ipAddress><ipv6Address>2001:db8::5</ipv6Address></item></instancesSet>")
+  out := ec2_addr_outputs(arena, &a)
+  testing.expect(bytes.equal(out, "\"ip\":\"203.0.113.9\",\"private_ip\":\"10.0.1.5\",\"public_ip\":\"203.0.113.9\",\"ipv6_address\":\"2001:db8::5\""), out)
+  p := ec2_addrs(arena, "<item><privateIpAddress>10.0.1.6</privateIpAddress></item>")
+  testing.expect(bytes.contains(ec2_addr_outputs(arena, &p), "\"ip\":\"10.0.1.6\",\"private_ip\":\"10.0.1.6\",\"public_ip\":\"\""), "ip falls back to the private address")
+}
+
+fn test_ssm_parameter_outputs() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ok := ssm_parameter_outputs(arena, "/aws/service/ami", "{\"Parameter\":{\"Name\":\"/aws/service/ami\",\"Type\":\"String\",\"Value\":\"ami-0abc\",\"Version\":7,\"DataType\":\"aws:ec2:image\",\"ARN\":\"arn:aws:ssm:x\"}}")
+  testing.expect(ok.ok, ok.err)
+  testing.expect(bytes.contains(ok.outputs, "\"value\":\"ami-0abc\"") && bytes.contains(ok.outputs, "\"version\":\"7\"") && bytes.contains(ok.outputs, "\"data_type\":\"aws:ec2:image\""), ok.outputs)
+  secret := ssm_parameter_outputs(arena, "/db/pass", "{\"Parameter\":{\"Name\":\"/db/pass\",\"Type\":\"SecureString\",\"Value\":\"AQICAH...\"}}")
+  testing.expect(!secret.ok && bytes.contains(secret.err, "SecureString") && !bytes.contains(secret.err, "AQICAH"), secret.err)
+  testing.expect(!ssm_parameter_outputs(arena, "x", "not json").ok, "invalid JSON")
+}
+
+fn test_provider_info_rules() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  info := props_of(arena, ProviderInfo)
+  testing.expect(info != nil, "ProviderInfo is JSON")
+  ro := json.object_get(info, "replace_on")
+  ec2 := json.object_get(ro, "aws.ec2_instance")
+  found: usize = 0
+  it := ec2.first
+  for it != nil {
+    if bytes.equal(it.text, "root_volume") || bytes.equal(it.text, "associate_public_ip") || bytes.equal(it.text, "ipv6_address_count") { found += 1 }
+    testing.expect(!bytes.equal(it.text, "security_group_ids") && !bytes.equal(it.text, "metadata_options"), "groups and metadata options update in place")
+    it = it.next
+  }
+  testing.expect(found == 3, "launch-only settings replace the instance")
+  testing.expect(json.is_array(json.object_get(ro, "aws.security_group")), "a group's name, description and VPC replace it")
+  testing.expect(json.is_array(json.object_get(ro, "aws.default_security_group")), "another VPC is another default group")
+  testing.expect(json.is_array(json.object_get(json.object_get(info, "credentials"), "*")), "credentials")
+}

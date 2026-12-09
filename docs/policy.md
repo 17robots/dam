@@ -70,6 +70,7 @@ guardrail that silently never fires). `dam schemas` installs
 | `forbid_values` (aliases `forbid`, `forbid_any`) | `prop = value` (or a list): a match is a violation. |
 | `each.<prop> { ... }` | Apply the predicates above (and `allow_only`) to every item of list prop `<prop>`. |
 | `changes { forbid = [...] }` | Makes the rule a change rule (below). A change rule checks no props. |
+| `when { tags = [...], props.<k> = ... }` | Change rules only: limits the rule to resources with one of these tags and/or these prop values ([below](#when-change-rules-for-some-resources)). |
 | `unknown` | `deny` (default): a value not known at policy time fails the rule closed; `allow`: such values are skipped. See [Values not known at policy time](#values-not-known-at-policy-time). |
 
 A rule with no predicates denies every matching resource (that is how
@@ -79,8 +80,41 @@ A rule with no predicates denies every matching resource (that is how
 
 The value written in `require_values`/`forbid_values` is compared with the
 prop's value as text (`443` equals `"443"`). A value may carry a prefix:
-`prefix:public-`, `contains:admin`, or `exact:nonempty` (to match those words
-literally). Two values are special:
+
+| Matcher | Matches |
+| --- | --- |
+| `prefix:public-` | text starting with `public-` |
+| `contains:admin` | text containing `admin` |
+| `glob:web-*` | text matching the glob (`*` any run of characters) |
+| `wider_than:/8` | a CIDR block wider (a shorter prefix) than /8, IPv4 or IPv6: `0.0.0.0/0`, `10.0.0.0/7`, `::/0` |
+| `wider_than:/8,/32` | the same, with its own length for IPv6: wider than /8 for IPv4, wider than /32 for IPv6 |
+| `cidr_in:10.0.0.0/8` | a CIDR block (or address) inside `10.0.0.0/8`; never a block of the other family |
+| `exact:nonempty` | the words `nonempty`, `glob:x` and so on, literally |
+
+The CIDR matchers read the prop's text as a block: a bare address is a single
+host (`/32` or `/128`), except `0.0.0.0` and `::`, which count as `/0`. Text
+that is not an address (a tag, a security group id) never matches them, so a
+`forbid` passes it and a `require` fails it. A value not known at policy time
+(`"${ref.peer.ip}/32"`) fails closed, as below. A malformed matcher
+(`wider_than:8`, `cidr_in:10.0.0.0` without a length) is an error when the
+policy loads, never a rule that silently matches nothing.
+
+```dcf
+"no-wide-ingress" {
+  kinds = ["do.firewall"]
+  each.inbound_rules {
+    forbid_any { source_addresses = ["wider_than:/16,/48"] }
+  }
+}
+"admin-from-office" {
+  kinds = ["aws.security_group"]
+  each.ingress {
+    require { cidr = "cidr_in:198.51.100.0/24" }
+  }
+}
+```
+
+Two values are special:
 
 | Value | `require { x = ... }` | `forbid { x = ... }` |
 | --- | --- | --- |
@@ -165,8 +199,28 @@ each.outbound_rules {
 Equality is field by field: lists compare as sets (order and duplicates do not
 matter), a scalar equals a one-element list, scalars compare as text, and a
 field that is missing on one side equals `""`, `[]` or `{}` on the other. Any
-other extra field makes the item differ. An entry names one exact item, so a
-rule for several ports needs one entry per port.
+other extra field makes the item differ.
+
+A value in an entry may be a [matcher](#matching-values), so one entry can
+cover a family of items:
+
+```dcf
+each.inbound_rules {
+  allow_only = [
+    { protocol = tcp, ports = "glob:22*", source_addresses = ["cidr_in:10.0.0.0/8"] },
+    { protocol = tcp, ports = "443", source_addresses = ["0.0.0.0/0", "::/0"] },
+  ]
+}
+```
+
+With patterns, a list field fits when every element of the item matches some
+element of the entry and every element of the entry is matched by some
+element of the item: `["10.1.0.0/16", "10.2.0.0/16"]` fits
+`["cidr_in:10.0.0.0/8"]`, `["10.1.0.0/16", "0.0.0.0/0"]` does not, and `[]`
+does not either. Patterns are read on the entry side only: an item whose
+value happens to start with `glob:` is compared as text. Use `exact:` in an
+entry for a literal value that looks like a matcher. Without patterns, an
+entry names one exact item, as before.
 
 ### `except`: allowlists
 
@@ -206,6 +260,60 @@ change in place, shown as `-/+` in plans; see
 Destroys and replacements in a stack named by `teardown_stacks` pass every
 change rule. A violation names the action:
 `[DENY] protect-data (do.spaces_bucket @ data [destroy]): ...` (`"action": "destroy"` in JSON).
+
+### `when`: change rules for some resources
+
+```dcf
+rules {
+  "protected-tag" {
+    changes { forbid = ["destroy"] }
+    when { tags = ["protected", "prefix:keep-"] }
+  }
+  "big-gold-volumes" {
+    kinds = ["cloud.volume"]
+    changes { forbid = ["replace", "destroy"] }
+    when {
+      props.size = "prefix:1"
+      props.meta.tier = gold
+    }
+  }
+}
+```
+
+`when` limits a change rule to the resources it describes:
+
+- `tags` (a string or a list): the resource's `tags` prop holds one of them.
+  `tags` may be a list (`["web", "protected"]`) or a table, where a key
+  (`protected`) or `key=value` (`env=prod`) counts as a tag. Each entry may
+  be a [matcher](#matching-values).
+- `props.<path> = value`: the prop matches, with the semantics of `require`
+  (dotted paths reach into tables; a list of values means any of them).
+- Every condition must hold. A resource outside the scope passes the rule.
+
+Which props are checked depends on the action:
+
+| Action | Props `when` sees |
+| --- | --- |
+| `create` | the desired props (the stack file) |
+| `update`, `replace`, `move`, `drift_repair` | the props stored in state for the object as it is now |
+| `destroy` | the stored props |
+
+So a protected resource can't be destroyed by first dropping its tag: removing
+the resource, or editing away the tag in the same change, is still checked
+against what the object carries now. Only stored props count; dam never falls
+back to the new config for an existing object.
+
+When the props aren't known (no state store where the check runs, no stored
+row, a value only known after apply), the resource counts as in scope and the
+rule applies (fails closed):
+
+```
+[DENY] protected-tag (cloud.vm @ d [destroy]): the plan would destroy this resource, which policy forbids for resources in the rule's `when` scope; its props are not known at policy time (for a saved plan, pass --state ...), so the rule applies
+```
+
+`unknown = "allow"` on the rule skips such resources instead. `dam policy
+check --plan p.json` opens the stack's state (or `--state`) to read the stored
+props; `dam plan/apply/destroy --policy` use the state they run against.
 
 `dam destroy --policy p.dcf` checks the change rules against every resource it
 is about to destroy (`teardown_stacks` and `except` apply) before it deletes

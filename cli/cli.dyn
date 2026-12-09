@@ -85,6 +85,7 @@ fn print_usage() {
   console.println("  dam output    [name] [--stack NAME] [--dcf] [--state PATH]  Print stack outputs (or valid .dcf)")
   console.println("  dam state     list|show|mv|rm|force-unlock [args]           Inspect or manage state entries")
   console.println("  dam state     pull <stack.dcf> [--out F|-] | push <stack.dcf> F [--force]  Copy remote state to or from a file")
+  console.println("  dam state     lock-test <stack.dcf>                        Check the S3 endpoint honours the lock's conditional PUT")
   console.println("  dam workspace show|list|new|select|delete [name]            Isolate state per environment workspace")
   console.println("  dam history   [--state PATH]                                Show apply/refresh/destroy runs")
   console.println("  dam rollback  [snapshot_id] [--list] [--state PATH]         List or restore pre-apply state snapshots")
@@ -413,9 +414,20 @@ fn print_gate_report(arena: *mem.Arena, rep: *const core.PolicyReport, json_out:
 
 // Evaluates the change rules of `ps` against `plan` and prints the report
 // merged with the static one. Returns 3 when a rule denies.
-fn run_change_gate(arena: *mem.Arena, stack_name: str, plan: *const core.StackPlan, ps: *const core.PolicySet, static_rep: *const core.PolicyReport, json_out: bool) i32 {
+fn run_change_gate(
+  arena: *mem.Arena,
+  store: *const core.StateStore,
+  stack: *const core.StackSpec,
+  cli_vars: []const core.KvPair,
+  vars_file: *const dcf.Value,
+  plan: *const core.StackPlan,
+  ps: *const core.PolicySet,
+  static_rep: *const core.PolicyReport,
+  json_out: bool,
+) i32 {
   if core.policy_change_rule_count(ps) == 0 { return 0 }
-  crep := core.evaluate_change_policy(arena, stack_name, core.plan_policy_changes(arena, plan), ps)
+  changes := core.attach_change_props(arena, core.plan_policy_changes(arena, plan), store, stack, cli_vars, vars_file, ps)
+  crep := core.evaluate_change_policy(arena, stack.name, changes, ps)
   merged := core.merge_policy_reports(arena, static_rep, &crep)
   print_gate_report(arena, &merged, json_out)
   if !merged.ok { return 3 }
@@ -497,7 +509,19 @@ fn cmd_policy(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   rep := core.evaluate_policy_for_stack(arena, &loaded.stack, cli_vars, vars_file, &ps)
   if plan_path.len > 0 {
-    crep := core.evaluate_change_policy(arena, loaded.stack.name, core.saved_plan_policy_changes(arena, &pf), &ps)
+    changes := core.saved_plan_policy_changes(arena, &pf)
+    if core.policy_change_rules_need_props(&ps) {
+      // `when` scopes read the stored props of what the plan changes; without
+      // the state, those rules apply (fail closed).
+      st_store := core.StateStore{}
+      db_path := resolve_state_path(arena, rest, loaded.stack.state_path)
+      if fs.exists(db_path) {
+        st_store = core.open_sqlite_store(arena, db_path) catch core.StateStore{}
+      }
+      changes = core.attach_change_props(arena, changes, &st_store, &loaded.stack, cli_vars, vars_file, &ps)
+      if st_store.open { core.close_store(&st_store) }
+    }
+    crep := core.evaluate_change_policy(arena, loaded.stack.name, changes, &ps)
     rep = core.merge_policy_reports(arena, &rep, &crep)
   }
   if has_flag(rest, "--json") || has_flag(rest, "--policy-json") {
@@ -588,7 +612,7 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   if pol_paths.len > 0 {
-    ch_rc := run_change_gate(arena, loaded.stack.name, &plan, &pol_set, &pol_static, has_flag(args, "--policy-json"))
+    ch_rc := run_change_gate(arena, &store, &loaded.stack, cli_vars, vars_file, &plan, &pol_set, &pol_static, has_flag(args, "--policy-json"))
     if ch_rc != 0 {
       if !has_flag(args, "--json") { console.print("{}", core.format_plan(arena, &plan)) }
       console.eprintln("plan rejected by policy change rules (no plan file written)")
@@ -1596,12 +1620,13 @@ fn stack_label(stack: str) str {
 
 fn cmd_state(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len == 0 {
-    console.eprintln("usage: dam state <list|show|mv|rm|pull|push|force-unlock> [args] [--state PATH]")
+    console.eprintln("usage: dam state <list|show|mv|rm|pull|push|force-unlock|lock-test> [args] [--state PATH]")
     return 2
   }
   sub := args[0]
   rest := args[1..]
   if bytes.equal(sub, "pull") { return cmd_state_pull(arena, rest) }
+  if bytes.equal(sub, "lock-test") { return cmd_state_lock_test(arena, rest) }
   if bytes.equal(sub, "push") { return cmd_state_push(arena, rest) }
   db_path := resolve_state_path(arena, rest, "")
   store := core.open_sqlite_store(arena, db_path) catch {
@@ -1799,6 +1824,40 @@ fn remote_release(arena: *mem.Arena, x: *RemoteXfer) {
   _ = core.s3_remote_commit_and_unlock(arena, &x.s3, x.tmp, false) catch {}
   core.remote_pg_close(&x.pg)
   _ = fs.remove(x.tmp) catch {}
+}
+
+// `dam state lock-test <stack.dcf>`: does the stack's S3 endpoint honour the
+// conditional PUT (`If-None-Match: *` -> 412) the state lock relies on?
+fn cmd_state_lock_test(arena: *mem.Arena, args: [][]const u8) i32 {
+  pos := positionals(arena, args)
+  if pos.len != 1 || has_flag(args, "--help") || has_flag(args, "-h") {
+    console.eprintln("usage: dam state lock-test <stack.dcf>")
+    console.eprintln("  checks that the stack's S3 state endpoint answers 412 to a conditional PUT")
+    console.eprintln("  (If-None-Match: *) of an existing object, using a temporary key it deletes")
+    if pos.len != 1 { return 2 }
+    return 0
+  }
+  loaded := core.load_stack_file(arena, pos[0])
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  if !bytes.equal(loaded.stack.state_driver, "s3") {
+    console.eprintln("error: stack '{}' has no S3 state backend (state {{ driver = s3, bucket = ... }}); the lock test is for S3-compatible endpoints", loaded.stack.name)
+    return 2
+  }
+  r := core.s3_lock_test(arena, &loaded.stack.state_s3, core.current_workspace(arena))
+  endpoint := loaded.stack.state_s3.endpoint
+  if endpoint.len == 0 { endpoint = "AWS S3" }
+  console.println("lock test on {} ({})", endpoint, r.object)
+  for st in r.steps { console.println("  {}", st) }
+  if !r.cleaned { console.eprintln("warning: the temporary object {} is left behind; delete it by hand", r.object) }
+  if r.ok {
+    console.println("lock test PASSED: the endpoint honours If-None-Match: *, so dam's S3 state lock works")
+    return 0
+  }
+  console.eprintln("lock test FAILED: {}", r.error)
+  return 1
 }
 
 fn cmd_state_pull(arena: *mem.Arena, args: [][]const u8) i32 {

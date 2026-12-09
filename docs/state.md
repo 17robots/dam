@@ -105,6 +105,22 @@ state the credentials are needed to read. A literal value (`access_key = AKIA...
 when the stack loads. Resolved credentials stay in memory: they are never written to state,
 plan files or logs, and errors name the secret, never its value.
 
+### Checking the lock: `dam state lock-test`
+
+The lock is only as good as the endpoint's support for conditional writes. AWS S3 and Cloudflare R2 answer a conditional `PUT` of an existing key with `412 Precondition Failed`; some S3-compatible servers ignore `If-None-Match` and overwrite, so two runs would both "hold" the lock. Check an endpoint before you trust it:
+
+```bash
+$ dam state lock-test infra/prod.dcf
+lock test on https://s3.us-east-1.amazonaws.com (prod/state.db.locktest-4242-1765300000)
+  conditional PUT of a new object: HTTP 200 (created)
+  conditional PUT of the existing object: HTTP 412 (refused, as a lock needs)
+  read back: the object is unchanged
+  deleted the temporary object: HTTP 204
+lock test PASSED: the endpoint honours If-None-Match: *, so dam's S3 state lock works
+```
+
+It writes a temporary key next to the state key (`<key>.locktest-<pid>-<time>`, so it needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` there, like the lock itself), never touches the state or `.lock` objects, and deletes the key whatever the result (a warning names it if the delete fails). It exits 0 when the second write gets `412`, 1 when the endpoint overwrites (`2xx`) or answers anything else, and 2 when the stack has no S3 `state` block. `scripts/smoke_engine_fixes.sh` runs it against `tests/mock_s3.py` in both modes.
+
 Commands such as `dam output` read the local copy. To refresh it, or to copy the remote state elsewhere:
 
 ```bash

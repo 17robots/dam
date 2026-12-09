@@ -1,0 +1,247 @@
+// CIDR matchers for policy values: `wider_than:/N` (or `/N,/M` with a separate
+// IPv6 length) and `cidr_in:<cidr>`. See docs/policy.md ("Matching values").
+
+use "core/bytes"
+
+// An IPv4 or IPv6 network: `addr` holds 4 or 16 meaningful bytes.
+pub struct PolCidr {
+  ok: bool,
+  v6: bool,
+  addr: [16]u8,
+  prefix: usize,
+}
+
+fn pcidr_digit_val(c: u8) isize {
+  if c >= '0' && c <= '9' { return c - '0' }
+  if c >= 'a' && c <= 'f' { return #cast(isize, c - 'a') + 10 }
+  if c >= 'A' && c <= 'F' { return #cast(isize, c - 'A') + 10 }
+  return -1
+}
+
+// Parses a decimal integer of 1..3 digits with no sign and no leading zeros
+// beyond a lone "0"; -1 when `s` is not one.
+fn pcidr_dec(s: str) isize {
+  if s.len == 0 || s.len > 3 { return -1 }
+  if s.len > 1 && s[0] == '0' { return -1 }
+  n: isize = 0
+  for c in s {
+    if c < '0' || c > '9' { return -1 }
+    n = n * 10 + (c - '0')
+  }
+  return n
+}
+
+// Dotted-quad IPv4 into out[at..at+4]. False when `s` is not one.
+fn pcidr_parse_v4(s: str, out: []u8, at: usize) bool {
+  part: usize = 0
+  start: usize = 0
+  i: usize = 0
+  for i <= s.len {
+    if i == s.len || s[i] == '.' {
+      if part >= 4 { return false }
+      n := pcidr_dec(s[start..i])
+      if n < 0 || n > 255 { return false }
+      out[at + part] = #cast(u8, n)
+      part += 1
+      start = i + 1
+    }
+    i += 1
+  }
+  return part == 4
+}
+
+// One IPv6 hex group (1..4 hex digits); -1 when not one.
+fn pcidr_hex16(s: str) isize {
+  if s.len == 0 || s.len > 4 { return -1 }
+  n: isize = 0
+  for c in s {
+    d := pcidr_digit_val(c)
+    if d < 0 { return -1 }
+    n = n * 16 + d
+  }
+  return n
+}
+
+// Parses an IPv6 address (with `::` compression and an optional trailing
+// dotted IPv4) into `out`. False when `s` is not one.
+fn pcidr_parse_v6(s: str, out: []u8) bool {
+  if s.len < 2 { return false }
+  for i in 0..16 { out[i] = 0 }
+  // Split at the one `::`, if any.
+  dc: isize = -1
+  i: usize = 0
+  for i + 1 < s.len {
+    if s[i] == ':' && s[i + 1] == ':' {
+      if dc >= 0 { return false }
+      dc = #cast(isize, i)
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  head: str = s
+  tail: str = ""
+  if dc >= 0 {
+    d := #cast(usize, dc)
+    head = s[..d]
+    tail = s[d + 2..]
+  }
+  hb: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  tb: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  hn := pcidr_groups(head, hb[..], dc < 0)
+  if hn < 0 { return false }
+  tn := pcidr_groups(tail, tb[..], true)
+  if tn < 0 { return false }
+  if dc < 0 {
+    if hn != 16 { return false }
+    for k in 0..16 { out[k] = hb[k] }
+    return true
+  }
+  if tail.len == 0 { tn = 0 }
+  if hn + tn > 14 { return false }
+  for k in 0..#cast(usize, hn) { out[k] = hb[k] }
+  tu := #cast(usize, tn)
+  for k in 0..tu { out[16 - tu + k] = tb[k] }
+  return true
+}
+
+// Parses colon-separated hex groups (the last may be a dotted IPv4 when
+// `v4_last` is set) into `out`; the number of bytes written, or -1.
+fn pcidr_groups(s: str, out: []u8, v4_last: bool) isize {
+  if s.len == 0 { return 0 }
+  n: usize = 0
+  start: usize = 0
+  i: usize = 0
+  for i <= s.len {
+    if i == s.len || s[i] == ':' {
+      g := s[start..i]
+      if i == s.len && v4_last && bytes.contains(g, ".") {
+        if n + 4 > 16 { return -1 }
+        if !pcidr_parse_v4(g, out, n) { return -1 }
+        n += 4
+      } else {
+        v := pcidr_hex16(g)
+        if v < 0 || n + 2 > 16 { return -1 }
+        out[n] = #cast(u8, v / 256)
+        out[n + 1] = #cast(u8, v % 256)
+        n += 2
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  return #cast(isize, n)
+}
+
+// Parses "a.b.c.d/N", "x::y/N" or a bare address (a host: /32 or /128, except
+// the unspecified addresses 0.0.0.0 and ::, which many APIs read as "any" and
+// so count as /0).
+pub fn pol_parse_cidr(s: str) PolCidr {
+  out := PolCidr{}
+  if s.len == 0 { return out }
+  slash: usize = s.len
+  for i in 0..s.len {
+    if s[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  host := s[..slash]
+  v6 := bytes.contains(host, ":")
+  if v6 {
+    if !pcidr_parse_v6(host, out.addr[..]) { return out }
+  } else {
+    if !pcidr_parse_v4(host, out.addr[..], 0) { return out }
+  }
+  max: usize = 32
+  if v6 { max = 128 }
+  prefix := max
+  if slash < s.len {
+    n := pcidr_dec(s[slash + 1..])
+    if n < 0 || #cast(usize, n) > max { return out }
+    prefix = #cast(usize, n)
+  } else {
+    zero := true
+    nb: usize = 4
+    if v6 { nb = 16 }
+    for k in 0..nb {
+      if out.addr[k] != 0 { zero = false }
+    }
+    if zero { prefix = 0 }
+  }
+  out.ok = true
+  out.v6 = v6
+  out.prefix = prefix
+  return out
+}
+
+// True when network `inner` lies inside network `outer` (same family).
+pub fn pol_cidr_within(inner: *const PolCidr, outer: *const PolCidr) bool {
+  if !inner.ok || !outer.ok || inner.v6 != outer.v6 { return false }
+  if inner.prefix < outer.prefix { return false }
+  full := outer.prefix / 8
+  for k in 0..full {
+    if inner.addr[k] != outer.addr[k] { return false }
+  }
+  rem := outer.prefix % 8
+  if rem > 0 {
+    // The top `rem` bits, without a shift that overflows a u8.
+    low: u8 = 0xFF >> #cast(u8, rem)
+    mask: u8 = 0xFF ^ low
+    if (inner.addr[full] & mask) != (outer.addr[full] & mask) { return false }
+  }
+  return true
+}
+
+// The two lengths of `wider_than:/N` or `wider_than:/N,/M` (IPv4, IPv6). A
+// single length applies to both families. ok=false when malformed.
+pub struct PolWider {
+  ok: bool,
+  v4: usize,
+  v6: usize,
+}
+
+pub fn pol_parse_wider(arg: str) PolWider {
+  out := PolWider{}
+  comma: usize = arg.len
+  for i in 0..arg.len {
+    if arg[i] == ',' {
+      comma = i
+      break
+    }
+  }
+  a := arg[..comma]
+  if a.len < 2 || a[0] != '/' { return out }
+  n4 := pcidr_dec(a[1..])
+  if n4 < 0 || n4 > 32 { return out }
+  out.v4 = #cast(usize, n4)
+  out.v6 = out.v4
+  if comma < arg.len {
+    b := arg[comma + 1..]
+    if b.len < 2 || b[0] != '/' { return out }
+    n6 := pcidr_dec(b[1..])
+    if n6 < 0 || n6 > 128 { return out }
+    out.v6 = #cast(usize, n6)
+  }
+  out.ok = true
+  return out
+}
+
+// `wider_than:` match: `actual` is a CIDR (or address) whose prefix is
+// shorter than the length for its family. Text that is not a CIDR never matches.
+pub fn pol_wider_than(actual: str, arg: str) bool {
+  w := pol_parse_wider(arg)
+  if !w.ok { return false }
+  c := pol_parse_cidr(actual)
+  if !c.ok { return false }
+  if c.v6 { return c.prefix < w.v6 }
+  return c.prefix < w.v4
+}
+
+// `cidr_in:` match: `actual` is a CIDR (or address) inside network `outer`.
+pub fn pol_cidr_in(actual: str, outer: str) bool {
+  o := pol_parse_cidr(outer)
+  if !o.ok { return false }
+  c := pol_parse_cidr(actual)
+  return pol_cidr_within(&c, &o)
+}

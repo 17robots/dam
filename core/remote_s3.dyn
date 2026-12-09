@@ -511,6 +511,103 @@ pub fn s3_force_unlock(arena: *mem.Arena, cfg: *const StateS3Config, workspace: 
   if !del.ok && del.status != 404 { fail .InvalidInput }
 }
 
+// Result of `dam state lock-test`: whether the endpoint honours the
+// conditional PUT dam's state lock relies on.
+pub struct S3LockTest {
+  ok: bool,
+  // The temporary object tested (s3://bucket/key).
+  object: str,
+  // One line per step, for the report.
+  steps: []str,
+  // Why it failed ("" when ok); `cleaned` is false when the temporary object
+  // could not be deleted.
+  error: str,
+  cleaned: bool,
+}
+
+// Checks that the stack's S3 endpoint honours `If-None-Match: *`: a create of
+// a fresh temporary key must succeed, and a second conditional PUT of the same
+// key must answer 412 and leave the object as it was. The temporary key (next
+// to the state key, `<key>.locktest-<pid>-<time>`) is deleted afterwards. An
+// endpoint that ignores the header would let two dam runs both "take" the lock.
+pub fn s3_lock_test(arena: *mem.Arena, cfg: *const StateS3Config, workspace: str) S3LockTest {
+  steps := array.make<str>(arena)
+  if cfg.bucket.len == 0 { return S3LockTest{ error: "the stack has no S3 state backend (state { driver = s3, bucket = ... })", cleaned: true } }
+  empty_e: []u8
+  ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
+  sk := process.environment(arena, "AWS_SECRET_ACCESS_KEY") catch empty_e
+  if ak.len == 0 || sk.len == 0 {
+    return S3LockTest{ error: "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set", cleaned: true }
+  }
+  eff_key := cfg.key
+  if eff_key.len == 0 { eff_key = "dam/state.db" }
+  if workspace.len > 0 && !bytes.equal(workspace, "default") {
+    eff_key = strings.format(arena, "workspaces/{}/{}", workspace, eff_key)
+  }
+  reg := cfg.region
+  if reg.len == 0 { reg = "us-east-1" }
+  conn := S3StateConn{
+    enabled: true,
+    bucket: cfg.bucket,
+    key: eff_key,
+    region: reg,
+    endpoint: cfg.endpoint,
+    access_key: ak,
+    secret_key: sk,
+  }
+  test_key := strings.format(arena, "{}.locktest-{}-{}", eff_key, process.process_id(), now_unix_secs())
+  obj := strings.format(arena, "s3://{}/{}", conn.bucket, test_key)
+  first := strings.format(arena, "{{\"holder\":\"dam-lock-test-{}\",\"try\":1}}", process.process_id())
+  second := strings.format(arena, "{{\"holder\":\"dam-lock-test-{}\",\"try\":2}}", process.process_id())
+
+  out := S3LockTest{ object: obj }
+  p1 := s3_signed_request_opts(arena, &conn, "PUT", test_key, first, true)
+  if !p1.ok {
+    out.error = strings.format(arena, "creating {} with If-None-Match: * failed: HTTP {} (needs s3:PutObject)", obj, p1.status)
+    if p1.status == 0 { out.error = strings.format(arena, "creating {} failed: {}", obj, p1.body) }
+    array.push(&steps, strings.format(arena, "conditional PUT of a new object: HTTP {} (expected 2xx)", p1.status))
+    // Nothing should exist; delete anyway in case the endpoint stored it.
+    d := s3_signed_request(arena, &conn, "DELETE", test_key, "")
+    out.cleaned = d.ok || d.status == 404
+    out.steps = steps.items
+    return out
+  }
+  array.push(&steps, strings.format(arena, "conditional PUT of a new object: HTTP {} (created)", p1.status))
+  p2 := s3_signed_request_opts(arena, &conn, "PUT", test_key, second, true)
+  if p2.status == 412 {
+    array.push(&steps, "conditional PUT of the existing object: HTTP 412 (refused, as a lock needs)")
+  } else if p2.ok {
+    array.push(&steps, strings.format(arena, "conditional PUT of the existing object: HTTP {} (accepted: the endpoint ignores If-None-Match)", p2.status))
+    out.error = "the endpoint accepted a conditional PUT (If-None-Match: *) of an existing object instead of answering 412, so dam's state lock would not stop two concurrent runs"
+  } else {
+    array.push(&steps, strings.format(arena, "conditional PUT of the existing object: HTTP {} (expected 412)", p2.status))
+    out.error = strings.format(arena, "the endpoint answered HTTP {} to a conditional PUT (If-None-Match: *) of an existing object, not 412; dam's state lock needs 412", p2.status)
+  }
+  if out.error.len == 0 {
+    g := s3_signed_request(arena, &conn, "GET", test_key, "")
+    if g.status == 200 {
+      if !bytes.equal(trim_ascii(g.body), first) {
+        array.push(&steps, "read back: the object changed although the PUT was refused")
+        out.error = "the endpoint answered 412 but replaced the object anyway"
+      } else {
+        array.push(&steps, "read back: the object is unchanged")
+      }
+    } else {
+      array.push(&steps, strings.format(arena, "read back: HTTP {} (not checked)", g.status))
+    }
+  }
+  d := s3_signed_request(arena, &conn, "DELETE", test_key, "")
+  out.cleaned = d.ok || d.status == 404
+  if out.cleaned {
+    array.push(&steps, strings.format(arena, "deleted the temporary object: HTTP {}", d.status))
+  } else {
+    array.push(&steps, strings.format(arena, "could not delete the temporary object: HTTP {} (delete {} by hand)", d.status, obj))
+  }
+  out.steps = steps.items
+  out.ok = out.error.len == 0
+  return out
+}
+
 // --- Workspace management (`.dam/workspace`) ---
 
 pub fn current_workspace(arena: *mem.Arena) str {

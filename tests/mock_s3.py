@@ -9,6 +9,10 @@ Test control:
   POST /_ctl {"fail_get": N}  GETs of non-lock objects answer HTTP N (0 = off)
   POST /_ctl {"deny_missing": true}  GETs of missing objects answer 403, as S3 does
                               for credentials without s3:ListBucket
+  POST /_ctl {"ignore_if_none_match": true}  PUT ignores If-None-Match (an endpoint
+                              whose lock would not work)
+  POST /_ctl {"if_none_match_status": N}  conditional PUTs of existing objects answer N
+  GET  /_keys                 the stored keys, as a JSON list
   GET  /_has/<bucket>/<key>   200 if the object exists, else 404
   GET  /_last_key             the access key id of the last signed request
 """
@@ -18,7 +22,7 @@ import sys
 
 port = int(sys.argv[1])
 store = {}
-ctl = {"fail_get": 0, "deny_missing": False}
+ctl = {"fail_get": 0, "deny_missing": False, "ignore_if_none_match": False, "if_none_match_status": 412}
 
 
 last = {"key": ""}
@@ -36,6 +40,9 @@ class H(http.server.BaseHTTPRequestHandler):
             self._reply(200, last["key"].encode())
             return
         note_key(self.headers)
+        if self.path == "/_keys":
+            self._reply(200, json.dumps(sorted(store)).encode())
+            return
         if self.path.startswith("/_has/"):
             key = self.path[len("/_has"):]
             self._reply(200 if key in store else 404)
@@ -54,8 +61,8 @@ class H(http.server.BaseHTTPRequestHandler):
         note_key(self.headers)
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
-        if self.headers.get("If-None-Match") == "*" and self.path in store:
-            self._reply(412)
+        if self.headers.get("If-None-Match") == "*" and self.path in store and not ctl["ignore_if_none_match"]:
+            self._reply(ctl["if_none_match_status"])
             return
         store[self.path] = body
         self._reply(200)

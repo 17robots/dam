@@ -12,6 +12,10 @@
 #      exits 3) and the new one works; a wrong `pin` fails the apply;
 #   5. destroying the connector revokes it on the gateway; an older door is refused
 #      before it starts when TLS or connector props are set.
+#   (4c, before 5) a door.token client token: minted with its roles (checked with /v1/whoami), kept
+#      out of state, a description change is in place, a roles change replaces it (the
+#      old token stops working), a token revoked on the gateway is minted again, and
+#      destroying it revokes it.
 #
 # Usage: scripts/smoke_door_connectors.sh [path/to/dam]   (providers beside dam)
 #   DOOR_BIN=/path/to/door picks the door binary (default: `door` on PATH). Prints SKIP
@@ -146,6 +150,21 @@ resources {
     path = "secrets/vpc-a.token"
     content = "\${ref.vpc.token}"
   }
+  ship {
+    kind = "door.token"
+    server = "\${ref.door.addr}"
+    token = "\${input.door_token}"
+    ca = "tls/cert.pem"
+    subject = "log-shipper-a"
+    roles = [$TOK_ROLES]
+    ttl = "1h"
+    description = "$TOK_DESC"
+  }
+  ship_token {
+    kind = "local.file"
+    path = "secrets/ship.token"
+    content = "\${ref.ship.token}"
+  }
 }
 outputs {
   door_addr = "\${ref.door.addr}"
@@ -155,6 +174,8 @@ outputs {
 EOF
 }
 
+TOK_ROLES='"log-shipper"'
+TOK_DESC="shipper"
 echo "### 1. TLS gateway, connector and via target"
 write_stack 1 "\${ref.door.tls_pin}"
 PLAN1="$(dam plan ./infra.dcf)" || { echo "$PLAN1" >&2; fail "first plan"; }
@@ -268,6 +289,45 @@ for _ in $(seq 1 400); do
   sleep 0.1
 done
 api /v1/connectors | grep -F '"connected":true' >/dev/null || { cat connector2.log >&2; fail "the connector did not link in again after the gateway restart"; }
+
+echo "### 4c. door.token client tokens"
+whoami() { curl -sS -o /dev/null -w '%{http_code}' --cacert "$TMPD/stack/tls/cert.pem" -H "Authorization: Bearer $1" "https://127.0.0.1:$P_API/v1/whoami"; }
+ST1="$(cat secrets/ship.token)"
+[ -n "$ST1" ] || fail "the door.token did not reach the downstream local.file"
+[ "$(whoami "$ST1")" = 200 ] || fail "the minted token is not accepted"
+curl -fsS --cacert tls/cert.pem -H "Authorization: Bearer $ST1" "https://127.0.0.1:$P_API/v1/whoami" | grep -F '"subject":"log-shipper-a","roles":"log-shipper","admin":false' >/dev/null || fail "the token has the wrong subject or roles"
+assert_not_in_state "$ST1" "door.token"
+if dam state show ship | grep -F "$ST1" >/dev/null; then fail "the door.token value is in dam state show"; fi
+TID1="$(dam state show ship | grep -oE 'dtok_[0-9a-f]+' | head -1)"
+[ -n "$TID1" ] || { dam state show ship >&2; fail "no token id in state"; }
+api /v1/tokens | grep -F "\"id\":\"$TID1\"" >/dev/null || fail "token $TID1 is not on the gateway"
+
+TOK_DESC="shipper, renamed"
+write_stack 2 "\${ref.door.tls_pin}"
+dam apply ./infra.dcf > apply_tokdesc.log 2>&1 || { cat apply_tokdesc.log >&2; fail "description update"; }
+grep -F "updated 1" apply_tokdesc.log >/dev/null || { cat apply_tokdesc.log >&2; fail "a description change was not one in-place update"; }
+[ "$(cat secrets/ship.token)" = "$ST1" ] || fail "an in-place update changed the token"
+
+TOK_ROLES='"log-shipper", "viewer"'
+write_stack 2 "\${ref.door.tls_pin}"
+dam plan ./infra.dcf | grep -F "ship" | grep -E "replace|-/\+" >/dev/null || { dam plan ./infra.dcf >&2; fail "a roles change does not plan a replacement"; }
+dam apply ./infra.dcf > apply_tokroles.log 2>&1 || { cat apply_tokroles.log >&2; fail "roles change apply"; }
+ST2="$(cat secrets/ship.token)"
+[ "$ST2" != "$ST1" ] || fail "a roles change kept the old token"
+[ "$(whoami "$ST1")" = 401 ] || fail "the replaced token still works"
+curl -fsS --cacert tls/cert.pem -H "Authorization: Bearer $ST2" "https://127.0.0.1:$P_API/v1/whoami" | grep -F '"roles":"log-shipper,viewer"' >/dev/null || fail "the new token lacks its roles"
+assert_not_in_state "$ST2" "door.token after replace"
+
+TID2="$(dam state show ship | grep -oE 'dtok_[0-9a-f]+' | head -1)"
+curl -fsS --cacert tls/cert.pem -H "Authorization: Bearer $ADMIN" -X POST -d '{}' "https://127.0.0.1:$P_API/v1/tokens/$TID2/revoke" >/dev/null || fail "revoking the token by hand"
+dam plan ./infra.dcf | grep -F "ship" | grep -E "missing externally|recreate" >/dev/null || { dam plan ./infra.dcf >&2; fail "a revoked token does not plan a new one"; }
+dam apply ./infra.dcf > apply_tokremint.log 2>&1 || { cat apply_tokremint.log >&2; fail "re-mint apply"; }
+ST3="$(cat secrets/ship.token)"
+[ "$ST3" != "$ST2" ] && [ "$(whoami "$ST3")" = 200 ] || fail "the token was not minted again"
+dam plan ./infra.dcf | tail -1 | grep -F "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || { dam plan ./infra.dcf >&2; fail "re-plan after re-mint is not clean"; }
+dam destroy ./infra.dcf --target ship_token > destroy_tok0.log 2>&1 || { cat destroy_tok0.log >&2; fail "destroy --target ship_token"; }
+dam destroy ./infra.dcf --target ship > destroy_tok.log 2>&1 || { cat destroy_tok.log >&2; fail "destroy --target ship"; }
+[ "$(whoami "$ST3")" = 401 ] || fail "destroy did not revoke the token"
 
 echo "### 5. destroy revokes; an older door is refused"
 dam destroy ./infra.dcf --target vpc > destroy1.log 2>&1 || { cat destroy1.log >&2; fail "destroy --target vpc"; }

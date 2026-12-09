@@ -6,6 +6,9 @@
 //                  require_approval?, record_session?, max_session_secs?)
 //   - door.connector (server?, token?, ca?, pin?, name, description?, rotate?) -> the connector's `dcn_`
 //                  token ONLY in ephemeral_outputs (`token`): never in dam's plain state
+//   - door.token (server?, token?, ca?, pin?, roles, subject?, ttl?, no_expiry?, description?, rotate?)
+//                  -> a client token (`door token create`), the raw token ONLY in ephemeral_outputs
+//                  (`token`). Deleting it revokes it; an expired or revoked token is minted again.
 //
 // door 0.4.0 added outbound connectors and TLS. The door.server flags for them (--tls-cert,
 // --tls-key, --connector-port) are version-gated (service_host gate_error): an older door
@@ -40,7 +43,7 @@ const ProviderSchema: []const u8 = schemas.DoorProviderSchemaSrc
 // Props whose change cannot be applied in place, per kind (`GET /info`, see dam's
 // core/replace.dyn). A connector's token can only be minted again by revoking it and
 // creating it anew, which is what a replacement does (delete revokes, create mints).
-const ProviderInfo: []const u8 = "{\"provider\":\"door\",\"replace_on\":{\"door.connector\":[\"name\",\"server\",\"rotate\"]}}"
+const ProviderInfo: []const u8 = "{\"provider\":\"door\",\"credentials\":{\"door.target\":[\"token\"],\"door.connector\":[\"token\"],\"door.token\":[\"token\"]},\"replace_on\":{\"door.connector\":[\"name\",\"server\",\"rotate\"],\"door.token\":[\"subject\",\"roles\",\"ttl\",\"no_expiry\",\"server\",\"rotate\"]}}"
 
 // The first door release with connectors and TLS.
 const ConnectorsSince: str = "0.4.0"
@@ -584,6 +587,168 @@ fn sha256_hex_str(arena: *mem.Arena, data: str) str {
   return hex_lower(arena, d[..])
 }
 
+// --- door.token ---
+
+// door's longest token lifetime (core.MaxTokenTtlSecs in door 0.4.1).
+const MaxTokenTtlSecs: i64 = 31536000
+
+// Seconds in a TTL: a plain number of seconds, or a number with s, m, h, d or w.
+// -1 when malformed.
+pub fn parse_ttl_secs(text: str) i64 {
+  t := svc.trim_ascii(text)
+  if t.len == 0 { return -1 }
+  mult: i64 = 1
+  last := t[t.len - 1]
+  if last < '0' || last > '9' {
+    if last == 's' {
+      mult = 1
+    } else if last == 'm' {
+      mult = 60
+    } else if last == 'h' {
+      mult = 3600
+    } else if last == 'd' {
+      mult = 86400
+    } else if last == 'w' {
+      mult = 604800
+    } else {
+      return -1
+    }
+    t = t[..t.len - 1]
+  }
+  if t.len == 0 || t.len > 12 { return -1 }
+  n: i64 = 0
+  for c in t {
+    if c < '0' || c > '9' { return -1 }
+    n = n * 10 + (c - '0')
+  }
+  return n * mult
+}
+
+// A token id door issued (`dtok_` + hex): safe to put in a request path.
+pub fn valid_token_id(id: str) bool {
+  if !bytes.starts_with(id, "dtok_") || id.len == 5 || id.len > 64 { return false }
+  for c in id[5..] {
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+  }
+  return true
+}
+
+// The door.token request a stack declares.
+pub struct TokenSpec {
+  subject: str,
+  roles: str,
+  // 0: never expires (no_expiry = true).
+  ttl_secs: i64,
+  description: str,
+  error: str,
+}
+
+// Validates door.token props. `address` (the dam address) is the default subject.
+pub fn token_spec(arena: *mem.Arena, props: *const json.Value, address: str) TokenSpec {
+  sp := TokenSpec{ subject: svc.prop_str(arena, props, "subject", address), description: svc.prop_str(arena, props, "description", "") }
+  roles := svc.prop_str_list(arena, props, "roles")
+  if roles.len == 0 {
+    sp.error = "door.token requires props.roles (a role or a list of roles, e.g. roles = [\"log-shipper\"])"
+    return sp
+  }
+  for r in roles {
+    rt := svc.trim_ascii(r)
+    if rt.len == 0 || bytes.contains(rt, ",") || svc.has_control(rt) {
+      sp.error = "door.token: each of props.roles must be one non-empty role name without commas"
+      return sp
+    }
+  }
+  sp.roles = json_list_csv(arena, roles)
+  if sp.subject.len == 0 || svc.has_control(sp.subject) || bytes.starts_with(sp.subject, "dial:") {
+    sp.error = "door.token: props.subject must be one line and must not start with 'dial:' (reserved for dial-certificate callers)"
+    return sp
+  }
+  no_exp := svc.prop_bool(arena, props, "no_expiry", false)
+  ttl_text := svc.prop_str(arena, props, "ttl", "")
+  if no_exp {
+    if ttl_text.len > 0 {
+      sp.error = "door.token: props.ttl and props.no_expiry = true cannot be combined"
+      return sp
+    }
+    sp.ttl_secs = 0
+    return sp
+  }
+  sp.ttl_secs = 86400
+  if ttl_text.len > 0 { sp.ttl_secs = parse_ttl_secs(ttl_text) }
+  if sp.ttl_secs <= 0 || sp.ttl_secs > MaxTokenTtlSecs {
+    sp.error = strings.format(arena, "door.token: props.ttl must be between 1s and 365d ({} seconds), as seconds or with s, m, h, d or w; set no_expiry = true for a token that never expires", MaxTokenTtlSecs)
+  }
+  return sp
+}
+
+pub fn token_create_body(arena: *mem.Arena, sp: *const TokenSpec) str {
+  ttl_part: str = "\"no_expiry\":true"
+  if sp.ttl_secs > 0 { ttl_part = strings.format(arena, "\"ttl_secs\":{}", sp.ttl_secs) }
+  return strings.format(arena, "{{\"subject\":{},\"roles\":{},{}}}", json.write_string(arena, sp.subject), json.write_string(arena, sp.roles), ttl_part)
+}
+
+// The entry for token `id` in a GET /v1/tokens body, or nil.
+pub fn find_token(arena: *mem.Arena, body: str, id: str) *const json.Value {
+  parsed := json.parse(arena, body) catch { return nil }
+  list := json.object_get(parsed, "tokens")
+  if list == nil || !json.is_array(list) { return nil }
+  it := list.first
+  for it != nil {
+    tid := json.get<str>(it, "id") catch ""
+    if bytes.equal(tid, id) { return it }
+    it = it.next
+  }
+  return nil
+}
+
+// A token that still works at `now`: listed, not revoked, not expired.
+pub fn token_live(t: *const json.Value, now: i64) bool {
+  if t == nil { return false }
+  if json.get<bool>(t, "revoked") catch false { return false }
+  exp := json.get<i64>(t, "expires_at") catch 0
+  return exp == 0 || exp > now
+}
+
+fn token_outputs(arena: *mem.Arena, id: str, srv: str, sp: *const TokenSpec, t: *const json.Value) str {
+  subject := sp.subject
+  roles := sp.roles
+  exp: i64 = 0
+  if t != nil {
+    subject = json.get<str>(t, "subject") catch subject
+    roles = json.get<str>(t, "roles") catch roles
+    exp = json.get<i64>(t, "expires_at") catch 0
+  }
+  return strings.format(
+    arena,
+    "\"id\":{},\"server\":{},\"subject\":{},\"roles\":{},\"expires_at\":{},\"description\":{}",
+    json.write_string(arena, id),
+    json.write_string(arena, srv),
+    json.write_string(arena, subject),
+    json.write_string(arena, roles),
+    exp,
+    json.write_string(arena, sp.description),
+  )
+}
+
+struct TokenLookup {
+  entry: *const json.Value,
+  err: str,
+  down: bool,
+}
+
+fn lookup_token(arena: *mem.Arena, cl: *const DoorClient, id: str) TokenLookup {
+  r := door_http(arena, cl, "GET", "/v1/tokens", "")
+  if !r.ok {
+    if gateway_down(&r) { return TokenLookup{ err: r.error, down: true } }
+    return TokenLookup{ err: resp_error(arena, &r) }
+  }
+  return TokenLookup{ entry: find_token(arena, r.body, id) }
+}
+
+fn now_secs() i64 {
+  return time.realtime_now().seconds
+}
+
 // --- Handlers ---
 
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
@@ -599,7 +764,7 @@ fn handle_info(res: *http.Response, _req: *const http.Request, _app: *DoorProvid
 }
 
 fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"door\",\"resources\":[\"door.server\",\"door.target\",\"door.connector\"]}")
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"door\",\"resources\":[\"door.server\",\"door.target\",\"door.connector\",\"door.token\"]}")
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
@@ -689,6 +854,33 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProvide
       return
     }
     try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), connector_outputs(arena, name, cl.server, lk.entry)))
+    return
+  }
+
+  if bytes.equal(kind, "door.token") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    sp := token_spec(arena, props, json.get<str>(parsed, "address") catch "")
+    lk := lookup_token(arena, &cl, pid)
+    if lk.down {
+      // Drift, so the apply checks the token again once its door.server is back up
+      // (an update keeps the token dam stored when it still works).
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, pid), token_outputs(arena, pid, cl.server, &sp, nil)))
+      return
+    }
+    if lk.err.len > 0 {
+      try send_json(res, 502, json_err(arena, lk.err))
+      return
+    }
+    // Revoked, expired or gone: dam's token no longer works, so a new one is minted.
+    if !token_live(lk.entry, now_secs()) {
+      try send_json(res, 200, exists_false(arena, pid))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, pid), token_outputs(arena, pid, cl.server, &sp, lk.entry)))
     return
   }
 
@@ -851,6 +1043,63 @@ fn apply_door(res: *http.Response, req: *const http.Request, is_update: bool) !i
     return
   }
 
+  if bytes.equal(kind, "door.token") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    sp := token_spec(arena, props, json.get<str>(parsed, "address") catch "")
+    if sp.error.len > 0 {
+      try send_json(res, 400, json_err(arena, sp.error))
+      return
+    }
+    if is_update && valid_token_id(pid) {
+      // subject, roles, ttl, no_expiry, server and rotate replace the token (GET /info),
+      // so an update only changes the description or how dam reaches the gateway. The
+      // token is not shown again: dam keeps the one it stored when it was minted.
+      lk := lookup_token(arena, &cl, pid)
+      if lk.err.len > 0 {
+        try send_json(res, 502, json_err(arena, lk.err))
+        return
+      }
+      if token_live(lk.entry, now_secs()) {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, pid), token_outputs(arena, pid, cl.server, &sp, lk.entry)))
+        return
+      }
+    }
+    r := door_http(arena, &cl, "POST", "/v1/tokens", token_create_body(arena, &sp))
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "door.token: {}", resp_error(arena, &r))))
+      return
+    }
+    cr := json.parse(arena, r.body) catch nil
+    tok: str = ""
+    tid: str = ""
+    if cr != nil {
+      tok = json.get<str>(cr, "token") catch ""
+      tid = json.get<str>(cr, "id") catch ""
+    }
+    if tok.len == 0 || !valid_token_id(tid) {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "door server at {} created a token but returned no token or id", cl.server)))
+      return
+    }
+    // The raw token goes ONLY in ephemeral_outputs: dam keeps it encrypted, never in plain state.
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{},\"token_sha256\":{}}},\"ephemeral_outputs\":{{\"token\":{}}}}}",
+      json.write_string(arena, tid),
+      token_outputs(arena, tid, cl.server, &sp, cr),
+      json.write_string(arena, sha256_hex_str(arena, tok)),
+      json.write_string(arena, tok),
+    ),
+    )
+    return
+  }
+
   try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
 }
 
@@ -906,6 +1155,23 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DoorProvi
       r := door_http(arena, &cl, "POST", strings.format(arena, "/v1/connectors/{}/revoke", name), "{}")
       if !r.ok && !(r.reached && r.status == 404) {
         try send_json(res, 502, json_err(arena, strings.format(arena, "door.connector '{}': revoke failed: {}", name, resp_error(arena, &r))))
+        return
+      }
+    }
+  }
+
+  if bytes.equal(kind, "door.token") {
+    // Like a connector, a token that may still work must not leave dam's state until the
+    // gateway confirms it is revoked (or never knew it).
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    if valid_token_id(pid) {
+      r := door_http(arena, &cl, "POST", strings.format(arena, "/v1/tokens/{}/revoke", pid), "{}")
+      if !r.ok && !(r.reached && r.status == 404) {
+        try send_json(res, 502, json_err(arena, strings.format(arena, "door.token '{}': revoke failed: {}", pid, resp_error(arena, &r))))
         return
       }
     }

@@ -6,6 +6,11 @@
 //   - aws.rds_instance   (props: identifier, engine?, instance_class?, allocated_storage?,
 //                                master_username?, master_password?, region?, endpoint?)
 //   - aws.route53_record (props: zone_id, name, type?, value, ttl?, endpoint?)
+//   - aws.security_group / aws.default_security_group: ingress/egress rules are kept
+//     exactly as declared (an undeclared list is left alone on aws.security_group;
+//     the default group's lists default to empty, so its rules are stripped)
+//   - data aws.ami, aws.ssm_parameter (e.g. the latest AMI id from AWS's public parameters)
+// Pure form builders and rule parsing live in ec2.dyn.
 
 use "core/bytes"
 use "core/crypto/hmac"
@@ -39,7 +44,7 @@ const ProviderSchema: []const u8 = schemas.AwsProviderSchemaSrc
 // Props whose change forces a replacement. Kinds whose create is not idempotent and that have no
 // in-place update (rds_instance, vpc, subnet, internet_gateway) replace on any change, so an update
 // never re-runs the create and leaves a duplicate behind.
-const ProviderInfo: []const u8 = "{\"provider\":\"aws\",\"replace_on\":{\"aws.s3_bucket\":[\"bucket\"],\"aws.iam_role\":[\"name\"],\"aws.ecr_repository\":[\"name\"],\"aws.ec2_instance\":[\"ami\",\"instance_type\",\"key_name\",\"subnet_id\",\"user_data\",\"desk_server\",\"desk_token\",\"desk_labels\"],\"aws.rds_instance\":[\"*\"],\"aws.vpc\":[\"*\"],\"aws.subnet\":[\"*\"],\"aws.internet_gateway\":[\"*\"],\"aws.route53_record\":[\"zone_id\",\"name\",\"type\"],\"aws.iam_role_policy\":[\"role_name\",\"policy_name\"],\"aws.nat_gateway\":[\"subnet_id\",\"allocation_id\",\"connectivity_type\"],\"aws.alb\":[\"name\",\"scheme\",\"subnets\",\"type\"]}}"
+const ProviderInfo: []const u8 = "{\"provider\":\"aws\",\"credentials\":{\"*\":[\"access_key\",\"secret_key\",\"session_token\"]},\"replace_on\":{\"aws.s3_bucket\":[\"bucket\"],\"aws.iam_role\":[\"name\"],\"aws.ecr_repository\":[\"name\"],\"aws.ec2_instance\":[\"ami\",\"instance_type\",\"key_name\",\"subnet_id\",\"user_data\",\"desk_server\",\"desk_token\",\"desk_labels\",\"root_volume\",\"associate_public_ip\",\"ipv6_address_count\"],\"aws.security_group\":[\"name\",\"description\",\"vpc_id\"],\"aws.default_security_group\":[\"vpc_id\"],\"aws.rds_instance\":[\"*\"],\"aws.vpc\":[\"*\"],\"aws.subnet\":[\"*\"],\"aws.internet_gateway\":[\"*\"],\"aws.route53_record\":[\"zone_id\",\"name\",\"type\"],\"aws.iam_role_policy\":[\"role_name\",\"policy_name\"],\"aws.nat_gateway\":[\"subnet_id\",\"allocation_id\",\"connectivity_type\"],\"aws.alb\":[\"name\",\"scheme\",\"subnets\",\"type\"]}}"
 
 aws_routes: [7]http.Route<AwsApp> = [
   http.get("/health", handle_health),
@@ -336,7 +341,7 @@ fn handle_info(res: *http.Response, _req: *const http.Request, _app: *AwsApp) !i
 }
 
 fn handle_health(res: *http.Response, _req: *const http.Request, _app: *AwsApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"aws\",\"sigv4\":true,\"resources\":[\"aws.vpc\",\"aws.subnet\",\"aws.security_group\",\"aws.iam_role\",\"aws.internet_gateway\",\"aws.route_table\",\"aws.iam_role_policy\",\"aws.s3_bucket\",\"aws.ec2_instance\",\"aws.rds_instance\",\"aws.route53_record\",\"aws.nat_gateway\",\"aws.ecr_repository\",\"aws.alb\"]}")
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"aws\",\"sigv4\":true,\"resources\":[\"aws.vpc\",\"aws.subnet\",\"aws.security_group\",\"aws.iam_role\",\"aws.internet_gateway\",\"aws.route_table\",\"aws.iam_role_policy\",\"aws.s3_bucket\",\"aws.ec2_instance\",\"aws.rds_instance\",\"aws.route53_record\",\"aws.nat_gateway\",\"aws.ecr_repository\",\"aws.alb\",\"aws.default_security_group\"],\"data\":[\"aws.ami\",\"aws.ssm_parameter\"]}")
 }
 
 // True when AWS answered that the object does not exist: HTTP 404, or a 4xx
@@ -365,6 +370,87 @@ fn send_read_missing(res: *http.Response, arena: *mem.Arena, r: *const AwsHttpRe
     return
   }
   try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: {}", kind, id, aws_failure_detail(arena, r))))
+}
+
+fn ec2_endpoint(arena: *mem.Arena, creds: *const AwsCreds, ep: str) str {
+  if ep.len > 0 { return ep }
+  return strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+}
+
+fn ec2_call(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, form: str) AwsHttpResp {
+  return aws_signed_request(arena, curl_bin, creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+}
+
+// One EC2 call that must succeed: "" or the error text.
+fn ec2_must(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, what: str, form: str) str {
+  r := ec2_call(arena, curl_bin, creds, url, form)
+  if r.ok { return "" }
+  return strings.format(arena, "{} failed: {}", what, aws_failure_detail(arena, &r))
+}
+
+fn sg_describe(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, gid: str, r: *AwsHttpResp) SgLive {
+  form: str = "Action=DescribeSecurityGroups&Version=2016-11-15"
+  if gid.len > 0 { form = strings.format(arena, "Action=DescribeSecurityGroups&GroupId.1={}&Version=2016-11-15", url_encode(arena, gid)) }
+  r.* = ec2_call(arena, curl_bin, creds, url, form)
+  if !r.ok {
+    none: []SgRule
+    return SgLive{ found: false, group_id: "", vpc_id: "", ingress: none, egress: none }
+  }
+  return sg_live_from_describe(arena, r.body)
+}
+
+fn sg_apply_diff(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, gid: str, dir: str, want: []const SgRule, have: []const SgRule) str {
+  // Revoke first: if authorizing then fails, the group is left narrower, not wider.
+  extra := sg_rules_minus(arena, have, want)
+  if extra.len > 0 {
+    action := strings.format(arena, "RevokeSecurityGroup{}", dir)
+    e := ec2_must(arena, curl_bin, creds, url, strings.format(arena, "{} on {}", action, gid), sg_permissions_form(arena, action, gid, extra))
+    if e.len > 0 { return e }
+  }
+  missing := sg_rules_minus(arena, want, have)
+  if missing.len > 0 {
+    action := strings.format(arena, "AuthorizeSecurityGroup{}", dir)
+    e := ec2_must(arena, curl_bin, creds, url, strings.format(arena, "{} on {}", action, gid), sg_permissions_form(arena, action, gid, missing))
+    if e.len > 0 { return e }
+  }
+  return ""
+}
+
+// Brings a group's rules to the declared ones; a direction that is not
+// managed is left alone. "" or the error text.
+fn sg_sync(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, gid: str, ingress: *const SgDecl, egress: *const SgDecl) str {
+  if !ingress.declared && !egress.declared { return "" }
+  dr := AwsHttpResp{ ok: false, status: 0, body: "" }
+  live := sg_describe(arena, curl_bin, creds, url, gid, &dr)
+  if !dr.ok { return strings.format(arena, "DescribeSecurityGroups {} failed: {}", gid, aws_failure_detail(arena, &dr)) }
+  if !live.found { return strings.format(arena, "security group {} not found", gid) }
+  if ingress.declared {
+    e := sg_apply_diff(arena, curl_bin, creds, url, gid, "Ingress", ingress.rules, live.ingress)
+    if e.len > 0 { return e }
+  }
+  if egress.declared {
+    e := sg_apply_diff(arena, curl_bin, creds, url, gid, "Egress", egress.rules, live.egress)
+    if e.len > 0 { return e }
+  }
+  return ""
+}
+
+// True when the live rules differ from the declared ones (managed directions only).
+fn sg_drifted(arena: *mem.Arena, live: *const SgLive, ingress: *const SgDecl, egress: *const SgDecl) bool {
+  if ingress.declared && !bytes.equal(sg_rules_canon(arena, ingress.rules), sg_rules_canon(arena, live.ingress)) { return true }
+  if egress.declared && !bytes.equal(sg_rules_canon(arena, egress.rules), sg_rules_canon(arena, live.egress)) { return true }
+  return false
+}
+
+// The default group's lists are always managed: undeclared means "no rules".
+fn sg_default_decl(arena: *mem.Arena, props: *const json.Value, key: str, self_id: str) SgDecl {
+  d := sg_rules_prop(arena, props, key, self_id)
+  d.declared = true
+  return d
+}
+
+fn sg_outputs(arena: *mem.Arena, gid: str, vpc_id: str, name: str) str {
+  return strings.format(arena, "{{\"id\":{},\"group_id\":{},\"vpc_id\":{},\"name\":{}}}", json.write_string(arena, gid), json.write_string(arena, gid), json.write_string(arena, vpc_id), json.write_string(arena, name))
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
@@ -399,9 +485,8 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.
     form := strings.format(arena, "Action=DescribeInstances&InstanceId.1={}&Version=2016-11-15", url_encode(arena, pid))
     r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     if r.ok && bytes.contains(r.body, pid) && !bytes.contains(r.body, "<name>terminated</name>") {
-      ip := extract_xml_tag(r.body, "<ipAddress>", "</ipAddress>")
-      if ip.len == 0 { ip = extract_xml_tag(r.body, "<privateIpAddress>", "</privateIpAddress>") }
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"ip\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid), json.write_string(arena, ip)))
+      addrs := ec2_addrs(arena, r.body)
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid), ec2_addr_outputs(arena, &addrs)))
       return
     }
     try send_read_missing(res, arena, &r, kind, pid)
@@ -439,8 +524,9 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.
       vid := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
       if vid.len == 0 { vid = pid }
       cidr := extract_xml_tag(r.body, "<cidrBlock>", "</cidrBlock>")
+      v6 := extract_xml_tag(r.body, "<ipv6CidrBlock>", "</ipv6CidrBlock>")
       if vid.len > 0 {
-        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"vpc_id\":{},\"cidr_block\":{}}}}}", json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, cidr)))
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"vpc_id\":{},\"cidr_block\":{},\"ipv6_cidr_block\":{}}}}}", json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, cidr), json.write_string(arena, v6)))
         return
       }
     }
@@ -470,21 +556,26 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.
     return
   }
 
-  if bytes.equal(kind, "aws.security_group") {
-    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
-    form: str = "Action=DescribeSecurityGroups&Version=2016-11-15"
-    if pid.len > 0 {
-      form = strings.format(arena, "Action=DescribeSecurityGroups&GroupId.1={}&Version=2016-11-15", url_encode(arena, pid))
-    }
-    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
-    if r.ok {
-      gid := extract_xml_tag(r.body, "<groupId>", "</groupId>")
+  if bytes.equal(kind, "aws.security_group") || bytes.equal(kind, "aws.default_security_group") {
+    url := ec2_endpoint(arena, &creds, ep)
+    // An empty id (a data lookup) reads the first group the account lists.
+    r := AwsHttpResp{ ok: false, status: 0, body: "" }
+    live := sg_describe(arena, app.curl_bin, &creds, url, pid, &r)
+    if r.ok && live.found {
+      gid := live.group_id
       if gid.len == 0 { gid = pid }
-      if gid.len > 0 {
-        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"group_id\":{}}}}}", json.write_string(arena, gid), json.write_string(arena, gid), json.write_string(arena, gid)))
-        return
+      ingress := sg_rules_prop(arena, props, "ingress", gid)
+      egress := sg_rules_prop(arena, props, "egress", gid)
+      if bytes.equal(kind, "aws.default_security_group") {
+        ingress = sg_default_decl(arena, props, "ingress", gid)
+        egress = sg_default_decl(arena, props, "egress", gid)
       }
+      // Rules the props cannot express are not drift dam can repair; the
+      // apply reports the problem.
+      drifted := ingress.err.len == 0 && egress.err.len == 0 && sg_drifted(arena, &live, &ingress, &egress)
+      name := json.get<str>(props, "name") catch ""
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{}}}", drifted, json.write_string(arena, gid), sg_outputs(arena, gid, live.vpc_id, name)))
+      return
     }
     try send_read_missing(res, arena, &r, kind, pid)
     return
@@ -640,6 +731,33 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.
     return
   }
 
+  if bytes.equal(kind, "aws.ssm_parameter") {
+    pname := json.get<str>(props, "name") catch ""
+    if pname.len == 0 {
+      try send_json(res, 400, json_err(arena, "aws.ssm_parameter requires props.name (e.g. /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id)"))
+      return
+    }
+    url: str = strings.format(arena, "https://ssm.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    body := strings.format(arena, "{{\"Name\":{}}}", json.write_string(arena, pname))
+    r := aws_signed_request_target(arena, app.curl_bin, &creds, "ssm", "POST", url, "application/x-amz-json-1.1", "AmazonSSM.GetParameter", body)
+    if r.ok {
+      sp := ssm_parameter_outputs(arena, pname, r.body)
+      if !sp.ok {
+        try send_json(res, 400, json_err(arena, sp.err))
+        return
+      }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, pname), sp.outputs))
+      return
+    }
+    if !aws_says_not_found(&r) {
+      try send_json(res, 502, json_err(arena, strings.format(arena, "looking up aws.ssm_parameter '{}' failed: {}", pname, aws_failure_detail(arena, &r))))
+      return
+    }
+    try send_json(res, 200, "{\"exists\":false,\"drifted\":false,\"provider_id\":\"\",\"outputs\":{}}")
+    return
+  }
+
   if bytes.equal(kind, "aws.ami") {
     url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
     if ep.len > 0 { url = ep }
@@ -697,56 +815,6 @@ fn ec2_apply_tags(
   return aws_signed_request(arena, curl_bin, creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.bytes(&fb))
 }
 
-fn ec2_apply_sg_ingress(
-  arena: *mem.Arena,
-  curl_bin: str,
-  creds: *const AwsCreds,
-  url: str,
-  gid: str,
-  props: *const json.Value,
-) {
-  ingress := json.object_get(props, "ingress")
-  if ingress == nil || !json.is_array(ingress) || ingress.first == nil { return }
-  fb := strings.Builder{}
-  strings.append(arena, &fb, strings.format(arena, "Action=AuthorizeSecurityGroupIngress&GroupId={}&Version=2016-11-15", url_encode(arena, gid)))
-  idx: usize = 1
-  it := ingress.first
-  for it != nil {
-    if json.is_object(it) {
-      proto := json.get<str>(it, "protocol") catch "tcp"
-      cidr := json.get<str>(it, "cidr") catch (json.get<str>(it, "cidr_block") catch "0.0.0.0/0")
-      fp_v := json.object_get(it, "from_port")
-      tp_v := json.object_get(it, "to_port")
-      port_v := json.object_get(it, "port")
-      fp: str = "80"
-      if fp_v != nil && json.is_number(fp_v) && fp_v.text.len > 0 { fp = fp_v.text } else if port_v != nil && json.is_number(port_v) && port_v.text.len > 0 { fp = port_v.text }
-      tp: str = fp
-      if tp_v != nil && json.is_number(tp_v) && tp_v.text.len > 0 { tp = tp_v.text }
-      strings.append(
-        arena,
-        &fb,
-        strings.format(
-        arena,
-        "&IpPermissions.{}.IpProtocol={}&IpPermissions.{}.FromPort={}&IpPermissions.{}.ToPort={}&IpPermissions.{}.IpRanges.1.CidrIp={}",
-        idx,
-        url_encode(arena, proto),
-        idx,
-        fp,
-        idx,
-        tp,
-        idx,
-        url_encode(arena, cidr),
-      ),
-      )
-      idx += 1
-    }
-    it = it.next
-  }
-  if idx > 1 {
-    _ = aws_signed_request(arena, curl_bin, creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.bytes(&fb))
-  }
-}
-
 fn handle_create(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
   try apply_aws(res, req, app, false)
 }
@@ -788,22 +856,47 @@ fn apply_aws(res: *http.Response, req: *const http.Request, app: *AwsApp, is_upd
     name := json.get<str>(props, "name") catch "desk-node"
     ami := json.get<str>(props, "ami") catch ""
     itype := json.get<str>(props, "instance_type") catch "t3.small"
-    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(arena, &creds, ep)
+    // Props are checked before any call (the root device name does not matter here).
+    chk := ec2_launch_form(arena, props, name, "ami", itype, "", "/dev/check")
+    if chk.err.len > 0 {
+      try send_json(res, 400, json_err(arena, strings.format(arena, "aws.ec2_instance: {}", chk.err)))
+      return
+    }
     if is_update && prev_id.len > 0 {
       tr := ec2_apply_tags(arena, app.curl_bin, &creds, url, prev_id, name, props)
       if !tr.ok {
         try send_json(res, 500, json_err(arena, strings.format(arena, "EC2 CreateTags failed (HTTP {}): {}", tr.status, trim_ascii(tr.body))))
         return
       }
-      dform := strings.format(arena, "Action=DescribeInstances&InstanceId.1={}&Version=2016-11-15", url_encode(arena, prev_id))
-      dr := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", dform)
-      ip: str = ""
-      if dr.ok {
-        ip = extract_xml_tag(dr.body, "<ipAddress>", "</ipAddress>")
-        if ip.len == 0 { ip = extract_xml_tag(dr.body, "<privateIpAddress>", "</privateIpAddress>") }
+      // Security groups and metadata options change in place; each is only
+      // touched when the stack declares it.
+      if aws_has(props, "security_group_ids") {
+        groups := aws_list(arena, props, "security_group_ids")
+        if groups.len == 0 {
+          try send_json(res, 400, json_err(arena, "aws.ec2_instance: security_group_ids is empty (an instance keeps at least one group)"))
+          return
+        }
+        e := ec2_must(arena, app.curl_bin, &creds, url, "EC2 ModifyInstanceAttribute (security groups)", ec2_groups_form(arena, prev_id, groups))
+        if e.len > 0 {
+          try send_json(res, 500, json_err(arena, e))
+          return
+        }
       }
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"ip\":{},\"instance_type\":{}}}}}", json.write_string(arena, prev_id), json.write_string(arena, prev_id), json.write_string(arena, name), json.write_string(arena, ip), json.write_string(arena, itype)))
+      if aws_has(props, "metadata_options") {
+        merr: str = ""
+        meta := ec2_metadata(arena, props, &merr)
+        e := ec2_must(arena, app.curl_bin, &creds, url, "EC2 ModifyInstanceMetadataOptions", ec2_metadata_form(arena, prev_id, &meta))
+        if e.len > 0 {
+          try send_json(res, 500, json_err(arena, e))
+          return
+        }
+      }
+      dform := strings.format(arena, "Action=DescribeInstances&InstanceId.1={}&Version=2016-11-15", url_encode(arena, prev_id))
+      dr := ec2_call(arena, app.curl_bin, &creds, url, dform)
+      addrs := Ec2Addrs{ private_ip: "", public_ip: "", ipv6: "" }
+      if dr.ok { addrs = ec2_addrs(arena, dr.body) }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},{},\"instance_type\":{}}}}}", json.write_string(arena, prev_id), json.write_string(arena, prev_id), json.write_string(arena, name), ec2_addr_outputs(arena, &addrs), json.write_string(arena, itype)))
       return
     }
     if ami.len == 0 {
@@ -835,27 +928,34 @@ fn apply_aws(res: *http.Response, req: *const http.Request, app: *AwsApp, is_upd
       ud = generate_desk_cloud_init(arena, name, d_srv, d_tok, d_lbl)
     }
 
-    fb := strings.Builder{}
-    strings.append(arena, &fb, strings.format(arena, "Action=RunInstances&ImageId={}&InstanceType={}&MinCount=1&MaxCount=1&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=Name&TagSpecification.1.Tag.1.Value={}&Version=2016-11-15", url_encode(arena, ami), url_encode(arena, itype), url_encode(arena, name)))
-    subnet := json.get<str>(props, "subnet_id") catch ""
-    if subnet.len > 0 { strings.append(arena, &fb, strings.format(arena, "&SubnetId={}", url_encode(arena, subnet))) }
-    key_name := json.get<str>(props, "key_name") catch ""
-    if key_name.len > 0 { strings.append(arena, &fb, strings.format(arena, "&KeyName={}", url_encode(arena, key_name))) }
-    if ud.len > 0 {
-      ud_b64 := base64.encode(arena, ud)
-      strings.append(arena, &fb, strings.format(arena, "&UserData={}", url_encode(arena, ud_b64)))
+    // root_volume without device_name: the AMI says which device is the root.
+    root_device: str = ""
+    rerr: str = ""
+    root := ec2_root_volume(arena, props, &rerr)
+    if root.declared && root.device.len == 0 {
+      ir := ec2_call(arena, app.curl_bin, &creds, url, strings.format(arena, "Action=DescribeImages&ImageId.1={}&Version=2016-11-15", url_encode(arena, ami)))
+      if !ir.ok {
+        try send_json(res, 502, json_err(arena, strings.format(arena, "looking up the root device of {} failed: {}", ami, aws_failure_detail(arena, &ir))))
+        return
+      }
+      root_device = extract_xml_tag(ir.body, "<rootDeviceName>", "</rootDeviceName>")
     }
-
-    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.bytes(&fb))
+    ud_b64: str = ""
+    if ud.len > 0 { ud_b64 = base64.encode(arena, ud) }
+    launch := ec2_launch_form(arena, props, name, ami, itype, ud_b64, root_device)
+    if launch.err.len > 0 {
+      try send_json(res, 400, json_err(arena, strings.format(arena, "aws.ec2_instance: {}", launch.err)))
+      return
+    }
+    r := ec2_call(arena, app.curl_bin, &creds, url, launch.form)
     if !r.ok {
       try send_json(res, 500, json_err(arena, strings.format(arena, "EC2 RunInstances failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
       return
     }
     iid := extract_xml_tag(r.body, "<instanceId>", "</instanceId>")
     if iid.len == 0 { iid = strings.format(arena, "i-{}", name) }
-    ip := extract_xml_tag(r.body, "<ipAddress>", "</ipAddress>")
-    if ip.len == 0 { ip = extract_xml_tag(r.body, "<privateIpAddress>", "</privateIpAddress>") }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"ip\":{},\"instance_type\":{}}}}}", json.write_string(arena, iid), json.write_string(arena, iid), json.write_string(arena, name), json.write_string(arena, ip), json.write_string(arena, itype)))
+    addrs := ec2_addrs(arena, r.body)
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},{},\"instance_type\":{}}}}}", json.write_string(arena, iid), json.write_string(arena, iid), json.write_string(arena, name), ec2_addr_outputs(arena, &addrs), json.write_string(arena, itype)))
     return
   }
 
@@ -921,17 +1021,43 @@ fn apply_aws(res: *http.Response, req: *const http.Request, app: *AwsApp, is_upd
 
   if bytes.equal(kind, "aws.vpc") {
     cidr := json.get<str>(props, "cidr_block") catch "10.0.0.0/16"
-    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    name := json.get<str>(props, "name") catch ""
+    url := ec2_endpoint(arena, &creds, ep)
+    bad := false
+    v6 := aws_bool(props, "amazon_provided_ipv6", false, &bad)
+    dns_host := aws_bool(props, "enable_dns_hostnames", false, &bad)
+    dns_sup := aws_bool(props, "enable_dns_support", true, &bad)
+    if bad {
+      try send_json(res, 400, json_err(arena, "aws.vpc: amazon_provided_ipv6, enable_dns_hostnames and enable_dns_support must be true or false"))
+      return
+    }
     form := strings.format(arena, "Action=CreateVpc&CidrBlock={}&Version=2016-11-15", url_encode(arena, cidr))
-    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+    if v6 { form = strings.format(arena, "{}&AmazonProvidedIpv6CidrBlock=true", form) }
+    r := ec2_call(arena, app.curl_bin, &creds, url, form)
     if !r.ok {
       try send_json(res, 500, json_err(arena, strings.format(arena, "EC2 CreateVpc failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
       return
     }
     vid := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
     if vid.len == 0 { vid = "vpc-dam" }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"vpc_id\":{},\"cidr_block\":{}}}}}", json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, cidr)))
+    // Name, tags and DNS settings; a failure removes the new VPC again, so a
+    // retry does not leave a half-configured one behind.
+    e: str = ""
+    tr := ec2_apply_tags(arena, app.curl_bin, &creds, url, vid, name, props)
+    if !tr.ok { e = strings.format(arena, "EC2 CreateTags failed: {}", aws_failure_detail(arena, &tr)) }
+    if e.len == 0 && aws_has(props, "enable_dns_support") {
+      e = ec2_must(arena, app.curl_bin, &creds, url, "EC2 ModifyVpcAttribute (EnableDnsSupport)", strings.format(arena, "Action=ModifyVpcAttribute&VpcId={}&EnableDnsSupport.Value={}&Version=2016-11-15", url_encode(arena, vid), dns_sup))
+    }
+    if e.len == 0 && aws_has(props, "enable_dns_hostnames") {
+      e = ec2_must(arena, app.curl_bin, &creds, url, "EC2 ModifyVpcAttribute (EnableDnsHostnames)", strings.format(arena, "Action=ModifyVpcAttribute&VpcId={}&EnableDnsHostnames.Value={}&Version=2016-11-15", url_encode(arena, vid), dns_host))
+    }
+    if e.len > 0 {
+      _ = ec2_call(arena, app.curl_bin, &creds, url, strings.format(arena, "Action=DeleteVpc&VpcId={}&Version=2016-11-15", url_encode(arena, vid)))
+      try send_json(res, 500, json_err(arena, strings.format(arena, "configuring VPC {} failed (removed it again): {}", vid, e)))
+      return
+    }
+    v6cidr := extract_xml_tag(r.body, "<ipv6CidrBlock>", "</ipv6CidrBlock>")
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"vpc_id\":{},\"cidr_block\":{},\"ipv6_cidr_block\":{}}}}}", json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, cidr), json.write_string(arena, v6cidr)))
     return
   }
 
@@ -939,23 +1065,51 @@ fn apply_aws(res: *http.Response, req: *const http.Request, app: *AwsApp, is_upd
     vpc_id := json.get<str>(props, "vpc_id") catch ""
     cidr := json.get<str>(props, "cidr_block") catch "10.0.1.0/24"
     az := json.get<str>(props, "az") catch ""
+    if az.len == 0 { az = json.get<str>(props, "availability_zone") catch "" }
+    name := json.get<str>(props, "name") catch ""
+    v6cidr := json.get<str>(props, "ipv6_cidr_block") catch ""
     if vpc_id.len == 0 {
       try send_json(res, 400, json_err(arena, "aws.subnet requires props.vpc_id"))
       return
     }
-    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    bad := false
+    map_public := aws_bool(props, "map_public_ip_on_launch", false, &bad)
+    assign_v6 := aws_bool(props, "assign_ipv6_address_on_creation", false, &bad)
+    if bad {
+      try send_json(res, 400, json_err(arena, "aws.subnet: map_public_ip_on_launch and assign_ipv6_address_on_creation must be true or false"))
+      return
+    }
+    if assign_v6 && v6cidr.len == 0 {
+      try send_json(res, 400, json_err(arena, "aws.subnet: assign_ipv6_address_on_creation needs ipv6_cidr_block"))
+      return
+    }
+    url := ec2_endpoint(arena, &creds, ep)
     fb := strings.Builder{}
     strings.append(arena, &fb, strings.format(arena, "Action=CreateSubnet&VpcId={}&CidrBlock={}&Version=2016-11-15", url_encode(arena, vpc_id), url_encode(arena, cidr)))
     if az.len > 0 { strings.append(arena, &fb, strings.format(arena, "&AvailabilityZone={}", url_encode(arena, az))) }
-    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.bytes(&fb))
+    if v6cidr.len > 0 { strings.append(arena, &fb, strings.format(arena, "&Ipv6CidrBlock={}", url_encode(arena, v6cidr))) }
+    r := ec2_call(arena, app.curl_bin, &creds, url, strings.bytes(&fb))
     if !r.ok {
       try send_json(res, 500, json_err(arena, strings.format(arena, "EC2 CreateSubnet failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
       return
     }
     sid := extract_xml_tag(r.body, "<subnetId>", "</subnetId>")
     if sid.len == 0 { sid = "subnet-dam" }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"subnet_id\":{},\"vpc_id\":{},\"cidr_block\":{},\"az\":{}}}}}", json.write_string(arena, sid), json.write_string(arena, sid), json.write_string(arena, sid), json.write_string(arena, vpc_id), json.write_string(arena, cidr), json.write_string(arena, az)))
+    e: str = ""
+    tr := ec2_apply_tags(arena, app.curl_bin, &creds, url, sid, name, props)
+    if !tr.ok { e = strings.format(arena, "EC2 CreateTags failed: {}", aws_failure_detail(arena, &tr)) }
+    if e.len == 0 && map_public {
+      e = ec2_must(arena, app.curl_bin, &creds, url, "EC2 ModifySubnetAttribute (MapPublicIpOnLaunch)", strings.format(arena, "Action=ModifySubnetAttribute&SubnetId={}&MapPublicIpOnLaunch.Value=true&Version=2016-11-15", url_encode(arena, sid)))
+    }
+    if e.len == 0 && assign_v6 {
+      e = ec2_must(arena, app.curl_bin, &creds, url, "EC2 ModifySubnetAttribute (AssignIpv6AddressOnCreation)", strings.format(arena, "Action=ModifySubnetAttribute&SubnetId={}&AssignIpv6AddressOnCreation.Value=true&Version=2016-11-15", url_encode(arena, sid)))
+    }
+    if e.len > 0 {
+      _ = ec2_call(arena, app.curl_bin, &creds, url, strings.format(arena, "Action=DeleteSubnet&SubnetId={}&Version=2016-11-15", url_encode(arena, sid)))
+      try send_json(res, 500, json_err(arena, strings.format(arena, "configuring subnet {} failed (removed it again): {}", sid, e)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"subnet_id\":{},\"vpc_id\":{},\"cidr_block\":{},\"ipv6_cidr_block\":{},\"az\":{}}}}}", json.write_string(arena, sid), json.write_string(arena, sid), json.write_string(arena, sid), json.write_string(arena, vpc_id), json.write_string(arena, cidr), json.write_string(arena, v6cidr), json.write_string(arena, az)))
     return
   }
 
@@ -963,26 +1117,101 @@ fn apply_aws(res: *http.Response, req: *const http.Request, app: *AwsApp, is_upd
     gname := json.get<str>(props, "name") catch "dam-sg"
     desc := json.get<str>(props, "description") catch "Managed by dam"
     vpc_id := json.get<str>(props, "vpc_id") catch ""
-    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(arena, &creds, ep)
+    // Rules are checked before anything is created ("self" stands in for the new id).
+    check_in := sg_rules_prop(arena, props, "ingress", "self")
+    check_out := sg_rules_prop(arena, props, "egress", "self")
+    if check_in.err.len > 0 || check_out.err.len > 0 {
+      msg := check_in.err
+      if msg.len == 0 { msg = check_out.err }
+      try send_json(res, 400, json_err(arena, strings.format(arena, "aws.security_group: {}", msg)))
+      return
+    }
     if is_update && prev_id.len > 0 {
-      ec2_apply_sg_ingress(arena, app.curl_bin, &creds, url, prev_id, props)
-      _ = ec2_apply_tags(arena, app.curl_bin, &creds, url, prev_id, gname, props)
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"group_id\":{},\"vpc_id\":{},\"name\":{}}}}}", json.write_string(arena, prev_id), json.write_string(arena, prev_id), json.write_string(arena, prev_id), json.write_string(arena, vpc_id), json.write_string(arena, gname)))
+      ingress := sg_rules_prop(arena, props, "ingress", prev_id)
+      egress := sg_rules_prop(arena, props, "egress", prev_id)
+      e := sg_sync(arena, app.curl_bin, &creds, url, prev_id, &ingress, &egress)
+      if e.len == 0 {
+        tr := ec2_apply_tags(arena, app.curl_bin, &creds, url, prev_id, gname, props)
+        if !tr.ok { e = strings.format(arena, "EC2 CreateTags failed: {}", aws_failure_detail(arena, &tr)) }
+      }
+      if e.len > 0 {
+        try send_json(res, 500, json_err(arena, strings.format(arena, "updating security group {}: {}", prev_id, e)))
+        return
+      }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, prev_id), sg_outputs(arena, prev_id, vpc_id, gname)))
       return
     }
     fb := strings.Builder{}
     strings.append(arena, &fb, strings.format(arena, "Action=CreateSecurityGroup&GroupName={}&GroupDescription={}&Version=2016-11-15", url_encode(arena, gname), url_encode(arena, desc)))
     if vpc_id.len > 0 { strings.append(arena, &fb, strings.format(arena, "&VpcId={}", url_encode(arena, vpc_id))) }
-    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.bytes(&fb))
+    r := ec2_call(arena, app.curl_bin, &creds, url, strings.bytes(&fb))
     if !r.ok {
       try send_json(res, 500, json_err(arena, strings.format(arena, "EC2 CreateSecurityGroup failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
       return
     }
     gid := extract_xml_tag(r.body, "<groupId>", "</groupId>")
     if gid.len == 0 { gid = "sg-dam" }
-    ec2_apply_sg_ingress(arena, app.curl_bin, &creds, url, gid, props)
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"group_id\":{},\"vpc_id\":{},\"name\":{}}}}}", json.write_string(arena, gid), json.write_string(arena, gid), json.write_string(arena, gid), json.write_string(arena, vpc_id), json.write_string(arena, gname)))
+    // A declared egress list replaces the allow-all rule AWS adds to a new group.
+    ingress := sg_rules_prop(arena, props, "ingress", gid)
+    egress := sg_rules_prop(arena, props, "egress", gid)
+    e := sg_sync(arena, app.curl_bin, &creds, url, gid, &ingress, &egress)
+    if e.len == 0 {
+      tr := ec2_apply_tags(arena, app.curl_bin, &creds, url, gid, gname, props)
+      if !tr.ok { e = strings.format(arena, "EC2 CreateTags failed: {}", aws_failure_detail(arena, &tr)) }
+    }
+    if e.len > 0 {
+      _ = ec2_call(arena, app.curl_bin, &creds, url, strings.format(arena, "Action=DeleteSecurityGroup&GroupId={}&Version=2016-11-15", url_encode(arena, gid)))
+      try send_json(res, 500, json_err(arena, strings.format(arena, "configuring security group {} failed (removed it again): {}", gid, e)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, gid), sg_outputs(arena, gid, vpc_id, gname)))
+    return
+  }
+
+  // The VPC's default security group: dam cannot create or delete it, only
+  // keep its rules. Undeclared ingress/egress mean "no rules", so adopting it
+  // strips AWS's defaults (all traffic from the group itself, all egress).
+  if bytes.equal(kind, "aws.default_security_group") {
+    vpc_id := json.get<str>(props, "vpc_id") catch ""
+    url := ec2_endpoint(arena, &creds, ep)
+    if vpc_id.len == 0 {
+      try send_json(res, 400, json_err(arena, "aws.default_security_group requires props.vpc_id"))
+      return
+    }
+    check_in := sg_default_decl(arena, props, "ingress", "self")
+    check_out := sg_default_decl(arena, props, "egress", "self")
+    if check_in.err.len > 0 || check_out.err.len > 0 {
+      msg := check_in.err
+      if msg.len == 0 { msg = check_out.err }
+      try send_json(res, 400, json_err(arena, strings.format(arena, "aws.default_security_group: {}", msg)))
+      return
+    }
+    gid := prev_id
+    if !is_update || gid.len == 0 {
+      fr := ec2_call(arena, app.curl_bin, &creds, url, strings.format(arena, "Action=DescribeSecurityGroups&Filter.1.Name=vpc-id&Filter.1.Value.1={}&Filter.2.Name=group-name&Filter.2.Value.1=default&Version=2016-11-15", url_encode(arena, vpc_id)))
+      if !fr.ok {
+        try send_json(res, 502, json_err(arena, strings.format(arena, "finding the default security group of {} failed: {}", vpc_id, aws_failure_detail(arena, &fr))))
+        return
+      }
+      gid = sg_live_from_describe(arena, fr.body).group_id
+      if gid.len == 0 {
+        try send_json(res, 404, json_err(arena, strings.format(arena, "VPC {} has no default security group", vpc_id)))
+        return
+      }
+    }
+    ingress := sg_default_decl(arena, props, "ingress", gid)
+    egress := sg_default_decl(arena, props, "egress", gid)
+    e := sg_sync(arena, app.curl_bin, &creds, url, gid, &ingress, &egress)
+    if e.len == 0 {
+      tr := ec2_apply_tags(arena, app.curl_bin, &creds, url, gid, json.get<str>(props, "name") catch "", props)
+      if !tr.ok { e = strings.format(arena, "EC2 CreateTags failed: {}", aws_failure_detail(arena, &tr)) }
+    }
+    if e.len > 0 {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "default security group {}: {}", gid, e)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, gid), sg_outputs(arena, gid, vpc_id, "default")))
     return
   }
 
@@ -1386,6 +1615,9 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *AwsApp) !i
     if ep.len > 0 { url = ep }
     form := strings.format(arena, "Action=DeleteSecurityGroup&GroupId={}&Version=2016-11-15", url_encode(arena, pid))
     del = aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+  } else if bytes.equal(kind, "aws.default_security_group") {
+    // AWS has no way to delete a VPC's default group: dam forgets it and
+    // leaves its rules as they are.
   } else if bytes.equal(kind, "aws.iam_role") && pid.len > 0 {
     url: str = "https://iam.amazonaws.com/"
     if ep.len > 0 { url = ep }

@@ -203,7 +203,7 @@ dam workspace show|list|new|select|delete [name]
 dam history                                     # View past apply/refresh/destroy runs
 dam secret set|get|list|rm ...                  # AEAD-encrypted stack secrets
 dam policy check <stack.dcf> --policy p.dcf [--plan plan.json] [--json]   # Policy-as-Code guardrails
-dam cost <stack.dcf> --prices prices.dcf [--plan plan.json] [--approved approved.dcf | --ceiling N]
+dam cost <stack.dcf> --prices prices.dcf [--plan plan.json] [--approved approved.dcf [--phase NAME] | --ceiling N]
 ```
 
 ### Policy files, prices and approvals

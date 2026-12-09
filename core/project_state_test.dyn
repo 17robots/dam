@@ -1,0 +1,174 @@
+// A project's state block (project_state.dyn): given to the stacks that
+// declare none, with the key derived per stack, per-stack overrides, the
+// stack's own block winning, and the project found from a stack file alone.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+const PsProject: str = "//@schema $dam/project\nname = cloudlab\ntypes {\n  region { validation { condition { regex = \"[a-z]{3}[0-9]\" }, message = \"must be a region slug\" } }\n}\nstate {\n  driver = s3\n  bucket = cloudlab-state\n  region = us-east-1\n  endpoint = \"https://tor1.digitaloceanspaces.com\"\n  access_key = \"${secret.state_access_key_id}\"\n  secret_key = \"${secret.state_secret_access_key}\"\n  encryption_key = \"${secret.dam_state_key}\"\n}\ncost { prices = policy/prices.dcf, approved = policy/approved.dcf, phase = edge }\nstacks {\n  foundation { path = stacks/00-foundation/stack.dcf, state { key = \"cloudlab/00-foundation.db\", path = \".dam/00-foundation.db\" } }\n  access { path = stacks/10-access/stack.dcf }\n  own { path = stacks/own.dcf }\n}\n"
+
+fn ps_write(p: str, text: str) {
+  fs.write_all(p, text) catch { testing.expect(false, p) }
+}
+
+fn test_project_state_block_parses_and_checks() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := parse_project_source(arena, PsProject, "project.dcf")
+  testing.expect(r.ok, r.error)
+  testing.expect(r.project.state != nil && r.project.types != nil && r.project.stacks[0].state != nil, "state, types, a per-stack state")
+  testing.expect(bytes.equal(r.project.phase, "edge"), "cost.phase")
+
+  bads: [10][2]str = [
+    ["name = x\nstate { driver = s3, bucket = b, key = \"fixed.db\" }\nstacks { a { path = a.dcf } }\n", "would be the same for every stack"],
+    ["name = x\nstate { path = \".dam/state.db\" }\nstacks { a { path = a.dcf } }\n", "state.path"],
+    ["name = x\nstate { driver = s3, bucket = b, key = \"${stack.nme}.db\" }\nstacks { a { path = a.dcf } }\n", "unknown token ${stack.nme}"],
+    ["name = x\nstate { driver = s4 }\nstacks { a { path = a.dcf } }\n", "driver must be sqlite, postgres or s3"],
+    ["name = x\nstate { bucket = b, colour = red }\nstacks { a { path = a.dcf } }\n", "state: unknown field 'colour'"],
+    ["name = x\nstate { encrypt = yes }\nstacks { a { path = a.dcf } }\n", "encrypt must be true or false"],
+    ["name = x\nstacks { a { path = a.dcf, state { kee = x } } }\n", "stacks.a.state: unknown field 'kee'"],
+    ["name = x\ncost { prices = p.dcf, phase = edge }\nstacks { a { path = a.dcf } }\n", "set cost.approved too"],
+    ["name = x\ntypes { int { type = string } }\nstacks { a { path = a.dcf } }\n", "'int' is a built-in type"],
+    ["name = x\ntypes { p { validation { condition { regx = \"[0-9]+\" }, message = m } } }\nstacks { a { path = a.dcf } }\n", "regx"],
+  ]
+  for b in bads {
+    br := parse_project_source(arena, b[0], "p.dcf")
+    testing.expect(!br.ok && bytes.contains(br.error, b[1]), strings.format(arena, "want '{}', got: {}", b[1], br.error))
+  }
+  // A fixed key is fine per stack.
+  ok := parse_project_source(arena, "name = x\nstate { driver = s3, bucket = b }\nstacks { a { path = a.dcf, state { key = \"fixed.db\" } } }\n", "p.dcf")
+  testing.expect(ok.ok, ok.error)
+}
+
+fn test_project_state_block_derives_key_and_path() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := parse_project_source(arena, PsProject, "project.dcf")
+  testing.expect(r.ok, r.error)
+  p := &r.project
+  stack_src := "name = cloudlab-10-access\ninputs { region { type = region, default = tor1 } }\n"
+
+  // access: the defaults, <project>/<stack key>.db and .dam/<stack key>.db.
+  ctx := project_stack_context(arena, p, 1)
+  a := parse_stack_source_in(arena, stack_src, "stacks/10-access/stack.dcf", &ctx)
+  testing.expect(a.ok, a.error)
+  s3 := &a.stack.state_s3
+  testing.expect(bytes.equal(a.stack.state_driver, "s3") && bytes.equal(s3.bucket, "cloudlab-state"), a.stack.state_driver)
+  testing.expect(bytes.equal(s3.key, "cloudlab/access.db"), s3.key)
+  testing.expect(bytes.equal(a.stack.state_path, ".dam/access.db"), a.stack.state_path)
+  testing.expect(bytes.equal(s3.endpoint, "https://tor1.digitaloceanspaces.com") && bytes.equal(s3.region, "us-east-1"), s3.endpoint)
+  testing.expect(bytes.equal(s3.access_key_secret, "state_access_key_id") && bytes.equal(s3.encryption_key_secret, "dam_state_key"), "the ${secret.*} credentials")
+  testing.expect(bytes.equal(a.stack.state_project, "project.dcf"), a.stack.state_project)
+  testing.expect(a.stack.inputs[0].validations.len == 1, "the project's types")
+
+  // foundation: its stacks.<key>.state fields win.
+  ctx0 := project_stack_context(arena, p, 0)
+  f := parse_stack_source_in(arena, stack_src, "stacks/00-foundation/stack.dcf", &ctx0)
+  testing.expect(f.ok && bytes.equal(f.stack.state_s3.key, "cloudlab/00-foundation.db") && bytes.equal(f.stack.state_path, ".dam/00-foundation.db"), f.stack.state_s3.key)
+  testing.expect(bytes.equal(f.stack.state_s3.bucket, "cloudlab-state"), "the rest from the project")
+
+  // A stack's own block wins whole.
+  own := parse_stack_source_in(arena, "name = own\nstate { path = \".dam/own.db\" }\n", "stacks/own.dcf", &ctx)
+  testing.expect(own.ok && bytes.equal(own.stack.state_driver, "sqlite") && bytes.equal(own.stack.state_path, ".dam/own.db") && own.stack.state_project.len == 0, own.stack.state_path)
+  str_own := parse_stack_source_in(arena, "name = own\nstate = \".dam/x.db\"\n", "stacks/own.dcf", &ctx)
+  testing.expect(str_own.ok && bytes.equal(str_own.stack.state_path, ".dam/x.db"), "state = PATH is a block of its own")
+
+  // Tokens: ${stack.name} and ${project.name}.
+  t := parse_project_source(arena, "name = lab\nstate { driver = s3, bucket = \"${project.name}-st\", key = \"${project.name}/${stack.name}.db\", path = \".dam/${stack.key}-cache.db\" }\nstacks { app { path = app.dcf } }\n", "p.dcf")
+  testing.expect(t.ok, t.error)
+  tctx := project_stack_context(arena, &t.project, 0)
+  ts := parse_stack_source_in(arena, "name = lab-app\n", "app.dcf", &tctx)
+  testing.expect(ts.ok && bytes.equal(ts.stack.state_s3.bucket, "lab-st") && bytes.equal(ts.stack.state_s3.key, "lab/lab-app.db") && bytes.equal(ts.stack.state_path, ".dam/app-cache.db"), ts.stack.state_s3.key)
+
+  // A literal credential is refused, as in a stack's own block.
+  lit := parse_project_source(arena, "name = lab\nstate { driver = s3, bucket = b, access_key = AKIA, secret_key = \"${secret.s}\" }\nstacks { app { path = app.dcf } }\n", "p.dcf")
+  testing.expect(lit.ok, lit.error)
+  lctx := project_stack_context(arena, &lit.project, 0)
+  ls := parse_stack_source_in(arena, "name = lab-app\n", "app.dcf", &lctx)
+  testing.expect(!ls.ok && bytes.contains(ls.error, "state.access_key must be a ${secret.NAME} reference"), ls.error)
+
+  // A module never takes the state.
+  mctx := ctx
+  mctx.give_state = false
+  m := parse_stack_source_in(arena, stack_src, "stacks/10-access/stack.dcf", &mctx)
+  testing.expect(m.ok && bytes.equal(m.stack.state_driver, "sqlite") && m.stack.state_project.len == 0, "module")
+}
+
+fn test_find_stack_project_from_the_stack_file() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  root := "/tmp/dam-project-state-test"
+  fs.remove_tree_in(arena, root) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/.jj", root)) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/stacks/00-foundation", root)) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/stacks/10-access", root)) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/other/deep", root)) catch {}
+  ps_write(strings.format(arena, "{}/project.dcf", root), PsProject)
+  sp := strings.format(arena, "{}/stacks/10-access/stack.dcf", root)
+  ps_write(sp, "name = cloudlab-10-access\n")
+  stray := strings.format(arena, "{}/other/deep/stack.dcf", root)
+  ps_write(stray, "name = stray\n")
+
+  proj := StackProject{}
+  err := find_stack_project(arena, sp, "", &proj)
+  testing.expect(err.len == 0 && bytes.equal(proj.key, "access") && proj.state != nil && proj.give_state, err)
+  l := load_stack_file_in(arena, sp, &proj)
+  testing.expect(l.ok && bytes.equal(l.stack.state_s3.key, "cloudlab/access.db"), l.error)
+
+  // A stack the project does not list belongs to none.
+  none := StackProject{}
+  err = find_stack_project(arena, stray, "", &none)
+  testing.expect(err.len == 0 && none.path.len == 0, err)
+
+  // --project FILE must list the stack.
+  err = find_stack_project(arena, stray, strings.format(arena, "{}/project.dcf", root), &none)
+  testing.expect(bytes.contains(err, "lists no stack at"), err)
+  err = find_stack_project(arena, sp, strings.format(arena, "{}/project.dcf", root), &proj)
+  testing.expect(err.len == 0 && bytes.equal(proj.key, "access"), err)
+
+  // A project file that does not parse stops the command: it may hold the state.
+  ps_write(strings.format(arena, "{}/project.dcf", root), "name = x\nstacks {\n")
+  err = find_stack_project(arena, sp, "", &proj)
+  testing.expect(bytes.contains(err, "the project file above stack"), err)
+
+  // The search stops at the repository root.
+  ps_write(strings.format(arena, "{}/project.dcf", root), "name = outer\nstacks { s { path = other/deep/stack.dcf } }\n")
+  err = find_stack_project(arena, stray, "", &none)
+  testing.expect(err.len == 0 && bytes.equal(none.name, "outer"), err)
+  fs.make_directory_all(strings.format(arena, "{}/other/.git", root)) catch {}
+  err = find_stack_project(arena, stray, "", &none)
+  testing.expect(err.len == 0 && none.path.len == 0, "not above the repository root")
+}
+
+fn ps_schema_check(arena: *mem.Arena, schema_src: str, name: str, doc: str, want_ok: bool, what: str) {
+  problem: dcf.Problem
+  _ = problem
+  loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
+  sch := dcf.schema_with_loader(arena, schema_src, name, &loader, &problem) catch {
+    testing.expect(false, strings.format(arena, "schema for {} parses: {}", what, dcf.describe(arena, &problem)))
+    return
+  }
+  v := dcf.parse_tree(arena, doc, &problem) catch {
+    testing.expect(false, strings.format(arena, "{} parses", what))
+    return
+  }
+  ok := true
+  dcf.check(arena, v, sch, &problem) catch { ok = false }
+  testing.expect(ok == want_ok, strings.format(arena, "{}: schema check ok={}, want {}", what, ok, want_ok))
+}
+
+fn test_project_approved_and_stack_schemas_accept_the_new_blocks() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ps_schema_check(arena, schemas.ProjectSchemaSrc, "embedded/project.schema.dcf", PsProject, true, "project with types, state and phase")
+  ps_schema_check(arena, schemas.ProjectSchemaSrc, "embedded/project.schema.dcf", "name = x\nstate { drvier = s3 }\nstacks { a { path = a.dcf } }\n", false, "project state typo")
+  ps_schema_check(arena, schemas.ProjectSchemaSrc, "embedded/project.schema.dcf", "name = x\ntypes { p { typ = string } }\nstacks { a { path = a.dcf } }\n", false, "project type typo")
+  ps_schema_check(arena, schemas.ApprovedSchemaSrc, "embedded/approved.schema.dcf", "ceiling = 30\nclouds { do = 12 }\nphases {\n  edge { ceiling = 35, clouds { do = 35, aws { approved = 21, active = false } } }\n  \"stage-3-full\" { ceiling = 30, clouds { do = 29 } }\n}\n", true, "approved phases")
+  ps_schema_check(arena, schemas.ApprovedSchemaSrc, "embedded/approved.schema.dcf", "phases {\n  edge { ceilng = 35 }\n}\n", false, "approved phase typo")
+  ps_schema_check(arena, schemas.StackSchemaSrc, "embedded/stack.schema.dcf", "name = s\ntypes { port { validation { condition { regex = \"[0-9]+\" }, message = m } } }\ninputs { p { type = port } }\n", true, "stack types")
+}

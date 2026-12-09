@@ -7,6 +7,8 @@
 //   vars_files = [config/site.vars.dcf]
 //   policy = [policy/guardrails.dcf]
 //   cost { prices = policy/prices.dcf, approved = policy/approved.dcf, max_ceiling = 60 }
+//   types { port { type = string, validation { ... } } }       (input_types.dyn)
+//   state { driver = s3, bucket = lab-state, key = "lab/${stack.key}.db" }
 //   stacks {
 //     foundation { path = stacks/00-foundation/stack.dcf, mock_outputs { vpc_id = "..." } }
 //     access     { path = stacks/10-access/stack.dcf }
@@ -36,6 +38,8 @@ pub struct ProjectStackSpec {
   enabled_var: str,
   // Stand-in outputs for commands that read no state (validate, policy, cost).
   mock_outputs: *const dcf.Value,
+  // `state { ... }`: fields over the project's state block for this stack (nil: none).
+  state: *const dcf.Value,
 }
 
 pub struct ProjectSpec {
@@ -49,6 +53,12 @@ pub struct ProjectSpec {
   approved: str,
   // `max_ceiling`: the highest `ceiling` an approved file may set (text, "" none).
   max_ceiling: str,
+  // `phase`: the named phase of the approved file the gate enforces ("" none).
+  phase: str,
+  // `types { NAME { ... } }`: named input types every stack may use (nil: none).
+  types: *const dcf.Value,
+  // `state { ... }`: the state backend of every stack that declares none (nil: none).
+  state: *const dcf.Value,
   stacks: []ProjectStackSpec,
 }
 
@@ -136,8 +146,8 @@ pub fn parse_project_source(arena: *mem.Arena, src: []const u8, path: str) Proje
   top := root.first
   for top != nil {
     k := top.key
-    if !bytes.equal(k, "name") && !bytes.equal(k, "vars_files") && !bytes.equal(k, "policy") && !bytes.equal(k, "cost") && !bytes.equal(k, "stacks") {
-      return proj_bad(arena, path, strings.format(arena, "unknown field '{}' (expected name, vars_files, policy, cost, stacks)", k))
+    if !bytes.equal(k, "name") && !bytes.equal(k, "vars_files") && !bytes.equal(k, "policy") && !bytes.equal(k, "cost") && !bytes.equal(k, "types") && !bytes.equal(k, "state") && !bytes.equal(k, "stacks") {
+      return proj_bad(arena, path, strings.format(arena, "unknown field '{}' (expected name, vars_files, policy, cost, types, state, stacks)", k))
     }
     top = top.next
   }
@@ -164,8 +174,8 @@ pub fn parse_project_source(arena: *mem.Arena, src: []const u8, path: str) Proje
     if dcf.kind(cv) != .Table { return proj_bad(arena, path, "cost must be a table { prices, approved, max_ceiling }") }
     c := cv.first
     for c != nil {
-      if !bytes.equal(c.key, "prices") && !bytes.equal(c.key, "approved") && !bytes.equal(c.key, "max_ceiling") {
-        return proj_bad(arena, path, strings.format(arena, "cost: unknown field '{}' (expected prices, approved, max_ceiling)", c.key))
+      if !bytes.equal(c.key, "prices") && !bytes.equal(c.key, "approved") && !bytes.equal(c.key, "max_ceiling") && !bytes.equal(c.key, "phase") {
+        return proj_bad(arena, path, strings.format(arena, "cost: unknown field '{}' (expected prices, approved, phase, max_ceiling)", c.key))
       }
       c = c.next
     }
@@ -184,6 +194,26 @@ pub fn parse_project_source(arena: *mem.Arena, src: []const u8, path: str) Proje
       if !cost_money(mc, &cents) { return proj_bad(arena, path, "cost.max_ceiling must be a non-negative amount with at most two decimals") }
       p.max_ceiling = trim_ascii(value_to_interp_text(arena, mc))
     }
+    ph := dcf.get(cv, "phase")
+    if !dcf.is_missing(ph) {
+      if dcf.kind(ph) != .String || ph.text.len == 0 { return proj_bad(arena, path, "cost.phase must name a phase of the approved file") }
+      if p.approved.len == 0 { return proj_bad(arena, path, "cost.phase names a phase of the approved file: set cost.approved too") }
+      p.phase = ph.text
+    }
+  }
+
+  tv := dcf.get(root, "types")
+  if !dcf.is_missing(tv) {
+    terr := check_named_types(arena, tv, "types")
+    if terr.len == 0 { terr = proj_types_schema_error(arena, tv) }
+    if terr.len > 0 { return proj_bad(arena, path, terr) }
+    p.types = tv
+  }
+  stv := dcf.get(root, "state")
+  if !dcf.is_missing(stv) {
+    serr := check_project_state(arena, stv, "state", nv.text, true)
+    if serr.len > 0 { return proj_bad(arena, path, serr) }
+    p.state = stv
   }
 
   sv := dcf.get(root, "stacks")
@@ -199,8 +229,8 @@ pub fn parse_project_source(arena: *mem.Arena, src: []const u8, path: str) Proje
     if dcf.kind(s) != .Table { return proj_bad(arena, path, strings.format(arena, "stacks.{} must be a table {{ path = ... }}", s.key)) }
     f := s.first
     for f != nil {
-      if !bytes.equal(f.key, "path") && !bytes.equal(f.key, "after") && !bytes.equal(f.key, "enabled") && !bytes.equal(f.key, "mock_outputs") {
-        return proj_bad(arena, path, strings.format(arena, "stacks.{}: unknown field '{}' (expected path, after, enabled, mock_outputs)", s.key, f.key))
+      if !bytes.equal(f.key, "path") && !bytes.equal(f.key, "after") && !bytes.equal(f.key, "enabled") && !bytes.equal(f.key, "mock_outputs") && !bytes.equal(f.key, "state") {
+        return proj_bad(arena, path, strings.format(arena, "stacks.{}: unknown field '{}' (expected path, after, enabled, mock_outputs, state)", s.key, f.key))
       }
       f = f.next
     }
@@ -235,6 +265,12 @@ pub fn parse_project_source(arena: *mem.Arena, src: []const u8, path: str) Proje
       if dcf.kind(mo) != .Table { return proj_bad(arena, path, strings.format(arena, "stacks.{}.mock_outputs must be a table of output = value", s.key)) }
       ps.mock_outputs = mo
     }
+    so := dcf.get(s, "state")
+    if !dcf.is_missing(so) {
+      serr := check_project_state(arena, so, strings.format(arena, "stacks.{}.state", s.key), nv.text, false)
+      if serr.len > 0 { return proj_bad(arena, path, serr) }
+      ps.state = so
+    }
     for prev in stacks.items {
       if bytes.equal(prev.key, ps.key) { return proj_bad(arena, path, strings.format(arena, "stack '{}' is declared twice", ps.key)) }
     }
@@ -250,6 +286,20 @@ pub fn parse_project_source(arena: *mem.Arena, src: []const u8, path: str) Proje
     }
   }
   return ProjectLoadResult{ project: p, ok: true }
+}
+
+// The project's `types` against the stack schema's `types`, so a malformed
+// type fails when the project loads, not only in the stacks that use it.
+fn proj_types_schema_error(arena: *mem.Arena, types: *const dcf.Value) str {
+  problem: dcf.Problem
+  _ = problem
+  sch := load_embedded_stack_schema(arena, &problem) catch { return "" }
+  root := make_table_val(arena)
+  table_add(root, "name", make_string_val(arena, "project-types"))
+  table_add(root, "types", clone_dcf_node(arena, types))
+  problems := dcf.check_all(arena, root, sch)
+  if problems.len == 0 { return "" }
+  return dcf.describe(arena, &problems[0])
 }
 
 /// The index of the stack with key `key`, or -1.

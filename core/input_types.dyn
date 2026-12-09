@@ -1,0 +1,261 @@
+// Named input types: a stack or its project declares an input's shape once,
+//
+//   types {
+//     port {
+//       type = string
+//       description = "a TCP port"
+//       validation { condition { regex = "[0-9]+", min = 1024, max = 65535 }, message = "..." }
+//     }
+//   }
+//
+// and an input names it: `siem_events_port { type = port, default = "1514" }`.
+// While the stack loads (before the schema check), each such input becomes
+// the plain declaration it stands for: the named type's base type, then its
+// default, description and sensitivity unless the input sets its own, and its
+// validations followed by the input's own. A stack's own `types` win over its
+// project's of the same name. A name that is neither a built-in type nor a
+// declared one is an error naming the input.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+const BuiltinInputTypes: [8]str = ["string", "int", "float", "bool", "duration", "size", "list", "map"]
+const TypeDeclFields: [5]str = ["type", "default", "description", "sensitive", "validation"]
+
+/// Whether `name` is one of the built-in input types (string, int, ...).
+pub fn is_builtin_input_type(name: str) bool {
+  for b in BuiltinInputTypes {
+    if bytes.equal(b, name) { return true }
+  }
+  return false
+}
+
+fn it_builtin_list(arena: *mem.Arena) str {
+  b := strings.Builder{ arena: arena }
+  for i in 0..BuiltinInputTypes.len {
+    if i > 0 { strings.push(&b, ", ") }
+    strings.push(&b, BuiltinInputTypes[i])
+  }
+  return strings.bytes(&b)
+}
+
+/// Checks a `types` table (`where` names it in errors: "types", or the
+/// project's). "" or the error.
+pub fn check_named_types(arena: *mem.Arena, types: *const dcf.Value, where: str) str {
+  if types == nil || dcf.is_missing(types) { return "" }
+  if dcf.kind(types) != .Table { return strings.format(arena, "{} must be a table of NAME {{ type = ..., validation {{ ... }} }}", where) }
+  t := types.first
+  for t != nil {
+    if !proj_is_key(t.key) {
+      return strings.format(arena, "{}.{}: a type name is letters, digits and _", where, t.key)
+    }
+    if is_builtin_input_type(t.key) {
+      return strings.format(arena, "{}.{}: '{}' is a built-in type; give the named type another name", where, t.key, t.key)
+    }
+    if dcf.kind(t) != .Table {
+      return strings.format(arena, "{}.{} must be a table {{ type = ..., validation {{ ... }} }}", where, t.key)
+    }
+    f := t.first
+    for f != nil {
+      known := false
+      for k in TypeDeclFields {
+        if bytes.equal(k, f.key) { known = true }
+      }
+      if !known {
+        return strings.format(arena, "{}.{}: unknown field '{}' (expected type, default, description, sensitive, validation)", where, t.key, f.key)
+      }
+      f = f.next
+    }
+    tv := dcf.get(t, "type")
+    if !dcf.is_missing(tv) && (dcf.kind(tv) != .String || !is_builtin_input_type(tv.text)) {
+      return strings.format(arena, "{}.{}.type must be a built-in type ({}), not '{}'", where, t.key, it_builtin_list(arena), value_to_interp_text(arena, tv))
+    }
+    t = t.next
+  }
+  return ""
+}
+
+fn it_names(arena: *mem.Arena, b: *strings.Builder, types: *const dcf.Value, any: *bool) {
+  if types == nil || dcf.is_missing(types) || dcf.kind(types) != .Table { return }
+  t := types.first
+  for t != nil {
+    if any.* { strings.push(b, ", ") }
+    strings.push(b, t.key)
+    any.* = true
+    t = t.next
+  }
+}
+
+fn it_lookup(types: *const dcf.Value, name: str) *const dcf.Value {
+  if types == nil || dcf.is_missing(types) || dcf.kind(types) != .Table { return nil }
+  v := dcf.get(types, name)
+  if dcf.is_missing(v) { return nil }
+  return v
+}
+
+// A node copy that can be linked into a new table or list (its children are shared).
+fn it_copy(arena: *mem.Arena, v: *const dcf.Value) *dcf.Value {
+  c := mem.push<dcf.Value>(arena)
+  c.* = v.*
+  c.next = nil
+  return c
+}
+
+fn it_add_validations(arena: *mem.Arena, list: *dcf.Value, v: *const dcf.Value) {
+  if v == nil || dcf.is_missing(v) { return }
+  if dcf.kind(v) == .List {
+    c := v.first
+    for c != nil {
+      list_add(list, it_copy(arena, c))
+      c = c.next
+    }
+    return
+  }
+  list_add(list, it_copy(arena, v))
+}
+
+// The declaration input `decl` stands for, with named type `t` (`tname`).
+fn it_merge(arena: *mem.Arena, decl: *const dcf.Value, t: *const dcf.Value) *dcf.Value {
+  m := make_table_val(arena)
+  m.line = decl.line
+  m.column = decl.column
+  own_type := dcf.get(decl, "type")
+  base: str = "string"
+  tv := dcf.get(t, "type")
+  if !dcf.is_missing(tv) && dcf.kind(tv) == .String { base = tv.text }
+  bt := make_string_val(arena, base)
+  bt.line = own_type.line
+  bt.column = own_type.column
+  table_add(m, "type", bt)
+  for f in ["default", "description", "sensitive"] {
+    v := dcf.get(decl, f)
+    if dcf.is_missing(v) { v = dcf.get(t, f) }
+    if !dcf.is_missing(v) { table_add(m, f, it_copy(arena, v)) }
+  }
+  vl := make_list_val(arena)
+  it_add_validations(arena, vl, dcf.get(t, "validation"))
+  it_add_validations(arena, vl, dcf.get(decl, "validation"))
+  if vl.count > 0 {
+    vl.line = decl.line
+    vl.column = decl.column
+    table_add(m, "validation", vl)
+  }
+  // Anything else the input says stays, so the schema still rejects a typo.
+  c := decl.first
+  for c != nil {
+    reserved := false
+    for k in TypeDeclFields {
+      if bytes.equal(k, c.key) { reserved = true }
+    }
+    if !reserved { table_add(m, c.key, it_copy(arena, c)) }
+    c = c.next
+  }
+  return m
+}
+
+/// `root` (a parsed stack) with every input whose `type` names a named type
+/// replaced by the declaration it stands for (see the top of the file). The
+/// stack's own `types` win over `project_types` (nil: none). The `types` block
+/// itself stays for the schema check. On an error, `err` is set.
+pub fn expand_named_input_types(arena: *mem.Arena, root: *const dcf.Value, project_types: *const dcf.Value, err: *str) *const dcf.Value {
+  if root == nil || dcf.kind(root) != .Table { return root }
+  own := dcf.get(root, "types")
+  if dcf.is_missing(own) { own = nil }
+  if own != nil {
+    e := check_named_types(arena, own, "types")
+    if e.len > 0 {
+      err.* = e
+      return root
+    }
+  }
+  inputs := dcf.get(root, "inputs")
+  if dcf.is_missing(inputs) || dcf.kind(inputs) != .Table { return root }
+  named := false
+  c := inputs.first
+  for c != nil {
+    if dcf.kind(c) == .Table {
+      tv := dcf.get(c, "type")
+      if !dcf.is_missing(tv) && dcf.kind(tv) == .String && !is_builtin_input_type(tv.text) { named = true }
+    }
+    c = c.next
+  }
+  if !named { return root }
+
+  out_inputs := make_table_val(arena)
+  out_inputs.line = inputs.line
+  out_inputs.column = inputs.column
+  c = inputs.first
+  for c != nil {
+    tv: *const dcf.Value = nil
+    if dcf.kind(c) == .Table { tv = dcf.get(c, "type") }
+    if tv == nil || dcf.is_missing(tv) || dcf.kind(tv) != .String || is_builtin_input_type(tv.text) {
+      table_add(out_inputs, c.key, it_copy(arena, c))
+      c = c.next
+      continue
+    }
+    t := it_lookup(own, tv.text)
+    if t == nil { t = it_lookup(project_types, tv.text) }
+    if t == nil {
+      b := strings.Builder{ arena: arena }
+      any := false
+      it_names(arena, &b, own, &any)
+      it_names(arena, &b, project_types, &any)
+      named_list: str = "none: declare them in a `types` block of the stack or of its project"
+      if any { named_list = strings.bytes(&b) }
+      err.* = strings.format(
+        arena,
+        "{}:{}: input '{}': unknown type '{}' (built-in types: {}; named types: {})",
+        tv.line,
+        tv.column,
+        c.key,
+        tv.text,
+        it_builtin_list(arena),
+        named_list,
+      )
+      return root
+    }
+    table_add(out_inputs, c.key, it_merge(arena, c, t))
+    c = c.next
+  }
+  return table_with(arena, root, "inputs", out_inputs)
+}
+
+/// A copy of table `root` with member `key` set to `node` (replaced where it
+/// is, else added at the end). The other members are shared.
+pub fn table_with(arena: *mem.Arena, root: *const dcf.Value, key: str, node: *dcf.Value) *const dcf.Value {
+  out := make_table_val(arena)
+  out.line = root.line
+  out.column = root.column
+  done := false
+  c := root.first
+  for c != nil {
+    if bytes.equal(c.key, key) {
+      table_add(out, key, node)
+      done = true
+    } else {
+      table_add(out, c.key, it_copy(arena, c))
+    }
+    c = c.next
+  }
+  if !done { table_add(out, key, node) }
+  return out
+}
+
+/// A copy of table `root` without member `key` (the others are shared).
+pub fn table_without(arena: *mem.Arena, root: *const dcf.Value, key: str) *const dcf.Value {
+  if root == nil || dcf.kind(root) != .Table || dcf.is_missing(dcf.get(root, key)) { return root }
+  out := make_table_val(arena)
+  out.* = root.*
+  out.first = nil
+  out.last = nil
+  out.next = nil
+  out.count = 0
+  c := root.first
+  for c != nil {
+    if !bytes.equal(c.key, key) { table_add(out, c.key, it_copy(arena, c)) }
+    c = c.next
+  }
+  return out
+}

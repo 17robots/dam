@@ -82,7 +82,7 @@ fn print_usage() {
   console.println("Usage:")
   console.println("  dam validate  <stack.dcf> [--var k=v] [--vars-file f.dcf]   Validate schemas, inputs & DAG")
   console.println("  dam policy    check <stack.dcf> --policy <p.dcf> [--plan F] [--json]  Evaluate Policy-as-Code rules")
-  console.println("  dam cost      <stack.dcf>... --prices <p.dcf> [--plan F] [--ceiling N|--approved a.dcf] [--max-ceiling N] [--json]  Cost gate")
+  console.println("  dam cost      <stack.dcf>... --prices <p.dcf> [--plan F] [--ceiling N|--approved a.dcf [--phase NAME]] [--max-ceiling N] [--json]  Cost gate")
   console.println("  dam graph     <stack.dcf> [--dot]                           Print resource dependency DAG")
   console.println("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR] [--refresh=false]")
   console.println("  dam plan      <stack.dcf> --state-file SNAPSHOT [--refresh=false] [--out plan.json]  Plan against a redacted snapshot (no backend)")
@@ -130,7 +130,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--state") || bytes.equal(arg, "--backend-config") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack") || bytes.equal(arg, "--plan") || bytes.equal(arg, "--prices") || bytes.equal(arg, "--ceiling") || bytes.equal(arg, "--approved") || bytes.equal(arg, "--state-file") || bytes.equal(arg, "--max-ceiling") || bytes.equal(arg, "--project") || bytes.equal(arg, "--plans") || bytes.equal(arg, "--state-dir")
+  return bytes.equal(arg, "--state") || bytes.equal(arg, "--backend-config") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack") || bytes.equal(arg, "--plan") || bytes.equal(arg, "--prices") || bytes.equal(arg, "--ceiling") || bytes.equal(arg, "--approved") || bytes.equal(arg, "--state-file") || bytes.equal(arg, "--max-ceiling") || bytes.equal(arg, "--project") || bytes.equal(arg, "--plans") || bytes.equal(arg, "--state-dir") || bytes.equal(arg, "--phase")
 }
 
 // Whether `--refresh=false` was given. `ok` is false for any other
@@ -215,8 +215,24 @@ fn collect_cli_vars(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
 // Loads a stack and applies the S3 backend overrides: `DAM_STATE_S3_*` and
 // `--backend-config KEY=VALUE` (see docs/state.md). `--backend-config` on a
 // stack whose state is not on S3 is an error; the environment is ignored there.
+//
+// A stack of a project gets the project's named types and, when it has no
+// state block, the project's (core/project_state.dyn): under `dam project`
+// that project; on its own, `--project FILE` or the nearest project.dcf above
+// the stack that lists it.
 fn load_stack_cli(arena: *mem.Arena, path: str, args: [][]const u8) core.StackLoadResult {
-  loaded := core.load_stack_file(arena, path)
+  proj := core.StackProject{}
+  idx: isize = -1
+  if g_active_project.on { idx = core.project_stack_file_index(arena, &g_active_project.project, path) }
+  if idx >= 0 {
+    proj = core.project_stack_context(arena, &g_active_project.project, #cast(usize, idx))
+  } else {
+    perr := core.find_stack_project(arena, path, find_flag(args, "--project", ""), &proj)
+    if perr.len > 0 { return core.StackLoadResult{ ok: false, error: perr } }
+  }
+  pp: *const core.StackProject = nil
+  if proj.path.len > 0 { pp = &proj }
+  loaded := core.load_stack_file_in(arena, path, pp)
   if !loaded.ok { return loaded }
   pairs := array.make_borrowing<core.KvPair>(arena)
   for raw in collect_repeated_flag(arena, args, "--backend-config") {
@@ -236,11 +252,24 @@ fn load_stack_cli(arena: *mem.Arena, path: str, args: [][]const u8) core.StackLo
     if pairs.items.len > 0 {
       return core.StackLoadResult{ ok: false, error: strings.format(arena, "--backend-config applies to the S3 state backend, and stack '{}' keeps its state in {}", loaded.stack.name, loaded.stack.state_driver) }
     }
+    note_project_state(arena, &loaded.stack, &proj)
     return loaded
   }
   err := core.apply_s3_backend_overrides(arena, &loaded.stack.state_s3, pairs.items)
   if err.len > 0 { return core.StackLoadResult{ ok: false, error: err } }
+  note_project_state(arena, &loaded.stack, &proj)
   return loaded
+}
+
+// Run on its own, a stack that takes its project's state block says so (on
+// stderr), with the backend it resolved to.
+fn note_project_state(arena: *mem.Arena, stack: *const core.StackSpec, proj: *const core.StackProject) {
+  if stack.state_project.len == 0 || g_active_project.on { return }
+  where := stack.state_path
+  if bytes.equal(stack.state_driver, "s3") {
+    where = strings.format(arena, "s3://{}/{}", stack.state_s3.bucket, stack.state_s3.key)
+  }
+  console.eprintln("note: stack '{}' has no state block of its own: it uses the one of project '{}' ({}, stack '{}'): {}", stack.name, proj.name, proj.path, proj.key, where)
 }
 
 // Every `--vars-file`, merged in order: a key in a later file overrides the
@@ -2702,10 +2731,10 @@ fn all_positionals(arena: *mem.Arena, args: [][]const u8) []str {
   return list.items
 }
 
-// dam cost <stack.dcf>... --prices prices.dcf [--plan saved.json] [--ceiling N|cloud=N]... [--approved approved.dcf] [--max-ceiling N] [--json]
+// dam cost <stack.dcf>... --prices prices.dcf [--plan saved.json] [--ceiling N|cloud=N]... [--approved approved.dcf [--phase NAME]] [--max-ceiling N] [--json]
 // Exit 0 when the gate passes (or no ceiling was given), 1 when it fails, 2 on usage errors.
 fn cmd_cost(arena: *mem.Arena, args: [][]const u8) i32 {
-  usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf>] [--max-ceiling N] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]"
+  usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf> [--phase NAME]] [--max-ceiling N] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]"
   paths := all_positionals(arena, args)
   prices_path := find_flag(args, "--prices", "")
   if paths.len == 0 || prices_path.len == 0 {
@@ -2716,6 +2745,11 @@ fn cmd_cost(arena: *mem.Arena, args: [][]const u8) i32 {
   approved_path := find_flag(args, "--approved", "")
   if ceilings.len > 0 && approved_path.len > 0 {
     console.eprintln("error: pass --ceiling or --approved, not both")
+    return 2
+  }
+  phase := find_flag(args, "--phase", "")
+  if has_flag(args, "--phase") && (phase.len == 0 || approved_path.len == 0) {
+    console.eprintln("error: --phase NAME picks a phase of the --approved file (phases {{ NAME {{ ... }} }})")
     return 2
   }
   plan_path := find_flag(args, "--plan", "")
@@ -2730,7 +2764,7 @@ fn cmd_cost(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   limits := core.CostLimits{ ok: true }
   if approved_path.len > 0 {
-    limits = core.load_approved_file(arena, approved_path)
+    limits = core.load_approved_phase(arena, approved_path, phase)
   } else if ceilings.len > 0 {
     limits = core.parse_ceiling_flags(arena, ceilings)
   }

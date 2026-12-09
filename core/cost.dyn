@@ -49,6 +49,8 @@ pub struct CloudLimit {
 pub struct CostLimits {
   // "" (report only), "ceiling" (--ceiling) or "approved" (--approved file).
   source: str,
+  // The approved file's phase this approval is ("" the file's top level).
+  phase: str,
   has_total: bool,
   total: i64,
   clouds: []CloudLimit,
@@ -91,6 +93,7 @@ pub struct CostReport {
   has_total_limit: bool,
   total_limit: i64,
   limit_source: str,
+  phase: str,
   problems: []str,
   ok: bool,
 }
@@ -268,8 +271,75 @@ fn cost_bad_limits(arena: *mem.Arena, name: str, what: str) CostLimits {
   return CostLimits{ ok: false, error: strings.format(arena, "approved '{}': {}", name, what) }
 }
 
-// approved.dcf: `ceiling = N` (all clouds) and `clouds { do = N  aws { approved = N, active = false } }`.
+// approved.dcf: `ceiling = N` (all clouds) and `clouds { do = N  aws { approved = N, active = false } }`,
+// and optionally `phases { NAME { ceiling = N, clouds { ... } } }`.
 pub fn parse_approved_source(arena: *mem.Arena, src: []const u8, source_name: str) CostLimits {
+  return parse_approved_phase(arena, src, source_name, "")
+}
+
+// One approval: the file's top level (`where` "") or a phase (`where` "phases.NAME.").
+fn cost_parse_approval(arena: *mem.Arena, tbl: *const dcf.Value, source_name: str, where: str) CostLimits {
+  out := CostLimits{ source: "approved", ok: true }
+  cv := dcf.get(tbl, "ceiling")
+  if !dcf.is_missing(cv) {
+    if !cost_money(cv, &out.total) { return cost_bad_limits(arena, source_name, strings.format(arena, "{}ceiling must be a non-negative number with at most two decimals", where)) }
+    out.has_total = true
+  }
+  clouds := array.make_borrowing<CloudLimit>(arena)
+  ct := dcf.get(tbl, "clouds")
+  if !dcf.is_missing(ct) {
+    if dcf.kind(ct) != .Table { return cost_bad_limits(arena, source_name, strings.format(arena, "{}clouds must be a table", where)) }
+    c := ct.first
+    for c != nil {
+      cl := CloudLimit{ cloud: c.key, active: true }
+      if dcf.kind(c) == .Table {
+        f := c.first
+        for f != nil {
+          if !bytes.equal(f.key, "approved") && !bytes.equal(f.key, "active") && !bytes.equal(f.key, "reason") && !bytes.equal(f.key, "decided") {
+            return cost_bad_limits(arena, source_name, strings.format(arena, "{}clouds.{}: unknown field '{}' (expected approved, active, reason, decided)", where, c.key, f.key))
+          }
+          f = f.next
+        }
+        if !cost_money(dcf.get(c, "approved"), &cl.cents) {
+          return cost_bad_limits(arena, source_name, strings.format(arena, "{}clouds.{}.approved must be a non-negative number with at most two decimals", where, c.key))
+        }
+        av := dcf.get(c, "active")
+        if !dcf.is_missing(av) {
+          if dcf.kind(av) != .Bool { return cost_bad_limits(arena, source_name, strings.format(arena, "{}clouds.{}.active must be true or false", where, c.key)) }
+          cl.active = av.boolean
+        }
+      } else if !cost_money(c, &cl.cents) {
+        return cost_bad_limits(arena, source_name, strings.format(arena, "{}clouds.{} must be a non-negative number with at most two decimals", where, c.key))
+      }
+      array.push(&clouds, cl)
+      c = c.next
+    }
+  }
+  if !out.has_total && clouds.items.len == 0 {
+    if where.len > 0 { return cost_bad_limits(arena, source_name, strings.format(arena, "{} needs a ceiling or clouds {{ ... }}", where[..where.len - 1])) }
+    return cost_bad_limits(arena, source_name, "needs a ceiling or clouds { ... }")
+  }
+  out.clouds = clouds.items
+  return out
+}
+
+fn cost_phase_names(arena: *mem.Arena, phases: *const dcf.Value) str {
+  b := strings.Builder{ arena: arena }
+  c := phases.first
+  for c != nil {
+    if strings.bytes(&b).len > 0 { strings.push(&b, ", ") }
+    strings.push(&b, c.key)
+    c = c.next
+  }
+  return strings.bytes(&b)
+}
+
+/// The approval of `phase` in an approved file ("": its top level). A file
+/// may hold named phases, `phases { NAME { ceiling, clouds, reason, decided } }`;
+/// a selected phase is the whole approval (the top level is not merged in),
+/// and every phase is checked whichever is selected. A file with phases and
+/// no top-level approval needs a phase.
+pub fn parse_approved_phase(arena: *mem.Arena, src: []const u8, source_name: str, phase: str) CostLimits {
   problem: dcf.Problem
   _ = problem
   root := dcf.parse_tree(arena, src, &problem) catch {
@@ -278,57 +348,61 @@ pub fn parse_approved_source(arena: *mem.Arena, src: []const u8, source_name: st
   if root == nil || dcf.kind(root) != .Table { return cost_bad_limits(arena, source_name, "root must be a table") }
   top := root.first
   for top != nil {
-    if !bytes.equal(top.key, "ceiling") && !bytes.equal(top.key, "clouds") && !bytes.equal(top.key, "reason") && !bytes.equal(top.key, "decided") {
-      return cost_bad_limits(arena, source_name, strings.format(arena, "unknown top-level field '{}' (expected ceiling, clouds, reason, decided)", top.key))
+    if !bytes.equal(top.key, "ceiling") && !bytes.equal(top.key, "clouds") && !bytes.equal(top.key, "reason") && !bytes.equal(top.key, "decided") && !bytes.equal(top.key, "phases") {
+      return cost_bad_limits(arena, source_name, strings.format(arena, "unknown top-level field '{}' (expected ceiling, clouds, reason, decided, phases)", top.key))
     }
     top = top.next
   }
-  out := CostLimits{ source: "approved", ok: true }
-  cv := dcf.get(root, "ceiling")
-  if !dcf.is_missing(cv) {
-    if !cost_money(cv, &out.total) { return cost_bad_limits(arena, source_name, "ceiling must be a non-negative number with at most two decimals") }
-    out.has_total = true
-  }
-  clouds := array.make_borrowing<CloudLimit>(arena)
-  ct := dcf.get(root, "clouds")
-  if !dcf.is_missing(ct) {
-    if dcf.kind(ct) != .Table { return cost_bad_limits(arena, source_name, "clouds must be a table") }
-    c := ct.first
-    for c != nil {
-      cl := CloudLimit{ cloud: c.key, active: true }
-      if dcf.kind(c) == .Table {
-        f := c.first
-        for f != nil {
-          if !bytes.equal(f.key, "approved") && !bytes.equal(f.key, "active") && !bytes.equal(f.key, "reason") && !bytes.equal(f.key, "decided") {
-            return cost_bad_limits(arena, source_name, strings.format(arena, "clouds.{}: unknown field '{}' (expected approved, active, reason, decided)", c.key, f.key))
-          }
-          f = f.next
+  phases := dcf.get(root, "phases")
+  has_phases := !dcf.is_missing(phases)
+  selected := CostLimits{}
+  if has_phases {
+    if dcf.kind(phases) != .Table || phases.first == nil { return cost_bad_limits(arena, source_name, "phases must be a table of NAME { ceiling, clouds { ... } }") }
+    ph := phases.first
+    for ph != nil {
+      where := strings.format(arena, "phases.{}.", ph.key)
+      if dcf.kind(ph) != .Table { return cost_bad_limits(arena, source_name, strings.format(arena, "phases.{} must be a table {{ ceiling, clouds {{ ... }} }}", ph.key)) }
+      f := ph.first
+      for f != nil {
+        if !bytes.equal(f.key, "ceiling") && !bytes.equal(f.key, "clouds") && !bytes.equal(f.key, "reason") && !bytes.equal(f.key, "decided") {
+          return cost_bad_limits(arena, source_name, strings.format(arena, "phases.{}: unknown field '{}' (expected ceiling, clouds, reason, decided)", ph.key, f.key))
         }
-        if !cost_money(dcf.get(c, "approved"), &cl.cents) {
-          return cost_bad_limits(arena, source_name, strings.format(arena, "clouds.{}.approved must be a non-negative number with at most two decimals", c.key))
-        }
-        av := dcf.get(c, "active")
-        if !dcf.is_missing(av) {
-          if dcf.kind(av) != .Bool { return cost_bad_limits(arena, source_name, strings.format(arena, "clouds.{}.active must be true or false", c.key)) }
-          cl.active = av.boolean
-        }
-      } else if !cost_money(c, &cl.cents) {
-        return cost_bad_limits(arena, source_name, strings.format(arena, "clouds.{} must be a non-negative number with at most two decimals", c.key))
+        f = f.next
       }
-      array.push(&clouds, cl)
-      c = c.next
+      lim := cost_parse_approval(arena, ph, source_name, where)
+      if !lim.ok { return lim }
+      if bytes.equal(ph.key, phase) {
+        selected = lim
+        selected.phase = ph.key
+      }
+      ph = ph.next
     }
   }
-  if !out.has_total && clouds.items.len == 0 { return cost_bad_limits(arena, source_name, "needs a ceiling or clouds { ... }") }
-  out.clouds = clouds.items
-  return out
+  if phase.len > 0 {
+    if !has_phases {
+      return cost_bad_limits(arena, source_name, strings.format(arena, "phase '{}' was asked for, but the file has no phases {{ ... }} block", phase))
+    }
+    if !selected.ok {
+      return cost_bad_limits(arena, source_name, strings.format(arena, "has no phase '{}' (its phases: {})", phase, cost_phase_names(arena, phases)))
+    }
+    return selected
+  }
+  if has_phases && dcf.is_missing(dcf.get(root, "ceiling")) && dcf.is_missing(dcf.get(root, "clouds")) {
+    return cost_bad_limits(arena, source_name, strings.format(arena, "holds only phases ({}): pick one with --phase NAME (or cost.phase in the project file)", cost_phase_names(arena, phases)))
+  }
+  return cost_parse_approval(arena, root, source_name, "")
 }
 
 pub fn load_approved_file(arena: *mem.Arena, path: str) CostLimits {
+  return load_approved_phase(arena, path, "")
+}
+
+/// `phase` of approved file `path` ("" its top level): parse_approved_phase.
+pub fn load_approved_phase(arena: *mem.Arena, path: str, phase: str) CostLimits {
   raw := fs.read_all(arena, path, 4 * mem.MiB) catch {
     return CostLimits{ ok: false, error: strings.format(arena, "cannot read approved file '{}'", path) }
   }
-  return parse_approved_source(arena, raw, path)
+  return parse_approved_phase(arena, raw, path, phase)
 }
 
 // --ceiling values: "N" (all clouds) or "cloud=N".
@@ -609,6 +683,7 @@ pub fn cost_report(arena: *mem.Arena, currency: str, stacks: []str, lines: []Cos
     has_total_limit: limits.has_total,
     total_limit: limits.total,
     limit_source: limits.source,
+    phase: limits.phase,
     problems: problems.items,
     ok: problems.items.len == 0,
   }
@@ -675,9 +750,13 @@ pub fn format_cost_report(arena: *mem.Arena, rep: *const CostReport) str {
   if rep.ok {
     if rep.limit_source.len == 0 {
       strings.push(&b, "cost report (no ceiling given: pass --ceiling or --approved to gate)\n")
+    } else if rep.phase.len > 0 {
+      strings.push(&b, strings.format(arena, "cost gate PASSED (approved phase {})\n", rep.phase))
     } else {
       strings.push(&b, "cost gate PASSED\n")
     }
+  } else if rep.phase.len > 0 {
+    strings.push(&b, strings.format(arena, "cost gate FAILED (approved phase {})\n", rep.phase))
   } else {
     strings.push(&b, "cost gate FAILED\n")
   }
@@ -697,10 +776,11 @@ pub fn format_cost_report_json(arena: *mem.Arena, rep: *const CostReport) str {
     &b,
     strings.format(
     arena,
-    "{{\"ok\":{},\"currency\":{},\"limit_source\":{},\"stacks\":[",
+    "{{\"ok\":{},\"currency\":{},\"limit_source\":{},\"phase\":{},\"stacks\":[",
     ok_s,
     json.write_string(arena, rep.currency),
     json.write_string(arena, rep.limit_source),
+    json.write_string(arena, rep.phase),
   ),
   )
   for i in 0..rep.stacks.len {

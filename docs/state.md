@@ -4,7 +4,7 @@ Dam tracks every provisioned resource, its provider ID, normalized properties, o
 
 ## Local SQLite State
 
-By default Dam stores state in `.dam/state.db` (or the path declared in `state { path = ".dam/dev.db" }` / `--state PATH`).
+By default Dam stores state in `.dam/state.db` (or the path declared in `state { path = ".dam/dev.db" }` / `--state PATH`, or the [project's state block](#project-level-state-backend) for a stack of a project that declares none).
 
 Inspect or manipulate state entries directly:
 
@@ -104,6 +104,49 @@ These secrets resolve from `--secrets-file`, mounted secret files, dial (`DIAL_A
 state the credentials are needed to read. A literal value (`access_key = AKIA...`) is refused
 when the stack loads. Resolved credentials stay in memory: they are never written to state,
 plan files or logs, and errors name the secret, never its value.
+
+### Project-level state backend
+
+The stacks of a [project](projects.md) usually share one backend and differ only in the
+object key. Declare it once in `project.dcf` instead of in every stack:
+
+```dcf
+// project.dcf
+name = cloudlab
+state {
+  driver = s3
+  bucket = cloudlab-state
+  region = us-east-1
+  endpoint = "https://tor1.digitaloceanspaces.com"
+  key = "cloudlab/${stack.key}.db"      // this is also the default
+  access_key = "${secret.state_access_key_id}"
+  secret_key = "${secret.state_secret_access_key}"
+  encryption_key = "${secret.dam_state_key}"
+}
+stacks {
+  foundation { path = stacks/00-foundation/stack.dcf, state { key = "cloudlab/00-foundation.db", path = ".dam/00-foundation.db" } }
+  access     { path = stacks/10-access/stack.dcf }
+}
+```
+
+Which block a stack uses, first match wins:
+
+1. its own `state` block (or `state = "s3://..."` / a path), whole: nothing is merged in;
+2. the project's `state` block with `stacks.<key>.state` fields over it, `${stack.key}`,
+   `${stack.name}` and `${project.name}` replaced, `key` defaulting to `<project
+   name>/<stack key>.db` and `path` to `.dam/<stack key>.db`;
+3. the default, `.dam/state.db`.
+
+The project's block applies under `dam project ...` and to single-stack commands on a stack
+file the project lists (`--project FILE`, or the nearest `project.dcf` above the stack, up
+to the repository root; see [How a stack finds its project](projects.md#how-a-stack-finds-its-project)),
+so `dam plan stacks/10-access/stack.dcf` and `dam state pull stacks/10-access/stack.dcf` open
+the same backend `dam project plan access` does, and say so on stderr. The block then behaves
+exactly as if the stack had written it: `--backend-config` and `DAM_STATE_S3_*` override its
+`endpoint`, `bucket`, `region` and `key`; its credentials must be `${secret.NAME}` references,
+resolved only when the backend opens; `dam state lock-test`, `dam state pull --redact` and
+`dam plan --state-file` work as for any S3 stack. A project-level `key` or `path` must contain
+`${stack.key}` or `${stack.name}`; a fixed one goes in `stacks.<key>.state`.
 
 ### Checking the lock: `dam state lock-test`
 

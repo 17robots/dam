@@ -1,0 +1,130 @@
+// Named input types (input_types.dyn): an input written `type = NAME` takes
+// the named type's base type, default, description, sensitivity and
+// validations; the stack's own types win over its project's; unknown names
+// are errors naming the input.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+const ItStack: str = "name = it\ntypes {\n  port {\n    type = string\n    description = \"a TCP port\"\n    validation {\n      condition { regex = \"[0-9]+\", min = 1024, max = 65535 }\n      message = \"must be a TCP port from 1024 to 65535\"\n    }\n  }\n  ranges {\n    type = list\n    default = []\n    sensitive = true\n    validation = [\n      { condition { cidr = any }, message = \"every entry must be a CIDR\" }\n    ]\n  }\n}\ninputs {\n  events_port { type = port, default = \"1514\" }\n  ui_port {\n    type = port\n    default = \"7443\"\n    description = \"the UI port\"\n    validation { condition { not { in = [\"8080\"] } }, message = \"8080 is taken\" }\n  }\n  reserved { type = ranges }\n  plain { type = int, default = 3 }\n  short = tor1\n}\n"
+
+fn it_input(stack: *const StackSpec, name: str) *const InputSpec {
+  for i in 0..stack.inputs.len {
+    if bytes.equal(stack.inputs[i].name, name) { return &stack.inputs[i] }
+  }
+  testing.expect(false, name)
+  return &stack.inputs[0]
+}
+
+fn it_resolve_error(arena: *mem.Arena, stack: *const StackSpec, k: str, v: str) str {
+  vars: [1]KvPair = [KvPair{ key: k, value: v }]
+  r := resolve_inputs(arena, stack, vars[..], nil)
+  if r.ok { return "" }
+  return r.error
+}
+
+fn test_named_type_supplies_type_validations_description_and_default() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := parse_stack_source(arena, ItStack, "it.dcf")
+  testing.expect(r.ok, r.error)
+  st := &r.stack
+  ev := it_input(st, "events_port")
+  testing.expect(bytes.equal(ev.type_name, "string"), ev.type_name)
+  testing.expect(bytes.equal(ev.description, "a TCP port"), "the type's description")
+  testing.expect(ev.validations.len == 1, "the type's validation")
+  ui := it_input(st, "ui_port")
+  testing.expect(bytes.equal(ui.description, "the UI port"), "the input's own description wins")
+  testing.expect(ui.validations.len == 2, "validations add up")
+  testing.expect(bytes.equal(ui.validations[0].message, "must be a TCP port from 1024 to 65535"), "the type's validation first")
+  testing.expect(bytes.equal(ui.validations[1].message, "8080 is taken"), "then the input's own")
+  rs := it_input(st, "reserved")
+  testing.expect(bytes.equal(rs.type_name, "list") && rs.has_default && rs.sensitive, "list type, default [] and sensitive from the type")
+  testing.expect(bytes.equal(it_input(st, "plain").type_name, "int"), "built-in types are untouched")
+  testing.expect(bytes.equal(it_input(st, "short").type_name, "string"), "shorthand inputs are untouched")
+
+  // The validations run as the input's own.
+  testing.expect(it_resolve_error(arena, st, "events_port", "80").len > 0, "port below 1024 refused")
+  e := it_resolve_error(arena, st, "ui_port", "8080")
+  testing.expect(bytes.contains(e, "8080 is taken") && !bytes.contains(e, "1024 to 65535"), e)
+  testing.expect(it_resolve_error(arena, st, "ui_port", "9443").len == 0, "a good port passes")
+  testing.expect(it_resolve_error(arena, st, "reserved", "[\"10.0.0.0/8\"]").len == 0, "a list of CIDRs")
+  testing.expect(bytes.contains(it_resolve_error(arena, st, "reserved", "[nope]"), "every entry must be a CIDR"), "list validation")
+
+  // The types block is not part of the stack: it changes the hash only through the inputs.
+  testing.expect(!bytes.contains(st.canonical_dcf, "types"), st.canonical_dcf)
+  plain := "name = it\ninputs {\n  events_port { type = string, default = \"1514\" }\n}\n"
+  named := "name = it\ntypes {\n  p { type = string }\n  unused { type = int }\n}\ninputs {\n  events_port { type = p, default = \"1514\" }\n}\n"
+  a := parse_stack_source(arena, plain, "it.dcf")
+  b := parse_stack_source(arena, named, "it.dcf")
+  testing.expect(a.ok && b.ok && bytes.equal(a.stack.stack_hash, b.stack.stack_hash), "same inputs, same hash")
+}
+
+fn test_named_type_errors() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  bads: [8][2]str = [
+    ["name = x\ninputs {\n  siem_port { type = prot, default = \"1514\" }\n}\n", "input 'siem_port': unknown type 'prot'"],
+    ["name = x\ntypes { port { type = string } }\ninputs {\n  a { type = prot }\n}\n", "named types: port"],
+    ["name = x\ninputs {\n  a { type = strng }\n}\n", "declare them in a `types` block"],
+    ["name = x\ntypes { string { type = int } }\ninputs { a = 1 }\n", "'string' is a built-in type"],
+    ["name = x\ntypes { port { type = port } }\ninputs { a = 1 }\n", "types.port.type must be a built-in type"],
+    ["name = x\ntypes { port { typo = string } }\ninputs { a = 1 }\n", "types.port: unknown field 'typo'"],
+    ["name = x\ntypes { port = string }\ninputs { a = 1 }\n", "types.port must be a table"],
+    ["name = x\ntypes { port { validation { condition { regx = \"x\" }, message = m } } }\ninputs {\n  a { type = port }\n}\n", "regx"],
+  ]
+  for b in bads {
+    r := parse_stack_source(arena, b[0], "x.dcf")
+    testing.expect(!r.ok && bytes.contains(r.error, b[1]), strings.format(arena, "want '{}', got: {}", b[1], r.error))
+  }
+}
+
+fn it_write(p: str, text: str) {
+  fs.write_all(p, text) catch { testing.expect(false, p) }
+}
+
+fn test_project_types_shared_file_and_modules() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  root := "/tmp/dam-input-types-test"
+  fs.remove_tree_in(arena, root) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/.git", root)) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/stacks/app", root)) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/stacks/lib", root)) catch {}
+  it_write(
+    strings.format(arena, "{}/stacks/lib/types.dcf", root),
+    "reboot_time {\n  validation {\n    condition { regex = \"([01][0-9]|2[0-3]):[0-5][0-9]\" }\n    message = \"must be HH:MM (24-hour)\"\n  }\n}\n",
+  )
+  it_write(
+    strings.format(arena, "{}/project.dcf", root),
+    "name = lab\ntypes {\n  region { validation { condition { regex = \"[a-z]{3}[0-9]\" }, message = \"must be a region slug\" } }\n  reboot_time { type = int }\n}\nstacks {\n  app { path = stacks/app/stack.dcf }\n}\n",
+  )
+  it_write(
+    strings.format(arena, "{}/stacks/lib/mod.dcf", root),
+    "name = mod\ninputs {\n  where { type = region, default = nyc3 }\n}\nresources {\n  f { kind = local.file, path = \"/tmp/dam-input-types-test/out\", content = \"${input.where}\" }\n}\n",
+  )
+  stack_path := strings.format(arena, "{}/stacks/app/stack.dcf", root)
+  it_write(
+    stack_path,
+    "name = app\ntypes { use ../lib/types.dcf }\ninputs {\n  at { type = reboot_time, default = \"04:00\" }\n  where { type = region, default = tor1 }\n}\nmodules {\n  m { source = ../lib/mod.dcf }\n}\n",
+  )
+  // Alone, with no project: region is unknown.
+  alone := load_stack_file(arena, stack_path)
+  testing.expect(!alone.ok && bytes.contains(alone.error, "unknown type 'region'"), alone.error)
+
+  // Found from the stack file: the project's types, the stack's own win (reboot_time stays a string).
+  proj := StackProject{}
+  ferr := find_stack_project(arena, stack_path, "", &proj)
+  testing.expect(ferr.len == 0 && bytes.equal(proj.key, "app") && bytes.equal(proj.name, "lab"), ferr)
+  r := load_stack_file_in(arena, stack_path, &proj)
+  testing.expect(r.ok, r.error)
+  testing.expect(bytes.equal(it_input(&r.stack, "at").type_name, "string"), "the stack's own type wins over the project's")
+  testing.expect(bytes.equal(it_input(&r.stack, "where").validations[0].message, "must be a region slug"), "the project's type")
+  testing.expect(bytes.contains(it_resolve_error(arena, &r.stack, "at", "25:00"), "HH:MM"), "shared types file")
+  testing.expect(r.stack.resources.len == 1 && bytes.equal(r.stack.resources[0].address, "m/f"), "a module may use the project's types")
+  testing.expect(r.stack.state_project.len == 0, "no project state block, no state")
+}

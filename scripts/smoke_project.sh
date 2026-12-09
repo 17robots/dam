@@ -18,6 +18,11 @@
 #   7. `output --dcf` is a vars file for single-stack commands; the S3 lock test
 #   8. destroy runs in reverse order, refuses to strand a dependent stack, and the
 #      policy's change rules can deny it
+#   9. a project's named input types (and a stack's `types { use ... }`), its
+#      shared state block (a key per stack, a per-stack override, a stack's own
+#      block winning; found by single-stack commands from the stack file, with
+#      --backend-config, DAM_STATE_S3_*, snapshots and the lock test), and named
+#      cost phases in one approved file (cost.phase, --phase, the old separate files)
 #
 # Usage: scripts/smoke_project.sh [path/to/dam]   (needs python3 and curl)
 set -euo pipefail
@@ -370,5 +375,142 @@ d=[e["address"] for e in json.load(sys.stdin) if e["op"]=="delete"]
 assert d.index("appvm") < d.index("netvm"), d
 ' || fail "app must be destroyed before net"
 if lab project output 2>&1 | grep -E '^(net_id|app_id) = '; then fail "outputs left after destroy"; fi
+
+echo "==> 9. project types, the project's state block, cost phases"
+W2="$TMP/shared"
+mkdir -p "$W2/.git" "$W2/stacks/net" "$W2/stacks/app" "$W2/stacks/own" "$W2/stacks/lib" "$W2/policy/phases"
+cat >"$W2/project.dcf" <<EOF
+//@schema \$dam/project
+name = shared
+types {
+  vm_size {
+    description = "a VM size"
+    validation { condition { in = [small, large] }, message = "must be small or large" }
+  }
+}
+// key and path default to shared/<stack key>.db and .dam/<stack key>.db.
+state {
+  driver = s3
+  bucket = st
+  region = us-east-1
+  endpoint = "$S3EP"
+  access_key = "\${secret.state_ak}"
+  secret_key = "\${secret.state_sk}"
+  encryption_key = "\${secret.state_enc}"
+}
+cost { prices = policy/prices.dcf, approved = policy/approved.dcf, phase = small }
+stacks {
+  net { path = stacks/net/stack.dcf, mock_outputs { net_id = mock-net } }
+  app { path = stacks/app/stack.dcf, state { key = "shared/app-custom.db", path = ".dam/app-custom.db" } }
+  own { path = stacks/own/stack.dcf }
+}
+EOF
+sed 's/, phase = small//' "$W2/project.dcf" >"$W2/nophase.dcf"
+cat >"$W2/stacks/lib/types.dcf" <<'EOF'
+tier {
+  type = string
+  validation { condition { regex = "[a-z]+" }, message = "must be lowercase letters" }
+}
+EOF
+providers="providers = [ { kind = http, name = cloud, endpoint = \"http://127.0.0.1:$P_PROV\" } ]"
+cat >"$W2/stacks/net/stack.dcf" <<EOF
+name = shared-net
+$providers
+types { use ../lib/types.dcf }
+inputs {
+  size { type = vm_size, default = small }
+  tier { type = tier, default = bronze, validation { condition { not { in = [gold] } }, message = "gold is not for the network" } }
+}
+resources {
+  netvm { kind = cloud.vm, size = "\${input.size}", tier = "\${input.tier}" }
+}
+outputs { net_id = "\${ref.netvm.id}" }
+EOF
+cat >"$W2/stacks/app/stack.dcf" <<EOF
+name = shared-app
+$providers
+inputs { size { type = vm_size, default = small, description = "the app VM's size" } }
+resources {
+  appvm { kind = cloud.vm, size = "\${input.size}", upstream = "\${stack.net.net_id}" }
+}
+EOF
+cat >"$W2/stacks/own/stack.dcf" <<EOF
+name = shared-own
+state { path = ".dam/own-local.db" }
+$providers
+resources {
+  ownvm { kind = cloud.vm, size = small }
+}
+EOF
+cp "$W/policy/prices.dcf" "$W2/policy/prices.dcf"
+cat >"$W2/policy/approved.dcf" <<'EOF'
+// The top level is too low on purpose: the project picks a phase.
+ceiling = 5.00
+clouds { cloud = 5.00 }
+phases {
+  small { ceiling = 16.00, reason = "three small VMs", clouds { cloud = 15.00 } }
+  big { ceiling = 60.00, clouds { cloud = 60.00 } }
+}
+EOF
+cat >"$W2/policy/phases/big.dcf" <<'EOF'
+ceiling = 60.00
+clouds { cloud = 60.00 }
+EOF
+STATE_ENV=(DAM_SECRET_STATE_AK=AK-PROJ-TRUSTED DAM_SECRET_STATE_SK=sk-proj-s3cret DAM_SECRET_STATE_ENC=enc-proj-s3cret)
+lab2() { (cd "$W2" && env "${STATE_ENV[@]}" "$DAM" "$@"); }
+# From another directory, with the stack file's absolute path.
+away() { (cd "$TMP" && env "${STATE_ENV[@]}" "$@"); }
+
+# Named types: the project's, and the stack's shared file; validations add up.
+expect_ok "valid: project 'shared' \(3 stack\(s\)" lab2 project validate
+expect_fail "input 'size': must be small or large" lab2 project validate --var net:size=medium
+expect_fail "input 'tier': must be lowercase letters" lab2 project validate --var tier=Bronze
+expect_fail "input 'tier': gold is not for the network" lab2 project validate --var tier=gold
+sed 's/type = vm_size, default = small, description/type = vm_sise, default = small, description/' "$W2/stacks/app/stack.dcf" >"$W2/stacks/app/typo.dcf"
+sed 's#stacks/app/stack.dcf#stacks/app/typo.dcf#' "$W2/project.dcf" >"$W2/typo.dcf"
+expect_fail "input 'size': unknown type 'vm_sise' \(built-in types: .*; named types: vm_size\)" lab2 validate stacks/app/typo.dcf --project typo.dcf
+expect_fail "input 'size': unknown type 'vm_sise'" lab2 project validate --project typo.dcf
+expect_fail "lists no stack at" lab2 validate stacks/net/stack.dcf --project "$W/project.dcf"
+
+# Cost phases: cost.phase, --phase, a missing phase, the old separate file.
+expect_ok "cost gate PASSED \(approved phase small\)" lab2 project cost
+expect_fail "planned total 15.00 USD is above the ceiling 5.00" lab2 project cost --project nophase.dcf
+expect_fail "above the approved total 15.00" lab2 project cost --var net:size=large
+expect_ok "cost gate PASSED \(approved phase big\)" lab2 project cost --var net:size=large --phase big
+expect_fail "has no phase 'huge' \(its phases: small, big\)" lab2 project cost --phase huge
+expect_ok "^cost gate PASSED$" lab2 project cost --var net:size=large --approved policy/phases/big.dcf
+expect_ok "cost gate PASSED \(approved phase small\)" lab2 cost stacks/own/stack.dcf --prices policy/prices.dcf --approved policy/approved.dcf --phase small
+expect_fail "--phase NAME picks a phase of the --approved file" lab2 cost stacks/own/stack.dcf --prices policy/prices.dcf --ceiling 30 --phase small
+expect_ok '"phase":"small"' lab2 project cost --json
+
+# The shared state block: a key per stack, a per-stack override, the stack's own block.
+expect_ok "==> app: applied" lab2 project apply
+keys="$(curl -sS "$S3EP/_keys")"
+for k in shared/net.db shared/app-custom.db; do
+  grep -q "$k" <<<"$keys" || fail "no state object $k in S3: $keys"
+done
+if grep -q 'own' <<<"$keys"; then fail "the stack with its own state block wrote to S3: $keys"; fi
+[[ -f "$W2/.dam/own-local.db" && -f "$W2/.dam/net.db" && -f "$W2/.dam/app-custom.db" ]] || { ls -la "$W2/.dam" >&2; fail "local state files"; }
+expect_ok "==> net: no changes" lab2 project plan
+
+# Alone, a stack finds its project and plans against the project's remote state.
+lab2 project output --dcf >"$W2/refs.dcf" 2>/dev/null || fail "project output --dcf"
+expect_ok "it uses the one of project 'shared' \(project.dcf, stack 'net'\): s3://st/shared/net.db" lab2 plan stacks/net/stack.dcf
+expect_ok "0 create, 0 update, 0 drift, 0 destroy, 1 unchanged" lab2 plan stacks/net/stack.dcf
+expect_ok "0 create, 0 update, 0 drift, 0 destroy, 1 unchanged" lab2 plan stacks/app/stack.dcf --vars-file refs.dcf
+expect_ok "0 create, 0 update, 0 drift, 0 destroy, 1 unchanged" away "$DAM" plan "$W2/stacks/net/stack.dcf" --state "$W2/.dam/net.db" --backend-config bucket=st
+expect_ok "s3://st/shared/elsewhere.db" away env DAM_STATE_S3_KEY=shared/elsewhere.db "$DAM" plan "$W2/stacks/net/stack.dcf" --state "$W2/.dam/elsewhere.db"
+expect_ok "1 create" lab2 plan stacks/net/stack.dcf --backend-config key=shared/other.db --state .dam/other.db
+expect_ok "lock test PASSED" lab2 state lock-test stacks/net/stack.dcf --backend-config bucket=st
+expect_ok "lock test PASSED" lab2 project state lock-test
+expect_ok "wrote [0-9]+ snapshot\(s\)" lab2 project state pull --redact --out snaps
+expect_ok "==> app: no changes" lab2 project plan --state-dir snaps
+expect_ok "0 create, 0 update, 0 drift, 0 destroy, 1 unchanged" lab2 plan stacks/net/stack.dcf --state-file snaps/net.snapshot.json
+# A project file that does not parse stops a single-stack command: it may hold the state.
+cp "$W2/project.dcf" "$W2/project.dcf.ok"
+echo "stacks {" >>"$W2/project.dcf"
+expect_fail "the project file above stack 'stacks/net/stack.dcf'" lab2 plan stacks/net/stack.dcf
+mv "$W2/project.dcf.ok" "$W2/project.dcf"
+expect_ok "==> net: destroyed" lab2 project destroy
 
 echo "project smoke: all checks passed"

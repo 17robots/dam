@@ -455,7 +455,7 @@ rather than in a separate data document.
 
 ```bash
 dam cost <stack.dcf>... --prices prices.dcf [--plan saved-plan.json]
-         [--ceiling N | --ceiling <cloud>=N ... | --approved approved.dcf]
+         [--ceiling N | --ceiling <cloud>=N ... | --approved approved.dcf [--phase NAME]]
          [--max-ceiling N] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]
 ```
 
@@ -557,6 +557,57 @@ A cloud entry may also be a bare number (`do = 29.00`). Keep the file in the
 repository: raising a number is then a reviewed diff with its reason next to
 it.
 
+#### Phases: several approvals in one file
+
+Spend that grows in phases (a first stage, then a second site, then an edge
+tier) can keep every phase's approval in the one file, each under a name:
+
+```dcf
+//@schema $dam/approved
+// The top level is the approval enforced when no phase is named.
+ceiling = 30.00
+reason = "stage-3: connectors only"
+clouds {
+  do { approved = 12.00, reason = "two s-1vcpu-1gb connectors" }
+  aws { approved = 21.00, active = false }
+}
+phases {
+  "stage-3-full" {
+    ceiling = 30.00
+    reason = "connectors, workload host and its bucket"
+    decided = "2026-12-08"
+    clouds {
+      do { approved = 29.00, reason = "connectors $12 + workload $12 + bucket $5" }
+      aws { approved = 21.00, active = false }
+    }
+  }
+  edge {
+    ceiling = 35.00
+    clouds {
+      do = 35.00
+      aws { approved = 21.00, active = false }
+    }
+  }
+}
+```
+
+`dam cost ... --approved approved.dcf --phase edge` enforces the phase `edge`
+instead of the top level; a project names its phase with `cost.phase` (and
+`dam project cost --phase NAME` overrides it for a run). A phase has the
+fields of the top level (`ceiling`, `clouds`, `reason`, `decided`) and is the
+whole approval when selected: nothing is merged in from the top level or
+another phase. Every phase is checked whichever one is selected, so a typo in
+a proposal fails the gate too. A file may hold only `phases`; then a phase must
+be named (`approved 'a.dcf': holds only phases (stage-3-full, edge): pick one
+with --phase NAME`). An unknown name lists the file's phases. The report says
+which phase it enforced (`cost gate PASSED (approved phase edge)`, and
+`"phase"` in `--json`). `--max-ceiling` checks the selected phase.
+
+Moving to the next phase is then a one-line reviewed change (`cost.phase`, or
+the workflow's `--phase`) instead of copying a file over `approved.dcf`. The
+older layout, one approved file per phase (`--approved policy/phases/edge.dcf`),
+works as before.
+
 ### Example run
 
 For a stack with two `s-1vcpu-1gb` connectors, one `s-1vcpu-2gb` workload
@@ -590,7 +641,7 @@ cost gate FAILED
 `--json` gives the same in one object for CI:
 
 ```json
-{"ok":true,"currency":"USD","limit_source":"ceiling","stacks":["access"],
+{"ok":true,"currency":"USD","limit_source":"ceiling","phase":"","stacks":["access"],
  "total":{"current":0.00,"planned":29.00,"delta":29.00,"limit":null},
  "clouds":[{"cloud":"do","current":0.00,"planned":29.00,"delta":29.00,"limit":29.00,"active":true,"ok":true}],
  "resources":[{"stack":"access","address":"connector[0]","kind":"do.droplet","cloud":"do",
@@ -600,7 +651,8 @@ cost gate FAILED
 
 `status` is `priced`, `unpriced` (counted as 0) or `error` (a priced kind
 whose value has no price; listed in `problems`). `limit_source` is
-`ceiling`, `approved` or `""` (report only).
+`ceiling`, `approved` or `""` (report only), and `phase` the approved file's
+phase that was enforced (`""` for its top level).
 
 In CI, run the gate on the plan that will be applied:
 

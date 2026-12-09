@@ -373,6 +373,71 @@ and the command exits 1. The value itself is never printed, so a sensitive input
 Malformed conditions (an unknown predicate, a regex that does not compile, a literal CIDR that
 does not parse, a `${secret.*}` operand) fail when the stack loads.
 
+### Named input types
+
+An input shape that several inputs share (a TCP port, an `HH:MM` time, a region slug) is
+declared once in a `types` block and named by the inputs' `type`:
+
+```dcf
+types {
+  port {
+    type = string
+    description = "a TCP port"
+    validation {
+      condition { regex = "[0-9]+", min = 1024, max = 65535 }
+      message = "must be a TCP port from 1024 to 65535"
+    }
+  }
+  reboot_time {
+    validation {
+      condition { regex = "([01][0-9]|2[0-3]):[0-5][0-9]" }
+      message = "must be HH:MM (24-hour)"
+    }
+  }
+}
+inputs {
+  siem_events_port { type = port, default = "1514" }
+  connector_reboot_time {
+    type = reboot_time
+    default = "04:00"
+    description = "when the connector reboots for updates"
+    validation {
+      condition { distance { from = "${input.workload_reboot_time}", min = 30, wrap = day } }
+      message = "the hosts must reboot at least 30 minutes apart"
+    }
+  }
+}
+```
+
+A named type has the fields of an input declaration: `type` (a built-in type, default
+`string`), `default`, `description`, `sensitive` and `validation`. An input that names it
+takes its base type, and its `default`, `description` and `sensitive` unless the input sets
+its own; the validations **add up**: the type's run first, then the input's own, each printing
+`input 'NAME': MESSAGE`. A named type can't build on another named type, nor be named after a
+built-in type (`string`, `int`, ...).
+
+Where the names come from:
+
+- the stack's own `types` block, which may `use` a shared file:
+  `types { use ../lib/types.dcf }` (the file holds `port { ... }  reboot_time { ... }`);
+- the `types` block of the stack's [project](projects.md#named-input-types), when the stack
+  runs in it or is found to belong to it (`dam project ...`, or a single-stack command on a
+  stack file the nearest `project.dcf` lists). The stack's own types win over the project's of
+  the same name.
+
+A type name that is neither built in nor declared fails when the stack loads, naming the
+input and the types it could have meant:
+
+```text
+invalid stack 'stacks/50-edge/stack.dcf':
+12:20: input 'siem_events_port': unknown type 'prot' (built-in types: string, int, float, bool, duration, size, list, map; named types: port, reboot_time)
+```
+
+The expansion happens before the schema check, so the merged declaration is checked like
+any other, and the `types` blocks are checked too (a misspelled predicate in a type's
+condition fails when the stack, or the project declaring the type, loads). The `types` block itself is not part of the stack: changing an unused type doesn't
+change the stack's hash, and a saved plan only goes stale when an input it uses changed.
+
 ## Saved Checksummed Plans (GitOps / PR Safety)
 
 ```bash

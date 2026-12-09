@@ -1,0 +1,246 @@
+// What a stack takes from the project that lists it: the project's named
+// input types (input_types.dyn) and its state backend.
+//
+//   // project.dcf
+//   state {
+//     driver = s3
+//     bucket = cloudlab-state
+//     key = "cloudlab/${stack.key}.db"      // default: "<project name>/<stack key>.db"
+//     access_key = "${secret.state_access_key_id}"
+//   }
+//   stacks {
+//     foundation { path = stacks/00-foundation/stack.dcf, state { key = "cloudlab/00-foundation.db" } }
+//   }
+//
+// A stack with no `state` block of its own gets the project's block with its
+// `stacks.<key>.state` fields over it, `${stack.key}`, `${stack.name}` and
+// `${project.name}` replaced, and the defaults `key = "<project>/<stack
+// key>.db"` (S3) and `path = ".dam/<stack key>.db"`. A stack's own block wins
+// whole. The block is put into the stack as if the stack had written it, so
+// everything that reads a state block (`--backend-config`, DAM_STATE_S3_*,
+// `${secret.*}` credentials, snapshots, the lock test) reads it unchanged.
+//
+// `dam project` hands its project to every stack it runs. A single-stack
+// command finds the project itself (find_stack_project): `--project FILE`, or
+// the nearest `project.dcf` above the stack file (up to the repository root)
+// whose `stacks` list that file.
+
+use "core/bytes"
+use "heap/mem"
+use incpath "heap/path"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use dcf "../deps/dcf"
+
+const ProjectStateFields: [11]str = ["driver", "path", "url", "bucket", "key", "region", "endpoint", "encrypt", "access_key", "secret_key", "encryption_key"]
+
+/// The project a stack belongs to, for load_stack_file_in.
+pub struct StackProject {
+  // The project file ("" when the stack belongs to none), its name, and the
+  // stack's key in it.
+  path: str,
+  name: str,
+  key: str,
+  // The project's `types` (nil: none).
+  types: *const dcf.Value,
+  // The project's `state` block with `stacks.<key>.state` over it, tokens not
+  // yet replaced (nil: none).
+  state: *const dcf.Value,
+  // Whether a stack without its own state block takes `state`: false for a
+  // module, whose state is its parent's.
+  give_state: bool,
+}
+
+/// `text` with `${stack.key}`, `${stack.name}` and `${project.name}`
+/// replaced; any other `${stack.*}` or `${project.*}` is an error. Other
+/// tokens (`${secret.NAME}`) are left as they are.
+pub fn project_state_subst(arena: *mem.Arena, text: str, project: str, key: str, name: str, err: *str) str {
+  if !bytes.contains(text, "${") { return text }
+  b := strings.Builder{ arena: arena }
+  i: usize = 0
+  for i < text.len {
+    if i + 1 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      close := i + 2
+      for close < text.len && text[close] != '}' { close += 1 }
+      if close < text.len {
+        body := trim_ascii(text[i + 2..close])
+        if bytes.starts_with(body, "stack.") || bytes.starts_with(body, "project.") {
+          if bytes.equal(body, "stack.key") {
+            strings.push(&b, key)
+          } else if bytes.equal(body, "stack.name") {
+            strings.push(&b, name)
+          } else if bytes.equal(body, "project.name") {
+            strings.push(&b, project)
+          } else {
+            if err.len == 0 { err.* = strings.format(arena, "unknown token ${{{}}} (a project state block knows ${{stack.key}}, ${{stack.name}} and ${{project.name}})", body) }
+            return text
+          }
+          i = close + 1
+          continue
+        }
+      }
+    }
+    strings.push_byte(&b, text[i])
+    i += 1
+  }
+  return strings.bytes(&b)
+}
+
+fn ps_per_stack(text: str) bool {
+  return bytes.contains(text, "${stack.key}") || bytes.contains(text, "${stack.name}")
+}
+
+/// Checks a project's `state` block (`shared`) or a `stacks.<key>.state`
+/// one. "" or the error.
+pub fn check_project_state(arena: *mem.Arena, v: *const dcf.Value, where: str, project: str, shared: bool) str {
+  if dcf.kind(v) != .Table { return strings.format(arena, "{} must be a table {{ driver = ..., bucket = ..., key = ... }}", where) }
+  f := v.first
+  for f != nil {
+    known := false
+    for k in ProjectStateFields {
+      if bytes.equal(k, f.key) { known = true }
+    }
+    if !known {
+      return strings.format(arena, "{}: unknown field '{}' (expected driver, path, url, bucket, key, region, endpoint, encrypt, access_key, secret_key, encryption_key)", where, f.key)
+    }
+    if bytes.equal(f.key, "encrypt") {
+      if dcf.kind(f) != .Bool { return strings.format(arena, "{}.encrypt must be true or false", where) }
+    } else {
+      if dcf.kind(f) != .String || f.text.len == 0 { return strings.format(arena, "{}.{} must be a non-empty string", where, f.key) }
+      serr: str = ""
+      _ = project_state_subst(arena, f.text, project, "k", "n", &serr)
+      if serr.len > 0 { return strings.format(arena, "{}.{}: {}", where, f.key, serr) }
+    }
+    if bytes.equal(f.key, "driver") && !bytes.equal(f.text, "sqlite") && !bytes.equal(f.text, "postgres") && !bytes.equal(f.text, "s3") {
+      return strings.format(arena, "{}.driver must be sqlite, postgres or s3, not '{}'", where, f.text)
+    }
+    // One state object or file per stack: a fixed key or path in the shared
+    // block would put every stack's state in one place.
+    if shared && (bytes.equal(f.key, "key") || bytes.equal(f.key, "path")) && !ps_per_stack(f.text) {
+      return strings.format(arena, "{}.{} = \"{}\" would be the same for every stack: put ${{stack.key}} (or ${{stack.name}}) in it, or set a fixed one per stack in stacks.<key>.state", where, f.key, f.text)
+    }
+    f = f.next
+  }
+  return ""
+}
+
+/// What stack `i` of project `p` takes from it.
+pub fn project_stack_context(arena: *mem.Arena, p: *const ProjectSpec, i: usize) StackProject {
+  s := &p.stacks[i]
+  out := StackProject{ path: p.path, name: p.name, key: s.key, types: p.types, give_state: true }
+  if p.state == nil && s.state == nil { return out }
+  m := make_table_val(arena)
+  if p.state != nil {
+    m.line = p.state.line
+    m.column = p.state.column
+    c := p.state.first
+    for c != nil {
+      if s.state == nil || dcf.is_missing(dcf.get(s.state, c.key)) { table_add(m, c.key, clone_dcf_node(arena, c)) }
+      c = c.next
+    }
+  } else {
+    m.line = s.state.line
+    m.column = s.state.column
+  }
+  if s.state != nil {
+    c := s.state.first
+    for c != nil {
+      table_add(m, c.key, clone_dcf_node(arena, c))
+      c = c.next
+    }
+  }
+  out.state = m
+  return out
+}
+
+/// The state block a stack named `stack_name` gets from `ctx`: tokens
+/// replaced, `key` (S3) and `path` defaulted. nil when there is none.
+pub fn project_state_block(arena: *mem.Arena, ctx: *const StackProject, stack_name: str, err: *str) *dcf.Value {
+  if ctx == nil || ctx.state == nil || !ctx.give_state { return nil }
+  out := clone_dcf_node(arena, ctx.state)
+  c := out.first
+  for c != nil {
+    if dcf.kind(c) == .String {
+      c.text = project_state_subst(arena, c.text, ctx.name, ctx.key, stack_name, err)
+      if err.len > 0 { return nil }
+    }
+    c = c.next
+  }
+  dv := dcf.get(out, "driver")
+  if !dcf.is_missing(dv) && dcf.kind(dv) == .String && bytes.equal(dv.text, "s3") && dcf.is_missing(dcf.get(out, "key")) {
+    table_add(out, "key", make_string_val(arena, strings.format(arena, "{}/{}.db", ctx.name, ctx.key)))
+  }
+  if dcf.is_missing(dcf.get(out, "path")) {
+    table_add(out, "path", make_string_val(arena, strings.format(arena, ".dam/{}.db", ctx.key)))
+  }
+  return out
+}
+
+fn ps_abs(arena: *mem.Arena, p: str) str {
+  if incpath.is_absolute(p) { return incpath.clean(arena, p) }
+  cwd := process.current_directory(arena) catch { return incpath.clean(arena, p) }
+  return incpath.clean(arena, incpath.join(arena, cwd, p))
+}
+
+/// The index of the stack of `p` whose file is `file` (compared as absolute
+/// paths), or -1.
+pub fn project_stack_file_index(arena: *mem.Arena, p: *const ProjectSpec, file: str) isize {
+  want := ps_abs(arena, file)
+  for i in 0..p.stacks.len {
+    if bytes.equal(ps_abs(arena, p.stacks[i].file), want) { return #cast(isize, i) }
+  }
+  return -1
+}
+
+// `p` (absolute) relative to the working directory when it is under it.
+fn ps_shown(arena: *mem.Arena, p: str) str {
+  cwd := process.current_directory(arena) catch { return p }
+  c := incpath.clean(arena, cwd)
+  if !bytes.starts_with(p, c) || (p.len > c.len && p[c.len] != '/' && !bytes.equal(c, "/")) { return p }
+  return incpath.relative(arena, c, p) catch p
+}
+
+fn ps_has_vcs(arena: *mem.Arena, dir: str) bool {
+  return fs.exists(incpath.join(arena, dir, ".git")) || fs.exists(incpath.join(arena, dir, ".jj"))
+}
+
+/// The project stack file `stack_path` belongs to, into `out` (`out.path`
+/// stays "" when it belongs to none). With `project_file`, that project, which
+/// must list the stack. Without, the nearest `project.dcf` in the stack's
+/// directory or above it (up to the directory holding `.git` or `.jj`) that
+/// lists the stack file; a project file that does not parse is an error, as
+/// it may be the one that holds the stack's state. "" or the error.
+pub fn find_stack_project(arena: *mem.Arena, stack_path: str, project_file: str, out: *StackProject) str {
+  out.* = StackProject{}
+  if project_file.len > 0 {
+    lr := load_project_file(arena, project_file)
+    if !lr.ok { return lr.error }
+    idx := project_stack_file_index(arena, &lr.project, stack_path)
+    if idx < 0 {
+      return strings.format(arena, "project '{}' lists no stack at '{}' (its stacks: {})", project_file, stack_path, project_keys(arena, &lr.project))
+    }
+    out.* = project_stack_context(arena, &lr.project, #cast(usize, idx))
+    return ""
+  }
+  abs := ps_abs(arena, stack_path)
+  d := incpath.clean(arena, incpath.dirname(abs))
+  for _ in 0..64 {
+    cand := incpath.join(arena, d, "project.dcf")
+    if fs.exists(cand) && !bytes.equal(incpath.clean(arena, cand), abs) {
+      shown := ps_shown(arena, cand)
+      lr := load_project_file(arena, shown)
+      if !lr.ok {
+        return strings.format(arena, "{} (the project file above stack '{}'; fix it, or name another with --project FILE)", lr.error, stack_path)
+      }
+      idx := project_stack_file_index(arena, &lr.project, abs)
+      if idx >= 0 {
+        out.* = project_stack_context(arena, &lr.project, #cast(usize, idx))
+        return ""
+      }
+    }
+    if ps_has_vcs(arena, d) || bytes.equal(d, "/") || d.len == 0 { break }
+    d = incpath.clean(arena, incpath.dirname(d))
+  }
+  return ""
+}

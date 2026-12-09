@@ -127,6 +127,9 @@ pub struct OutputSpec {
 pub struct StackSpec {
   name: str,
   base_dir: str,
+  // The project file whose `state` block the stack uses, when it has none of
+  // its own (project_state.dyn); "" otherwise.
+  state_project: str,
   state_driver: str,
   state_path: str,
   state_s3: StateS3Config,
@@ -248,14 +251,26 @@ fn load_embedded_stack_schema(arena: *mem.Arena, problem: *dcf.Problem) *const d
   return try dcf.schema_with_loader(arena, schemas.StackSchemaSrc, "embedded/stack.schema.dcf", &loader, problem)
 }
 
+/// Loads a stack on its own: no project types or state (load_stack_file_in).
 pub fn load_stack_file(arena: *mem.Arena, path: str) StackLoadResult {
+  return load_stack_file_in(arena, path, nil)
+}
+
+/// Loads a stack as a stack of project `proj` (nil: none): the project's
+/// named input types, and its state block when the stack declares none
+/// (project_state.dyn).
+pub fn load_stack_file_in(arena: *mem.Arena, path: str, proj: *const StackProject) StackLoadResult {
   source := fs.read_all(arena, path, 16 * mem.MiB) catch {
     return StackLoadResult{ ok: false, error: strings.format(arena, "cannot read stack '{}'", path) }
   }
-  return parse_stack_source(arena, source, path)
+  return parse_stack_source_in(arena, source, path, proj)
 }
 
 pub fn parse_stack_source(arena: *mem.Arena, source: []const u8, base_path: str) StackLoadResult {
+  return parse_stack_source_in(arena, source, base_path, nil)
+}
+
+pub fn parse_stack_source_in(arena: *mem.Arena, source: []const u8, base_path: str, proj: *const StackProject) StackLoadResult {
   problem: dcf.Problem
   // file(), template() and ${locals.NAME} are replaced once the stack and
   // the files it `use`s are parsed (include.dyn).
@@ -268,10 +283,25 @@ pub fn parse_stack_source(arena: *mem.Arena, source: []const u8, base_path: str)
   ierr: str = ""
   loaded_val := expand_load_time_tokens(&ictx, parsed, &ierr)
   if ierr.len > 0 { return StackLoadResult{ ok: false, error: ierr } }
+  // `type = <named type>` -> the declaration it stands for (input_types.dyn).
+  proj_types: *const dcf.Value = nil
+  if proj != nil { proj_types = proj.types }
+  loaded_val = expand_named_input_types(arena, loaded_val, proj_types, &ierr)
+  if ierr.len > 0 { return StackLoadResult{ ok: false, error: ierr } }
   // `${stack.K.O}` -> `${input.stack.K.O}` plus a hidden input (stackref.dyn).
   srw := rewrite_stack_refs(arena, loaded_val)
   if srw.error.len > 0 { return StackLoadResult{ ok: false, error: srw.error } }
   raw_val := srw.root
+  // No state block of its own: the project's (project_state.dyn).
+  state_project: str = ""
+  if proj != nil && dcf.kind(raw_val) == .Table && dcf.is_missing(dcf.get(raw_val, "state")) {
+    sb := project_state_block(arena, proj, val_str(dcf.get(raw_val, "name"), ""), &ierr)
+    if ierr.len > 0 { return StackLoadResult{ ok: false, error: strings.format(arena, "project '{}': state: {}", proj.path, ierr) } }
+    if sb != nil {
+      raw_val = table_with(arena, raw_val, "state", sb)
+      state_project = proj.path
+    }
+  }
   stack_schema := load_embedded_stack_schema(arena, &problem) catch {
     return StackLoadResult{ ok: false, error: strings.format(arena, "internal schema error: {}", dcf.describe(arena, &problem)) }
   }
@@ -294,8 +324,10 @@ pub fn parse_stack_source(arena: *mem.Arena, source: []const u8, base_path: str)
   }
   if split.deferred.len > 0 { restore_deferred_kinds(resolved, raw_val) }
   base_dir := dir_of(base_path)
-  res := decode_stack_value(arena, resolved, base_dir)
+  // The named types have done their work: they are not part of the stack.
+  res := decode_stack_value(arena, table_without(arena, resolved, "types"), base_dir, proj)
   res.stack.base_dir = base_dir
+  res.stack.state_project = state_project
   if res.ok && srw.names.len > 0 {
     serr: str = ""
     res.stack.inputs = add_stack_ref_inputs(arena, res.stack.inputs, srw.names, &serr)
@@ -723,7 +755,7 @@ fn rewrite_parent_module_refs_dcf(arena: *mem.Arena, val: *const dcf.Value, mod_
   }
 }
 
-fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) StackLoadResult {
+fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str, proj: *const StackProject) StackLoadResult {
   canonical := dcf.format_value(arena, root)
   stack := StackSpec{
     name: val_str(dcf.get(root, "name"), "default"),
@@ -927,7 +959,15 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) 
           return StackLoadResult{ ok: false, error: strings.format(arena, "module '{}' requires 'source'", mname) }
         }
         mod_path := join_path(arena, base_dir, src_rel)
-        mloaded := load_stack_file(arena, mod_path)
+        // A module may use its parent's project types; its state is the parent's.
+        mod_proj: *const StackProject = nil
+        mp_val := StackProject{}
+        if proj != nil {
+          mp_val = proj.*
+          mp_val.give_state = false
+          mod_proj = &mp_val
+        }
+        mloaded := load_stack_file_in(arena, mod_path, mod_proj)
         if !mloaded.ok {
           return StackLoadResult{ ok: false, error: strings.format(arena, "module '{}' ({}): {}", mname, mod_path, mloaded.error) }
         }

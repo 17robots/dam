@@ -16,6 +16,13 @@
 #      out of state, a description change is in place, a roles change replaces it (the
 #      old token stops working), a token revoked on the gateway is minted again, and
 #      destroying it revokes it.
+#   (4d, door 0.6.0+) door.connector client-tunnel props: adding and changing `roles` is an
+#      in-place update that keeps the token and the link, roles changed on the gateway read
+#      as drift and the apply restores them, and a `max_client_sessions` the gateway does not
+#      have (door sets it only from door.dcf) fails the apply, naming door.dcf.
+#   (5b) against a mock door 0.5 gateway (connectors, no client tunnels), a door.connector
+#      with `roles` or `max_client_sessions` fails before anything is created, and one
+#      without them still works.
 #
 # Usage: scripts/smoke_door_connectors.sh [path/to/dam]   (providers beside dam)
 #   DOOR_BIN=/path/to/door picks the door binary (default: `door` on PATH). Prints SKIP
@@ -49,7 +56,7 @@ for t in openssl curl python3; do command -v "$t" >/dev/null 2>&1 || fail "needs
 
 cleanup() {
   for p in $PIDS; do kill "$p" 2>/dev/null || true; done
-  for d in "$TMPD/stack" "$TMPD/old"; do
+  for d in "$TMPD/stack" "$TMPD/old" "$TMPD/oldgw"; do
     [ -f "$d/infra.dcf" ] && (cd "$d" && dam destroy ./infra.dcf >/dev/null 2>&1) || true
   done
   for f in "$TMPD"/*/.dam/services/*.pid; do
@@ -134,6 +141,7 @@ resources {
     ca = "tls/cert.pem"
     name = "vpc-a"
     rotate = "$1"
+$CONN_EXTRA
   }
   echo_tgt {
     kind = "door.target"
@@ -176,6 +184,7 @@ EOF
 
 TOK_ROLES='"log-shipper"'
 TOK_DESC="shipper"
+CONN_EXTRA=""
 echo "### 1. TLS gateway, connector and via target"
 write_stack 1 "\${ref.door.tls_pin}"
 PLAN1="$(dam plan ./infra.dcf)" || { echo "$PLAN1" >&2; fail "first plan"; }
@@ -329,6 +338,58 @@ dam destroy ./infra.dcf --target ship_token > destroy_tok0.log 2>&1 || { cat des
 dam destroy ./infra.dcf --target ship > destroy_tok.log 2>&1 || { cat destroy_tok.log >&2; fail "destroy --target ship"; }
 [ "$(whoami "$ST3")" = 401 ] || fail "destroy did not revoke the token"
 
+echo "### 4d. door.connector roles and max_client_sessions (door 0.6.0+)"
+case "$DOOR_VER" in
+  0.[45].*|0.[45]) echo "skipped: door $DOOR_VER has no client tunnels" ;;
+  *)
+    conn_field() { api /v1/connectors | python3 -c "import json,sys; c=[x for x in json.load(sys.stdin)['connectors'] if x['name']=='vpc-a'][0]; print(c[sys.argv[1]])" "$1"; }
+    CONN_EXTRA='    roles = ["siem-shipper"]'
+    write_stack 2 "\${ref.door.tls_pin}"
+    PLAN_R="$(dam plan ./infra.dcf)"
+    if printf '%s\n' "$PLAN_R" | grep -F "vpc" | grep -E "replace|-/\+" >/dev/null; then echo "$PLAN_R" >&2; fail "adding roles plans a replacement"; fi
+    dam apply ./infra.dcf > apply_roles1.log 2>&1 || { cat apply_roles1.log >&2; fail "adding roles"; }
+    grep -F "updated 1" apply_roles1.log >/dev/null || { cat apply_roles1.log >&2; fail "adding roles was not one in-place update"; }
+    [ "$(conn_field roles)" = "siem-shipper" ] || fail "the connector does not hold its roles (got '$(conn_field roles)')"
+    [ "$(cat secrets/vpc-a.token)" = "$TOK2" ] || fail "a roles change changed the connector token"
+    [ "$(conn_field connected)" = True ] || fail "the connector dropped after a roles change"
+    dam state show vpc | grep -F "siem-shipper" >/dev/null || { dam state show vpc >&2; fail "the roles output is not in state"; }
+    dam plan ./infra.dcf | tail -1 | grep -F "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || { dam plan ./infra.dcf >&2; fail "re-plan after a roles change is not clean"; }
+
+    CONN_EXTRA='    roles = ["metrics", "siem-shipper"]'
+    write_stack 2 "\${ref.door.tls_pin}"
+    dam apply ./infra.dcf > apply_roles2.log 2>&1 || { cat apply_roles2.log >&2; fail "changing roles"; }
+    grep -F "updated 1" apply_roles2.log >/dev/null || { cat apply_roles2.log >&2; fail "changing roles was not one in-place update"; }
+    [ "$(conn_field roles)" = "metrics,siem-shipper" ] || fail "changed roles (got '$(conn_field roles)')"
+
+    # Changed on the gateway: drift, and the apply puts the declared roles back.
+    curl -fsS --cacert tls/cert.pem -H "Authorization: Bearer $ADMIN" -X POST -d '{"roles":["other"]}' "https://127.0.0.1:$P_API/v1/connectors/vpc-a/roles" >/dev/null || fail "changing roles by hand"
+    dam plan ./infra.dcf 2>&1 | grep -E "vpc: .*drift|drift.*vpc" >/dev/null || { dam plan ./infra.dcf >&2; fail "roles changed on the gateway are not drift"; }
+    dam apply ./infra.dcf > apply_roles3.log 2>&1 || { cat apply_roles3.log >&2; fail "restoring roles"; }
+    [ "$(conn_field roles)" = "metrics,siem-shipper" ] || fail "the apply did not restore the roles (got '$(conn_field roles)')"
+    [ "$(cat secrets/vpc-a.token)" = "$TOK2" ] || fail "restoring roles changed the connector token"
+
+    # door's default limit matches; any other value can only come from door.dcf.
+    CONN_EXTRA='    roles = ["metrics", "siem-shipper"]
+    max_client_sessions = 16'
+    write_stack 2 "\${ref.door.tls_pin}"
+    dam apply ./infra.dcf > apply_max1.log 2>&1 || { cat apply_max1.log >&2; fail "max_client_sessions = 16 (door's default)"; }
+    CONN_EXTRA='    roles = []
+    max_client_sessions = 8'
+    write_stack 2 "\${ref.door.tls_pin}"
+    if dam apply ./infra.dcf > apply_max2.log 2>&1; then fail "a max_client_sessions the gateway does not have was applied"; fi
+    grep -F "door.dcf" apply_max2.log | grep -F "max_client_sessions = 8" >/dev/null || { cat apply_max2.log >&2; fail "no clear error for max_client_sessions"; }
+    [ "$(conn_field roles)" = "metrics,siem-shipper" ] || fail "a failed max_client_sessions check still changed the roles"
+    CONN_EXTRA='    roles = []'
+    write_stack 2 "\${ref.door.tls_pin}"
+    dam apply ./infra.dcf > apply_roles4.log 2>&1 || { cat apply_roles4.log >&2; fail "roles = []"; }
+    [ -z "$(conn_field roles)" ] || fail "roles = [] did not remove the roles (got '$(conn_field roles)')"
+    CONN_EXTRA=""
+    write_stack 2 "\${ref.door.tls_pin}"
+    dam apply ./infra.dcf > apply_roles5.log 2>&1 || { cat apply_roles5.log >&2; fail "dropping the client props"; }
+    dam plan ./infra.dcf | tail -1 | grep -F "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || { dam plan ./infra.dcf >&2; fail "re-plan without the client props is not clean"; }
+    ;;
+esac
+
 echo "### 5. destroy revokes; an older door is refused"
 dam destroy ./infra.dcf --target vpc > destroy1.log 2>&1 || { cat destroy1.log >&2; fail "destroy --target vpc"; }
 api /v1/connectors | grep -F '"status":"revoked"' >/dev/null || { api /v1/connectors >&2; fail "destroy did not revoke the connector"; }
@@ -358,5 +419,72 @@ EOF
 if dam apply ./infra.dcf > apply_old.log 2>&1; then fail "door 0.3.1 was started with TLS props"; fi
 grep -F "need door 0.4.0 or newer" apply_old.log >/dev/null || { cat apply_old.log >&2; fail "no clear error for an older door"; }
 [ ! -e started ] || fail "the older door was started"
+
+echo "### 5b. a door 0.5 gateway: client-tunnel props are refused before anything is created"
+mkdir -p "$TMPD/oldgw" && cd "$TMPD/oldgw"
+P_OLD=19490
+cat > old_door.py <<'PYEOF'
+import http.server, json, sys
+created = []
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def send(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def do_GET(self):
+        if self.path == "/v1/health":
+            return self.send(200, {"status": "ok", "tunnel_port": 9202, "connector_port": 9203, "tls": False, "dial_ca_configured": False})
+        if self.path == "/v1/connectors":
+            return self.send(200, {"connectors": [{"name": n, "status": "revoked" if r else "disconnected", "connected": False, "has_token": True, "revoked": r} for n, r in created]})
+        self.send(404, {"error": "not found"})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        if self.path == "/v1/connectors":
+            with open("creates.log", "a") as f:
+                f.write(json.dumps(body) + "\n")
+            created.append((body["name"], False))
+            return self.send(200, {"name": body["name"], "token": "dcn_" + "ab" * 32})
+        if self.path.startswith("/v1/connectors/") and self.path.endswith("/revoke"):
+            n = self.path.split("/")[3]
+            created[:] = [(x, r or x == n) for x, r in created]
+            return self.send(200, {"revoked": True, "name": n})
+        self.send(404, {"error": "not found"})
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PYEOF
+python3 old_door.py "$P_OLD" >/dev/null 2>&1 &
+PIDS="$PIDS $!"
+wait_port "$P_OLD"
+# write_old_stack EXTRA
+write_old_stack() {
+  cat > infra.dcf <<STACKEOF
+name = "door-oldgw"
+state = ".dam/state.db"
+resources {
+  vpc {
+    kind = "door.connector"
+    server = "http://127.0.0.1:$P_OLD"
+    token = "admin"
+    name = "vpc-old"
+$1
+  }
+}
+STACKEOF
+}
+write_old_stack '    roles = ["siem-shipper"]'
+if dam apply ./infra.dcf > apply_oldgw1.log 2>&1; then fail "a connector with roles was created on a door 0.5 gateway"; fi
+grep -F "need door 0.6.0 or newer" apply_oldgw1.log >/dev/null || { cat apply_oldgw1.log >&2; fail "no clear error for roles on an older gateway"; }
+[ ! -e creates.log ] || { cat creates.log >&2; fail "the connector was created on the older gateway before the version check"; }
+write_old_stack '    max_client_sessions = 16'
+if dam apply ./infra.dcf > apply_oldgw2.log 2>&1; then fail "max_client_sessions was accepted by a door 0.5 gateway"; fi
+grep -F "need door 0.6.0 or newer" apply_oldgw2.log >/dev/null || { cat apply_oldgw2.log >&2; fail "no clear error for max_client_sessions on an older gateway"; }
+write_old_stack ''
+dam apply ./infra.dcf > apply_oldgw3.log 2>&1 || { cat apply_oldgw3.log >&2; fail "a connector without client props on a door 0.5 gateway"; }
+grep -F '"name": "vpc-old"' creates.log >/dev/null && ! grep -F '"roles"' creates.log >/dev/null || { cat creates.log >&2; fail "the connector was not created, or was sent roles"; }
+dam plan ./infra.dcf | tail -1 | grep -F "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || { dam plan ./infra.dcf >&2; fail "re-plan against the door 0.5 gateway is not clean"; }
+dam destroy ./infra.dcf > destroy_oldgw.log 2>&1 || { cat destroy_oldgw.log >&2; fail "destroy against the door 0.5 gateway"; }
 
 echo "PASS: door connectors and TLS"

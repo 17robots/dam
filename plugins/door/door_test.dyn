@@ -164,3 +164,92 @@ fn test_token_ids_and_liveness() {
   testing.expect(!token_live(find_token(arena, body, "dtok_cc"), 1), "revoked")
   testing.expect(find_token(arena, body, "dtok_dd") == nil && !token_live(nil, 1), "gone")
 }
+
+fn test_connector_client_spec_validation() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  none := connector_client_spec(arena, props_of(arena, "{\"name\":\"vpc-a\"}"))
+  testing.expect(none.error.len == 0 && !none.has_roles && none.max_sessions == 0 && !needs_client_tunnels(&none), "no client props: nothing managed, any door")
+  sp := connector_client_spec(arena, props_of(arena, "{\"roles\":[\"siem-shipper\",\" metrics \"],\"max_client_sessions\":8}"))
+  testing.expect(sp.error.len == 0, sp.error)
+  testing.expect(sp.has_roles && sp.roles.len == 2 && bytes.equal(sp.roles[1], "metrics") && sp.max_sessions == 8, "roles trimmed, limit parsed")
+  testing.expect(needs_client_tunnels(&sp), "roles need client tunnels")
+  testing.expect(bytes.equal(roles_json(arena, sp.roles), "[\"siem-shipper\",\"metrics\"]"), roles_json(arena, sp.roles))
+  empty := connector_client_spec(arena, props_of(arena, "{\"roles\":[]}"))
+  testing.expect(empty.error.len == 0 && empty.has_roles && empty.roles.len == 0 && !needs_client_tunnels(&empty), "roles = [] manages 'no roles' and works on any door")
+  testing.expect(bytes.equal(roles_json(arena, empty.roles), "[]"), "empty list body")
+  lim := connector_client_spec(arena, props_of(arena, "{\"max_client_sessions\":\"128\"}"))
+  testing.expect(lim.error.len == 0 && lim.max_sessions == 128 && !lim.has_roles && needs_client_tunnels(&lim), "a limit alone needs client tunnels")
+  bad: [11]str = [
+    "{\"roles\":[\"admin\"]}",
+    "{\"roles\":[\"ops\",\"*\"]}",
+    "{\"roles\":[\"\"]}",
+    "{\"roles\":[\"  \"]}",
+    "{\"roles\":[\"a,b\"]}",
+    "{\"roles\":[\"a b\"]}",
+    "{\"roles\":[3]}",
+    "{\"roles\":\"ops\"}",
+    "{\"max_client_sessions\":0}",
+    "{\"max_client_sessions\":129}",
+    "{\"max_client_sessions\":\"many\"}",
+  ]
+  for b in bad {
+    testing.expect(connector_client_spec(arena, props_of(arena, b)).error.len > 0, b)
+  }
+  testing.expect(bytes.contains(connector_client_spec(arena, props_of(arena, "{\"roles\":[\"admin\"]}")).error, "door refuses it"), "admin is explained")
+  long := connector_client_spec(arena, props_of(arena, "{\"roles\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]}"))
+  testing.expect(long.error.len > 0, "a 65-character role")
+}
+
+fn test_connector_client_drift() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  body := "{\"connectors\":[{\"name\":\"vpc-a\",\"has_token\":true,\"revoked\":false,\"roles\":\"metrics,siem-shipper\",\"max_client_sessions\":8,\"client_sessions\":0},{\"name\":\"old\",\"has_token\":true,\"revoked\":false}]}"
+  c := find_named(arena, body, "connectors", "vpc-a")
+  old := find_named(arena, body, "connectors", "old")
+  same := connector_client_spec(arena, props_of(arena, "{\"roles\":[\"siem-shipper\",\"metrics\"],\"max_client_sessions\":8}"))
+  testing.expect(connector_client_drift(arena, &same, c).len == 0, "same roles in another order, same limit")
+  none := connector_client_spec(arena, props_of(arena, "{}"))
+  testing.expect(connector_client_drift(arena, &none, c).len == 0 && connector_client_drift(arena, &none, old).len == 0, "unset props are never drift")
+  fewer := connector_client_spec(arena, props_of(arena, "{\"roles\":[\"siem-shipper\"]}"))
+  testing.expect(bytes.contains(connector_client_drift(arena, &fewer, c), "roles"), "a role added on the gateway is drift")
+  more := connector_client_spec(arena, props_of(arena, "{\"roles\":[\"siem-shipper\",\"metrics\",\"x\"]}"))
+  testing.expect(connector_client_drift(arena, &more, c).len > 0, "a role missing on the gateway is drift")
+  cleared := connector_client_spec(arena, props_of(arena, "{\"roles\":[]}"))
+  testing.expect(connector_client_drift(arena, &cleared, c).len > 0 && connector_client_drift(arena, &cleared, old).len == 0, "roles = [] against roles, and against an older door")
+  lim := connector_client_spec(arena, props_of(arena, "{\"max_client_sessions\":16}"))
+  testing.expect(bytes.contains(connector_client_drift(arena, &lim, c), "max_client_sessions 8"), "a different limit is drift")
+  testing.expect(connector_client_drift(arena, &lim, nil).len == 0, "a connector door creates over its API gets 16")
+  testing.expect(connector_client_drift(arena, &lim, old).len > 0, "a gateway that reports no limit is drift")
+  testing.expect(roles_match("", []) && roles_match("a, b", ["b", "a"]) && !roles_match("a", []) && !roles_match("", ["a"]), "roles_match")
+  e := max_sessions_error(arena, "vpc-a", 8, 16)
+  testing.expect(bytes.contains(e, "door.dcf") && bytes.contains(e, "max_client_sessions = 8") && bytes.contains(e, "gateway has 16"), e)
+}
+
+fn test_connector_outputs_report_client_props() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  body := "{\"connectors\":[{\"name\":\"vpc-a\",\"status\":\"connected\",\"connected\":true,\"roles\":\"siem-shipper\",\"max_client_sessions\":8}]}"
+  out := connector_outputs(arena, "vpc-a", "https://gw:9200", find_named(arena, body, "connectors", "vpc-a"))
+  testing.expect(bytes.contains(out, "\"roles\":\"siem-shipper\"") && bytes.contains(out, "\"max_client_sessions\":8"), out)
+  gone := connector_outputs(arena, "vpc-a", "https://gw:9200", nil)
+  testing.expect(bytes.contains(gone, "\"roles\":\"\"") && bytes.contains(gone, "\"max_client_sessions\":0"), gone)
+}
+
+fn test_provider_info_updates_client_props_in_place() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  info := json.parse(arena, ProviderInfo) catch nil
+  testing.expect(info != nil, "valid JSON")
+  testing.expect(!info_list_has(info, "replace_on", "door.connector", "roles"), "a roles change is an in-place update")
+  testing.expect(!info_list_has(info, "replace_on", "door.connector", "max_client_sessions"), "max_client_sessions never replaces (a new connector could not set it either)")
+}
+
+fn test_health_has_connectors() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(health_has_connectors(arena, "{\"status\":\"ok\",\"tunnel_port\":9202,\"connector_port\":9203,\"tls\":true}"), "door 0.4.0+")
+  testing.expect(health_has_connectors(arena, "{\"status\":\"ok\",\"connector_port\":0}"), "connectors turned off still means the API exists")
+  testing.expect(!health_has_connectors(arena, "{\"status\":\"ok\",\"tunnel_port\":9202}"), "an older door reports no connector_port")
+  testing.expect(!health_has_connectors(arena, "not json"), "garbage")
+}

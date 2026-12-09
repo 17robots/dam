@@ -1,0 +1,144 @@
+// Projects (project.dyn): the project file, the run order from stack
+// references and `after`, cycles, `enabled = "${var.NAME}"`, mock outputs and
+// the redacted shared vars written beside snapshots.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+const ProjSrc: str = "//@schema $dam/project\nname = lab\nvars_files = [config/site.vars.dcf]\npolicy = [policy/guard.dcf]\ncost { prices = policy/prices.dcf, approved = policy/approved.dcf, max_ceiling = 60 }\nstacks {\n  app { path = stacks/app/stack.dcf }\n  base {\n    path = ./stacks/base/stack.dcf\n    mock_outputs { vpc_id = vpc-mock, tag = base-mock }\n  }\n  extra { path = stacks/extra/stack.dcf, after = [app], enabled = \"${var.extra_on}\" }\n  off { path = stacks/off/stack.dcf, enabled = false }\n}\n"
+
+fn pj_vars(arena: *mem.Arena, text: str) *const dcf.Value {
+  problem: dcf.Problem
+  _ = problem
+  v := dcf.parse_tree(arena, text, &problem) catch {
+    testing.expect(false, "vars parse")
+    return nil
+  }
+  return v
+}
+
+fn test_project_file_parses_and_resolves_paths() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := parse_project_source(arena, ProjSrc, "infra/project.dcf")
+  testing.expect(r.ok, r.error)
+  p := r.project
+  testing.expect(bytes.equal(p.name, "lab"), "name")
+  testing.expect(p.stacks.len == 4, "4 stacks")
+  testing.expect(bytes.equal(p.stacks[0].file, "infra/stacks/app/stack.dcf"), p.stacks[0].file)
+  testing.expect(bytes.equal(p.stacks[1].file, "infra/stacks/base/stack.dcf"), p.stacks[1].file)
+  testing.expect(bytes.equal(p.vars_files[0], "infra/config/site.vars.dcf"), "vars files are relative to the project")
+  testing.expect(bytes.equal(p.policy[0], "infra/policy/guard.dcf"), "policy")
+  testing.expect(p.has_cost && bytes.equal(p.prices, "infra/policy/prices.dcf") && bytes.equal(p.max_ceiling, "60"), p.max_ceiling)
+  testing.expect(bytes.equal(p.stacks[2].enabled_var, "extra_on") && !p.stacks[3].enabled_const, "enabled")
+  here := parse_project_source(arena, ProjSrc, "project.dcf")
+  testing.expect(here.ok && bytes.equal(here.project.stacks[0].file, "stacks/app/stack.dcf"), "a project in the working directory")
+
+  mocks := project_mock_table(arena, &p)
+  testing.expect(bytes.equal(value_to_interp_text(arena, vars_stack_ref(mocks, "stack.base.vpc_id")), "vpc-mock"), "mock outputs as a stack table")
+
+  bads: [7][2]str = [
+    ["name = x\n", "stacks is required"],
+    ["stacks { a { path = a.dcf } }\n", "name is required"],
+    ["name = x\nstack { a { path = a.dcf } }\n", "unknown field 'stack'"],
+    ["name = x\nstacks { a { path = a.dcf, afer = [b] } }\n", "unknown field 'afer'"],
+    ["name = x\nstacks { a { path = a.dcf, after = [b] } }\n", "names 'b', which is not a stack"],
+    ["name = x\nstacks { a { path = a.dcf, enabled = maybe } }\n", "must be true, false or"],
+    ["name = x\ncost { approved = a.dcf }\nstacks { a { path = a.dcf } }\n", "cost.prices"],
+  ]
+  for b in bads {
+    br := parse_project_source(arena, b[0], "p.dcf")
+    testing.expect(!br.ok && bytes.contains(br.error, b[1]), strings.format(arena, "want '{}', got: {}", b[1], br.error))
+  }
+}
+
+fn test_project_order_follows_refs_and_after() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := parse_project_source(arena, ProjSrc, "project.dcf")
+  testing.expect(r.ok, r.error)
+  // app reads base; extra is after app; off reads nothing.
+  e0: []str
+  refs: [4][]str = [e0, e0, e0, e0]
+  app_refs: [2]str = ["stack.base.vpc_id", "stack.base.tag"]
+  refs[0] = app_refs[..]
+  outs: [4][]str = [e0, e0, e0, e0]
+  base_outs: [2]str = ["vpc_id", "tag"]
+  outs[1] = base_outs[..]
+  o := project_order(arena, &r.project, refs[..], outs[..])
+  testing.expect(o.ok, o.error)
+  testing.expect(o.order.len == 4 && o.order[0] == 1 && o.order[1] == 0 && o.order[2] == 2 && o.order[3] == 3, "base, app, extra, off")
+  testing.expect(o.deps[0].len == 1 && o.deps[0][0] == 1 && o.deps[2][0] == 0, "deps")
+
+  // An output the upstream doesn't declare, a stack that doesn't exist.
+  typo: [1]str = ["stack.base.vpcid"]
+  refs[0] = typo[..]
+  t := project_order(arena, &r.project, refs[..], outs[..])
+  testing.expect(!t.ok && bytes.contains(t.error, "stack 'base' (./stacks/base/stack.dcf) declares no output 'vpcid'"), t.error)
+  nostack: [1]str = ["stack.nope.x"]
+  refs[0] = nostack[..]
+  ns := project_order(arena, &r.project, refs[..], outs[..])
+  testing.expect(!ns.ok && bytes.contains(ns.error, "the project has no stack 'nope'"), ns.error)
+
+  // A cycle: base reads app, app reads base.
+  refs[0] = app_refs[..]
+  back: [1]str = ["stack.app.out"]
+  refs[1] = back[..]
+  app_outs: [1]str = ["out"]
+  outs[0] = app_outs[..]
+  c := project_order(arena, &r.project, refs[..], outs[..])
+  testing.expect(!c.ok && bytes.contains(c.error, "cycle") && bytes.contains(c.error, "app (after base)") && bytes.contains(c.error, "base (after app)"), c.error)
+}
+
+fn test_project_enabled_var() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := parse_project_source(arena, ProjSrc, "project.dcf")
+  testing.expect(r.ok, r.error)
+  spec := parse_stack_source(arena, "name = extra\ninputs { extra_on = false }\n", "extra.dcf")
+  testing.expect(spec.ok, spec.error)
+  specs: [1]StackSpec = [spec.stack]
+  nocli: []KvPair
+  on := true
+  e := project_stack_enabled(arena, &r.project, 2, nocli, nil, specs[..], &on)
+  testing.expect(e.len == 0 && !on, "the input's default (false)")
+  e = project_stack_enabled(arena, &r.project, 2, nocli, pj_vars(arena, "extra_on = true\n"), specs[..], &on)
+  testing.expect(e.len == 0 && on, "a vars file sets it")
+  cli: [1]KvPair = [KvPair{ key: "extra_on", value: "false" }]
+  e = project_stack_enabled(arena, &r.project, 2, cli[..], pj_vars(arena, "extra_on = true\n"), specs[..], &on)
+  testing.expect(e.len == 0 && !on, "--var wins")
+  none: []StackSpec
+  e = project_stack_enabled(arena, &r.project, 2, nocli, nil, none, &on)
+  testing.expect(bytes.contains(e, "no vars file sets extra_on"), e)
+  e = project_stack_enabled(arena, &r.project, 3, nocli, nil, none, &on)
+  testing.expect(e.len == 0 && !on, "enabled = false")
+}
+
+fn test_project_redacted_vars_keep_declared_inputs_only() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  a := parse_stack_source(arena, "name = a\ninputs {\n  region = tor1\n  enroll_password { default = \"\", sensitive = true }\n}\n", "a.dcf")
+  b := parse_stack_source(arena, "name = b\ninputs {\n  siem { default = x, sensitive = true }\n  api_token = \"\"\n  port = 1\n}\n", "b.dcf")
+  testing.expect(a.ok && b.ok, "stacks load")
+  specs: [2]StackSpec = [a.stack, b.stack]
+  pr := parse_project_source(arena, "name = x\nstacks { a { path = a.dcf, enabled = \"${var.a_on}\" } }\n", "p.dcf")
+  testing.expect(pr.ok, pr.error)
+  vars := pj_vars(arena, "a_on = true\nregion = nyc3\nenroll_password = hunter2-secret\nsiem = siem.home.arpa\napi_token = tok-123456\nport = 9\nstray_secret_value = s3cr3t-stray\nstack { a { region = q } }\n")
+  text := project_redacted_vars(arena, &pr.project, vars, specs[..], "config/site.vars.dcf")
+  testing.expect(bytes.contains(text, "region = nyc3") && bytes.contains(text, "port = 9") && bytes.contains(text, "a_on = true"), text)
+  testing.expect(bytes.contains(text, "enroll_password = \"<redacted>\"") && bytes.contains(text, "siem = \"<redacted>\"") && bytes.contains(text, "api_token = \"<redacted>\""), text)
+  for secret in ["hunter2-secret", "siem.home.arpa", "tok-123456", "s3cr3t-stray", "stray_secret_value", "stack {", "= q"] {
+    testing.expect(!bytes.contains(text, secret), strings.format(arena, "'{}' must not be in:\n{}", secret, text))
+  }
+}
+
+fn test_project_schema_accepts_the_example() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pt_schema_check(arena, schemas.ProjectSchemaSrc, ProjSrc, true, "project example")
+  pt_schema_check(arena, schemas.ProjectSchemaSrc, "name = x\nstacks { a { path = a.dcf, afer = [b] } }\n", false, "project typo")
+}

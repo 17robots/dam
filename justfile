@@ -15,6 +15,7 @@ schemas:
     {{dcf}} schema schemas/policy.schema.dcf
     {{dcf}} schema schemas/prices.schema.dcf
     {{dcf}} schema schemas/approved.schema.dcf
+    {{dcf}} schema schemas/project.schema.dcf
     {{dcf}} schema schemas/providers/digitalocean.schema.dcf
     {{dcf}} check examples/local_stack.dcf
     {{dcf}} check examples/prod_stack.dcf
@@ -110,6 +111,7 @@ verify: test build
     ./scripts/smoke.sh ./build/dam
     ./scripts/smoke_v08.sh ./build/dam ./build/dam-provider-aws
     ./scripts/smoke_policy.sh ./build/dam
+    ./scripts/smoke_project.sh ./build/dam
     ./scripts/smoke_digitalocean.sh ./build/dam
     ./scripts/smoke_aws.sh ./build/dam
     ./scripts/smoke_podman_and_desk.sh ./build/dam ./build/dam-provider-podman ../desk/build/desk

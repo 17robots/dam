@@ -1,0 +1,496 @@
+// Projects: several stacks run as one (`dam project ...`, docs/projects.md).
+//
+// A project file names its stacks, the vars files every stack reads, the
+// policy files and the cost gate:
+//
+//   name = cloudlab
+//   vars_files = [config/site.vars.dcf]
+//   policy = [policy/guardrails.dcf]
+//   cost { prices = policy/prices.dcf, approved = policy/approved.dcf, max_ceiling = 60 }
+//   stacks {
+//     foundation { path = stacks/00-foundation/stack.dcf, mock_outputs { vpc_id = "..." } }
+//     access     { path = stacks/10-access/stack.dcf }
+//     edge       { path = stacks/50-edge/stack.dcf, enabled = "${var.edge_enabled}" }
+//   }
+//
+// A stack depends on every stack whose outputs it reads (`${stack.K.O}`,
+// stackref.dyn) and on the ones in its `after` list. The project runs stacks
+// in dependency order (declaration order among equals) and destroys them in
+// reverse; a cycle is an error naming the stacks on it.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+
+pub struct ProjectStackSpec {
+  key: str,
+  // The path as written, and resolved against the project file's directory.
+  path: str,
+  file: str,
+  after: []str,
+  // `enabled`: a constant, or `${var.NAME}` (enabled_var = NAME).
+  enabled_const: bool,
+  enabled_var: str,
+  // Stand-in outputs for commands that read no state (validate, policy, cost).
+  mock_outputs: *const dcf.Value,
+}
+
+pub struct ProjectSpec {
+  name: str,
+  path: str,
+  dir: str,
+  vars_files: []str,
+  policy: []str,
+  has_cost: bool,
+  prices: str,
+  approved: str,
+  // `max_ceiling`: the highest `ceiling` an approved file may set (text, "" none).
+  max_ceiling: str,
+  stacks: []ProjectStackSpec,
+}
+
+pub struct ProjectLoadResult {
+  project: ProjectSpec,
+  ok: bool,
+  error: str,
+}
+
+fn proj_bad(arena: *mem.Arena, path: str, why: str) ProjectLoadResult {
+  return ProjectLoadResult{ ok: false, error: strings.format(arena, "project '{}': {}", path, why) }
+}
+
+fn proj_dir_of(path: str) str {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return ""
+}
+
+/// `rel` against the project directory `dir` (unchanged when absolute or when
+/// the project file is in the working directory).
+pub fn project_path(arena: *mem.Arena, dir: str, rel: str) str {
+  if rel.len == 0 || rel[0] == '/' || dir.len == 0 || bytes.equal(dir, ".") { return rel }
+  r := rel
+  for bytes.starts_with(r, "./") { r = r[2..] }
+  return strings.format(arena, "{}/{}", dir, r)
+}
+
+fn proj_is_key(k: str) bool {
+  if k.len == 0 { return false }
+  for i in 0..k.len {
+    c := k[i]
+    alpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+    digit := c >= '0' && c <= '9'
+    if !alpha && !(digit && i > 0) { return false }
+  }
+  return true
+}
+
+// A string or a list of strings (`policy = a.dcf` or `[a.dcf, b.dcf]`).
+fn proj_str_list(arena: *mem.Arena, v: *const dcf.Value, ok: *bool) []str {
+  out := array.make_in<str>(arena)
+  ok.* = true
+  if dcf.is_missing(v) { return out.items }
+  if dcf.kind(v) == .String {
+    array.push(&out, v.text)
+    return out.items
+  }
+  if dcf.kind(v) != .List {
+    ok.* = false
+    return out.items
+  }
+  c := v.first
+  for c != nil {
+    if dcf.kind(c) != .String {
+      ok.* = false
+      return out.items
+    }
+    array.push(&out, c.text)
+    c = c.next
+  }
+  return out.items
+}
+
+pub fn load_project_file(arena: *mem.Arena, path: str) ProjectLoadResult {
+  src := fs.read_all(arena, path, 4 * mem.MiB) catch {
+    return ProjectLoadResult{ ok: false, error: strings.format(arena, "cannot read project file '{}' (pass --project FILE, or run where project.dcf is)", path) }
+  }
+  return parse_project_source(arena, src, path)
+}
+
+pub fn parse_project_source(arena: *mem.Arena, src: []const u8, path: str) ProjectLoadResult {
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(arena, src, &problem) catch {
+    return proj_bad(arena, path, strings.format(arena, "invalid DCF: {}", dcf.describe(arena, &problem)))
+  }
+  if root == nil || dcf.kind(root) != .Table { return proj_bad(arena, path, "the file must be a table") }
+  top := root.first
+  for top != nil {
+    k := top.key
+    if !bytes.equal(k, "name") && !bytes.equal(k, "vars_files") && !bytes.equal(k, "policy") && !bytes.equal(k, "cost") && !bytes.equal(k, "stacks") {
+      return proj_bad(arena, path, strings.format(arena, "unknown field '{}' (expected name, vars_files, policy, cost, stacks)", k))
+    }
+    top = top.next
+  }
+  dir := proj_dir_of(path)
+  p := ProjectSpec{ path: path, dir: dir }
+  nv := dcf.get(root, "name")
+  if dcf.is_missing(nv) || dcf.kind(nv) != .String || nv.text.len == 0 { return proj_bad(arena, path, "name is required") }
+  p.name = nv.text
+
+  ok := true
+  vf := proj_str_list(arena, dcf.get(root, "vars_files"), &ok)
+  if !ok { return proj_bad(arena, path, "vars_files must be a list of paths") }
+  vfr := array.make_in<str>(arena)
+  for f in vf { array.push(&vfr, project_path(arena, dir, f)) }
+  p.vars_files = vfr.items
+  pol := proj_str_list(arena, dcf.get(root, "policy"), &ok)
+  if !ok { return proj_bad(arena, path, "policy must be a path or a list of paths") }
+  polr := array.make_in<str>(arena)
+  for f in pol { array.push(&polr, project_path(arena, dir, f)) }
+  p.policy = polr.items
+
+  cv := dcf.get(root, "cost")
+  if !dcf.is_missing(cv) {
+    if dcf.kind(cv) != .Table { return proj_bad(arena, path, "cost must be a table { prices, approved, max_ceiling }") }
+    c := cv.first
+    for c != nil {
+      if !bytes.equal(c.key, "prices") && !bytes.equal(c.key, "approved") && !bytes.equal(c.key, "max_ceiling") {
+        return proj_bad(arena, path, strings.format(arena, "cost: unknown field '{}' (expected prices, approved, max_ceiling)", c.key))
+      }
+      c = c.next
+    }
+    pr := dcf.get(cv, "prices")
+    if dcf.is_missing(pr) || dcf.kind(pr) != .String { return proj_bad(arena, path, "cost.prices (the prices file) is required") }
+    p.has_cost = true
+    p.prices = project_path(arena, dir, pr.text)
+    ap := dcf.get(cv, "approved")
+    if !dcf.is_missing(ap) {
+      if dcf.kind(ap) != .String { return proj_bad(arena, path, "cost.approved must be a path") }
+      p.approved = project_path(arena, dir, ap.text)
+    }
+    mc := dcf.get(cv, "max_ceiling")
+    if !dcf.is_missing(mc) {
+      cents: i64 = 0
+      if !cost_money(mc, &cents) { return proj_bad(arena, path, "cost.max_ceiling must be a non-negative amount with at most two decimals") }
+      p.max_ceiling = trim_ascii(value_to_interp_text(arena, mc))
+    }
+  }
+
+  sv := dcf.get(root, "stacks")
+  if dcf.is_missing(sv) || dcf.kind(sv) != .Table || sv.first == nil {
+    return proj_bad(arena, path, "stacks is required: stacks { <key> { path = stack.dcf } ... }")
+  }
+  stacks := array.make_borrowing<ProjectStackSpec>(arena)
+  s := sv.first
+  for s != nil {
+    if !proj_is_key(s.key) {
+      return proj_bad(arena, path, strings.format(arena, "stack key '{}' must be a name of letters, digits and _ (it is how ${{stack.<key>.<output>}} names it)", s.key))
+    }
+    if dcf.kind(s) != .Table { return proj_bad(arena, path, strings.format(arena, "stacks.{} must be a table {{ path = ... }}", s.key)) }
+    f := s.first
+    for f != nil {
+      if !bytes.equal(f.key, "path") && !bytes.equal(f.key, "after") && !bytes.equal(f.key, "enabled") && !bytes.equal(f.key, "mock_outputs") {
+        return proj_bad(arena, path, strings.format(arena, "stacks.{}: unknown field '{}' (expected path, after, enabled, mock_outputs)", s.key, f.key))
+      }
+      f = f.next
+    }
+    ps := ProjectStackSpec{ key: s.key, enabled_const: true }
+    pv := dcf.get(s, "path")
+    if dcf.is_missing(pv) || dcf.kind(pv) != .String || pv.text.len == 0 {
+      return proj_bad(arena, path, strings.format(arena, "stacks.{}.path (the stack file) is required", s.key))
+    }
+    ps.path = pv.text
+    ps.file = project_path(arena, dir, pv.text)
+    ps.after = proj_str_list(arena, dcf.get(s, "after"), &ok)
+    if !ok { return proj_bad(arena, path, strings.format(arena, "stacks.{}.after must be a list of stack keys", s.key)) }
+    ev := dcf.get(s, "enabled")
+    if !dcf.is_missing(ev) {
+      if dcf.kind(ev) == .Bool {
+        ps.enabled_const = ev.boolean
+      } else if dcf.kind(ev) == .String {
+        t := trim_ascii(ev.text)
+        if bytes.equal(t, "true") || bytes.equal(t, "false") {
+          ps.enabled_const = bytes.equal(t, "true")
+        } else if bytes.starts_with(t, "${var.") && bytes.ends_with(t, "}") && proj_is_key(t[6..t.len - 1]) {
+          ps.enabled_var = t[6..t.len - 1]
+        } else {
+          return proj_bad(arena, path, strings.format(arena, "stacks.{}.enabled must be true, false or \"${{var.NAME}}\", not '{}'", s.key, t))
+        }
+      } else {
+        return proj_bad(arena, path, strings.format(arena, "stacks.{}.enabled must be true, false or \"${{var.NAME}}\"", s.key))
+      }
+    }
+    mo := dcf.get(s, "mock_outputs")
+    if !dcf.is_missing(mo) {
+      if dcf.kind(mo) != .Table { return proj_bad(arena, path, strings.format(arena, "stacks.{}.mock_outputs must be a table of output = value", s.key)) }
+      ps.mock_outputs = mo
+    }
+    for prev in stacks.items {
+      if bytes.equal(prev.key, ps.key) { return proj_bad(arena, path, strings.format(arena, "stack '{}' is declared twice", ps.key)) }
+    }
+    array.push(&stacks, ps)
+    s = s.next
+  }
+  p.stacks = stacks.items
+  for st in p.stacks {
+    for a in st.after {
+      if project_stack_index(&p, a) < 0 {
+        return proj_bad(arena, path, strings.format(arena, "stacks.{}.after names '{}', which is not a stack of this project", st.key, a))
+      }
+    }
+  }
+  return ProjectLoadResult{ project: p, ok: true }
+}
+
+/// The index of the stack with key `key`, or -1.
+pub fn project_stack_index(p: *const ProjectSpec, key: str) isize {
+  for i in 0..p.stacks.len {
+    if bytes.equal(p.stacks[i].key, key) { return #cast(isize, i) }
+  }
+  return -1
+}
+
+pub struct ProjectOrder {
+  // Stack indexes in dependency order.
+  order: []usize,
+  // Per stack, the indexes of the stacks it depends on.
+  deps: [][]usize,
+  ok: bool,
+  error: str,
+}
+
+/// The run order of the project's stacks: `refs[i]` are the stack references
+/// (`stack.K.O`) stack i makes, `outputs[i]` the outputs stack i declares.
+/// Every reference must name another stack of the project and an output it
+/// declares; a cycle is an error.
+pub fn project_order(arena: *mem.Arena, p: *const ProjectSpec, refs: []const []str, outputs: []const []str) ProjectOrder {
+  n := p.stacks.len
+  deps := array.make_borrowing<[]usize>(arena)
+  for i in 0..n {
+    d := array.make_in<usize>(arena)
+    for a in p.stacks[i].after {
+      j := project_stack_index(p, a)
+      if j == #cast(isize, i) {
+        return ProjectOrder{ ok: false, error: strings.format(arena, "stack '{}' lists itself in after", a) }
+      }
+      po_push_unique(&d, #cast(usize, j))
+    }
+    for r in refs[i] {
+      sr := split_stack_ref(r)
+      j := project_stack_index(p, sr.stack)
+      if j < 0 {
+        return ProjectOrder{ ok: false, error: strings.format(arena, "stack '{}' ({}) reads ${{{}}}, but the project has no stack '{}' (its stacks: {})", p.stacks[i].key, p.stacks[i].path, r, sr.stack, project_keys(arena, p)) }
+      }
+      if j == #cast(isize, i) {
+        return ProjectOrder{ ok: false, error: strings.format(arena, "stack '{}' reads its own output ${{{}}}; use the expression the output is made of", p.stacks[i].key, r) }
+      }
+      declared := false
+      for o in outputs[#cast(usize, j)] {
+        if bytes.equal(o, sr.output) { declared = true }
+      }
+      if !declared {
+        return ProjectOrder{ ok: false, error: strings.format(arena, "stack '{}' reads ${{{}}}, but stack '{}' ({}) declares no output '{}'", p.stacks[i].key, r, sr.stack, p.stacks[#cast(usize, j)].path, sr.output) }
+      }
+      po_push_unique(&d, #cast(usize, j))
+    }
+    array.push(&deps, d.items)
+  }
+  // Kahn's algorithm; among stacks that are ready, the one declared first.
+  done := array.make_in<bool>(arena)
+  for _ in 0..n { array.push(&done, false) }
+  order := array.make_in<usize>(arena)
+  for order.items.len < n {
+    picked := n
+    for i in 0..n {
+      if done.items[i] { continue }
+      ready := true
+      for j in deps.items[i] {
+        if !done.items[j] { ready = false }
+      }
+      if ready {
+        picked = i
+        break
+      }
+    }
+    if picked == n {
+      b := strings.Builder{ arena: arena }
+      for i in 0..n {
+        if done.items[i] { continue }
+        if strings.bytes(&b).len > 0 { strings.push(&b, ", ") }
+        strings.push(&b, p.stacks[i].key)
+        strings.push(&b, " (after ")
+        first := true
+        for j in deps.items[i] {
+          if done.items[j] { continue }
+          if !first { strings.push(&b, ", ") }
+          strings.push(&b, p.stacks[j].key)
+          first = false
+        }
+        strings.push(&b, ")")
+      }
+      return ProjectOrder{ ok: false, error: strings.format(arena, "the project's stacks depend on each other in a cycle: {}", strings.bytes(&b)) }
+    }
+    done.items[picked] = true
+    array.push(&order, picked)
+  }
+  return ProjectOrder{ order: order.items, deps: deps.items, ok: true }
+}
+
+fn po_push_unique(list: *array.Array<usize>, v: usize) {
+  for x in list.items {
+    if x == v { return }
+  }
+  array.push(list, v)
+}
+
+/// "a, b, c": the project's stack keys.
+pub fn project_keys(arena: *mem.Arena, p: *const ProjectSpec) str {
+  b := strings.Builder{ arena: arena }
+  for i in 0..p.stacks.len {
+    if i > 0 { strings.push(&b, ", ") }
+    strings.push(&b, p.stacks[i].key)
+  }
+  return strings.bytes(&b)
+}
+
+/// The `stack { K { O = v } }` table of every stack's `mock_outputs`, or nil.
+pub fn project_mock_table(arena: *mem.Arena, p: *const ProjectSpec) *const dcf.Value {
+  st := make_table_val(arena)
+  any := false
+  for s in p.stacks {
+    if s.mock_outputs == nil { continue }
+    table_add(st, s.key, clone_dcf_node(arena, s.mock_outputs))
+    any = true
+  }
+  if !any { return nil }
+  out := make_table_val(arena)
+  table_add(out, "stack", st)
+  return out
+}
+
+/// A bool from a vars value: true/false, or the strings "true"/"false".
+fn proj_bool(v: *const dcf.Value, out: *bool) bool {
+  if v == nil || dcf.is_missing(v) { return false }
+  if dcf.kind(v) == .Bool {
+    out.* = v.boolean
+    return true
+  }
+  if dcf.kind(v) == .String {
+    t := trim_ascii(v.text)
+    if bytes.equal(t, "true") || bytes.equal(t, "false") {
+      out.* = bytes.equal(t, "true")
+      return true
+    }
+  }
+  return false
+}
+
+/// Whether stack `i` is enabled: its constant, or `${var.NAME}` read from
+/// `--var NAME=...` (cli_vars), then the vars files (`vars`), then the default
+/// of the input NAME in the project's stacks that declare it (`specs`). ""
+/// or an error.
+pub fn project_stack_enabled(
+  arena: *mem.Arena,
+  p: *const ProjectSpec,
+  i: usize,
+  cli_vars: []const KvPair,
+  vars: *const dcf.Value,
+  specs: []const StackSpec,
+  out: *bool,
+) str {
+  s := &p.stacks[i]
+  if s.enabled_var.len == 0 {
+    out.* = s.enabled_const
+    return ""
+  }
+  name := s.enabled_var
+  shown := strings.format(arena, "stacks.{}.enabled = \"${{var.{}}}\"", s.key, name)
+  for cv in cli_vars {
+    if bytes.equal(cv.key, name) {
+      bv := make_string_val(arena, trim_ascii(cv.value))
+      if proj_bool(bv, out) { return "" }
+      return strings.format(arena, "{}: --var {} must be true or false", shown, name)
+    }
+  }
+  if vars != nil && dcf.kind(vars) == .Table {
+    fv := dcf.get(vars, name)
+    if !dcf.is_missing(fv) {
+      if proj_bool(fv, out) { return "" }
+      return strings.format(arena, "{}: {} in the vars files must be true or false", shown, name)
+    }
+  }
+  found := false
+  val := false
+  for si in 0..specs.len {
+    for d in specs[si].inputs {
+      if !bytes.equal(d.name, name) || !d.has_default { continue }
+      b := false
+      if !proj_bool(d.default_val, &b) {
+        return strings.format(arena, "{}: input '{}' of stack '{}' has a default that is not true or false", shown, name, p.stacks[si].key)
+      }
+      if found && b != val {
+        return strings.format(arena, "{}: the stacks declaring input '{}' give it different defaults; set it in the vars files", shown, name)
+      }
+      found = true
+      val = b
+    }
+  }
+  if !found {
+    return strings.format(arena, "{}: no vars file sets {}, and no stack of the project declares an input '{}' with a default", shown, name, name)
+  }
+  out.* = val
+  return ""
+}
+
+/// The shared vars a pull request may see beside redacted snapshots
+/// (`dam project state pull --redact`): the keys some stack declares as an
+/// input, and the `enabled = "${var.NAME}"` switches of the project, each
+/// `<redacted>` when any stack declares it sensitive or its name marks a
+/// secret (password, secret, token, api_key, private_key). Keys no stack
+/// declares (and stack references) are left out.
+pub fn project_redacted_vars(arena: *mem.Arena, p: *const ProjectSpec, vars: *const dcf.Value, specs: []const StackSpec, source: str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, strings.format(arena, "// The project's shared vars ({}) for snapshot plans (dam project plan --state-dir),\n", source))
+  strings.push(&b, "// written by dam project state pull --redact: every sensitive input reads <redacted>,\n")
+  strings.push(&b, "// and keys no stack declares are left out.\n")
+  if vars == nil || dcf.kind(vars) != .Table { return strings.bytes(&b) }
+  c := vars.first
+  for c != nil {
+    declared := false
+    sensitive := false
+    for ps in p.stacks {
+      if bytes.equal(ps.enabled_var, c.key) { declared = true }
+    }
+    for st in specs {
+      for d in st.inputs {
+        if is_stack_ref_input(d.name) || !bytes.equal(d.name, c.key) { continue }
+        declared = true
+        if d.sensitive { sensitive = true }
+      }
+    }
+    if declared {
+      empty: []str
+      if sensitive || is_sensitive_key(c.key, empty) {
+        one := make_table_val(arena)
+        table_add(one, c.key, make_string_val(arena, RedactedMarker))
+        strings.push(&b, dcf.format_value(arena, one))
+      } else {
+        one := make_table_val(arena)
+        table_add(one, c.key, clone_dcf_node(arena, c))
+        strings.push(&b, dcf.format_value(arena, one))
+      }
+    }
+    c = c.next
+  }
+  return strings.bytes(&b)
+}

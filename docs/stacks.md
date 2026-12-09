@@ -10,6 +10,7 @@ Reference inputs, secrets, and upstream resource outputs directly inside string 
 - `${secret.<name>}` — decrypted AEAD secret from state (never written in plaintext to state snapshots)
 - `${data.<name>.<attr>}` — attribute from a read-only `data` source (queried live, never owned or destroyed)
 - `${ref.<resource>.<attr>}` — output attribute from another resource (automatically adds a DAG edge!)
+- `${stack.<key>.<output>}` — an output of another stack of the same [project](projects.md) (`dam project` reads it from that stack's state and runs that stack first; by hand, `--var stack.<key>.<output>=VALUE`)
 - `${ref.<resource>.<attr> ?? <fallback>}` — the reference, or the fallback while the resource is switched off (see [Fallbacks](#reference-fallbacks))
 - `${<cond> ? <then> : <else>}` — one of two values, picked by a bool (see [Conditionals](#list-values-and-conditionals))
 - `${each.index}`, `${each.key}`, `${each.value}` — dynamic expansion variables inside `count` / `for_each` resources

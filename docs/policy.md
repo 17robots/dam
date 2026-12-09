@@ -456,7 +456,7 @@ rather than in a separate data document.
 ```bash
 dam cost <stack.dcf>... --prices prices.dcf [--plan saved-plan.json]
          [--ceiling N | --ceiling <cloud>=N ... | --approved approved.dcf]
-         [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]
+         [--max-ceiling N] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]
 ```
 
 `dam cost` prices every resource of the given stacks and reports, per cloud,
@@ -486,6 +486,16 @@ It exits 1 when:
   `ceiling`;
 - a resource of a priced kind has a selector value that is not in the table
   (and no `default`): a gap in the price table is a failure, never $0.
+
+- with `--max-ceiling N`: the approval itself is above N (the approved file's
+  or `--ceiling` total, or without one the sum of the active clouds' approved
+  amounts). It is the hard limit a reviewer raises in a separate change: the
+  workflow or the project file (`cost.max_ceiling`) holds it, not
+  `approved.dcf`.
+
+A [project](projects.md#the-cost-gate) runs this gate over all its enabled
+stacks before every `dam project plan` and `apply` (`dam project cost` on its
+own).
 
 Resources of a kind with no price count as 0 and are listed as
 `unpriced`. Without `--ceiling`/`--approved` it only reports (exit 0). Usage

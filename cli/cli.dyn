@@ -69,6 +69,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
   if bytes.equal(cmd, "discover") { return cmd_discover(arena, rest) }
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
+  if bytes.equal(cmd, "project") { return cmd_project(arena, rest) }
 
   console.eprintln("error: unknown command '{}'", cmd)
   print_usage()
@@ -81,7 +82,7 @@ fn print_usage() {
   console.println("Usage:")
   console.println("  dam validate  <stack.dcf> [--var k=v] [--vars-file f.dcf]   Validate schemas, inputs & DAG")
   console.println("  dam policy    check <stack.dcf> --policy <p.dcf> [--plan F] [--json]  Evaluate Policy-as-Code rules")
-  console.println("  dam cost      <stack.dcf>... --prices <p.dcf> [--plan F] [--ceiling N|--approved a.dcf] [--json]  Cost gate")
+  console.println("  dam cost      <stack.dcf>... --prices <p.dcf> [--plan F] [--ceiling N|--approved a.dcf] [--max-ceiling N] [--json]  Cost gate")
   console.println("  dam graph     <stack.dcf> [--dot]                           Print resource dependency DAG")
   console.println("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR] [--refresh=false]")
   console.println("  dam plan      <stack.dcf> --state-file SNAPSHOT [--refresh=false] [--out plan.json]  Plan against a redacted snapshot (no backend)")
@@ -94,6 +95,8 @@ fn print_usage() {
   console.println("  dam state     pull <stack.dcf> [--out F|-] | push <stack.dcf> F [--force]  Copy remote state to or from a file")
   console.println("  dam state     pull <stack.dcf> --redact --out F|- [--var k=v] [--vars-file f.dcf] [--no-provider-info] [--no-data]  Write a redacted snapshot (state + data sources) for dam plan --state-file")
   console.println("  dam state     lock-test <stack.dcf> [--backend-config K=V]  Check the S3 endpoint honours the lock's conditional PUT")
+  console.println("  dam project   validate|graph|policy|cost|plan|apply|destroy|output [STACK...] [--project project.dcf]  Run a project's stacks in dependency order")
+  console.println("  dam project   plan --state-dir DIR | state pull --redact --out DIR | state lock-test  Snapshot plans and the S3 lock test for a project (dam project help)")
   console.println("  dam workspace show|list|new|select|delete [name]            Isolate state per environment workspace")
   console.println("  dam history   [--state PATH]                                Show apply/refresh/destroy runs")
   console.println("  dam rollback  [snapshot_id] [--list] [--state PATH]         List or restore pre-apply state snapshots")
@@ -127,7 +130,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--state") || bytes.equal(arg, "--backend-config") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack") || bytes.equal(arg, "--plan") || bytes.equal(arg, "--prices") || bytes.equal(arg, "--ceiling") || bytes.equal(arg, "--approved") || bytes.equal(arg, "--state-file")
+  return bytes.equal(arg, "--state") || bytes.equal(arg, "--backend-config") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack") || bytes.equal(arg, "--plan") || bytes.equal(arg, "--prices") || bytes.equal(arg, "--ceiling") || bytes.equal(arg, "--approved") || bytes.equal(arg, "--state-file") || bytes.equal(arg, "--max-ceiling") || bytes.equal(arg, "--project") || bytes.equal(arg, "--plans") || bytes.equal(arg, "--state-dir")
 }
 
 // Whether `--refresh=false` was given. `ok` is false for any other
@@ -241,19 +244,22 @@ fn load_stack_cli(arena: *mem.Arena, path: str, args: [][]const u8) core.StackLo
 }
 
 // Every `--vars-file`, merged in order: a key in a later file overrides the
-// same key in an earlier one. nil when there are none.
+// same key in an earlier one. nil when there are none. `dam project` adds the
+// stack references of the stack it runs (project.dyn): its `mock_outputs`
+// under the files, the upstream outputs read from state over them.
 fn load_optional_vars_file(arena: *mem.Arena, args: [][]const u8, ok_out: *bool) *const dcf.Value {
   paths := collect_repeated_flag(arena, args, "--vars-file")
   ok_out.* = true
-  if paths.len == 0 { return nil }
-  merged: *const dcf.Value = nil
+  over := g_project_vars.base != nil || g_project_vars.top != nil
+  if paths.len == 0 && !over { return nil }
+  merged: *const dcf.Value = g_project_vars.base
   for path in paths {
     v := core.load_vars_dcf_file(arena, path) catch {
       console.eprintln("error: failed to load --vars-file '{}'", path)
       ok_out.* = false
       return nil
     }
-    if paths.len == 1 { return v }
+    if paths.len == 1 && !over { return v }
     if dcf.kind(v) != .Table {
       console.eprintln("error: --vars-file '{}' must be a table of input = value", path)
       ok_out.* = false
@@ -261,6 +267,7 @@ fn load_optional_vars_file(arena: *mem.Arena, args: [][]const u8, ok_out: *bool)
     }
     merged = core.merge_vars_tables(arena, merged, v)
   }
+  if g_project_vars.top != nil { merged = core.merge_vars_tables(arena, merged, g_project_vars.top) }
   return merged
 }
 
@@ -1057,6 +1064,7 @@ fn install_dam_schemas_with_discovery(arena: *mem.Arena, scan_path: bool) Schema
   fs.write_all(strings.format(arena, "{}/policy.schema.dcf", dir), schemas.PolicySchemaSrc) catch {}
   fs.write_all(strings.format(arena, "{}/prices.schema.dcf", dir), schemas.PricesSchemaSrc) catch {}
   fs.write_all(strings.format(arena, "{}/approved.schema.dcf", dir), schemas.ApprovedSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/project.schema.dcf", dir), schemas.ProjectSchemaSrc) catch {}
   pdir := strings.format(arena, "{}/providers", dir)
   fs.make_directory_all(pdir) catch {}
   fs.write_all(strings.format(arena, "{}/aws.schema.dcf", pdir), schemas.AwsProviderSchemaSrc) catch {}
@@ -2694,10 +2702,10 @@ fn all_positionals(arena: *mem.Arena, args: [][]const u8) []str {
   return list.items
 }
 
-// dam cost <stack.dcf>... --prices prices.dcf [--plan saved.json] [--ceiling N|cloud=N]... [--approved approved.dcf] [--json]
+// dam cost <stack.dcf>... --prices prices.dcf [--plan saved.json] [--ceiling N|cloud=N]... [--approved approved.dcf] [--max-ceiling N] [--json]
 // Exit 0 when the gate passes (or no ceiling was given), 1 when it fails, 2 on usage errors.
 fn cmd_cost(arena: *mem.Arena, args: [][]const u8) i32 {
-  usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf>] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]"
+  usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf>] [--max-ceiling N] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]"
   paths := all_positionals(arena, args)
   prices_path := find_flag(args, "--prices", "")
   if paths.len == 0 || prices_path.len == 0 {
@@ -2729,6 +2737,14 @@ fn cmd_cost(arena: *mem.Arena, args: [][]const u8) i32 {
   if !limits.ok {
     console.eprintln("error: {}", limits.error)
     return 1
+  }
+  max_ceiling := find_flag(args, "--max-ceiling", "")
+  if has_flag(args, "--max-ceiling") {
+    merr := core.cost_check_max_ceiling(arena, &limits, max_ceiling, "--max-ceiling")
+    if merr.len > 0 {
+      console.eprintln("error: {}", merr)
+      return 1
+    }
   }
   vars_ok := true
   base_vars_file := load_optional_vars_file(arena, args, &vars_ok)

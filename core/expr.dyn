@@ -137,6 +137,14 @@ fn dcf_kind_matches_input_type(v: *const dcf.Value, expected: str) bool {
 
 fn parse_cli_input_value(arena: *mem.Arena, raw: str, expected: str) *const dcf.Value!io.IoErr {
   if bytes.equal(expected, "string") { return make_string_val(arena, raw) }
+  if bytes.equal(expected, StackRefInputType) {
+    // A stack reference: a DCF value when it reads as one, else the text.
+    sdoc := strings.format(arena, "v = {}\n", raw)
+    sproblem: dcf.Problem
+    _ = sproblem
+    stree := dcf.parse_tree(arena, sdoc, &sproblem) catch { return make_string_val(arena, raw) }
+    return dcf.get(stree, "v")
+  }
   // Parse scalar via DCF parser using a synthetic `v = <raw>` document so int/float/bool/duration/size work natively.
   doc := strings.format(arena, "v = {}\n", raw)
   problem: dcf.Problem
@@ -189,9 +197,22 @@ pub fn merge_vars_tables(arena: *mem.Arena, a: *const dcf.Value, b: *const dcf.V
   if b != nil && dcf.kind(b) == .Table {
     c := b.first
     for c != nil {
-      table_add(out, c.key, clone_dcf_node(arena, c))
+      if !bytes.equal(c.key, "stack") { table_add(out, c.key, clone_dcf_node(arena, c)) }
       c = c.next
     }
+  }
+  // Stack references (`stack { K { O } }`, stackref.dyn) merge per output.
+  st := merge_stack_ref_tables(arena, a, b)
+  if st != nil {
+    rebuilt := make_table_val(arena)
+    c := out.first
+    for c != nil {
+      nx := c.next
+      if !bytes.equal(c.key, "stack") { table_add(rebuilt, c.key, c) }
+      c = nx
+    }
+    table_add(rebuilt, "stack", st)
+    return rebuilt
   }
   return out
 }
@@ -222,7 +243,25 @@ pub fn resolve_inputs(
     }
   }
 
+  // Stack references first (stackref.dyn): an input's default may be one.
   for decl in stack.inputs {
+    if !is_stack_ref_input(decl.name) { continue }
+    chosen: *const dcf.Value = nil
+    for cv in cli_vars {
+      if bytes.equal(cv.key, decl.name) {
+        parsed := parse_cli_input_value(arena, cv.value, decl.type_name) catch make_string_val(arena, cv.value)
+        chosen = parsed
+      }
+    }
+    if chosen == nil { chosen = vars_stack_ref(vars_file, decl.name) }
+    // No value: an error only where it is needed (an input default that is
+    // used, a prop that is evaluated).
+    if chosen == nil { continue }
+    array.push(&out, InputValue{ name: decl.name, value: chosen, as_text: value_to_interp_text(arena, chosen) })
+  }
+
+  for decl in stack.inputs {
+    if is_stack_ref_input(decl.name) { continue }
     chosen: *const dcf.Value = nil
 
     // 1. Check CLI --var override
@@ -254,7 +293,26 @@ pub fn resolve_inputs(
       }
     }
 
-    // 3. Fallback to default
+    // 3. Fallback to default; a default that is a stack reference takes
+    // that stack's output.
+    ref_default := ""
+    if chosen == nil && decl.has_default { ref_default = default_stack_ref(decl.default_val) }
+    if ref_default.len > 0 {
+      rv := lookup_input(out.items, ref_default)
+      if rv == nil {
+        return InputResolveResult{
+          ok: false,
+          error: strings.format(arena, "input '{}' (default ${{{}}}): {}", decl.name, ref_default, stack_ref_missing_error(arena, ref_default)),
+        }
+      }
+      if !dcf_kind_matches_input_type(rv.value, decl.type_name) {
+        return InputResolveResult{
+          ok: false,
+          error: strings.format(arena, "input '{}' expects type '{}', and ${{{}}} is not one", decl.name, decl.type_name, ref_default),
+        }
+      }
+      chosen = rv.value
+    }
     if chosen == nil && decl.has_default {
       if !dcf_kind_matches_input_type(decl.default_val, decl.type_name) {
         return InputResolveResult{
@@ -761,6 +819,7 @@ fn eval_single_token(
           return EvalResult{ value: cur, has_sensitive: base.sensitive, ok: true }
         }
       }
+      if is_stack_ref_input(name) { return EvalResult{ ok: false, error: stack_ref_missing_error(arena, name) } }
       return EvalResult{ ok: false, error: strings.format(arena, "unknown input '{}'", name) }
     }
     if inp.sensitive && mask_sensitive {

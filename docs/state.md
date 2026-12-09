@@ -260,9 +260,11 @@ it; `dam apply` refuses it, refuses the snapshot itself, and every command but `
 `dam output` refuses `--state-file`. `dam state push` refuses a snapshot. Older dam releases do
 not know the plan format and refuse it too. Plan in the trusted job before applying.
 
-**Stacks that read other stacks' outputs.** Dam has no cross-stack data source: a stack reads
-another's outputs as inputs, from `dam output --dcf` passed as `--vars-file`. `dam output` reads
-snapshots too:
+**Stacks that read other stacks' outputs.** In a [project](projects.md), a stack reads another
+one's outputs with `${stack.<key>.<output>}`, and `dam project plan --state-dir DIR` plans every
+stack from the snapshots and redacted vars `dam project state pull --redact --out DIR` wrote,
+reading each upstream stack's outputs from its snapshot. By hand, `dam output` reads snapshots
+too, and its `--dcf` document is a vars file for the stack that reads them:
 
 ```bash
 dam output --dcf --stack base --state-file base.snapshot.json > base.outputs.dcf

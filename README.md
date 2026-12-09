@@ -19,6 +19,7 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (Di
   - **`dam-provider-do`** (DigitalOcean API + Spaces SigV4, in-place updates with gated resize): `do.project`, `do.project_resources`, `do.vpc`, `do.tag`, `do.firewall`, `do.droplet`, `do.reserved_ip`, `do.reserved_ip_assignment`, `do.spaces_bucket`, `do.spaces_key`, and `data` `do.ssh_key`.
   - **`dam-provider-cloudflare`** (in-place PUT): `cloudflare.dns_record`, `cloudflare.r2_bucket`.
   - **`dam-provider-draw`** (`draw.image`), **`dam-provider-desk`** (`desk.apply`, `desk.secret`), **`dam-provider-podman`** (`podman.*`), **`dam-provider-ssh`** (`ssh.exec`, `ssh.desk_agent`), and **`dam-operator-bridge`**.
+- **Projects:** one `project.dcf` runs several stacks in dependency order (`dam project plan|apply|destroy|cost`), each reading the others' outputs as `${stack.<key>.<output>}` from their state, with one cost gate over all of them and credential-free pull request plans from redacted snapshots (`dam project plan --state-dir`).
 - **Team-Ready Encrypted Remote State & Adoption:** Local SQLite state with workspaces, **S3/R2/MinIO remote state** with conditional `If-None-Match: *` locking + **client-side ChaCha20-Poly1305 AEAD encryption** (`state.encrypt = true` / `DAM_STATE_KEY`), `dam state force-unlock`, PostgreSQL remote state (`--pg-url`), declarative `moved` blocks, and **`dam import --generate`** emitting ready-to-paste typed DCF.
 
 ---
@@ -67,6 +68,7 @@ dam destroy infra.dcf
 - **Migrating from Terraform / OpenTofu:** [docs/MIGRATING_FROM_TERRAFORM.md](docs/MIGRATING_FROM_TERRAFORM.md)
 - **Configuration & Provider Reference:** [docs/CONFIG.md](docs/CONFIG.md)
 - **Policy as Code & the Cost Gate:** [docs/policy.md](docs/policy.md)
+- **Projects (several stacks run as one, `${stack.<key>.<output>}`):** [docs/projects.md](docs/projects.md)
 - **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ## Development

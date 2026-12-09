@@ -1,0 +1,368 @@
+// Cross-stack references: `${stack.<key>.<output>}`.
+//
+// A stack reads another stack's output by the other stack's key in a project
+// (project.dyn): `vpc_uuid = "${stack.foundation.vpc_id}"`, also as an operand
+// (`${input.on ? stack.access.tag : ''}`), in a validation operand, and as an
+// input's whole `default` (`vpc_id { default = "${stack.foundation.vpc_id}" }`,
+// so the input keeps its validation and can still be set by hand).
+//
+// While the stack loads, every such reference becomes `${input.stack.K.O}` and
+// the stack gets one hidden input per reference, named `stack.K.O` (type
+// `any`, no default). Everything that reads inputs (conditionals, fallbacks,
+// validation operands, nested indexes, saved plans, snapshot plans, where a
+// `<redacted>` value is unknown) then reads stack references the same way.
+// The values come from a vars table `stack { K { O = value } }`: `dam project`
+// fills it from the upstream stack's state (or snapshot, or its
+// `mock_outputs`), and by hand it is `--var stack.K.O=value` or a vars file.
+// A reference with no value is an error only where it is needed: an input
+// default that is used, or a prop that is evaluated.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub const StackRefInputType: str = "any"
+
+/// Whether `name` is a stack reference's hidden input (`stack.K.O`).
+pub fn is_stack_ref_input(name: str) bool {
+  return bytes.starts_with(name, "stack.") && name.len > 6
+}
+
+pub struct StackRefName {
+  stack: str,
+  output: str,
+}
+
+/// `stack.K.O` -> { K, O } (empty when malformed).
+pub fn split_stack_ref(name: str) StackRefName {
+  if !is_stack_ref_input(name) { return StackRefName{} }
+  rest := name[6..]
+  for i in 0..rest.len {
+    if rest[i] == '.' { return StackRefName{ stack: rest[..i], output: rest[i + 1..] } }
+  }
+  return StackRefName{}
+}
+
+fn sr_ident_byte(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// Why a stack reference has no value, per `stack.K.O` (set by `dam project`
+// before it runs a stack), so the error names the cause: absent, sensitive,
+// not applied yet.
+pub struct StackRefNote {
+  name: str,
+  why: str,
+}
+
+struct StackRefNotes {
+  notes: []StackRefNote,
+}
+
+g_stack_ref_notes := StackRefNotes{}
+
+pub fn set_stack_ref_notes(notes: []StackRefNote) {
+  g_stack_ref_notes.notes = notes
+}
+
+/// The error for a stack reference `name` that has no value.
+pub fn stack_ref_missing_error(arena: *mem.Arena, name: str) str {
+  for n in g_stack_ref_notes.notes {
+    if bytes.equal(n.name, name) {
+      return strings.format(arena, "${{{}}} has no value: {}", name, n.why)
+    }
+  }
+  r := split_stack_ref(name)
+  return strings.format(
+    arena,
+    "${{{}}} has no value: run the stack in its project (dam project ...), which reads output '{}' from stack '{}', or pass --var {}=VALUE",
+    name,
+    r.output,
+    r.stack,
+    name,
+  )
+}
+
+// One reference found while rewriting: `stack.K.O` at `text`.
+fn sr_note(arena: *mem.Arena, refs: *array.Array<str>, name: str) {
+  for r in refs.items {
+    if bytes.equal(r, name) { return }
+  }
+  _ = arena
+  array.push(refs, name)
+}
+
+// `text` with every `stack.K.O` atom inside a `${...}` token (not inside a
+// quoted literal, not escaped as `$${`) rewritten to `input.stack.K.O`.
+fn sr_rewrite_text(arena: *mem.Arena, text: str, refs: *array.Array<str>, err: *str) str {
+  if !bytes.contains(text, "stack.") || !bytes.contains(text, "${") { return text }
+  b := strings.Builder{ arena: arena }
+  depth: usize = 0
+  quote: u8 = 0
+  changed := false
+  i: usize = 0
+  for i < text.len {
+    c := text[i]
+    if depth == 0 {
+      if c == '$' && i + 2 < text.len && text[i + 1] == '$' && text[i + 2] == '{' {
+        strings.push(&b, "$${")
+        i += 3
+        continue
+      }
+      if c == '$' && i + 1 < text.len && text[i + 1] == '{' {
+        strings.push(&b, "${")
+        depth = 1
+        i += 2
+        continue
+      }
+      one: [1]u8 = [c]
+      strings.push(&b, one[..])
+      i += 1
+      continue
+    }
+    // Inside a token.
+    if quote != 0 {
+      if c == quote { quote = 0 }
+      one: [1]u8 = [c]
+      strings.push(&b, one[..])
+      i += 1
+      continue
+    }
+    if c == '\'' || c == '"' {
+      quote = c
+      one: [1]u8 = [c]
+      strings.push(&b, one[..])
+      i += 1
+      continue
+    }
+    if c == '$' && i + 1 < text.len && text[i + 1] == '{' {
+      depth += 1
+      strings.push(&b, "${")
+      i += 2
+      continue
+    }
+    if c == '}' {
+      depth -= 1
+      strings.push(&b, "}")
+      i += 1
+      continue
+    }
+    at_atom := i == 0 || !(sr_ident_byte(text[i - 1]) || text[i - 1] == '.')
+    if at_atom && i + 6 <= text.len && bytes.equal(text[i..i + 6], "stack.") {
+      // stack.<key>.<output>, nothing deeper.
+      j := i + 6
+      k0 := j
+      for j < text.len && sr_ident_byte(text[j]) { j += 1 }
+      key := text[k0..j]
+      out: str = ""
+      if j < text.len && text[j] == '.' {
+        o0 := j + 1
+        j += 1
+        for j < text.len && sr_ident_byte(text[j]) { j += 1 }
+        out = text[o0..j]
+      }
+      if key.len == 0 || out.len == 0 || (j < text.len && (text[j] == '.' || text[j] == '[')) {
+        end := j
+        for end < text.len && text[end] != '}' && text[end] != ' ' { end += 1 }
+        if err.len == 0 {
+          err.* = strings.format(arena, "invalid stack reference '{}': write ${{stack.<key>.<output>}}, with the key of a stack in the project and one of its outputs", text[i..end])
+        }
+        return text
+      }
+      name := text[i..j]
+      sr_note(arena, refs, name)
+      strings.push(&b, "input.")
+      strings.push(&b, name)
+      changed = true
+      i = j
+      continue
+    }
+    one: [1]u8 = [c]
+    strings.push(&b, one[..])
+    i += 1
+  }
+  if !changed { return text }
+  return strings.bytes(&b)
+}
+
+fn sr_walk(arena: *mem.Arena, v: *dcf.Value, refs: *array.Array<str>, err: *str) {
+  if dcf.kind(v) == .String {
+    v.text = sr_rewrite_text(arena, v.text, refs, err)
+    return
+  }
+  if dcf.kind(v) != .Table && dcf.kind(v) != .List { return }
+  c := v.first
+  for c != nil {
+    sr_walk(arena, c, refs, err)
+    if err.len > 0 { return }
+    c = c.next
+  }
+}
+
+fn sr_tree_has(v: *const dcf.Value) bool {
+  if dcf.kind(v) == .String { return bytes.contains(v.text, "stack.") }
+  c: *const dcf.Value = nil
+  if dcf.kind(v) == .Table || dcf.kind(v) == .List { c = v.first }
+  for c != nil {
+    if sr_tree_has(c) { return true }
+    c = c.next
+  }
+  return false
+}
+
+pub struct StackRefRewrite {
+  root: *const dcf.Value,
+  // The references found, `stack.K.O`, in first-seen order.
+  names: []str,
+  error: str,
+}
+
+/// Rewrites the stack's `${stack.K.O}` references (see the top of this file).
+pub fn rewrite_stack_refs(arena: *mem.Arena, root: *const dcf.Value) StackRefRewrite {
+  if !sr_tree_has(root) { return StackRefRewrite{ root: root } }
+  refs := array.make_in<str>(arena)
+  out := clone_dcf_node(arena, root)
+  err: str = ""
+  sr_walk(arena, out, &refs, &err)
+  if err.len > 0 { return StackRefRewrite{ root: root, error: err } }
+  return StackRefRewrite{ root: out, names: refs.items }
+}
+
+/// The stack's declared inputs plus one hidden input per stack reference.
+/// A declared input may not be named `stack` or `stack.*`.
+pub fn add_stack_ref_inputs(arena: *mem.Arena, inputs: []InputSpec, names: []const str, err: *str) []InputSpec {
+  if names.len == 0 { return inputs }
+  out := array.make_borrowing<InputSpec>(arena)
+  for d in inputs {
+    if bytes.equal(d.name, "stack") || is_stack_ref_input(d.name) {
+      err.* = strings.format(arena, "input '{}': `stack` names the outputs of other stacks (${{stack.<key>.<output>}}); rename the input", d.name)
+      return inputs
+    }
+    array.push(&out, d)
+  }
+  for n in names {
+    r := split_stack_ref(n)
+    array.push(&out, InputSpec{
+      name: n,
+      type_name: StackRefInputType,
+      description: strings.format(arena, "output '{}' of stack '{}' (a stack reference)", r.output, r.stack),
+    })
+  }
+  return out.items
+}
+
+/// The stack references a loaded stack makes (its hidden inputs).
+pub fn stack_ref_names(arena: *mem.Arena, stack: *const StackSpec) []str {
+  out := array.make_in<str>(arena)
+  for d in stack.inputs {
+    if is_stack_ref_input(d.name) { array.push(&out, d.name) }
+  }
+  return out.items
+}
+
+/// The value of `stack.K.O` in a vars table (`stack { K { O = v } }`, or the
+/// dotted form, which DCF reads the same), or nil.
+pub fn vars_stack_ref(vars: *const dcf.Value, name: str) *const dcf.Value {
+  if vars == nil || dcf.kind(vars) != .Table { return nil }
+  r := split_stack_ref(name)
+  if r.stack.len == 0 { return nil }
+  st := dcf.get(vars, "stack")
+  if dcf.is_missing(st) || dcf.kind(st) != .Table { return nil }
+  k := dcf.get(st, r.stack)
+  if dcf.is_missing(k) || dcf.kind(k) != .Table { return nil }
+  v := dcf.get(k, r.output)
+  if dcf.is_missing(v) { return nil }
+  return v
+}
+
+/// When an input's default is exactly one stack reference (after the
+/// rewrite: `${input.stack.K.O}`), its name `stack.K.O`; else "".
+pub fn default_stack_ref(v: *const dcf.Value) str {
+  if v == nil || dcf.kind(v) != .String { return "" }
+  t := trim_ascii(v.text)
+  if !bytes.starts_with(t, "${input.stack.") || !bytes.ends_with(t, "}") { return "" }
+  name := t[8..t.len - 1]
+  for c in name {
+    if !(sr_ident_byte(c) || c == '.') { return "" }
+  }
+  if split_stack_ref(name).output.len == 0 { return "" }
+  return name
+}
+
+/// The `stack { K { O } }` tables of two vars tables merged key by key, `b`
+/// winning: a later vars file overrides single stack outputs, not all of
+/// them. nil when neither has one.
+pub fn merge_stack_ref_tables(arena: *mem.Arena, a: *const dcf.Value, b: *const dcf.Value) *dcf.Value {
+  sa: *const dcf.Value = nil
+  sb: *const dcf.Value = nil
+  if a != nil && dcf.kind(a) == .Table {
+    x := dcf.get(a, "stack")
+    if !dcf.is_missing(x) && dcf.kind(x) == .Table { sa = x }
+  }
+  if b != nil && dcf.kind(b) == .Table {
+    x := dcf.get(b, "stack")
+    if !dcf.is_missing(x) && dcf.kind(x) == .Table { sb = x }
+  }
+  if sa == nil && sb == nil { return nil }
+  out := make_table_val(arena)
+  if sa != nil {
+    k := sa.first
+    for k != nil {
+      other: *const dcf.Value = nil
+      if sb != nil {
+        o := dcf.get(sb, k.key)
+        if !dcf.is_missing(o) { other = o }
+      }
+      if other == nil || dcf.kind(k) != .Table || dcf.kind(other) != .Table {
+        if other == nil { table_add(out, k.key, clone_dcf_node(arena, k)) }
+      } else {
+        merged := make_table_val(arena)
+        c := k.first
+        for c != nil {
+          if dcf.is_missing(dcf.get(other, c.key)) { table_add(merged, c.key, clone_dcf_node(arena, c)) }
+          c = c.next
+        }
+        c = other.first
+        for c != nil {
+          table_add(merged, c.key, clone_dcf_node(arena, c))
+          c = c.next
+        }
+        table_add(out, k.key, merged)
+      }
+      k = k.next
+    }
+  }
+  if sb != nil {
+    k := sb.first
+    for k != nil {
+      if dcf.is_missing(dcf.get(out, k.key)) { table_add(out, k.key, clone_dcf_node(arena, k)) }
+      k = k.next
+    }
+  }
+  return out
+}
+
+/// For `dam project`: the first place stack `stack` needs a stack reference
+/// that has no value (an input default that is used, or a prop of a resource
+/// that is on), as the error to stop with; "" when there is
+/// none. Other input or prop errors are left to the command that runs next.
+pub fn stack_ref_problem(arena: *mem.Arena, stack: *const StackSpec, cli_vars: []const KvPair, vars: *const dcf.Value) str {
+  in_res := resolve_inputs(arena, stack, cli_vars, vars)
+  if !in_res.ok {
+    if bytes.contains(in_res.error, "${stack.") && bytes.contains(in_res.error, "has no value") { return in_res.error }
+    return ""
+  }
+  no_live: []ResourceOutputsEntry
+  exp := expand_stack_dynamic(arena, stack, in_res.inputs, no_live, nil)
+  if !exp.ok { return "" }
+  for r in exp.stack.resources {
+    if r.props == nil { continue }
+    ev := eval_value_mode(arena, r.props, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+    if !ev.ok && bytes.contains(ev.error, "${stack.") && bytes.contains(ev.error, "has no value") {
+      return strings.format(arena, "resource '{}': {}", r.address, ev.error)
+    }
+  }
+  return ""
+}

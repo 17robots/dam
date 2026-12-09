@@ -207,7 +207,7 @@ Tuning variables:
 | Kind | Props | Outputs | Changes |
 | --- | --- | --- | --- |
 | `do.project` | `name`, `description?`, `purpose?` (`Web Application`), `environment?` (`Development`/`Staging`/`Production`), `is_default?` | `id`, `urn`, `name`, `purpose`, `environment` | In place (PATCH) |
-| `do.project_resources` | `project_id` (or `project`), `resources` (URNs) | `id`, `project_id`, `resources` | In place: assigns added URNs and moves removed ones back to the default project |
+| `do.project_resources` | `project_id`, `resources` (URNs) | `id`, `project_id`, `resources` | In place: assigns added URNs and moves removed ones back to the default project |
 | `do.vpc` | `name`, `region`, `ip_range?`, `description?` | `id`, `urn`, `name`, `region`, `ip_range` | `name` and `description` in place. `region` and `ip_range` replace the VPC. |
 | `do.tag` | `name` | `id`, `name`, `urn` | A rename replaces it |
 | `do.firewall` | `name`, `tags?`, `droplet_ids?`, `inbound_rules?`, `outbound_rules?` | `id`, `name`, `status`, `tags` | In place (PUT) |
@@ -223,7 +223,7 @@ Tuning variables:
 Each rule takes:
 
 - `protocol` (`tcp`, `udp` or `icmp`)
-- `ports` (`"22"`, `"8000-9000"` or `"all"`). `port_range` is accepted as an alias.
+- `ports` (`"22"`, `"8000-9000"` or `"all"`).
 - For inbound rules, the `source_*` lists: `addresses`, `tags`, `droplet_ids`, `load_balancer_uids` and `kubernetes_ids`.
 - For outbound rules, the matching `destination_*` lists.
 
@@ -326,7 +326,7 @@ resources {
 }
 ```
 
-**Security group rules.** Each `ingress` / `egress` item names a `protocol` (`tcp` by default; `udp`, `icmp`, `icmpv6`, `all`, or a protocol number), `port` (`"443"` or `"8000-9000"`, or `from_port`/`to_port`; required for tcp and udp; icmp takes type and code in `from_port`/`to_port`, default all) and at least one source (for egress, destination): `cidr` / `cidr_blocks` (IPv4 or IPv6), `ipv6_cidr` / `ipv6_cidr_blocks`, `source_security_group_id` / `security_group_ids`, `prefix_list_ids`, or `self = true`. A rule with no source is an error; it is never opened to `0.0.0.0/0` by default (earlier releases did that).
+**Security group rules.** Each `ingress` / `egress` item names a `protocol` (`tcp` by default; `udp`, `icmp`, `icmpv6`, `all`, or a protocol number), `port` (`"443"` or `"8000-9000"`, or `from_port`/`to_port`; required for tcp and udp; icmp takes type and code in `from_port`/`to_port`, default all) and at least one source (for egress, destination): `cidr` / `cidr_blocks` (IPv4 or IPv6), `ipv6_cidr` / `ipv6_cidr_blocks`, `source_security_group_id` / `security_group_ids`, `prefix_list_ids`, or `self = true`. A rule with no source is an error; it is never opened to `0.0.0.0/0` by default.
 
 - A declared list is kept **exactly**: apply revokes rules that are not declared (added in the console, say) and authorizes the missing ones, revoking first so a failure leaves the group narrower, not wider. A read compares the live rules with the declared ones, so an out-of-band rule shows as drift.
 - An `ingress` or `egress` that is absent is left alone. Declaring `egress` (even `egress = []`) replaces the allow-all rule AWS gives every new group.
@@ -347,7 +347,7 @@ resources {
 
 With `associate_public_ip` or `ipv6_address_count`, the subnet and groups go on the primary network interface (AWS refuses them at both levels). Outputs: `id`, `name`, `ip` (the public address, else the private one), `private_ip`, `public_ip`, `ipv6_address`, `instance_type`.
 
-**VPCs and subnets.** `aws.vpc` takes `amazon_provided_ipv6` (output `ipv6_cidr_block`, filled in by the next read), `enable_dns_hostnames`, `enable_dns_support`, `name` and `tags`. `aws.subnet` takes `availability_zone` (or `az`), `map_public_ip_on_launch`, `ipv6_cidr_block`, `assign_ipv6_address_on_creation` (needs `ipv6_cidr_block`), `name` and `tags`. A setting that cannot be applied removes the new VPC or subnet again. Any change to either kind replaces it.
+**VPCs and subnets.** `aws.vpc` takes `amazon_provided_ipv6` (output `ipv6_cidr_block`, filled in by the next read), `enable_dns_hostnames`, `enable_dns_support`, `name` and `tags`. `aws.subnet` takes `availability_zone` (output `az`), `map_public_ip_on_launch`, `ipv6_cidr_block`, `assign_ipv6_address_on_creation` (needs `ipv6_cidr_block`), `name` and `tags`. A setting that cannot be applied removes the new VPC or subnet again. Any change to either kind replaces it.
 
 **Data lookups.** `aws.ami` (`name_filter`, `owner`) finds an image by name. `aws.ssm_parameter` (`name`) reads a Systems Manager parameter, such as AWS's public `/aws/service/...` AMI ids: outputs `value` (also `id`), `version`, `type`, `data_type`, `arn`. A `SecureString` parameter is refused, since data outputs are stored in plain state. A lookup that only some runs need takes `when` (`when = "${input.aws_twin}"`), and is then not read, nor needs AWS credentials, while it is false (see [Stacks](stacks.md#conditional-data-sources)).
 

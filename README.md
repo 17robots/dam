@@ -20,6 +20,9 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (Di
   - **`dam-provider-cloudflare`** (in-place PUT): `cloudflare.dns_record`, `cloudflare.r2_bucket`.
   - **`dam-provider-draw`** (`draw.image`), **`dam-provider-desk`** (`desk.apply`, `desk.secret`), **`dam-provider-podman`** (`podman.*`), **`dam-provider-ssh`** (`ssh.exec`, `ssh.desk_agent`), and **`dam-operator-bridge`**.
 - **Projects:** one `project.dcf` runs several stacks in dependency order (`dam project plan|apply|destroy|cost`), each reading the others' outputs as `${stack.<key>.<output>}` from their state, with one cost gate over all of them (named spend phases in one approved file), one shared state backend with a key per stack, named input types shared by every stack, and credential-free pull request plans from redacted snapshots (`dam project plan --state-dir`).
+- **Terraform / OpenTofu Provider Bridge (`dam-provider-tf`)**: any Terraform/OpenTofu Registry provider as `kind = tf.<resource_type>`, with typed DCF schemas from `dam tf-schema <provider>`.
+- **Policy as Code and the cost gate (`dam policy check`, `--policy`, `dam cost`)**: deny/warn guardrails on props and planned changes, enforced by `dam plan` / `dam apply`, and per-cloud spend approvals.
+- **External KMS envelope encryption (`DAM_KMS_KEY`)**: HashiCorp Vault Transit, AWS KMS and GCP Cloud KMS, with `dam secret rewrap`.
 - **Team-Ready Encrypted Remote State & Adoption:** Local SQLite state with workspaces, **S3/R2/MinIO remote state** with conditional `If-None-Match: *` locking + **client-side ChaCha20-Poly1305 AEAD encryption** (`state.encrypt = true` / `DAM_STATE_KEY`), `dam state force-unlock`, PostgreSQL remote state (`--pg-url`), declarative `moved` blocks, and **`dam import --generate`** emitting ready-to-paste typed DCF.
 
 ---
@@ -56,20 +59,12 @@ dam destroy infra.dcf
 
 ---
 
-## Enterprise Capabilities (v0.14–v0.15)
-
-- **Terraform / OpenTofu Provider Bridge (`dam-provider-tf`)**: use any of the 4,000+ Terraform/OpenTofu Registry providers (`kind = tf.<resource_type>`) and auto-generate typed DCF schemas via `dam tf-schema <provider>`.
-- **Policy-as-Code (`dam policy check`, `--policy`)**: declarative deny/warn compliance guardrails enforced before `dam plan` / `dam apply`.
-- **External KMS Envelope Encryption (`DAM_KMS_KEY`)**: HashiCorp Vault Transit, AWS KMS, and GCP Cloud KMS + zero-downtime `dam secret rewrap`.
-- **Quick Install**: `curl -fsSL https://raw.githubusercontent.com/17robots/dam/main/scripts/install.sh | bash`
-
 ## Documentation
 
-- **Migrating from Terraform / OpenTofu:** [docs/MIGRATING_FROM_TERRAFORM.md](docs/MIGRATING_FROM_TERRAFORM.md)
-- **Configuration & Provider Reference:** [docs/CONFIG.md](docs/CONFIG.md)
-- **Policy as Code & the Cost Gate:** [docs/policy.md](docs/policy.md)
-- **Projects (several stacks run as one, `${stack.<key>.<output>}`):** [docs/projects.md](docs/projects.md)
-- **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
+- [Getting started](docs/getting-started.md) (install: `curl -fsSL https://raw.githubusercontent.com/17robots/dam/main/scripts/install.sh | bash`)
+- [Stacks](docs/stacks.md), [Providers](docs/providers.md), [State](docs/state.md), [Projects](docs/projects.md), [Policy and the cost gate](docs/policy.md)
+- [Migrating from Terraform / OpenTofu](docs/migrating.md)
+- Reference: [CLI](docs/cli.md), [configuration schema](docs/CONFIG.md), [architecture](ARCHITECTURE.md)
 
 ## Development
 

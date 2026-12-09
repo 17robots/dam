@@ -187,7 +187,7 @@ resources {
     for_each { a = "10.0.1.0/24", b = "10.0.2.0/24" }
     vpc_id = "${ref.main_vpc.vpc_id}"
     cidr_block = "${each.value}"
-    az = "us-east-1${each.key}"
+    availability_zone = "us-east-1${each.key}"
   }
 
   worker {
@@ -452,7 +452,7 @@ The plan file (format `dam-plan/v2`) records everything apply needs to reproduce
 - inputs declared `sensitive = true` are sealed with the state's master key (the one that encrypts state secrets), never stored in plaintext. A plan can only be applied against the state it was made with.
 - every planned action and its props hash. Apply recomputes the plan and refuses to run if any action or hash differs (for example because a `${secret.*}` value changed since review).
 
-`dam-plan/v1` files from older releases still apply; they never recorded `--vars-file`, so pass the same `--vars-file` again.
+A plan file in another format (such as an older release's `dam-plan/v1`) is refused; make the plan again with this dam.
 
 ### Plans from state alone (`--refresh=false`)
 

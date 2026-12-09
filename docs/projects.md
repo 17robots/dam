@@ -327,8 +327,8 @@ applied.
 (`phases { NAME { ceiling, clouds { ... } } }`): the gate enforces that phase instead of the
 file's top level, and says so (`cost gate PASSED (approved phase stage-3)`). `--phase NAME`
 picks another one for a run (`dam project cost --phase edge` prices the proposal); `--approved
-F` without `--phase` reads that file's top level, so the older one-file-per-phase layout
-(`--approved policy/phases/edge.dcf`) keeps working.
+F` without `--phase` reads that file's top level (the project's `cost.phase` applies only to
+`cost.approved`).
 
 `max_ceiling` is the hard limit on the approval itself (`--max-ceiling N` lowers it for a run,
 never raises it): the gate fails

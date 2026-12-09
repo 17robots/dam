@@ -2,7 +2,7 @@
 # End-to-end checks for Policy-as-Code list rules, change rules and the cost gate,
 # against the mock HTTP provider in tests/ (no cloud account needed):
 #
-#   1. each.<prop> forbid_any: a world-open inbound rule is denied; an `except`
+#   1. each.<prop> forbid: a world-open inbound rule is denied; an `except`
 #      entry for the stack + address (or the one item) lets it through
 #   2. each.<prop> require/forbid: a non-tag inbound source is denied
 #   3. each.<prop> allow_only: an outbound rule not in the list is denied,
@@ -13,7 +13,8 @@
 #   5. `dam cost`: passes under the ceiling, fails over it, honours count and
 #      --plan, reads an approved file, lists unpriced kinds
 #   6. --json shapes of `dam policy check` and `dam cost`
-#   7. flat rules: forbid_kinds, require/forbid with severity warn; a misspelled field is an error
+#   7. flat rules: forbid_kinds, require/forbid with severity warn; a misspelled
+#      field is an error, and a name earlier releases took names its replacement
 #   8. `dam destroy --policy`: a denied destroy exits 3 and destroys nothing;
 #      teardown_stacks lets it through
 #
@@ -33,7 +34,7 @@ resources {
   fw {
     kind = mock.firewall
     inbound_rules = [
-      { protocol = tcp, port_range = "22", source_tags = [core] },
+      { protocol = tcp, ports = "22", source_tags = [core] },
       $4
     ]
     outbound_rules = [
@@ -58,12 +59,12 @@ resources {
 EOF
 }
 
-WORLD='{ protocol = tcp, port_range = "443", source_addresses = ["0.0.0.0/0", "::/0"] },'
-CIDR='{ protocol = tcp, port_range = "80", source_addresses = ["10.0.0.0/8"] },'
-OUT_OK='{ protocol = udp, port_range = "53", destination_addresses = ["::/0", "0.0.0.0/0"] },
-      { protocol = tcp, port_range = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },'
-OUT_BAD='{ protocol = tcp, port_range = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },
-      { protocol = tcp, port_range = "1-65535", destination_addresses = ["0.0.0.0/0"] },'
+WORLD='{ protocol = tcp, ports = "443", source_addresses = ["0.0.0.0/0", "::/0"] },'
+CIDR='{ protocol = tcp, ports = "80", source_addresses = ["10.0.0.0/8"] },'
+OUT_OK='{ protocol = udp, ports = "53", destination_addresses = ["::/0", "0.0.0.0/0"] },
+      { protocol = tcp, ports = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },'
+OUT_BAD='{ protocol = tcp, ports = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },
+      { protocol = tcp, ports = "1-65535", destination_addresses = ["0.0.0.0/0"] },'
 
 echo "==> 1. world-open inbound denied, allowlisted one passes"
 write_stack "$TMP/world.dcf" smoke-world 2 "$WORLD" "$OUT_OK"
@@ -72,7 +73,7 @@ rules {
   "no-world-inbound" {
     kinds = ["mock.firewall"]
     each.inbound_rules {
-      forbid_any { source_addresses = ["0.0.0.0/0", "::/0"] }
+      forbid { source_addresses = ["0.0.0.0/0", "::/0"] }
     }
     except = [ { stack = "smoke-allowed", address = "fw" } ]
     message = "inbound rule open to the whole internet"
@@ -89,14 +90,14 @@ rules {
   "no-world-inbound" {
     kinds = ["mock.firewall"]
     each.inbound_rules {
-      forbid_any { source_addresses = ["0.0.0.0/0", "::/0"] }
+      forbid { source_addresses = ["0.0.0.0/0", "::/0"] }
     }
-    except = [ { stack = "smoke-*", address = "fw", item { protocol = tcp, port_range = "443" } } ]
+    except = [ { stack = "smoke-*", address = "fw", item { protocol = tcp, ports = "443" } } ]
   }
 }
 EOF
 expect_rc 0 'policy check PASSED' "$DAM" policy check "$TMP/world.dcf" --policy "$TMP/item.policy.dcf"
-sed 's/port_range = "443" } } ]/port_range = "8443" } } ]/' "$TMP/item.policy.dcf" >"$TMP/item2.policy.dcf"
+sed 's/ports = "443" } } ]/ports = "8443" } } ]/' "$TMP/item.policy.dcf" >"$TMP/item2.policy.dcf"
 expect_rc 3 'inbound_rules\[1\]' "$DAM" policy check "$TMP/world.dcf" --policy "$TMP/item2.policy.dcf"
 
 echo "==> 2. non-tag inbound source denied"
@@ -116,7 +117,7 @@ expect_rc 3 'inbound-tags-only \(mock.firewall @ fw inbound_rules\[1\]\): proper
   "$DAM" policy check "$TMP/cidr.dcf" --policy "$TMP/tags.policy.dcf"
 expect_rc 3 "forbidden property 'source_addresses' is set" \
   "$DAM" policy check "$TMP/cidr.dcf" --policy "$TMP/tags.policy.dcf"
-write_stack "$TMP/tagged.dcf" smoke-tagged 2 '{ protocol = tcp, port_range = "80", source_tags = [web] },' "$OUT_OK"
+write_stack "$TMP/tagged.dcf" smoke-tagged 2 '{ protocol = tcp, ports = "80", source_tags = [web] },' "$OUT_OK"
 expect_rc 0 'policy check PASSED' "$DAM" policy check "$TMP/tagged.dcf" --policy "$TMP/tags.policy.dcf"
 
 echo "==> 3. outbound allow_only"
@@ -127,8 +128,8 @@ rules {
     stacks = ["smoke-*"]
     each.outbound_rules {
       allow_only = [
-        { protocol = tcp, port_range = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },
-        { protocol = udp, port_range = "53", destination_addresses = ["0.0.0.0/0", "::/0"] },
+        { protocol = tcp, ports = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },
+        { protocol = udp, ports = "53", destination_addresses = ["0.0.0.0/0", "::/0"] },
       ]
     }
   }
@@ -136,7 +137,7 @@ rules {
 EOF
 expect_rc 0 'policy check PASSED' "$DAM" policy check "$TMP/tagged.dcf" --policy "$TMP/out.policy.dcf"
 write_stack "$TMP/outbad.dcf" smoke-outbad 2 '' "$OUT_BAD"
-expect_rc 3 'outbound-allowlist \(mock.firewall @ fw outbound_rules\[1\]\): item \{protocol = tcp, port_range = 1-65535' \
+expect_rc 3 'outbound-allowlist \(mock.firewall @ fw outbound_rules\[1\]\): item \{protocol = tcp, ports = 1-65535' \
   "$DAM" policy check "$TMP/outbad.dcf" --policy "$TMP/out.policy.dcf"
 expect_no 'outbound_rules\[0\]' "$DAM" policy check "$TMP/outbad.dcf" --policy "$TMP/out.policy.dcf"
 
@@ -288,9 +289,9 @@ cat >"$TMP/flat.policy.dcf" <<'EOF'
 forbid_kinds = ["mock.spaces_bucket"]
 rules {
   sized {
-    kind = "mock.droplet"
-    require_values { size = "prefix:s-" }
-    forbid_values { size = "s-1vcpu-1gb" }
+    kinds = "mock.droplet"
+    require { size = "prefix:s-" }
+    forbid { size = "s-1vcpu-1gb" }
     severity = warn
   }
 }
@@ -302,12 +303,14 @@ expect_rc 3 "WARN\] sized \(mock.droplet @ web\[0\]\): property 'size' has forbi
 cat >"$TMP/typo.policy.dcf" <<'EOF'
 rules {
   r {
-    kind = "mock.droplet"
+    kinds = "mock.droplet"
     forbid_vaules { size = x }
   }
 }
 EOF
 expect_rc 1 "unknown field 'forbid_vaules'" "$DAM" policy check "$TMP/v1.dcf" --policy "$TMP/typo.policy.dcf"
+sed -i 's/forbid_vaules/forbid_values/' "$TMP/typo.policy.dcf"
+expect_rc 1 "unknown field 'forbid_values' \\(use forbid\\)" "$DAM" policy check "$TMP/v1.dcf" --policy "$TMP/typo.policy.dcf"
 
 echo "==> 8. dam destroy --policy"
 expect_rc 3 'DENY\] changes \(mock.droplet @ web\[0\] \[destroy\]\)' \

@@ -146,7 +146,7 @@ resources {
     name = "workload-nyc3-host"
     tags = ["\${ref.workload_tag.name}"]
     inbound_rules = [
-      { protocol = tcp, port_range = "$SSH_PORT", source_tags = ["\${ref.workload_tag.name}"] },
+      { protocol = tcp, ports = "$SSH_PORT", source_tags = ["\${ref.workload_tag.name}"] },
     ]
     outbound_rules = [
       { protocol = tcp, ports = "all", destination_tags = ["\${ref.workload_tag.name}"] },
@@ -207,7 +207,7 @@ resources {
   }
   workload_resources {
     kind = do.project_resources
-    project = "\${ref.project.id}"
+    project_id = "\${ref.project.id}"
     resources = ["\${ref.web.urn}", "\${ref.worker.urn}", "\${ref.edge_ip.urn}", "\${ref.state_bucket.urn}"]
   }
   key_note {

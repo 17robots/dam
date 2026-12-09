@@ -50,7 +50,9 @@ teardown_stacks = ["sandbox-*"]               // stacks that may be torn down wh
 ```
 
 Unknown fields are errors (a misspelled `forbid_vaules` would otherwise be a
-guardrail that silently never fires). `dam schemas` installs
+guardrail that silently never fires). Names earlier releases also took
+(`kind`, `require_values`, `forbid_values`, `forbid_any`) are errors that name
+the field to use instead. `dam schemas` installs
 `policy.schema.dcf`, `prices.schema.dcf` and `approved.schema.dcf` for
 `dcf lsp`.
 
@@ -58,7 +60,7 @@ guardrail that silently never fires). `dam schemas` installs
 
 | Field | Meaning |
 | --- | --- |
-| `kind` / `kinds` | Resource kinds the rule applies to; `aws.*` matches a prefix. Omitted: every kind. |
+| `kinds` | Resource kinds the rule applies to; `aws.*` matches a prefix. Omitted: every kind. |
 | `severity` | `deny` (default) or `warn`. |
 | `message` | Shown before the detail of each violation. |
 | `stacks` | Only these stack names (glob `*`). |
@@ -66,8 +68,8 @@ guardrail that silently never fires). `dam schemas` installs
 | `except` | Allowlist: entries `{ stack = ..., address = ..., item { ... } }` the rule does not apply to (below). |
 | `require_props` | Props that must be set. |
 | `forbid_props` | Props that must not be set (`false` counts as unset; `[]` and `""` count as set — use `forbid { x = nonempty }` to allow empty values). |
-| `require_values` (alias `require`) | `prop = value` (or a list) the resource must match. |
-| `forbid_values` (aliases `forbid`, `forbid_any`) | `prop = value` (or a list): a match is a violation. |
+| `require` | `prop = value` (or a list) the resource must match. |
+| `forbid` | `prop = value` (or a list): a match is a violation. |
 | `each.<prop> { ... }` | Apply the predicates above (and `allow_only`) to every item of list prop `<prop>`. |
 | `changes { forbid = [...] }` | Makes the rule a change rule (below). A change rule checks no props. |
 | `when { tags = [...], props.<k> = ... }` | Change rules only: limits the rule to resources with one of these tags and/or these prop values ([below](#when-change-rules-for-some-resources)). |
@@ -78,7 +80,7 @@ A rule with no predicates denies every matching resource (that is how
 
 ### Matching values
 
-The value written in `require_values`/`forbid_values` is compared with the
+The value written in `require`/`forbid` is compared with the
 prop's value as text (`443` equals `"443"`). A value may carry a prefix:
 
 | Matcher | Matches |
@@ -103,7 +105,7 @@ policy loads, never a rule that silently matches nothing.
 "no-wide-ingress" {
   kinds = ["do.firewall"]
   each.inbound_rules {
-    forbid_any { source_addresses = ["wider_than:/16,/48"] }
+    forbid { source_addresses = ["wider_than:/16,/48"] }
   }
 }
 "admin-from-office" {
@@ -160,7 +162,7 @@ ones, element by element:
   kinds = ["do.firewall"]
   unknown = allow
   each.outbound_rules {
-    forbid_any { destination_addresses = ["0.0.0.0/0", "::/0"] }
+    forbid { destination_addresses = ["0.0.0.0/0", "::/0"] }
   }
 }
 ```
@@ -171,7 +173,7 @@ ones, element by element:
 "inbound-not-world-open" {
   kinds = ["do.firewall"]
   each.inbound_rules {
-    forbid_any { source_addresses = ["0.0.0.0/0", "::/0"] }
+    forbid { source_addresses = ["0.0.0.0/0", "::/0"] }
   }
 }
 ```
@@ -220,7 +222,7 @@ element of the item: `["10.1.0.0/16", "10.2.0.0/16"]` fits
 does not either. Patterns are read on the entry side only: an item whose
 value happens to start with `glob:` is compared as text. Use `exact:` in an
 entry for a literal value that looks like a matcher. Without patterns, an
-entry names one exact item, as before.
+entry names one exact item.
 
 ### `except`: allowlists
 
@@ -358,10 +360,7 @@ The four guardrails below are the ones a team running DigitalOcean firewalls
 from Terraform enforced with Spacelift Rego plan policies, written as one dam
 policy for `dam-provider-do` stacks. Prop names are the provider's
 (`inbound_rules`/`outbound_rules`, `ports`, `source_addresses`, `source_tags`,
-...; see [the `do.firewall` kind](providers.md#firewall-rules)). The provider
-also accepts Terraform's `port_range` as an alias of `ports`, but a policy
-compares props as they are written, so write rules and stacks with the same
-spelling: `ports` here. `scripts/smoke_digitalocean.sh` runs this policy
+...; see [the `do.firewall` kind](providers.md#firewall-rules)). `scripts/smoke_digitalocean.sh` runs this policy
 against a DigitalOcean stack.
 
 ```dcf
@@ -372,7 +371,7 @@ rules {
   "inbound-not-world-open" {
     kinds = ["do.firewall"]
     each.inbound_rules {
-      forbid_any { source_addresses = ["0.0.0.0/0", "::/0"] }
+      forbid { source_addresses = ["0.0.0.0/0", "::/0"] }
     }
     except = [
       { stack = "edge-web", address = "web_firewall", item { protocol = tcp, ports = "443" } },
@@ -415,7 +414,7 @@ rules {
   "outbound-not-world-open" {
     kinds = ["do.firewall"]
     each.outbound_rules {
-      forbid_any { destination_addresses = ["0.0.0.0/0", "::/0"] }
+      forbid { destination_addresses = ["0.0.0.0/0", "::/0"] }
     }
     except = [ { stack = "access", address = "connector_firewall" } ]
   }
@@ -604,9 +603,7 @@ which phase it enforced (`cost gate PASSED (approved phase edge)`, and
 `"phase"` in `--json`). `--max-ceiling` checks the selected phase.
 
 Moving to the next phase is then a one-line reviewed change (`cost.phase`, or
-the workflow's `--phase`) instead of copying a file over `approved.dcf`. The
-older layout, one approved file per phase (`--approved policy/phases/edge.dcf`),
-works as before.
+the workflow's `--phase`) instead of copying a file over `approved.dcf`.
 
 ### Example run
 

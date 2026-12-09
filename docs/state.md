@@ -266,13 +266,12 @@ dam state pull infra/prod.dcf --redact --out prod.snapshot.json --vars-file prod
 
 The snapshot plan uses a recorded value only when the data source's props evaluate to the same
 hash as when it was read (the same name, kind and props, credentials aside and secrets by name). Otherwise (not recorded, redacted, read
-with other props, or a v1 snapshot that has no data) the value is unknown, and a prop that reads
+with other props, or a snapshot pulled with `--no-data`) the value is unknown, and a prop that reads
 it is **not compared**: the plan neither shows it as a change nor lets it hide one in another prop.
 A resource whose only differences are such values reads `web: unchanged (HASH; values redacted in
 the snapshot or unknown without credentials not compared)`. So an unchanged stack plans clean from the snapshot, while a
-change to a prop that doesn't read a data source still diffs. Snapshots from earlier releases
-(`dam-state-snapshot/v1`) still load; the format is in the digest, so a v2 snapshot relabelled v1
-is refused.
+change to a prop that doesn't read a data source still diffs. A snapshot in another format (an
+earlier release's `dam-state-snapshot/v1`) is refused; pull it again with this dam.
 
 **What the snapshot plan does.** It loads the snapshot into an in-memory state and plans as
 `--refresh=false` does, with these differences:

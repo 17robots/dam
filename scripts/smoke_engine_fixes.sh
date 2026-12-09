@@ -39,6 +39,11 @@
 #      `dam plan --state-file` plans from it with no credentials, backend, provider or
 #      dial access (no diff when unchanged, the right diff for a config change, another
 #      stack's outputs through `dam output --state-file`), and apply/push refuse it
+#  23. `${ref.X.attr ?? fallback}`: the fallback while X (or a data source) is switched
+#      off, the reference (edge, known after apply, sensitive) while it is on; typos and
+#      malformed chains are still errors
+#  24. input validation `distance { from, min, wrap = day }` between HH:MM times and
+#      numbers, naming both inputs and the distance
 #
 # Usage: scripts/smoke_engine_fixes.sh [path/to/dam]
 #   Provider plugins (dam-provider-cloudflare/aws/gcp) are taken from the dam
@@ -1110,5 +1115,129 @@ sed 's/"serial":1/"serial":2/' "$TMP/s22pr/up.snap.json" >"$TMP/s22pr/tampered.j
 expect_fail 'digest mismatch' s22_pr plan up.dcf --state-file tampered.json
 expect_fail 'can.t be combined with --refresh=true' s22_pr plan up.dcf --state-file up.snap.json --refresh=true
 expect_fail '--state-file plans without the state backend; --backend-config does not apply' s22_pr plan up.dcf --state-file up.snap.json --backend-config bucket=st
+
+echo "==> 23. reference fallbacks (??) for switched-off resources and data sources"
+ST23="$TMP/s23.db"
+cat >"$TMP/s23.dcf" <<EOF
+name = fixes-fallback
+$PROVIDERS
+inputs {
+  log_shipping = false
+}
+data {
+  ami {
+    kind = cloud.ssm_parameter
+    when = "\${input.log_shipping}"
+    name = /aws/service/ami
+  }
+}
+resources {
+  shipper_token {
+    kind = cloud.secret
+    when = "\${input.log_shipping}"
+    name = shipper
+  }
+  conn {
+    kind = cloud.vm
+    for_each = [a, b]
+    user_data = """
+      #!/bin/sh
+      echo 'SHIPPER_TOKEN=\${ref.shipper_token.token ?? ""}' > /etc/connector.env
+      """
+    note = "\${ref.shipper_token.token ?? ''}"
+    image = "\${data.ami.id ?? 'img-default'}"
+  }
+}
+outputs {
+  tok = "\${ref.shipper_token.token ?? 'off'}"
+}
+EOF
+reads23="$(data_reads)"
+expect_ok 'valid: .* 1 edge' "$DAM" validate "$TMP/s23.dcf"
+expect_ok 'shipper_token -> conn' "$DAM" graph "$TMP/s23.dcf"
+expect_ok "\+ note = \"\"" "$DAM" plan "$TMP/s23.dcf" --state "$ST23"
+expect_ok 'created 2' "$DAM" apply "$TMP/s23.dcf" --state "$ST23"
+[[ "$(data_reads)" == "$reads23" ]] || fail "a switched-off data source behind ?? was read"
+curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log23.json"
+python3 - "$TMP/log23.json" <<'PY'
+import json, sys
+creates = {e["address"]: e["props"] for e in json.load(open(sys.argv[1])) if e["op"] == "create" and e["address"].startswith("conn[")}
+p = creates["conn[a]"]
+assert p["note"] == "" and p["image"] == "img-default", p
+assert p["user_data"] == "#!/bin/sh\necho 'SHIPPER_TOKEN=' > /etc/connector.env", p["user_data"]
+PY
+expect_ok '^tok = off' "$DAM" output --state "$ST23"
+# Switched on: the reference is known after apply in the plan, then the real
+# (ephemeral) token reaches the consumers and stays out of state and output.
+ctl "$P_PROV" '{"fail_read": false}'
+"$DAM" plan "$TMP/s23.dcf" --state "$ST23" --var log_shipping=true --refresh=false >"$TMP/s23-plan.txt" 2>&1 || { cat "$TMP/s23-plan.txt" >&2; fail "s23 plan"; }
+for pat in 'note: "" -> "<known after apply: ref.shipper_token.token>"' \
+  "SHIPPER_TOKEN=<known after apply: ref.shipper_token.token>' > /etc/connector.env\"" \
+  'image: img-default -> "<known after data read: data.ami.id>"'; do
+  grep -F -- "$pat" "$TMP/s23-plan.txt" >/dev/null || { cat "$TMP/s23-plan.txt" >&2; fail "s23 plan lacks $pat"; }
+done
+printf 'name = fixes-fallback\n%s\ninputs {\n  log_shipping = false\n}\nresources {\n  shipper_token {\n    kind = cloud.secret\n    when = "${input.log_shipping}"\n    name = shipper\n  }\n  conn {\n    kind = cloud.vm\n    for_each = [a, b]\n    note = "${ref.shipper_token.token ?? '"''"'}"\n  }\n}\noutputs {\n  tok = "${ref.shipper_token.token ?? '"'off'"'}"\n}\n' "$PROVIDERS" >"$TMP/s23-res.dcf"
+expect_ok 'created 1, updated 2' "$DAM" apply "$TMP/s23-res.dcf" --state "$ST23" --var log_shipping=true
+curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log23b.json"
+TOK23="$(python3 - "$TMP/log23b.json" <<'PY'
+import json, sys
+ups = [e for e in json.load(open(sys.argv[1])) if e["op"] == "update" and e["address"] == "conn[b]"]
+note = ups[-1]["props"]["note"]
+assert note.startswith("eph-s3cret-"), ups[-1]
+print(note)
+PY
+)"
+for f in "$ST23" "$ST23-wal"; do
+  [[ -f "$f" ]] || continue
+  if grep -a -F "$TOK23" "$f" >/dev/null; then fail "the token behind ?? is in $f in plain text"; fi
+done
+expect_ok '^tok = "<sensitive>"' "$DAM" output --state "$ST23"
+expect_ok '3 unchanged' "$DAM" plan "$TMP/s23-res.dcf" --state "$ST23" --var log_shipping=true
+# Back off: the consumers get the fallback again and the token is destroyed.
+expect_ok 'note: "<ephemeral>" -> ""' "$DAM" plan "$TMP/s23-res.dcf" --state "$ST23"
+expect_ok 'updated 2, destroyed 1' "$DAM" apply "$TMP/s23-res.dcf" --state "$ST23"
+# A typo is not a switched-off resource; `??` follows only a reference; a fallback must be a value.
+sed 's/ref\.shipper_token\.token ?? '"''"'/ref.shiper_token.token ?? '"''"'/' "$TMP/s23-res.dcf" >"$TMP/s23-typo.dcf"
+expect_fail "resource 'conn' references unknown resource 'shiper_token'" "$DAM" validate "$TMP/s23-typo.dcf"
+expect_fail "references unknown resource 'shiper_token'" "$DAM" plan "$TMP/s23-typo.dcf" --state "$ST23"
+sed 's/ref\.shipper_token\.token ?? '"''"'/input.log_shipping ?? '"''"'/' "$TMP/s23-res.dcf" >"$TMP/s23-bad.dcf"
+expect_fail 'invalid `\?\?` in .*follows a reference' "$DAM" validate "$TMP/s23-bad.dcf"
+sed "s/ref\.shipper_token\.token ?? 'off'/ref.shipper_token.token ?? off/" "$TMP/s23-res.dcf" >"$TMP/s23-bad2.dcf"
+expect_fail "output 'tok': invalid .*invalid fallback 'off'" "$DAM" validate "$TMP/s23-bad2.dcf"
+# Without ??, the error names the fallback form.
+sed "s/ref\.shipper_token\.token ?? ''/ref.shipper_token.token/" "$TMP/s23-res.dcf" >"$TMP/s23-plain.dcf"
+expect_fail "which is switched off .*ATTR \?\? ''" "$DAM" plan "$TMP/s23-plain.dcf" --state "$ST23"
+
+echo "==> 24. input validation: distance between HH:MM times and numbers"
+cat >"$TMP/s24.dcf" <<'EOF'
+name = fixes-distance
+inputs {
+  reboot_time_b = "04:00"
+  reboot_time_a {
+    type = string
+    default = "03:00"
+    validation {
+      condition { distance { from = "${input.reboot_time_b}", min = 30, wrap = day } }
+      message = "the connectors must reboot at least 30 minutes apart"
+    }
+  }
+  port_b = 9010
+  port_a {
+    type = int
+    default = 9000
+    validation {
+      condition { distance { from = "${input.port_b}", min = 10 } }
+      message = "gateway ports must be 10 apart"
+    }
+  }
+}
+EOF
+expect_ok 'valid' "$DAM" validate "$TMP/s24.dcf"
+expect_ok 'valid' "$DAM" validate "$TMP/s24.dcf" --var reboot_time_a=23:50 --var reboot_time_b=00:20
+expect_fail "input 'reboot_time_a': the connectors must reboot at least 30 minutes apart \(input 'reboot_time_a' and input 'reboot_time_b' are 20 minutes apart across midnight; needs at least 30\)" "$DAM" validate "$TMP/s24.dcf" --var reboot_time_a=23:50 --var reboot_time_b=00:10
+expect_fail "input 'port_a' and input 'port_b' are 3 apart; needs at least 10" "$DAM" plan "$TMP/s24.dcf" --state "$TMP/s24.db" --var port_b=9003
+expect_fail "input 'reboot_time_a': .*the value is not a number or an HH:MM time" "$DAM" validate "$TMP/s24.dcf" --var reboot_time_a=25:00
+sed 's/min = 30, wrap = day/min = 30, wrap = week/' "$TMP/s24.dcf" >"$TMP/s24-bad.dcf"
+expect_fail "input 'reboot_time_a'.*\`wrap\` takes day" "$DAM" validate "$TMP/s24-bad.dcf"
 
 echo "DAM ENGINE FIXES E2E PASSED!"

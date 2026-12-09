@@ -43,7 +43,7 @@ inputs {
   region_slug {
     type = string
     default = tor1
-    validation {                              // regex, in, min/max, *_length, cidr_*, prefix_*, not
+    validation {                              // regex, in, min/max, *_length, cidr_*, prefix_*, distance, not
       condition { regex = "[a-z]{3}[0-9]" }
       message = "region_slug must be a region slug such as tor1"
     }

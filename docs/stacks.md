@@ -10,6 +10,7 @@ Reference inputs, secrets, and upstream resource outputs directly inside string 
 - `${secret.<name>}` — decrypted AEAD secret from state (never written in plaintext to state snapshots)
 - `${data.<name>.<attr>}` — attribute from a read-only `data` source (queried live, never owned or destroyed)
 - `${ref.<resource>.<attr>}` — output attribute from another resource (automatically adds a DAG edge!)
+- `${ref.<resource>.<attr> ?? <fallback>}` — the reference, or the fallback while the resource is switched off (see [Fallbacks](#reference-fallbacks))
 - `${each.index}`, `${each.key}`, `${each.value}` — dynamic expansion variables inside `count` / `for_each` resources
 
 A literal `${` is written `$${`: `"echo $${HOME}"` renders as `echo ${HOME}`, which keeps shell
@@ -17,6 +18,57 @@ variables in `user_data` and templates intact. An escaped `$${ref.x.y}` is text,
 reference, so it adds no dependency. Other `$` characters are left as they are.
 
 A map input's keys are reachable with dots: `${input.tags.team}`.
+
+### Reference fallbacks
+
+A reference followed by `??` and a fallback, `${ref.R.ATTR ?? FALLBACK}`, uses the fallback
+while its target is [switched off](#switched-off-resources-and-outputs) by `when`, `count` or
+`for_each` (or, for `${data.N.ATTR ?? FALLBACK}`, by the data source's `when`):
+
+```dcf
+inputs {
+  log_shipping = false
+}
+
+resources {
+  shipper_token {
+    kind = door.token
+    when = "${input.log_shipping}"
+    roles = [log-shipper]
+  }
+  connector {
+    kind = do.droplet
+    for_each = [a, b]
+    name = "connector-${each.key}"
+    region = tor1
+    size = s-1vcpu-1gb
+    image = ubuntu-24-04-x64
+    user_data = """
+      #!/bin/sh
+      echo 'SHIPPER_TOKEN=${ref.shipper_token.token ?? ""}' > /etc/connector.env
+      """
+    tags = ["shipper-${ref.shipper_token.id ?? 'none'}"]
+  }
+}
+```
+
+- The fallback is a quoted string (`''` or `""`; inside a `"..."` DCF string write `''`, or
+  `\"\"`), a number, `true`, `false`, or another reference (`ref.`, `data.`, `input.`,
+  `secret.`). Chains take the first target that is on:
+  `${ref.primary.ip ?? ref.standby.ip ?? ''}`. A fallback string is plain text: `${` in it is
+  not a token.
+- The fallback is used **only** while the target is switched off. A name that is not declared
+  at all is still `references unknown resource`, so a typo never falls back silently, and an
+  attribute a known kind does not have is still an error in `dam validate`.
+- While the target is on, the expression is the plain reference: it adds the dependency edge,
+  shows as `<known after apply>` in a plan until the target is applied, and keeps a sensitive
+  or ephemeral value sensitive (masked in plans, redacted in state). While it is off there is
+  no edge and the fallback is used as written (a fallback reference keeps its own sensitivity).
+- A string that is only `${... ?? N}` with a number or `true`/`false` fallback keeps that type:
+  `port = "${ref.shipper.port ?? 9000}"` is the integer 9000 while `shipper` is off.
+- `??` follows a `ref.` or `data.` reference. `dam validate` checks the stack as written, where
+  every target counts as on (so the edge is drawn), then the expanded stack.
+- In an output, `${ref.opt.path ?? 'none'}` is `none` while `opt` is off instead of absent.
 
 ### Nested references
 
@@ -97,7 +149,9 @@ closest form, and it composes with `--vars-file`.
 
 The whole output is absent when any reference in it names a switched-off resource. A
 *resource* that references a switched-off resource is still an error, and the message says the
-target is switched off.
+target is switched off. To give such a reference a value while its target is off, write a
+fallback: `${ref.opt.path ?? ''}` (see [Fallbacks](#reference-fallbacks)). An
+output with a fallback is present.
 
 ### Conditional data sources
 
@@ -131,7 +185,8 @@ outputs {
 - an output that names it is absent (see above);
 - a resource, or another data source, that is on and names it (in its props, `triggers`,
   `when`, `count` or `for_each`) is an error: `resource 'vm' references 'data.ami', which is
-  switched off`. Give the resource the same `when` instead;
+  switched off`. Give the resource the same `when` instead, or write a fallback:
+  `ami = "${data.ami.value ?? 'ami-0abc'}"`;
 - a data source's `when` may read inputs and data sources declared before it
   (`when = "${data.flag.value}"`). `dam validate` and `dam plan --refresh=false`, which read no
   data sources, decide from the inputs alone, and treat a `when` that needs a read as on.
@@ -172,6 +227,7 @@ On the command line a list is `--var 'zones=[a, b]'` and a map `--var 'tags={ te
 | `cidr_contains = [addresses]` | contains every listed address or network. |
 | `cidr_overlaps = [ranges]` | overlaps at least one range. |
 | `prefix_min = N`, `prefix_max = N` | has a prefix length in the range. |
+| `distance { from, min, max, wrap }` | is a number or `"HH:MM"` time within `min`/`max` (inclusive) of `from`; see below. |
 | `not { ... }` | does not meet the inner predicates (no nesting). |
 
 On a list or map input, the value predicates apply to every element (or map value) and the
@@ -211,6 +267,38 @@ inputs {
   }
 }
 ```
+
+`distance` compares two numbers, or two `"HH:MM"` times (00:00 to 23:59) in minutes:
+
+- `from`: the value to measure from, usually another input (`"${input.reboot_time_b}"`), a
+  literal, or a list (every item must be in range);
+- `min`, `max`: the inclusive bounds, at least one of them. For times, a number of minutes or a
+  duration (`30m`, `2h`);
+- `wrap`: measure the shorter way around: `day` for times (23:50 and 00:10 are 20 minutes apart,
+  not 1420), or a modulus such as `360`. Without it the distance is the plain difference.
+
+```dcf
+inputs {
+  reboot_time_b = "04:00"
+  reboot_time_a {
+    type = string
+    default = "03:00"
+    validation {
+      condition { distance { from = "${input.reboot_time_b}", min = 30, wrap = day } }
+      message = "the connectors must reboot at least 30 minutes apart"
+    }
+  }
+}
+```
+
+A failing `distance` adds the inputs and the distance it found to the line:
+
+```
+input 'reboot_time_a': the connectors must reboot at least 30 minutes apart (input 'reboot_time_a' and input 'reboot_time_b' are 20 minutes apart across midnight; needs at least 30)
+```
+
+The distance is left out when either input is `sensitive`. A value that is not a number or
+time, or times compared with numbers, fails the condition with the reason.
 
 Validations run whenever inputs resolve: `dam validate`, `plan`, `apply`, `cost` and
 `policy check`. Every failing validation prints one line, `input 'NAME': MESSAGE`,

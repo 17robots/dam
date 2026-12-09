@@ -8,6 +8,8 @@
 2. **Expression & Input Engine (`core/expr.dyn`)**
    - Resolves typed inputs (`CLI --var` > `--vars-file` > stack default) with strict type validation (`string | int | float | bool | duration | size`).
    - Evaluates `${input.*}`, `${ref.<resource>.<attr>}`, and `${secret.*}` across arbitrary nested DCF trees, preserving exact DCF scalar types on single-token expressions and redacting sensitive values in plan/state snapshots.
+   - `core/fallback.dyn` resolves `${ref.<resource>.<attr> ?? <fallback>}` chains during expansion, once `when`/`count`/`for_each` have decided what is switched off, so the graph and evaluation only see the chosen operand.
+   - `core/validate.dyn` checks input `validation` predicates (regex, `in`, ranges, CIDR, `distance` between numbers or HH:MM times).
 3. **Dependency Graph (`core/graph.dyn`)**
    - Extracts implicit `${ref.<resource>.<attr>}` edges + explicit `depends_on` edges.
    - Validates every reference target statically and runs deterministic Kahn's topological sort (`apply_order` + reverse `destroy_order`) with cycle reporting.

@@ -144,7 +144,7 @@ Declaratively run and configure a [Dial](https://17robots.github.io/dial/) secre
 - `dial.transit_key` — create/manage Vault-compatible Transit KMS keys (`name`, `addr?`, `token?`)
 - `dial.pki_ca` — initialize internal Ed25519 X.509 v3 Root CA (`common_name`, `ttl_days?`, `replace_existing?`). The token needs `admin`. An existing CA with the same common name is adopted; a different one fails the apply unless `replace_existing = true`, because replacing a root CA breaks every certificate it issued. `replace_existing` replaces only a CA whose common name differs from `common_name`: dam reads the current CA first, so applies that keep the name (for example a changed `ttl_days`) adopt the CA and never regenerate it.
 - `dial.pki_cert` — issue leaf TLS/mTLS certificates (`common_name`, `ttl_secs?`; `key_pem` is ephemeral)
-- `dial.token` — mint path-scoped RBAC tokens (`subject`, `policies` map/list, `ttl_secs?`; `token` is ephemeral)
+- `dial.token` — mint path-scoped RBAC tokens (`subject?`, `policies` map/list, `ttl_secs?`, `shared_subject?`; `token` is ephemeral). Without `subject`, dial 0.3.1+ gives the token its own `tok-<id>` subject (older dial uses `service`); the `subject` output reports it. dial 0.3.1+ refuses a subject another active token holds unless `shared_subject = true`, because tokens sharing a subject share its personal vault items.
 - `dial.kv_secret` — create/generate versioned KV secrets (`namespace`, `path`, `value?`, `generate?`, `length?`; `value` is ephemeral)
 
 ### Desk Provider (`dam-provider-desk`)

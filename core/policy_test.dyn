@@ -1,0 +1,479 @@
+// Tests for list-item policy rules (`each.<prop>`, forbid_any, require
+// nonempty, allow_only), `except` allowlists and stack/address scopes, change
+// rules against plans (destroy/replace, teardown_stacks), strict policy
+// parsing, backward compatibility of flat rules, and the `dam cost` gate.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+const FwStack: []const u8 = #load("testdata/policy/fw_stack.dcf")
+const WorldPolicy: []const u8 = #load("testdata/policy/world.policy.dcf")
+const ExceptPolicy: []const u8 = #load("testdata/policy/except.policy.dcf")
+const TagsPolicy: []const u8 = #load("testdata/policy/tags.policy.dcf")
+const OutboundPolicy: []const u8 = #load("testdata/policy/outbound.policy.dcf")
+const ChangesPolicy: []const u8 = #load("testdata/policy/changes.policy.dcf")
+const CompatPolicy: []const u8 = #load("testdata/policy/compat.policy.dcf")
+const CompatStack: []const u8 = #load("testdata/policy/compat_stack.dcf")
+const PricesSrc: []const u8 = #load("testdata/policy/prices.dcf")
+const CostStack: []const u8 = #load("testdata/policy/cost_stack.dcf")
+
+fn pt_count(rep: *const PolicyReport, rule: str, address: str, item: isize) usize {
+  n: usize = 0
+  for v in rep.violations {
+    if bytes.equal(v.rule, rule) && bytes.equal(v.address, address) && v.item == item { n += 1 }
+  }
+  return n
+}
+
+fn pt_eval(arena: *mem.Arena, policy_src: str, stack_src: str, stack_name: str) PolicyReport {
+  ps := parse_policy_source(arena, policy_src, "p.dcf")
+  testing.expect(ps.ok, ps.error)
+  loaded := parse_stack_source(arena, stack_src, "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  st := loaded.stack
+  if stack_name.len > 0 { st.name = stack_name }
+  return evaluate_policy_for_stack(arena, &st, [], nil, &ps)
+}
+
+fn test_policy_each_forbid_any_flags_list_items() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  rep := pt_eval(arena, WorldPolicy, FwStack, "")
+  testing.expect(!rep.ok && rep.denies == 3, strings.format(arena, "expected 3 denies, got {}", rep.denies))
+  testing.expect(pt_count(&rep, "no-world-inbound", "fw", 1) == 1, "the world-open item of a list is flagged")
+  testing.expect(pt_count(&rep, "no-world-inbound", "fw", 2) == 0, "a 10.0.0.0/8 item is not world-open")
+  testing.expect(pt_count(&rep, "no-world-inbound", "fw", 0) == 0, "a tag-scoped item passes")
+  testing.expect(pt_count(&rep, "no-world-inbound", "lb_fw", 0) == 1, "a single table is one item")
+  testing.expect(pt_count(&rep, "no-world-inbound", "bad_fw", -1) == 1, "a scalar where a list is expected fails closed")
+  txt := format_policy_report(arena, &rep)
+  testing.expect(bytes.contains(txt, "[DENY] no-world-inbound (cloud.firewall @ fw inbound_rules[1]): world-open inbound (property 'source_addresses' has forbidden value '0.0.0.0/0, ::/0')"), txt)
+  js := format_policy_report_json(arena, &rep)
+  testing.expect(bytes.contains(js, "\"stack\":\"edge-prod\",\"address\":\"fw\",\"kind\":\"cloud.firewall\",\"item\":1,\"item_path\":\"inbound_rules[1]\""), js)
+  testing.expect(bytes.contains(js, "\"item\":null"), "non-item violations have item null")
+}
+
+fn test_policy_except_matches_stack_address_and_item() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  rep := pt_eval(arena, ExceptPolicy, FwStack, "")
+  testing.expect(rep.denies == 1 && pt_count(&rep, "no-world-inbound", "bad_fw", -1) == 1, "lb_* and the 443 item of fw are allowlisted for edge-prod")
+  other := pt_eval(arena, ExceptPolicy, FwStack, "other")
+  testing.expect(other.ok && other.denies == 0, "stack 'other' is allowlisted for every address")
+  staging := pt_eval(arena, ExceptPolicy, FwStack, "staging")
+  testing.expect(staging.denies == 3, "no except entry matches stack 'staging'")
+  // An item-scoped entry covers only the items it matches.
+  item_only := "rules {\n  w {\n    each.inbound_rules {\n      forbid_any { source_addresses = [\"0.0.0.0/0\"] }\n    }\n    except = [ { address = fw, item { port_range = \"8443\" } } ]\n  }\n}\n"
+  scoped_rep := pt_eval(arena, item_only, FwStack, "")
+  testing.expect(pt_count(&scoped_rep, "w", "fw", 1) == 1, "an except item for port 8443 does not cover the 443 item")
+
+  testing.expect(policy_glob("edge-*", "edge-prod") && !policy_glob("edge-*", "prod-edge"), "glob prefix")
+  testing.expect(policy_glob("a*b*c", "axxbyyc") && !policy_glob("a*c", "ab") && policy_glob("*", ""), "glob stars")
+  testing.expect(pol_address_matches("web", "web[0]") && pol_address_matches("web", "web[\"a\"]"), "a base address covers its instances")
+  testing.expect(!pol_address_matches("web", "webby") && pol_address_matches("web*", "webby"), "no accidental prefix match")
+}
+
+fn test_policy_each_require_nonempty_and_forbid_nonempty() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  rep := pt_eval(arena, TagsPolicy, FwStack, "")
+  testing.expect(rep.denies == 4, strings.format(arena, "expected 4 denies, got {}", rep.denies))
+  testing.expect(pt_count(&rep, "inbound-tags-only", "fw", 0) == 0, "a tag-only item passes")
+  testing.expect(pt_count(&rep, "inbound-tags-only", "fw", 1) == 2 && pt_count(&rep, "inbound-tags-only", "fw", 2) == 2, "address-sourced items fail both checks")
+  testing.expect(pt_count(&rep, "inbound-tags-only", "lb_fw", 0) == 0, "addresses = [fw] scopes the rule")
+  txt := format_policy_report(arena, &rep)
+  testing.expect(bytes.contains(txt, "property 'source_tags' must be set (currently unset)"), txt)
+  testing.expect(bytes.contains(txt, "property 'source_addresses' is set (must be empty)"), txt)
+
+  // List-valued require: every listed value must be present; scalar: one of.
+  pol := "rules {\n  r {\n    each.inbound_rules {\n      require { source_tags = [core, edge] }\n      require_values { protocol = [tcp, udp] }\n    }\n  }\n}\n"
+  st := "name = t\nresources {\n  f {\n    kind = cloud.firewall\n    inbound_rules = [\n      { protocol = tcp, source_tags = [edge, core, x] },\n      { protocol = icmp, source_tags = [core] },\n    ]\n  }\n}\n"
+  r2 := pt_eval(arena, pol, st, "")
+  testing.expect(pt_count(&r2, "r", "f", 0) == 0, "superset of required tags passes")
+  testing.expect(pt_count(&r2, "r", "f", 1) == 2, "missing tag and protocol not in the allowed set both fail")
+  t2 := format_policy_report(arena, &r2)
+  testing.expect(bytes.contains(t2, "lacks required value 'edge'") && bytes.contains(t2, "property 'protocol' is 'icmp' (must match '[tcp, udp]')"), t2)
+}
+
+fn test_policy_allow_only_set_semantics() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  rep := pt_eval(arena, OutboundPolicy, FwStack, "")
+  testing.expect(rep.ok && rep.denies == 0, "items equal to an allowed entry pass whatever the list order, duplicates or number/string spelling")
+  scoped := pt_eval(arena, OutboundPolicy, FwStack, "prod")
+  testing.expect(scoped.ok, "stacks = [edge-*] scopes the rule")
+
+  pol := "rules {\n  out {\n    each.outbound_rules {\n      allow_only = [ { protocol = tcp, port_range = \"443\", destination_addresses = [\"0.0.0.0/0\", \"::/0\"] } ]\n    }\n  }\n}\n"
+  r2 := pt_eval(arena, pol, FwStack, "")
+  testing.expect(r2.denies == 1 && pt_count(&r2, "out", "fw", 0) == 1, "the udp item is not allowed")
+  t2 := format_policy_report(arena, &r2)
+  testing.expect(bytes.contains(t2, "item {protocol = udp, port_range = 53, destination_addresses = [::/0, 0.0.0.0/0]} is not in the allow_only list"), t2)
+
+  // An extra non-empty field makes an item differ; an empty one does not.
+  pol3 := "rules {\n  out {\n    each.rules {\n      allow_only = [ { protocol = tcp, ports = \"443\" } ]\n    }\n  }\n}\n"
+  st3 := "name = t\nresources {\n  f {\n    kind = cloud.firewall\n    rules = [\n      { protocol = tcp, ports = \"443\", destination_tags = [] },\n      { protocol = tcp, ports = \"443\", destination_tags = [x] },\n    ]\n  }\n}\n"
+  r3 := pt_eval(arena, pol3, st3, "")
+  testing.expect(pt_count(&r3, "out", "f", 0) == 0 && pt_count(&r3, "out", "f", 1) == 1, "empty fields equal missing ones; set ones must match")
+}
+
+fn test_policy_change_rules_on_changes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ps := parse_policy_source(arena, ChangesPolicy, "changes.dcf")
+  testing.expect(ps.ok, ps.error)
+  testing.expect(policy_change_rule_count(&ps) == 3, "three change rules")
+  changes: [8]PolicyChange = [
+    PolicyChange{ address: "data", kind: "cloud.volume", action: "destroy" },
+    PolicyChange{ address: "scratch", kind: "cloud.volume", action: "destroy" },
+    PolicyChange{ address: "db", kind: "cloud.database_cluster", action: "replace" },
+    PolicyChange{ address: "fw", kind: "cloud.firewall", action: "replace" },
+    PolicyChange{ address: "web[1]", kind: "cloud.droplet", action: "destroy" },
+    PolicyChange{ address: "api", kind: "cloud.droplet", action: "destroy" },
+    PolicyChange{ address: "data2", kind: "cloud.volume", action: "update" },
+    PolicyChange{ address: "new", kind: "cloud.volume", action: "create" },
+  ]
+  rep := evaluate_change_policy(arena, "edge-prod", changes[..], &ps)
+  testing.expect(rep.has_plan && rep.checked_changes == 8, "plan counted")
+  testing.expect(rep.denies == 3 && rep.warns == 1, strings.format(arena, "expected 3 denies 1 warn, got {} {}", rep.denies, rep.warns))
+  testing.expect(pt_count(&rep, "protect-data", "data", -1) == 1, "destroying a protected volume is denied")
+  testing.expect(pt_count(&rep, "protect-data", "scratch", -1) == 0, "an allowlisted address may be destroyed")
+  testing.expect(pt_count(&rep, "protect-data", "db", -1) == 1, "forbidding destroy also forbids a replacement")
+  testing.expect(pt_count(&rep, "no-replace-fw", "fw", -1) == 1, "replace rule warns")
+  testing.expect(pt_count(&rep, "changes", "web[1]", -1) == 0, "except address 'web' covers web[1]")
+  testing.expect(pt_count(&rep, "changes", "api", -1) == 1, "top-level changes block is a rule")
+  txt := format_policy_report(arena, &rep)
+  testing.expect(bytes.contains(txt, "[DENY] protect-data (cloud.volume @ data [destroy]): data resources are protected (the plan would destroy this resource, which policy forbids)"), txt)
+  js := format_policy_report_json(arena, &rep)
+  testing.expect(bytes.contains(js, "\"action\":\"replace\"") && bytes.contains(js, "\"plan_checked\":true"), js)
+
+  sandbox := evaluate_change_policy(arena, "sandbox-7", changes[..], &ps)
+  testing.expect(sandbox.ok && sandbox.denies == 0 && sandbox.warns == 0, "teardown stacks may destroy and replace")
+
+  // Static evaluation skips change rules and says so.
+  loaded := parse_stack_source(arena, FwStack, "fw.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  st := evaluate_policy_for_stack(arena, &loaded.stack, [], nil, &ps)
+  testing.expect(st.ok && st.change_rules_skipped == 3, "change rules are skipped without a plan")
+  testing.expect(bytes.contains(format_policy_report(arena, &st), "note: 3 change rule(s) skipped"), "skip note printed")
+  merged := merge_policy_reports(arena, &st, &rep)
+  testing.expect(!merged.ok && merged.change_rules_skipped == 0 && merged.denies == 3, "merged report carries both")
+}
+
+fn test_policy_change_rules_against_plan_apply_and_saved_plan() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all("/tmp/dam-pol-chg") catch {}
+  defer {
+    _ = fs.remove_directory("/tmp/dam-pol-chg/d-0") catch {}
+    _ = fs.remove_directory("/tmp/dam-pol-chg/d-1") catch {}
+    _ = fs.remove("/tmp/dam-pol-chg/plan.json") catch {}
+    _ = fs.remove("/tmp/dam-pol-chg/old.json") catch {}
+    _ = fs.remove_directory("/tmp/dam-pol-chg") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  v2 := "name = chg\nresources {\n  d {\n    kind = local.dir\n    count = 2\n    path = \"/tmp/dam-pol-chg/d-${each.index}\"\n  }\n}\n"
+  v1 := "name = chg\nresources {\n  d {\n    kind = local.dir\n    count = 1\n    path = \"/tmp/dam-pol-chg/d-${each.index}\"\n  }\n}\n"
+  l2 := parse_stack_source(arena, v2, "chg.dcf")
+  l1 := parse_stack_source(arena, v1, "chg.dcf")
+  testing.expect(l2.ok && l1.ok, "stacks parse")
+  ps := parse_policy_source(arena, "changes { forbid = [destroy, replace] }\n", "p.dcf")
+  testing.expect(ps.ok, ps.error)
+
+  opts := EngineOptions{ change_policy: &ps }
+  ap := apply_stack_opts(arena, &store, &l2.stack, [], nil, &opts)
+  testing.expect(ap.ok && ap.policy_checked && ap.policy.ok, "creates pass the change rules")
+
+  plan := plan_stack(arena, &store, &l1.stack, [], nil)
+  testing.expect(plan.ok && plan.destroys == 1, plan.error)
+  ch := plan_policy_changes(arena, &plan)
+  testing.expect(ch.len == 1 && bytes.equal(ch[0].address, "d[1]") && bytes.equal(ch[0].action, "destroy") && bytes.equal(ch[0].kind, "local.dir"), "unchanged items are left out")
+
+  denied := apply_stack_opts(arena, &store, &l1.stack, [], nil, &opts)
+  testing.expect(!denied.ok && denied.policy_checked && denied.policy.denies == 1, "apply refuses a forbidden destroy")
+  testing.expect(fs.exists("/tmp/dam-pol-chg/d-1"), "nothing was destroyed")
+  _ = get_resource(arena, &store, "d[1]") catch {
+    testing.expect(false, "d[1] stays in state")
+    break ResourceState{}
+  }
+
+  rep_names: [1]str = ["d[0]"]
+  ropts := EngineOptions{ replace: rep_names[..] }
+  rplan := plan_stack_opts(arena, &store, &l2.stack, [], nil, &ropts)
+  testing.expect(rplan.ok, rplan.error)
+  rch := plan_policy_changes(arena, &rplan)
+  testing.expect(rch.len == 1 && bytes.equal(rch[0].action, "replace"), "--replace shows as a replace")
+  rrep := evaluate_change_policy(arena, "chg", rch, &ps)
+  testing.expect(rrep.denies == 1, "replace denied")
+
+  // Saved plans record kind and replace; plans without the field fall back to the summary.
+  save_ok := true
+  save_plan_file(arena, "/tmp/dam-planfile-pol.json", "chg.dcf", &l2.stack, &store, [], nil, "", &ropts, &rplan) catch { save_ok = false }
+  testing.expect(save_ok, "save_plan_file")
+  defer { _ = fs.remove("/tmp/dam-planfile-pol.json") catch {} }
+  pf := load_plan_file(arena, "/tmp/dam-planfile-pol.json")
+  testing.expect(pf.ok, pf.error)
+  sch := saved_plan_policy_changes(arena, &pf)
+  testing.expect(sch.len == 1 && bytes.equal(sch[0].action, "replace") && bytes.equal(sch[0].kind, "local.dir"), "saved plan keeps replace and kind")
+  old := "{\"format\":\"dam-plan/v2\",\"actions\":[{\"action\":\"update\",\"address\":\"d[0]\",\"kind\":\"local.dir\",\"summary\":\"replace local.dir (forced via --replace)\"},{\"action\":\"destroy\",\"address\":\"d[1]\",\"kind\":\"local.dir\",\"summary\":\"destroy local.dir (removed from stack)\"},{\"action\":\"unchanged\",\"address\":\"x\",\"kind\":\"local.dir\",\"summary\":\"unchanged\"}]}"
+  wrote := true
+  fs.write_all("/tmp/dam-pol-chg/old.json", old) catch { wrote = false }
+  testing.expect(wrote, "write old plan")
+  opf := load_plan_file(arena, "/tmp/dam-pol-chg/old.json")
+  testing.expect(opf.ok, opf.error)
+  och := saved_plan_policy_changes(arena, &opf)
+  testing.expect(och.len == 2 && bytes.equal(och[0].action, "replace") && bytes.equal(och[1].action, "destroy"), "older plan files still show replacements")
+}
+
+fn pt_parse_err(arena: *mem.Arena, src: str, want: str) {
+  ps := parse_policy_source(arena, src, "bad.dcf")
+  testing.expect(!ps.ok && bytes.contains(ps.error, want), strings.format(arena, "want error containing '{}', got ok={} '{}'", want, ps.ok, ps.error))
+}
+
+fn test_policy_parse_rejects_typos_and_bad_shapes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pt_parse_err(arena, "rules {\n  r {\n    forbid_vaules { a = b }\n  }\n}\n", "unknown field 'forbid_vaules'")
+  pt_parse_err(arena, "rules {\n  r {\n    each.x {\n      forbidd { a = b }\n    }\n  }\n}\n", "unknown field 'forbidd' in each.x")
+  pt_parse_err(arena, "rules {\n  r {\n    allow_only = [ { a = b } ]\n  }\n}\n", "unknown field 'allow_only'")
+  pt_parse_err(arena, "rules {\n  r {\n    forbid_props = [a]\n    except = [ { stack = s, item { a = b } } ]\n  }\n}\n", "needs an `each.<prop>` rule")
+  pt_parse_err(arena, "rules {\n  r {\n    forbid_props = [a]\n    except = [ { what = s } ]\n  }\n}\n", "unknown field 'what' in 'except'")
+  pt_parse_err(arena, "rules {\n  r {\n    forbid_props = [a]\n    except = [ { } ]\n  }\n}\n", "must name a stack, an address or both")
+  pt_parse_err(arena, "changes { forbid = [delete] }\n", "unknown action 'delete'")
+  pt_parse_err(arena, "changes { }\n", "needs forbid")
+  pt_parse_err(arena, "rules {\n  r {\n    changes { forbid = [destroy] }\n    forbid_props = [a]\n  }\n}\n", "cannot also check props")
+  pt_parse_err(arena, "rule {\n  r { }\n}\n", "unknown top-level field 'rule'")
+  pt_parse_err(arena, "rules {\n  r {\n    each.x = 1\n  }\n}\n", "must be a block")
+  pt_parse_err(arena, "rules {\n  r {\n    forbid_props = [a]\n    each.x { forbid_props = [b] }\n  }\n}\n", "put the predicates inside")
+  pt_parse_err(arena, "rules {\n  r {\n    severity = fatal\n  }\n}\n", "invalid severity 'fatal'")
+  pt_parse_err(arena, "rules {\n  r = 1\n}\n", "must be a block")
+
+  two := parse_policy_source(arena, "rules {\n  r {\n    each {\n      a { forbid_props = [x] }\n      b { forbid_props = [y] }\n    }\n  }\n}\n", "two.dcf")
+  testing.expect(two.ok && two.rules.len == 2 && bytes.equal(two.rules[0].each_prop, "a") && bytes.equal(two.rules[1].each_prop, "b"), "each with two props makes two rules")
+}
+
+fn test_policy_flat_rules_backward_compatible() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ok_rep := pt_eval(arena, CompatPolicy, CompatStack, "")
+  testing.expect(ok_rep.ok && ok_rep.denies == 0 && ok_rep.warns == 0 && ok_rep.change_rules_skipped == 0, "a compliant stack passes the flat rules")
+  txt := format_policy_report(arena, &ok_rep)
+  testing.expect(bytes.equal(txt, "policy check PASSED: 3 resource(s), 4 rule(s), 0 deny, 0 warn\n"), txt)
+
+  bad := "name = homelab-like\nresources {\n  agent {\n    kind = ssh.desk_agent\n    host = \"10.9.9.40\"\n  }\n  export {\n    kind = ssh.nfs_export\n    allowed_cidr = \"0.0.0.0/0\"\n  }\n  export2 {\n    kind = ssh.nfs_export\n  }\n  edge {\n    kind = ssh.nftables_edge\n  }\n  x {\n    kind = local.exec\n    create_cmd = \"true\"\n  }\n}\n"
+  rep := pt_eval(arena, CompatPolicy, bad, "")
+  testing.expect(!rep.ok && rep.denies == 4 && rep.warns == 2, strings.format(arena, "expected 4 denies 2 warns, got {} {}", rep.denies, rep.warns))
+  t := format_policy_report(arena, &rep)
+  testing.expect(bytes.contains(t, "[DENY] nas-never-runs-agent (ssh.desk_agent @ agent): the storage box never runs an agent (property 'host' has forbidden value '10.9.9.40')"), t)
+  testing.expect(bytes.contains(t, "[DENY] nfs-locked-to-vlan (ssh.nfs_export @ export): property 'allowed_cidr' is '0.0.0.0/0' (must match '10.9.9.0/24')"), t)
+  testing.expect(bytes.contains(t, "[DENY] nfs-locked-to-vlan (ssh.nfs_export @ export2): property 'allowed_cidr' must equal '10.9.9.0/24' (currently unset)"), t)
+  testing.expect(bytes.contains(t, "[WARN] edge-firewall-complete (ssh.nftables_edge @ edge): missing required property 'house_iface'"), t)
+  testing.expect(bytes.contains(t, "[DENY] forbid_kind:local.exec (local.exec @ x): resource kind 'local.exec' is forbidden by policy (resource kind 'local.exec' matched deny rule)"), t)
+}
+
+fn test_policy_each_messages_redact_sensitive_values() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pol := "rules {\n  w {\n    each.inbound_rules {\n      forbid_any { source_addresses = [\"0.0.0.0/0\"] }\n      allow_only = []\n    }\n  }\n}\n"
+  src := "name = red\ninputs {\n  cidr { type = string, sensitive = true }\n  lbl { type = string, sensitive = true }\n}\nresources {\n  f {\n    kind = cloud.firewall\n    inbound_rules = [ { label = \"${input.lbl}\", source_addresses = [\"${input.cidr}\"] } ]\n  }\n}\n"
+  ps := parse_policy_source(arena, pol, "p.dcf")
+  testing.expect(ps.ok, ps.error)
+  loaded := parse_stack_source(arena, src, "red.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  vars: [2]KvPair = [KvPair{ key: "cidr", value: "0.0.0.0/0" }, KvPair{ key: "lbl", value: "lbl-hunter2" }]
+  rep := evaluate_policy_for_stack(arena, &loaded.stack, vars[..], nil, &ps)
+  testing.expect(rep.denies == 2, "rules see the real values")
+  txt := format_policy_report(arena, &rep)
+  js := format_policy_report_json(arena, &rep)
+  testing.expect(!bytes.contains(txt, "hunter2") && !bytes.contains(js, "hunter2"), txt)
+  testing.expect(!bytes.contains(txt, "forbidden value '0.0.0.0/0'"), txt)
+  testing.expect(bytes.contains(txt, "<sensitive>"), txt)
+}
+
+fn test_cost_money_prices_and_limits_parse() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  c: i64 = 0
+  testing.expect(parse_money_text("6", &c) && c == 600, "6")
+  testing.expect(parse_money_text("6.5", &c) && c == 650, "6.5")
+  testing.expect(parse_money_text("6.05", &c) && c == 605, "6.05")
+  bad_m: [6]str = ["6.005", "-1", "1e3", "", ".", "1.2.3"]
+  for b in bad_m {
+    testing.expect(!parse_money_text(b, &c), strings.format(arena, "'{}' rejected", b))
+  }
+  testing.expect(bytes.equal(format_cents(arena, 605), "6.05") && bytes.equal(format_cents(arena, -500), "-5.00") && bytes.equal(format_cents(arena, 0), "0.00"), "format_cents")
+
+  book := parse_prices_source(arena, PricesSrc, "prices.dcf")
+  testing.expect(book.ok && book.entries.len == 5 && bytes.equal(book.currency, "USD"), book.error)
+  bad_books: [6]str = [
+    "prices {\n  \"a.b\" { flat = 1, by = x, table { y = 1 } }\n}\n",
+    "prices {\n  \"a.b\" { table { y = 1 } }\n}\n",
+    "prices {\n  \"a.b\" { flat = -1 }\n}\n",
+    "prices {\n  \"a.b\" { flat = 1.005 }\n}\n",
+    "prices {\n  \"a.b\" { flat = 1, colour = red }\n}\n",
+    "price {\n}\n",
+  ]
+  for b in bad_books {
+    pb := parse_prices_source(arena, b, "bad.dcf")
+    testing.expect(!pb.ok, strings.format(arena, "bad prices rejected: {}", b))
+  }
+
+  ap := parse_approved_source(arena, "ceiling = 30\nclouds {\n  cloud = 22.50\n  other { approved = 8, active = false }\n}\n", "a.dcf")
+  testing.expect(ap.ok && ap.has_total && ap.total == 3000 && ap.clouds.len == 2 && ap.clouds[0].cents == 2250 && !ap.clouds[1].active, ap.error)
+  testing.expect(!parse_approved_source(arena, "ceiling = \"30\"\n", "a.dcf").ok, "string ceiling rejected")
+  testing.expect(!parse_approved_source(arena, "clouds {\n  x { approved = 1, colour = red }\n}\n", "a.dcf").ok, "unknown field rejected")
+  testing.expect(!parse_approved_source(arena, "reason = x\n", "a.dcf").ok, "empty approval rejected")
+
+  cf: [2]str = ["30", "cloud=12.5"]
+  lim := parse_ceiling_flags(arena, cf[..])
+  testing.expect(lim.ok && lim.total == 3000 && lim.clouds.len == 1 && lim.clouds[0].cents == 1250 && bytes.equal(lim.clouds[0].cloud, "cloud"), lim.error)
+  bf: [1]str = ["=3"]
+  testing.expect(!parse_ceiling_flags(arena, bf[..]).ok, "--ceiling =3 rejected")
+}
+
+fn pt_line(lines: []const CostLine, addr: str) *const CostLine {
+  for i in 0..lines.len {
+    if bytes.equal(lines[i].address, addr) { return &lines[i] }
+  }
+  return nil
+}
+
+fn test_cost_lines_totals_and_gate() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  book := parse_prices_source(arena, PricesSrc, "prices.dcf")
+  testing.expect(book.ok, book.error)
+  loaded := parse_stack_source(arena, CostStack, "cost.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  lines := array.make<CostLine>(arena)
+  no_rows: []ResourceState
+  no_changes: []PolicyChange
+  err := cost_stack_lines(arena, &loaded.stack, [], nil, no_rows, false, no_changes, &book, &lines)
+  testing.expect(err.len == 0, err)
+  w1 := pt_line(lines.items, "web[1]")
+  testing.expect(w1 != nil && w1.has_planned && w1.planned == 1200 && bytes.equal(w1.basis, "size=s-1vcpu-2gb"), "count expands; table price")
+  testing.expect(pt_line(lines.items, "ip").planned == 500 && pt_line(lines.items, "ip2").planned == 0, "unassigned vs assigned")
+  testing.expect(pt_line(lines.items, "pool").planned == 7200, "quantity multiplies")
+  testing.expect(pt_line(lines.items, "q").planned == 125, "wildcard kind")
+  fw := pt_line(lines.items, "fw")
+  testing.expect(bytes.equal(fw.status, "unpriced") && !fw.has_planned, "unknown kind is unpriced")
+
+  names: [1]str = ["cost-test"]
+  cf_ok: [2]str = ["cloud=106", "107.25"]
+  lim_ok := parse_ceiling_flags(arena, cf_ok[..])
+  rep_ok := cost_report(arena, "USD", names[..], lines.items, &lim_ok)
+  testing.expect(rep_ok.ok && rep_ok.planned == 10725 && rep_ok.current == 0, strings.format(arena, "planned {}", rep_ok.planned))
+  cf_bad: [1]str = ["cloud=105.99"]
+  lim_bad := parse_ceiling_flags(arena, cf_bad[..])
+  rep_bad := cost_report(arena, "USD", names[..], lines.items, &lim_bad)
+  testing.expect(!rep_bad.ok && bytes.contains(format_cost_report(arena, &rep_bad), "cloud cloud: planned 106.00 USD is above the ceiling 105.99"), format_cost_report(arena, &rep_bad))
+  cf_tot: [1]str = ["107.24"]
+  lim_tot := parse_ceiling_flags(arena, cf_tot[..])
+  testing.expect(!cost_report(arena, "USD", names[..], lines.items, &lim_tot).ok, "total over the ceiling fails")
+
+  // Approved files: a cloud with spend and no entry fails; an inactive one with spend fails;
+  // active approvals above the ceiling fail.
+  a1 := parse_approved_source(arena, "clouds { cloud = 106 }\n", "a.dcf")
+  r1 := cost_report(arena, "USD", names[..], lines.items, &a1)
+  testing.expect(!r1.ok && bytes.contains(r1.problems[0], "cloud other: planned 1.25 USD but the approved file has no entry"), "unapproved cloud fails")
+  a2 := parse_approved_source(arena, "clouds {\n  cloud = 106\n  other { approved = 2, active = false }\n}\n", "a.dcf")
+  testing.expect(!cost_report(arena, "USD", names[..], lines.items, &a2).ok, "inactive cloud with spend fails")
+  a3 := parse_approved_source(arena, "ceiling = 110\nclouds {\n  cloud = 106\n  other = 2\n}\n", "a.dcf")
+  testing.expect(cost_report(arena, "USD", names[..], lines.items, &a3).ok, "within approvals")
+  a4 := parse_approved_source(arena, "ceiling = 100\nclouds {\n  cloud = 106\n  other = 2\n}\n", "a.dcf")
+  r4 := cost_report(arena, "USD", names[..], lines.items, &a4)
+  testing.expect(!r4.ok && r4.problems.len == 2, "approvals above the ceiling fail")
+  js := format_cost_report_json(arena, &rep_bad)
+  testing.expect(bytes.contains(js, "{\"cloud\":\"cloud\",\"current\":0.00,\"planned\":106.00,\"delta\":106.00,\"limit\":105.99,\"active\":true,\"ok\":false}"), js)
+  testing.expect(bytes.contains(js, "\"address\":\"fw\",\"kind\":\"cloud.firewall\",\"cloud\":\"cloud\",\"current\":null,\"planned\":null"), js)
+
+  // State and a plan: current from owned state rows; a destroyed row is not planned;
+  // a row the plan does not touch keeps its price; another stack's rows are ignored.
+  rows: [4]ResourceState = [
+    ResourceState{ address: "web[0]", kind: "cloud.droplet", props_dcf: "size = s-1vcpu-1gb\n", stack: "cost-test" },
+    ResourceState{ address: "kept", kind: "cloud.spaces_bucket", props_dcf: "", stack: "cost-test" },
+    ResourceState{ address: "old", kind: "cloud.droplet", props_dcf: "size = s-2vcpu-2gb\n", stack: "" },
+    ResourceState{ address: "theirs", kind: "cloud.droplet", props_dcf: "size = s-1vcpu-1gb\n", stack: "other-stack" },
+  ]
+  changes: [3]PolicyChange = [
+    PolicyChange{ address: "old", kind: "cloud.droplet", action: "destroy" },
+    PolicyChange{ address: "web[0]", kind: "cloud.droplet", action: "update" },
+    PolicyChange{ address: "web[1]", kind: "cloud.droplet", action: "create" },
+  ]
+  l2 := array.make<CostLine>(arena)
+  err2 := cost_stack_lines(arena, &loaded.stack, [], nil, rows[..], true, changes[..], &book, &l2)
+  testing.expect(err2.len == 0, err2)
+  old := pt_line(l2.items, "old")
+  testing.expect(old.has_current && old.current == 1850 && !old.has_planned, "destroyed row: current only")
+  w0 := pt_line(l2.items, "web[0]")
+  testing.expect(w0.current == 600 && w0.planned == 1200, "resized droplet")
+  testing.expect(pt_line(l2.items, "theirs") == nil, "other stacks' rows are not counted")
+  kept := pt_line(l2.items, "kept")
+  testing.expect(kept.current == 500 && kept.has_planned && kept.planned == 500, "a row the plan does not touch keeps its price")
+  testing.expect(pt_line(l2.items, "ip") == nil, "resources the plan does not touch and state lacks are not planned")
+  no_lim := CostLimits{ ok: true }
+  r5 := cost_report(arena, "USD", names[..], l2.items, &no_lim)
+  testing.expect(r5.ok && r5.current == 2950 && r5.planned == 2900, strings.format(arena, "current {} planned {}", r5.current, r5.planned))
+
+  // A priced kind whose value has no price is a gate failure, not $0.
+  odd := "name = odd\nresources {\n  w {\n    kind = cloud.droplet\n    size = s-64vcpu\n  }\n  u {\n    kind = cloud.droplet\n  }\n}\n"
+  lo := parse_stack_source(arena, odd, "odd.dcf")
+  testing.expect(lo.ok, lo.error)
+  l3 := array.make<CostLine>(arena)
+  _ = cost_stack_lines(arena, &lo.stack, [], nil, no_rows, false, no_changes, &book, &l3)
+  odd_names: [1]str = ["odd"]
+  r6 := cost_report(arena, "USD", odd_names[..], l3.items, &no_lim)
+  testing.expect(!r6.ok && r6.problems.len == 2 && bytes.contains(r6.problems[0], "size 's-64vcpu' has no price"), "unpriced value fails the gate")
+
+  // --var reaches count.
+  n3: [1]KvPair = [KvPair{ key: "n", value: "3" }]
+  l4 := array.make<CostLine>(arena)
+  _ = cost_stack_lines(arena, &loaded.stack, n3[..], nil, no_rows, false, no_changes, &book, &l4)
+  testing.expect(pt_line(l4.items, "web[2]") != nil, "inputs drive count")
+}
+
+fn pt_schema_check(arena: *mem.Arena, schema_src: str, doc: str, want_ok: bool, what: str) {
+  sch := dcf.parse_schema(arena, schema_src) catch {
+    testing.expect(false, strings.format(arena, "schema for {} parses", what))
+    return
+  }
+  problem: dcf.Problem
+  _ = problem
+  v := dcf.parse_tree(arena, doc, &problem) catch {
+    testing.expect(false, strings.format(arena, "{} parses", what))
+    return
+  }
+  ok := true
+  dcf.check(arena, v, sch, &problem) catch { ok = false }
+  testing.expect(ok == want_ok, strings.format(arena, "{}: schema check ok={}, want {}", what, ok, want_ok))
+}
+
+fn test_policy_prices_and_approved_schemas_accept_examples() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pols: [6]str = [WorldPolicy, ExceptPolicy, TagsPolicy, OutboundPolicy, ChangesPolicy, CompatPolicy]
+  for p in pols {
+    pt_schema_check(arena, schemas.PolicySchemaSrc, p, true, "policy fixture")
+  }
+  pt_schema_check(arena, schemas.PolicySchemaSrc, "rules {\n  r {\n    forbid_vaules { a = b }\n  }\n}\n", false, "policy typo")
+  pt_schema_check(arena, schemas.PricesSchemaSrc, PricesSrc, true, "prices fixture")
+  pt_schema_check(arena, schemas.ApprovedSchemaSrc, "ceiling = 30\nclouds {\n  do = 22.50\n  aws { approved = 8, active = false }\n}\n", true, "approved example")
+}
+
+fn test_policy_values_unknown_until_apply_fail_closed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = unk\nresources {\n  peer {\n    kind = cloud.ip\n  }\n  fw {\n    kind = cloud.firewall\n    inbound_rules = [ { protocol = tcp, source_addresses = [\"${ref.peer.address}\"] } ]\n  }\n}\n"
+  rep := pt_eval(arena, WorldPolicy, src, "")
+  testing.expect(pt_count(&rep, "no-world-inbound", "fw", 0) == 1, "an address only known after apply is denied")
+  testing.expect(bytes.contains(format_policy_report(arena, &rep), "property 'source_addresses' is not known until apply"), format_policy_report(arena, &rep))
+}

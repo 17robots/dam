@@ -44,6 +44,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   )
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
   if bytes.equal(cmd, "policy") { return cmd_policy(arena, rest) }
+  if bytes.equal(cmd, "cost") { return cmd_cost(arena, rest) }
   if bytes.equal(cmd, "graph") { return cmd_graph(arena, rest) }
   if bytes.equal(cmd, "plan") { return cmd_plan(arena, rest) }
   if bytes.equal(cmd, "drift") { return cmd_drift(arena, rest) }
@@ -73,7 +74,8 @@ fn print_usage() {
   console.println("")
   console.println("Usage:")
   console.println("  dam validate  <stack.dcf> [--var k=v] [--vars-file f.dcf]   Validate schemas, inputs & DAG")
-  console.println("  dam policy    check <stack.dcf> --policy <p.dcf> [--json]   Evaluate Policy-as-Code compliance rules")
+  console.println("  dam policy    check <stack.dcf> --policy <p.dcf> [--plan F] [--json]  Evaluate Policy-as-Code rules")
+  console.println("  dam cost      <stack.dcf>... --prices <p.dcf> [--plan F] [--ceiling N|--approved a.dcf] [--json]  Cost gate")
   console.println("  dam graph     <stack.dcf> [--dot]                           Print resource dependency DAG")
   console.println("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR]")
   console.println("  dam drift     <stack.dcf> [--json] [--var k=v] [--state PATH]  Read-only CI drift audit (exit 2 on drift)")
@@ -113,7 +115,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--state") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack")
+  return bytes.equal(arg, "--state") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack") || bytes.equal(arg, "--plan") || bytes.equal(arg, "--prices") || bytes.equal(arg, "--ceiling") || bytes.equal(arg, "--approved")
 }
 
 fn collect_repeated_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
@@ -295,37 +297,105 @@ fn run_policy_gate(
   policy_paths: []const str,
   json_out: bool,
 ) i32 {
+  ps := core.PolicySet{}
+  rep := core.PolicyReport{}
+  return run_policy_gate_ex(arena, stack, cli_vars, vars_file, policy_paths, json_out, false, &ps, &rep)
+}
+
+// Runs the static rules of the policy files before plan/apply. With
+// `defer_changes` and change rules present, a passing report is not printed:
+// the caller prints it merged with the change-rule report once the plan is known.
+fn run_policy_gate_ex(
+  arena: *mem.Arena,
+  stack: *const core.StackSpec,
+  cli_vars: []const core.KvPair,
+  vars_file: *const dcf.Value,
+  policy_paths: []const str,
+  json_out: bool,
+  defer_changes: bool,
+  ps_out: *core.PolicySet,
+  rep_out: *core.PolicyReport,
+) i32 {
   if policy_paths.len == 0 { return 0 }
   ps := core.load_policy_files(arena, policy_paths)
   if !ps.ok {
     console.eprintln("policy error: {}", ps.error)
     return 1
   }
+  ps_out.* = ps
   rep := core.evaluate_policy_for_stack(arena, stack, cli_vars, vars_file, &ps)
-  if json_out {
-    console.print("{}", core.format_policy_report_json(arena, &rep))
-  } else if !rep.ok || rep.warns > 0 {
-    console.eprint("{}", core.format_policy_report(arena, &rep))
-  }
+  // Change rules run against the plan here, never "skipped".
+  rep.change_rules_skipped = 0
+  rep_out.* = rep
+  if rep.ok && defer_changes && core.policy_change_rule_count(&ps) > 0 { return 0 }
+  print_gate_report(arena, &rep, json_out)
   if !rep.ok { return 3 }
   return 0
 }
 
+fn print_gate_report(arena: *mem.Arena, rep: *const core.PolicyReport, json_out: bool) {
+  if json_out {
+    console.print("{}", core.format_policy_report_json(arena, rep))
+  } else if !rep.ok || rep.warns > 0 {
+    console.eprint("{}", core.format_policy_report(arena, rep))
+  }
+}
+
+// Evaluates the change rules of `ps` against `plan` and prints the report
+// merged with the static one. Returns 3 when a rule denies.
+fn run_change_gate(arena: *mem.Arena, stack_name: str, plan: *const core.StackPlan, ps: *const core.PolicySet, static_rep: *const core.PolicyReport, json_out: bool) i32 {
+  if core.policy_change_rule_count(ps) == 0 { return 0 }
+  crep := core.evaluate_change_policy(arena, stack_name, core.plan_policy_changes(arena, plan), ps)
+  merged := core.merge_policy_reports(arena, static_rep, &crep)
+  print_gate_report(arena, &merged, json_out)
+  if !merged.ok { return 3 }
+  return 0
+}
+
+// Loads a saved plan for `dam policy check --plan` / `dam cost --plan`: it
+// must have been made from this stack as it is now. Unless --var/--vars-file
+// are given, the plan's own inputs are used (sealed ones need the state's
+// master key: --state, or the stack's state file). Returns "" or an error.
+fn load_plan_for_check(arena: *mem.Arena, plan_path: str, stack: *const core.StackSpec, args: [][]const u8, pf: *core.SavedPlanFile) str {
+  pf.* = core.load_plan_file(arena, plan_path)
+  if !pf.ok { return pf.error }
+  if !bytes.equal(pf.stack_hash, stack.stack_hash) {
+    return strings.format(arena, "plan file '{}' was made from a different version of stack '{}' (re-run dam plan --out)", plan_path, stack.name)
+  }
+  if !bytes.equal(pf.stack_name, stack.name) {
+    return strings.format(arena, "plan file '{}' is for stack '{}', not '{}'", plan_path, pf.stack_name, stack.name)
+  }
+  if pf.enc_vars.len == 0 && pf.vars_file_secret.len == 0 {
+    no_store := core.StateStore{}
+    return core.resolve_saved_plan_inputs(arena, pf, &no_store)
+  }
+  db_path := resolve_state_path(arena, args, stack.state_path)
+  if !fs.exists(db_path) {
+    return strings.format(arena, "plan file '{}' holds sealed (sensitive) inputs; pass --state with the state it was made against", plan_path)
+  }
+  store := core.open_sqlite_store(arena, db_path) catch {
+    return strings.format(arena, "cannot open state store '{}'", db_path)
+  }
+  defer core.close_store(&store)
+  return core.resolve_saved_plan_inputs(arena, pf, &store)
+}
+
 fn cmd_policy(arena: *mem.Arena, args: [][]const u8) i32 {
+  usage: str = "usage: dam policy check <stack.dcf> --policy <policy.dcf> [--plan saved-plan.json] [--var k=v] [--vars-file f.dcf] [--state PATH] [--json]"
   if args.len == 0 {
-    console.eprintln("usage: dam policy check <stack.dcf> --policy <policy.dcf> [--var k=v] [--vars-file f.dcf] [--json]")
+    console.eprintln("{}", usage)
     return 2
   }
   sub := args[0]
   rest := args[1..]
   if !bytes.equal(sub, "check") {
-    console.eprintln("usage: dam policy check <stack.dcf> --policy <policy.dcf> [--json]")
+    console.eprintln("{}", usage)
     return 2
   }
   path := first_positional(rest)
   policy_paths := collect_policy_files(arena, rest)
   if path.len == 0 || policy_paths.len == 0 {
-    console.eprintln("usage: dam policy check <stack.dcf> --policy <policy.dcf> [--var k=v] [--vars-file f.dcf] [--json]")
+    console.eprintln("{}", usage)
     return 2
   }
   loaded := core.load_stack_file(arena, path)
@@ -342,7 +412,24 @@ fn cmd_policy(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("policy error: {}", ps.error)
     return 1
   }
+  plan_path := find_flag(rest, "--plan", "")
+  pf := core.SavedPlanFile{}
+  if plan_path.len > 0 {
+    perr := load_plan_for_check(arena, plan_path, &loaded.stack, rest, &pf)
+    if perr.len > 0 {
+      console.eprintln("error: {}", perr)
+      return 1
+    }
+    if cli_vars.len == 0 && vars_file == nil {
+      cli_vars = pf.vars
+      vars_file = pf.vars_file
+    }
+  }
   rep := core.evaluate_policy_for_stack(arena, &loaded.stack, cli_vars, vars_file, &ps)
+  if plan_path.len > 0 {
+    crep := core.evaluate_change_policy(arena, loaded.stack.name, core.saved_plan_policy_changes(arena, &pf), &ps)
+    rep = core.merge_policy_reports(arena, &rep, &crep)
+  }
   if has_flag(rest, "--json") || has_flag(rest, "--policy-json") {
     console.print("{}", core.format_policy_report_json(arena, &rep))
   } else {
@@ -369,8 +456,10 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   cli_vars := collect_cli_vars(arena, args)
 
   pol_paths := collect_policy_files(arena, args)
+  pol_set := core.PolicySet{}
+  pol_static := core.PolicyReport{}
   if pol_paths.len > 0 {
-    pol_rc := run_policy_gate(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"))
+    pol_rc := run_policy_gate_ex(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"), true, &pol_set, &pol_static)
     if pol_rc != 0 { return pol_rc }
   }
 
@@ -415,6 +504,14 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   if !plan.ok {
     console.eprintln("plan failed: {}", plan.error)
     return 1
+  }
+  if pol_paths.len > 0 {
+    ch_rc := run_change_gate(arena, loaded.stack.name, &plan, &pol_set, &pol_static, has_flag(args, "--policy-json"))
+    if ch_rc != 0 {
+      if !has_flag(args, "--json") { console.print("{}", core.format_plan(arena, &plan)) }
+      console.eprintln("plan rejected by policy change rules (no plan file written)")
+      return ch_rc
+    }
   }
 
   out_plan := find_flag(args, "--out", find_flag(args, "-out", ""))
@@ -847,6 +944,9 @@ fn install_dam_schemas_with_discovery(arena: *mem.Arena, scan_path: bool) Schema
   _ = fs.write_all(strings.format(arena, "{}/provider.schema.dcf", dir), schemas.ProviderSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/resource_meta.schema.dcf", dir), schemas.ResourceMetaSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/stack.schema.dcf", dir), schemas.StackSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/policy.schema.dcf", dir), schemas.PolicySchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/prices.schema.dcf", dir), schemas.PricesSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/approved.schema.dcf", dir), schemas.ApprovedSchemaSrc) catch {}
   pdir := strings.format(arena, "{}/providers", dir)
   _ = fs.make_directory_all(pdir) catch {}
   _ = fs.write_all(strings.format(arena, "{}/aws.schema.dcf", pdir), schemas.AwsProviderSchemaSrc) catch {}
@@ -1018,8 +1118,11 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
   }
 
   pol_paths := collect_policy_files(arena, args)
+  pol_set := core.PolicySet{}
+  pol_static := core.PolicyReport{}
+  pol_json := has_flag(args, "--policy-json")
   if pol_paths.len > 0 && !has_saved_plan {
-    pol_rc := run_policy_gate(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"))
+    pol_rc := run_policy_gate_ex(arena, &loaded.stack, cli_vars, vars_file, pol_paths, pol_json, true, &pol_set, &pol_static)
     if pol_rc != 0 { return pol_rc }
   }
 
@@ -1063,7 +1166,7 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
     cli_vars = saved_plan.vars
     if saved_plan.vars_file != nil { vars_file = saved_plan.vars_file }
     if pol_paths.len > 0 {
-      pol_rc := run_policy_gate(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"))
+      pol_rc := run_policy_gate_ex(arena, &loaded.stack, cli_vars, vars_file, pol_paths, pol_json, true, &pol_set, &pol_static)
       if pol_rc != 0 {
         core.close_store(&store)
         _ = core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
@@ -1081,14 +1184,22 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   defer core.stop_stack_plugins(&plugins)
 
+  if pol_paths.len > 0 && core.policy_change_rule_count(&pol_set) > 0 {
+    eng_opts.change_policy = &pol_set
+  }
   res := core.apply_stack_opts(arena, &store, &loaded.stack, cli_vars, vars_file, &eng_opts)
   core.close_store(&store)
+  if res.policy_checked {
+    merged := core.merge_policy_reports(arena, &pol_static, &res.policy)
+    print_gate_report(arena, &merged, pol_json)
+  }
   // Push the state even when the apply failed part-way: whatever the providers
   // already created, changed or deleted is recorded locally and must reach the
   // remote, or the next run would pull stale state and duplicate or orphan it.
   pushed := push_remote_state(arena, &rconn, &s3conn, db_path)
   if !res.ok {
     console.eprintln("apply failed: {}", res.error)
+    if res.policy_checked && !res.policy.ok { return 3 }
     return 1
   }
   if !pushed { return 1 }
@@ -2005,5 +2116,121 @@ fn cmd_discover(arena: *mem.Arena, args: [][]const u8) i32 {
   } else {
     console.print("{}", rendered)
   }
+  return 0
+}
+
+fn all_positionals(arena: *mem.Arena, args: [][]const u8) []str {
+  list := array.make<str>(arena)
+  i: usize = 0
+  for i < args.len {
+    if is_value_flag(args[i]) {
+      i += 2
+      continue
+    }
+    if bytes.starts_with(args[i], "--") {
+      i += 1
+      continue
+    }
+    array.push(&list, args[i])
+    i += 1
+  }
+  return list.items
+}
+
+// dam cost <stack.dcf>... --prices prices.dcf [--plan saved.json] [--ceiling N|cloud=N]... [--approved approved.dcf] [--json]
+// Exit 0 when the gate passes (or no ceiling was given), 1 when it fails, 2 on usage errors.
+fn cmd_cost(arena: *mem.Arena, args: [][]const u8) i32 {
+  usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf>] [--var k=v] [--vars-file f.dcf] [--state PATH] [--json]"
+  paths := all_positionals(arena, args)
+  prices_path := find_flag(args, "--prices", "")
+  if paths.len == 0 || prices_path.len == 0 {
+    console.eprintln("{}", usage)
+    return 2
+  }
+  ceilings := collect_repeated_flag(arena, args, "--ceiling")
+  approved_path := find_flag(args, "--approved", "")
+  if ceilings.len > 0 && approved_path.len > 0 {
+    console.eprintln("error: pass --ceiling or --approved, not both")
+    return 2
+  }
+  plan_path := find_flag(args, "--plan", "")
+  if plan_path.len > 0 && paths.len != 1 {
+    console.eprintln("error: --plan takes exactly one stack")
+    return 2
+  }
+  book := core.load_prices_file(arena, prices_path)
+  if !book.ok {
+    console.eprintln("error: {}", book.error)
+    return 1
+  }
+  limits := core.CostLimits{ ok: true }
+  if approved_path.len > 0 {
+    limits = core.load_approved_file(arena, approved_path)
+  } else if ceilings.len > 0 {
+    limits = core.parse_ceiling_flags(arena, ceilings)
+  }
+  if !limits.ok {
+    console.eprintln("error: {}", limits.error)
+    return 1
+  }
+  vars_ok := true
+  base_vars_file := load_optional_vars_file(arena, args, &vars_ok)
+  if !vars_ok { return 1 }
+  base_vars := collect_cli_vars(arena, args)
+
+  lines := array.make<core.CostLine>(arena)
+  stack_names := array.make<str>(arena)
+  for path in paths {
+    loaded := core.load_stack_file(arena, path)
+    if !loaded.ok {
+      console.eprintln("error: {}", loaded.error)
+      return 1
+    }
+    array.push(&stack_names, loaded.stack.name)
+    cli_vars := base_vars
+    vars_file := base_vars_file
+    has_plan := false
+    changes: []core.PolicyChange
+    if plan_path.len > 0 {
+      pf := core.SavedPlanFile{}
+      perr := load_plan_for_check(arena, plan_path, &loaded.stack, args, &pf)
+      if perr.len > 0 {
+        console.eprintln("error: {}", perr)
+        return 1
+      }
+      if cli_vars.len == 0 && vars_file == nil {
+        cli_vars = pf.vars
+        vars_file = pf.vars_file
+      }
+      has_plan = true
+      changes = core.saved_plan_policy_changes(arena, &pf)
+    }
+    db_path := resolve_state_path(arena, args, loaded.stack.state_path)
+    rows: []core.ResourceState
+    if fs.exists(db_path) {
+      store := core.open_sqlite_store(arena, db_path) catch {
+        console.eprintln("error: cannot open state store '{}'", db_path)
+        return 1
+      }
+      empty_rows: []core.ResourceState
+      rows = core.list_resources(arena, &store) catch empty_rows
+      core.close_store(&store)
+    }
+    if bytes.equal(loaded.stack.state_driver, "s3") {
+      console.eprintln("note: stack '{}' keeps its state in S3; dam cost reads the local copy at {}", loaded.stack.name, db_path)
+    }
+    err := core.cost_stack_lines(arena, &loaded.stack, cli_vars, vars_file, rows, has_plan, changes, &book, &lines)
+    if err.len > 0 {
+      console.eprintln("error: {}", err)
+      return 1
+    }
+  }
+  rep := core.cost_report(arena, book.currency, stack_names.items, lines.items, &limits)
+  if has_flag(args, "--json") {
+    console.print("{}", core.format_cost_report_json(arena, &rep))
+  } else {
+    console.print("{}", core.format_cost_report(arena, &rep))
+  }
+  if !rep.ok { return 1 }
   return 0
 }

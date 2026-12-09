@@ -1,0 +1,777 @@
+// Cost gate for dam (`dam cost <stack.dcf>... --prices prices.dcf`): prices each
+// resource from a price table, sums current (state) and planned monthly totals
+// per cloud (the kind's provider prefix: do., aws., gcp.), and fails when a
+// planned total goes over its ceiling or approved value. See docs/policy.md.
+// Money is kept in integer cents.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+
+pub struct PriceRow {
+  value: str,
+  cents: i64,
+}
+
+// How one resource kind is priced: `flat`, a `table` keyed by prop `by`, or
+// `assigned`/`unassigned` (prop `by` set or not). `quantity` names an integer
+// prop that multiplies the price (default 1).
+pub struct PriceEntry {
+  kind: str,
+  mode: str, // "flat" | "table" | "assigned"
+  by: str,
+  quantity: str,
+  flat: i64,
+  table: []PriceRow,
+  has_default: bool,
+  default_cents: i64,
+  assigned: i64,
+  unassigned: i64,
+}
+
+pub struct PriceBook {
+  entries: []PriceEntry,
+  currency: str,
+  ok: bool,
+  error: str,
+}
+
+pub struct CloudLimit {
+  cloud: str,
+  cents: i64,
+  active: bool,
+}
+
+pub struct CostLimits {
+  // "" (report only), "ceiling" (--ceiling) or "approved" (--approved file).
+  source: str,
+  has_total: bool,
+  total: i64,
+  clouds: []CloudLimit,
+  ok: bool,
+  error: str,
+}
+
+pub struct CostLine {
+  stack: str,
+  address: str,
+  kind: str,
+  cloud: str,
+  has_current: bool,
+  current: i64,
+  has_planned: bool,
+  planned: i64,
+  basis: str,
+  // "priced", "unpriced" (no price for the kind: counts as 0) or "error" (priced kind, no price for its value).
+  status: str,
+  error: str,
+}
+
+pub struct CloudCost {
+  cloud: str,
+  current: i64,
+  planned: i64,
+  has_limit: bool,
+  limit: i64,
+  active: bool,
+  ok: bool,
+}
+
+pub struct CostReport {
+  currency: str,
+  stacks: []str,
+  lines: []CostLine,
+  clouds: []CloudCost,
+  current: i64,
+  planned: i64,
+  has_total_limit: bool,
+  total_limit: i64,
+  limit_source: str,
+  problems: []str,
+  ok: bool,
+}
+
+struct PriceResult {
+  status: str,
+  cents: i64,
+  basis: str,
+  error: str,
+}
+
+// Parses a non-negative amount with at most two decimals ("6", "6.5", "6.00") into cents.
+pub fn parse_money_text(s: str, out: *i64) bool {
+  if s.len == 0 { return false }
+  whole: i64 = 0
+  frac: i64 = 0
+  frac_digits: usize = 0
+  seen_dot := false
+  digits: usize = 0
+  for i in 0..s.len {
+    c := s[i]
+    if c == '.' {
+      if seen_dot { return false }
+      seen_dot = true
+      continue
+    }
+    if c == '_' { continue }
+    if c < '0' || c > '9' { return false }
+    d := #cast(i64, c - '0')
+    if seen_dot {
+      frac_digits += 1
+      if frac_digits > 2 { return false }
+      frac = frac * 10 + d
+    } else {
+      digits += 1
+      if digits > 12 { return false }
+      whole = whole * 10 + d
+    }
+  }
+  if digits == 0 { return false }
+  if frac_digits == 1 { frac = frac * 10 }
+  out.* = whole * 100 + frac
+  return true
+}
+
+fn cost_money(node: *const dcf.Value, out: *i64) bool {
+  if node == nil || dcf.is_missing(node) { return false }
+  k := dcf.kind(node)
+  if k == .Integer {
+    if node.negative || node.magnitude > 1000000000000 { return false }
+    out.* = #cast(i64, node.magnitude) * 100
+    return true
+  }
+  if k == .Float { return parse_money_text(node.text, out) }
+  return false
+}
+
+// "12.34" for 1234 cents ("-5.00" for -500).
+pub fn format_cents(arena: *mem.Arena, cents: i64) str {
+  neg := cents < 0
+  v := cents
+  if neg { v = -cents }
+  whole := v / 100
+  frac := v % 100
+  sign: str = ""
+  if neg { sign = "-" }
+  if frac < 10 { return strings.format(arena, "{}{}.0{}", sign, whole, frac) }
+  return strings.format(arena, "{}{}.{}", sign, whole, frac)
+}
+
+fn cost_bad_book(arena: *mem.Arena, name: str, what: str) PriceBook {
+  return PriceBook{ ok: false, error: strings.format(arena, "prices '{}': {}", name, what) }
+}
+
+pub fn parse_prices_source(arena: *mem.Arena, src: []const u8, source_name: str) PriceBook {
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(arena, src, &problem) catch {
+    return cost_bad_book(arena, source_name, strings.format(arena, "invalid DCF: {}", dcf.describe(arena, &problem)))
+  }
+  if root == nil || dcf.kind(root) != .Table { return cost_bad_book(arena, source_name, "root must be a table") }
+  top := root.first
+  for top != nil {
+    if !bytes.equal(top.key, "prices") && !bytes.equal(top.key, "currency") {
+      return cost_bad_book(arena, source_name, strings.format(arena, "unknown top-level field '{}' (expected prices, currency)", top.key))
+    }
+    top = top.next
+  }
+  currency: str = "USD"
+  cur := dcf.get(root, "currency")
+  if !dcf.is_missing(cur) && dcf.kind(cur) == .String { currency = cur.text }
+  tbl := dcf.get(root, "prices")
+  if dcf.kind(tbl) != .Table { return cost_bad_book(arena, source_name, "needs a 'prices { \"<kind>\" { ... } }' table") }
+  entries := array.make<PriceEntry>(arena)
+  e := tbl.first
+  for e != nil {
+    if dcf.kind(e) != .Table { return cost_bad_book(arena, source_name, strings.format(arena, "price for '{}' must be a block {{ ... }}", e.key)) }
+    f := e.first
+    for f != nil {
+      known: [8]str = ["by", "table", "flat", "default", "assigned", "unassigned", "quantity", "note"]
+      ok := false
+      for kf in known {
+        if bytes.equal(kf, f.key) { ok = true }
+      }
+      if !ok { return cost_bad_book(arena, source_name, strings.format(arena, "'{}': unknown field '{}'", e.key, f.key)) }
+      f = f.next
+    }
+    pe := PriceEntry{ kind: e.key }
+    by_v := dcf.get(e, "by")
+    if !dcf.is_missing(by_v) {
+      if dcf.kind(by_v) != .String || by_v.text.len == 0 { return cost_bad_book(arena, source_name, strings.format(arena, "'{}': by must name a prop", e.key)) }
+      pe.by = by_v.text
+    }
+    q_v := dcf.get(e, "quantity")
+    if !dcf.is_missing(q_v) {
+      if dcf.kind(q_v) != .String || q_v.text.len == 0 { return cost_bad_book(arena, source_name, strings.format(arena, "'{}': quantity must name an integer prop", e.key)) }
+      pe.quantity = q_v.text
+    }
+    flat_v := dcf.get(e, "flat")
+    table_v := dcf.get(e, "table")
+    as_v := dcf.get(e, "assigned")
+    un_v := dcf.get(e, "unassigned")
+    modes: usize = 0
+    if !dcf.is_missing(flat_v) { modes += 1 }
+    if !dcf.is_missing(table_v) { modes += 1 }
+    if !dcf.is_missing(as_v) || !dcf.is_missing(un_v) { modes += 1 }
+    if modes != 1 {
+      return cost_bad_book(arena, source_name, strings.format(arena, "'{}' needs exactly one of: flat = N, table {{ ... }}, or assigned = N + unassigned = N", e.key))
+    }
+    if !dcf.is_missing(flat_v) {
+      pe.mode = "flat"
+      if !cost_money(flat_v, &pe.flat) { return cost_bad_book(arena, source_name, strings.format(arena, "'{}': flat must be a non-negative number with at most two decimals", e.key)) }
+    } else if !dcf.is_missing(table_v) {
+      pe.mode = "table"
+      if pe.by.len == 0 { return cost_bad_book(arena, source_name, strings.format(arena, "'{}': a table needs by = \"<prop>\"", e.key)) }
+      if dcf.kind(table_v) != .Table { return cost_bad_book(arena, source_name, strings.format(arena, "'{}': table must be a block {{ value = price }}", e.key)) }
+      rows := array.make<PriceRow>(arena)
+      r := table_v.first
+      for r != nil {
+        cents: i64 = 0
+        if !cost_money(r, &cents) { return cost_bad_book(arena, source_name, strings.format(arena, "'{}': table price for '{}' must be a non-negative number with at most two decimals", e.key, r.key)) }
+        array.push(&rows, PriceRow{ value: r.key, cents: cents })
+        r = r.next
+      }
+      pe.table = rows.items
+      dv := dcf.get(e, "default")
+      if !dcf.is_missing(dv) {
+        if !cost_money(dv, &pe.default_cents) { return cost_bad_book(arena, source_name, strings.format(arena, "'{}': default must be a non-negative number", e.key)) }
+        pe.has_default = true
+      }
+    } else {
+      pe.mode = "assigned"
+      if pe.by.len == 0 { return cost_bad_book(arena, source_name, strings.format(arena, "'{}': assigned/unassigned need by = \"<prop>\"", e.key)) }
+      if !cost_money(as_v, &pe.assigned) || !cost_money(un_v, &pe.unassigned) {
+        return cost_bad_book(arena, source_name, strings.format(arena, "'{}': both assigned and unassigned must be non-negative numbers", e.key))
+      }
+    }
+    if !bytes.equal(pe.mode, "table") && !dcf.is_missing(dcf.get(e, "default")) {
+      return cost_bad_book(arena, source_name, strings.format(arena, "'{}': default only applies to a table", e.key))
+    }
+    array.push(&entries, pe)
+    e = e.next
+  }
+  return PriceBook{ entries: entries.items, currency: currency, ok: true }
+}
+
+pub fn load_prices_file(arena: *mem.Arena, path: str) PriceBook {
+  raw := fs.read_all(arena, path, 4 * mem.MiB) catch {
+    return PriceBook{ ok: false, error: strings.format(arena, "cannot read prices file '{}'", path) }
+  }
+  return parse_prices_source(arena, raw, path)
+}
+
+fn cost_bad_limits(arena: *mem.Arena, name: str, what: str) CostLimits {
+  return CostLimits{ ok: false, error: strings.format(arena, "approved '{}': {}", name, what) }
+}
+
+// approved.dcf: `ceiling = N` (all clouds) and `clouds { do = N  aws { approved = N, active = false } }`.
+pub fn parse_approved_source(arena: *mem.Arena, src: []const u8, source_name: str) CostLimits {
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(arena, src, &problem) catch {
+    return cost_bad_limits(arena, source_name, strings.format(arena, "invalid DCF: {}", dcf.describe(arena, &problem)))
+  }
+  if root == nil || dcf.kind(root) != .Table { return cost_bad_limits(arena, source_name, "root must be a table") }
+  top := root.first
+  for top != nil {
+    if !bytes.equal(top.key, "ceiling") && !bytes.equal(top.key, "clouds") && !bytes.equal(top.key, "reason") && !bytes.equal(top.key, "decided") {
+      return cost_bad_limits(arena, source_name, strings.format(arena, "unknown top-level field '{}' (expected ceiling, clouds, reason, decided)", top.key))
+    }
+    top = top.next
+  }
+  out := CostLimits{ source: "approved", ok: true }
+  cv := dcf.get(root, "ceiling")
+  if !dcf.is_missing(cv) {
+    if !cost_money(cv, &out.total) { return cost_bad_limits(arena, source_name, "ceiling must be a non-negative number with at most two decimals") }
+    out.has_total = true
+  }
+  clouds := array.make<CloudLimit>(arena)
+  ct := dcf.get(root, "clouds")
+  if !dcf.is_missing(ct) {
+    if dcf.kind(ct) != .Table { return cost_bad_limits(arena, source_name, "clouds must be a table") }
+    c := ct.first
+    for c != nil {
+      cl := CloudLimit{ cloud: c.key, active: true }
+      if dcf.kind(c) == .Table {
+        f := c.first
+        for f != nil {
+          if !bytes.equal(f.key, "approved") && !bytes.equal(f.key, "active") && !bytes.equal(f.key, "reason") && !bytes.equal(f.key, "decided") {
+            return cost_bad_limits(arena, source_name, strings.format(arena, "clouds.{}: unknown field '{}' (expected approved, active, reason, decided)", c.key, f.key))
+          }
+          f = f.next
+        }
+        if !cost_money(dcf.get(c, "approved"), &cl.cents) {
+          return cost_bad_limits(arena, source_name, strings.format(arena, "clouds.{}.approved must be a non-negative number with at most two decimals", c.key))
+        }
+        av := dcf.get(c, "active")
+        if !dcf.is_missing(av) {
+          if dcf.kind(av) != .Bool { return cost_bad_limits(arena, source_name, strings.format(arena, "clouds.{}.active must be true or false", c.key)) }
+          cl.active = av.boolean
+        }
+      } else if !cost_money(c, &cl.cents) {
+        return cost_bad_limits(arena, source_name, strings.format(arena, "clouds.{} must be a non-negative number with at most two decimals", c.key))
+      }
+      array.push(&clouds, cl)
+      c = c.next
+    }
+  }
+  if !out.has_total && clouds.items.len == 0 { return cost_bad_limits(arena, source_name, "needs a ceiling or clouds { ... }") }
+  out.clouds = clouds.items
+  return out
+}
+
+pub fn load_approved_file(arena: *mem.Arena, path: str) CostLimits {
+  raw := fs.read_all(arena, path, 4 * mem.MiB) catch {
+    return CostLimits{ ok: false, error: strings.format(arena, "cannot read approved file '{}'", path) }
+  }
+  return parse_approved_source(arena, raw, path)
+}
+
+// --ceiling values: "N" (all clouds) or "cloud=N".
+pub fn parse_ceiling_flags(arena: *mem.Arena, flags: []const str) CostLimits {
+  out := CostLimits{ source: "ceiling", ok: true }
+  clouds := array.make<CloudLimit>(arena)
+  for f in flags {
+    eq := f.len
+    for i in 0..f.len {
+      if f[i] == '=' && eq == f.len { eq = i }
+    }
+    cents: i64 = 0
+    if eq == f.len {
+      if !parse_money_text(f, &cents) { return CostLimits{ ok: false, error: strings.format(arena, "--ceiling '{}' is not an amount (e.g. 30 or 29.50)", f) } }
+      out.total = cents
+      out.has_total = true
+    } else {
+      if eq == 0 || !parse_money_text(f[eq + 1..], &cents) {
+        return CostLimits{ ok: false, error: strings.format(arena, "--ceiling '{}' must be N or <cloud>=N (e.g. do=30)", f) }
+      }
+      array.push(&clouds, CloudLimit{ cloud: f[..eq], cents: cents, active: true })
+    }
+  }
+  out.clouds = clouds.items
+  return out
+}
+
+pub fn cost_cloud_of(kind: str) str {
+  for i in 0..kind.len {
+    if kind[i] == '.' { return kind[..i] }
+  }
+  return kind
+}
+
+fn cost_find_entry(book: *const PriceBook, kind: str) *const PriceEntry {
+  // An exact kind wins over a wildcard (`aws.*`).
+  for i in 0..book.entries.len {
+    if bytes.equal(book.entries[i].kind, kind) { return &book.entries[i] }
+  }
+  for i in 0..book.entries.len {
+    p := book.entries[i].kind
+    if bytes.ends_with(p, "*") && bytes.starts_with(kind, p[..p.len - 1]) { return &book.entries[i] }
+  }
+  return nil
+}
+
+fn cost_price(arena: *mem.Arena, book: *const PriceBook, kind: str, props: *const dcf.Value) PriceResult {
+  pe := cost_find_entry(book, kind)
+  if pe == nil { return PriceResult{ status: "unpriced", basis: "no price for this kind" } }
+  base: i64 = 0
+  basis: str = ""
+  if bytes.equal(pe.mode, "flat") {
+    base = pe.flat
+    basis = "flat"
+  } else if bytes.equal(pe.mode, "assigned") {
+    v := pol_lookup_prop(props, pe.by)
+    if pol_is_empty(v) {
+      base = pe.unassigned
+      basis = strings.format(arena, "{} unset (unassigned)", pe.by)
+    } else {
+      base = pe.assigned
+      basis = strings.format(arena, "{} set (assigned)", pe.by)
+    }
+  } else {
+    v := pol_lookup_prop(props, pe.by)
+    if pol_is_empty(v) || dcf.kind(v) == .List || dcf.kind(v) == .Table {
+      if !pe.has_default {
+        return PriceResult{ status: "error", error: strings.format(arena, "'{}' is unset or not a plain value, so it cannot be priced (add it, or a default to the price table)", pe.by) }
+      }
+      base = pe.default_cents
+      basis = strings.format(arena, "{} unset (default)", pe.by)
+    } else {
+      val := pol_val_to_str(arena, v)
+      found := false
+      for row in pe.table {
+        if bytes.equal(row.value, val) {
+          base = row.cents
+          found = true
+        }
+      }
+      if found {
+        basis = strings.format(arena, "{}={}", pe.by, val)
+      } else if pe.has_default {
+        base = pe.default_cents
+        basis = strings.format(arena, "{}={} (default)", pe.by, val)
+      } else {
+        return PriceResult{ status: "error", error: strings.format(arena, "{} '{}' has no price in the table for {}", pe.by, val, kind) }
+      }
+    }
+  }
+  if pe.quantity.len > 0 {
+    qv := pol_lookup_prop(props, pe.quantity)
+    if qv == nil || dcf.kind(qv) != .Integer || qv.negative || qv.magnitude > 100000 {
+      return PriceResult{ status: "error", error: strings.format(arena, "quantity prop '{}' must be a non-negative integer", pe.quantity) }
+    }
+    q := #cast(i64, qv.magnitude)
+    return PriceResult{ status: "priced", cents: base * q, basis: strings.format(arena, "{} x {} {}", basis, q, pe.quantity) }
+  }
+  return PriceResult{ status: "priced", cents: base, basis: basis }
+}
+
+fn cost_find_line(lines: *array.Array<CostLine>, stack: str, address: str) isize {
+  for i in 0..lines.items.len {
+    if bytes.equal(lines.items[i].stack, stack) && bytes.equal(lines.items[i].address, address) { return #cast(isize, i) }
+  }
+  return -1
+}
+
+fn cost_apply_price(line: *CostLine, pr: *const PriceResult, planned: bool) {
+  if bytes.equal(pr.status, "error") {
+    line.status = "error"
+    line.error = pr.error
+    return
+  }
+  if bytes.equal(pr.status, "unpriced") {
+    if !bytes.equal(line.status, "error") { line.status = "unpriced" }
+    if line.basis.len == 0 { line.basis = pr.basis }
+    return
+  }
+  if planned {
+    line.has_planned = true
+    line.planned = pr.cents
+    line.basis = pr.basis
+  } else {
+    line.has_current = true
+    line.current = pr.cents
+    if line.basis.len == 0 { line.basis = pr.basis }
+  }
+  if line.status.len == 0 { line.status = "priced" }
+}
+
+fn cost_change_for(changes: []const PolicyChange, addr: str) str {
+  for ch in changes {
+    if bytes.equal(ch.address, addr) && !bytes.equal(ch.action, "move") { return ch.action }
+  }
+  return ""
+}
+
+// Adds the cost lines of one stack to `lines`: current from `state_rows` (the
+// rows this stack owns), planned from the stack's resources (inputs resolved,
+// count/for_each expanded). With `has_plan`, a resource the plan destroys is
+// not planned and one the plan does not touch keeps its state props.
+// Returns "" or an error.
+pub fn cost_stack_lines(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  state_rows: []const ResourceState,
+  has_plan: bool,
+  changes: []const PolicyChange,
+  book: *const PriceBook,
+  lines: *array.Array<CostLine>,
+) str {
+  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
+  if !in_res.ok { return strings.format(arena, "stack '{}': {}", stack.name, in_res.error) }
+  no_live: []ResourceOutputsEntry
+  exp := expand_stack_dynamic(arena, stack, in_res.inputs, no_live, nil)
+  if !exp.ok { return strings.format(arena, "stack '{}': {}", stack.name, exp.error) }
+
+  for st in state_rows {
+    if !owned_by(&st, stack.name) { continue }
+    props := parse_stored_dcf(arena, st.props_dcf)
+    line := CostLine{ stack: stack.name, address: st.address, kind: st.kind, cloud: cost_cloud_of(st.kind) }
+    pr := cost_price(arena, book, st.kind, props)
+    cost_apply_price(&line, &pr, false)
+    array.push(lines, line)
+    if has_plan {
+      // Not touched by the plan: stays as it is.
+      act := cost_change_for(changes, st.address)
+      if act.len == 0 {
+        idx := cost_find_line(lines, stack.name, st.address)
+        cost_apply_price(&lines.items[#cast(usize, idx)], &pr, true)
+      }
+    }
+  }
+
+  for r in exp.stack.resources {
+    if has_plan {
+      act := cost_change_for(changes, r.address)
+      if bytes.equal(act, "destroy") { continue }
+      if act.len == 0 { continue }
+    }
+    props := r.props
+    if r.props != nil {
+      ev := eval_value(arena, r.props, in_res.inputs, no_live, nil, true, false)
+      if !ev.ok { return strings.format(arena, "resource '{}': {}", r.address, ev.error) }
+      props = ev.value
+    }
+    idx := cost_find_line(lines, stack.name, r.address)
+    if idx < 0 {
+      array.push(lines, CostLine{ stack: stack.name, address: r.address, kind: r.kind, cloud: cost_cloud_of(r.kind) })
+      idx = #cast(isize, lines.items.len - 1)
+    }
+    line := &lines.items[#cast(usize, idx)]
+    line.kind = r.kind
+    line.cloud = cost_cloud_of(r.kind)
+    pr := cost_price(arena, book, r.kind, props)
+    cost_apply_price(line, &pr, true)
+  }
+  return ""
+}
+
+fn cost_cloud_index(clouds: *array.Array<CloudCost>, cloud: str) usize {
+  for i in 0..clouds.items.len {
+    if bytes.equal(clouds.items[i].cloud, cloud) { return i }
+  }
+  array.push(clouds, CloudCost{ cloud: cloud, active: true, ok: true })
+  return clouds.items.len - 1
+}
+
+// Totals `lines` per cloud and checks them against `limits`.
+pub fn cost_report(arena: *mem.Arena, currency: str, stacks: []str, lines: []CostLine, limits: *const CostLimits) CostReport {
+  clouds := array.make<CloudCost>(arena)
+  problems := array.make<str>(arena)
+  cur_total: i64 = 0
+  plan_total: i64 = 0
+  for l in lines {
+    if bytes.equal(l.status, "error") {
+      array.push(&problems, strings.format(arena, "{} ({}): {}", l.address, l.kind, l.error))
+    }
+    if !l.has_current && !l.has_planned { continue }
+    ci := cost_cloud_index(&clouds, l.cloud)
+    if l.has_current {
+      clouds.items[ci].current += l.current
+      cur_total += l.current
+    }
+    if l.has_planned {
+      clouds.items[ci].planned += l.planned
+      plan_total += l.planned
+    }
+  }
+  // Clouds with an approval or ceiling are listed even at $0.
+  for cl in limits.clouds {
+    ci := cost_cloud_index(&clouds, cl.cloud)
+    clouds.items[ci].has_limit = true
+    clouds.items[ci].limit = cl.cents
+    clouds.items[ci].active = cl.active
+  }
+  approved := bytes.equal(limits.source, "approved")
+  for i in 0..clouds.items.len {
+    c := &clouds.items[i]
+    if c.has_limit && c.planned > c.limit {
+      c.ok = false
+      array.push(&problems, strings.format(arena, "cloud {}: planned {} {} is above the {} {}", c.cloud, format_cents(arena, c.planned), currency, limit_word(limits.source), format_cents(arena, c.limit)))
+    }
+    if approved && !c.has_limit && c.planned > 0 {
+      c.ok = false
+      array.push(&problems, strings.format(arena, "cloud {}: planned {} {} but the approved file has no entry for it", c.cloud, format_cents(arena, c.planned), currency))
+    }
+    if approved && c.has_limit && !c.active && c.planned > 0 {
+      c.ok = false
+      array.push(&problems, strings.format(arena, "cloud {} is marked inactive in the approved file, but the plan spends {} {} there", c.cloud, format_cents(arena, c.planned), currency))
+    }
+  }
+  if limits.has_total {
+    if plan_total > limits.total {
+      array.push(&problems, strings.format(arena, "planned total {} {} is above the ceiling {}", format_cents(arena, plan_total), currency, format_cents(arena, limits.total)))
+    }
+    if approved {
+      sum: i64 = 0
+      for cl in limits.clouds {
+        if cl.active { sum += cl.cents }
+      }
+      if sum > limits.total {
+        array.push(&problems, strings.format(arena, "the active clouds' approved totals add up to {}, above the ceiling {}", format_cents(arena, sum), format_cents(arena, limits.total)))
+      }
+    }
+  }
+  return CostReport{
+    currency: currency,
+    stacks: stacks,
+    lines: lines,
+    clouds: clouds.items,
+    current: cur_total,
+    planned: plan_total,
+    has_total_limit: limits.has_total,
+    total_limit: limits.total,
+    limit_source: limits.source,
+    problems: problems.items,
+    ok: problems.items.len == 0,
+  }
+}
+
+fn limit_word(source: str) str {
+  if bytes.equal(source, "approved") { return "approved total" }
+  return "ceiling"
+}
+
+fn cost_signed(arena: *mem.Arena, cents: i64) str {
+  if cents >= 0 { return strings.format(arena, "+{}", format_cents(arena, cents)) }
+  return format_cents(arena, cents)
+}
+
+fn cost_opt(arena: *mem.Arena, has: bool, cents: i64) str {
+  if !has { return "-" }
+  return format_cents(arena, cents)
+}
+
+pub fn format_cost_report(arena: *mem.Arena, rep: *const CostReport) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, strings.format(arena, "monthly cost ({}), current -> planned:\n", rep.currency))
+  for l in rep.lines {
+    if bytes.equal(l.status, "unpriced") || bytes.equal(l.status, "error") { continue }
+    if l.has_current && l.has_planned && l.current == 0 && l.planned == 0 { continue }
+    strings.append(
+      arena,
+      &b,
+      strings.format(arena, "  {} {} ({}): {} -> {}  [{}]\n", l.stack, l.address, l.kind, cost_opt(arena, l.has_current, l.current), cost_opt(arena, l.has_planned, l.planned), l.basis),
+    )
+  }
+  for c in rep.clouds {
+    lim: str = ""
+    if c.has_limit { lim = strings.format(arena, ", {} {}", limit_word(rep.limit_source), format_cents(arena, c.limit)) }
+    if !c.active { lim = strings.format(arena, "{} (inactive)", lim) }
+    status: str = ""
+    if c.has_limit || !c.ok {
+      status = " OK"
+      if !c.ok { status = " OVER" }
+    }
+    strings.append(
+      arena,
+      &b,
+      strings.format(arena, "cloud {}: current {}, planned {} ({}){}{}\n", c.cloud, format_cents(arena, c.current), format_cents(arena, c.planned), cost_signed(arena, c.planned - c.current), lim, status),
+    )
+  }
+  ceil: str = ""
+  if rep.has_total_limit { ceil = strings.format(arena, ", ceiling {}", format_cents(arena, rep.total_limit)) }
+  strings.append(
+    arena,
+    &b,
+    strings.format(arena, "total: current {}, planned {} ({}){}\n", format_cents(arena, rep.current), format_cents(arena, rep.planned), cost_signed(arena, rep.planned - rep.current), ceil),
+  )
+  unpriced: usize = 0
+  for l in rep.lines {
+    if bytes.equal(l.status, "unpriced") {
+      if unpriced == 0 { strings.append(arena, &b, "unpriced (counted as 0):") }
+      strings.append(arena, &b, strings.format(arena, " {} ({})", l.address, l.kind))
+      unpriced += 1
+    }
+  }
+  if unpriced > 0 { strings.append(arena, &b, "\n") }
+  for p in rep.problems {
+    strings.append(arena, &b, strings.format(arena, "FAIL: {}\n", p))
+  }
+  if rep.ok {
+    if rep.limit_source.len == 0 {
+      strings.append(arena, &b, "cost report (no ceiling given: pass --ceiling or --approved to gate)\n")
+    } else {
+      strings.append(arena, &b, "cost gate PASSED\n")
+    }
+  } else {
+    strings.append(arena, &b, "cost gate FAILED\n")
+  }
+  return strings.bytes(&b)
+}
+
+fn cost_json_opt(arena: *mem.Arena, has: bool, cents: i64) str {
+  if !has { return "null" }
+  return format_cents(arena, cents)
+}
+
+pub fn format_cost_report_json(arena: *mem.Arena, rep: *const CostReport) str {
+  b := strings.Builder{}
+  ok_s: str = "true"
+  if !rep.ok { ok_s = "false" }
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+    arena,
+    "{{\"ok\":{},\"currency\":{},\"limit_source\":{},\"stacks\":[",
+    ok_s,
+    json.write_string(arena, rep.currency),
+    json.write_string(arena, rep.limit_source),
+  ),
+  )
+  for i in 0..rep.stacks.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, json.write_string(arena, rep.stacks[i]))
+  }
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+    arena,
+    "],\"total\":{{\"current\":{},\"planned\":{},\"delta\":{},\"limit\":{}}},\"clouds\":[",
+    format_cents(arena, rep.current),
+    format_cents(arena, rep.planned),
+    format_cents(arena, rep.planned - rep.current),
+    cost_json_opt(arena, rep.has_total_limit, rep.total_limit),
+  ),
+  )
+  for i in 0..rep.clouds.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    c := &rep.clouds[i]
+    c_ok: str = "true"
+    if !c.ok { c_ok = "false" }
+    c_act: str = "true"
+    if !c.active { c_act = "false" }
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"cloud\":{},\"current\":{},\"planned\":{},\"delta\":{},\"limit\":{},\"active\":{},\"ok\":{}}}",
+      json.write_string(arena, c.cloud),
+      format_cents(arena, c.current),
+      format_cents(arena, c.planned),
+      format_cents(arena, c.planned - c.current),
+      cost_json_opt(arena, c.has_limit, c.limit),
+      c_act,
+      c_ok,
+    ),
+    )
+  }
+  strings.append(arena, &b, "],\"resources\":[")
+  for i in 0..rep.lines.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    l := &rep.lines[i]
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"stack\":{},\"address\":{},\"kind\":{},\"cloud\":{},\"current\":{},\"planned\":{},\"basis\":{},\"status\":{},\"error\":{}}}",
+      json.write_string(arena, l.stack),
+      json.write_string(arena, l.address),
+      json.write_string(arena, l.kind),
+      json.write_string(arena, l.cloud),
+      cost_json_opt(arena, l.has_current, l.current),
+      cost_json_opt(arena, l.has_planned, l.planned),
+      json.write_string(arena, l.basis),
+      json.write_string(arena, l.status),
+      json.write_string(arena, l.error),
+    ),
+    )
+  }
+  strings.append(arena, &b, "],\"problems\":[")
+  for i in 0..rep.problems.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, json.write_string(arena, rep.problems[i]))
+  }
+  strings.append(arena, &b, "]}\n")
+  return strings.bytes(&b)
+}

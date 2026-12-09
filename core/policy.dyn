@@ -52,6 +52,9 @@ pub struct PolicyRule {
   has_allow_only: bool,
   // `changes { forbid = [...] }`: a change rule, checked against a plan.
   change_forbid: []str,
+  // `unknown = "allow"`: values not known at policy time (refs, unresolved
+  // secrets) are skipped instead of denied.
+  unknown_allow: bool,
 }
 
 pub struct PolicySet {
@@ -101,9 +104,9 @@ pub struct PolicyChange {
 
 const ChangeActions: [6]str = ["create", "update", "replace", "destroy", "move", "drift_repair"]
 
-const RuleFields: [16]str = [
+const RuleFields: [17]str = [
   "kind", "kinds", "severity", "message", "require_props", "forbid_props", "require_values", "forbid_values",
-  "require", "forbid", "forbid_any", "stacks", "addresses", "except", "each", "changes",
+  "require", "forbid", "forbid_any", "stacks", "addresses", "except", "each", "changes", "unknown",
 ]
 
 const EachFields: [8]str = ["require_props", "forbid_props", "require_values", "forbid_values", "require", "forbid", "forbid_any", "allow_only"]
@@ -500,6 +503,16 @@ fn pol_parse_rule(arena: *mem.Arena, out: *array.Array<PolicyRule>, name: str, r
   if why.len > 0 { return strings.format(arena, "policy rule '{}': {}", name, why) }
   preds := pol_parse_preds(arena, r, false)
   if preds.error.len > 0 { return strings.format(arena, "policy rule '{}': {}", name, preds.error) }
+  unknown_allow := false
+  unk_v := dcf.get(r, "unknown")
+  if !dcf.is_missing(unk_v) {
+    unk := pol_val_to_str(arena, unk_v)
+    if bytes.equal(unk, "allow") {
+      unknown_allow = true
+    } else if !bytes.equal(unk, "deny") {
+      return strings.format(arena, "policy rule '{}': unknown must be \"deny\" (the default) or \"allow\", not '{}'", name, unk)
+    }
+  }
 
   base := PolicyRule{
     name: name,
@@ -513,6 +526,7 @@ fn pol_parse_rule(arena: *mem.Arena, out: *array.Array<PolicyRule>, name: str, r
     stacks: pol_collect_str_list(arena, dcf.get(r, "stacks")),
     addresses: pol_collect_str_list(arena, dcf.get(r, "addresses")),
     excepts: excepts,
+    unknown_allow: unknown_allow,
   }
 
   ch := dcf.get(r, "changes")
@@ -764,6 +778,101 @@ fn pol_any_expected(m: *const PolicyValueMatch, actual: str) bool {
   return false
 }
 
+// True for the text of a value dam does not know at policy time: a ref only
+// known after apply, a data source not read, or a secret it could not resolve
+// (also inside interpolated strings such as "<known after apply>/32").
+fn pol_text_unknown(t: str) bool {
+  return bytes.contains(t, "<known after ") || bytes.contains(t, UnknownMarker)
+}
+
+// True when `v` or anything inside it is not known at policy time.
+fn pol_has_unknown(v: *const dcf.Value) bool {
+  if v == nil || dcf.is_missing(v) { return false }
+  k := dcf.kind(v)
+  if k == .String { return pol_text_unknown(v.text) }
+  if k == .List || k == .Table {
+    c := v.first
+    for c != nil {
+      if pol_has_unknown(c) { return true }
+      c = c.next
+    }
+  }
+  return false
+}
+
+// What made `v` unknown, for messages: "ref.web.ip, secret.token", or
+// "a value known only after apply" when a marker names nothing.
+fn pol_unknown_refs(arena: *mem.Arena, v: *const dcf.Value) str {
+  names := array.make<str>(arena)
+  pol_collect_unknown_refs(arena, v, &names)
+  if names.items.len == 0 { return "a value known only after apply" }
+  b := strings.Builder{}
+  for i in 0..names.items.len {
+    if i > 0 { strings.append(arena, &b, ", ") }
+    strings.append(arena, &b, names.items[i])
+  }
+  return strings.bytes(&b)
+}
+
+fn pol_collect_unknown_refs(arena: *mem.Arena, v: *const dcf.Value, out: *array.Array<str>) {
+  if v == nil || dcf.is_missing(v) { return }
+  k := dcf.kind(v)
+  if k == .List || k == .Table {
+    c := v.first
+    for c != nil {
+      pol_collect_unknown_refs(arena, c, out)
+      c = c.next
+    }
+    return
+  }
+  if k != .String { return }
+  t := v.text
+  i: usize = 0
+  for i < t.len {
+    if t[i] != '<' {
+      i += 1
+      continue
+    }
+    end := i
+    for end < t.len && t[end] != '>' { end += 1 }
+    if end >= t.len { return }
+    marker := t[i..end + 1]
+    i = end + 1
+    if !pol_text_unknown(marker) { continue }
+    name: str = ""
+    for j in 0..marker.len {
+      if marker[j] == ':' && j + 2 < marker.len {
+        name = marker[j + 2..marker.len - 1]
+        break
+      }
+    }
+    if name.len == 0 { continue }
+    dup := false
+    for n in out.items {
+      if bytes.equal(n, name) { dup = true }
+    }
+    if !dup { array.push(out, name) }
+  }
+}
+
+// The known part of `v`: a list without its unknown elements; nil when `v`
+// itself (a scalar or a table) is unknown.
+fn pol_known_part(arena: *mem.Arena, v: *const dcf.Value) *const dcf.Value {
+  if !pol_has_unknown(v) { return v }
+  if dcf.kind(v) != .List { return nil }
+  out := make_list_val(arena)
+  c := v.first
+  for c != nil {
+    if !pol_has_unknown(c) { list_add(out, clone_dcf_node(arena, c)) }
+    c = c.next
+  }
+  return out
+}
+
+fn pol_unknown_msg(arena: *mem.Arena, key: str, v: *const dcf.Value) str {
+  return strings.format(arena, "property '{}' value unknown at policy time: {} (make it static, or set unknown = \"allow\" on the rule to skip unknown values)", key, pol_unknown_refs(arena, v))
+}
+
 // "" when `found` satisfies require-match `m`, else why not.
 fn pol_require_problem(arena: *mem.Arena, m: *const PolicyValueMatch, found: *const dcf.Value) str {
   if bytes.equal(m.mode, "empty") {
@@ -807,19 +916,23 @@ fn pol_forbid_hits(arena: *mem.Arena, m: *const PolicyValueMatch, found: *const 
     return "<set>"
   }
   texts := pol_texts(arena, found)
-  // A value only known after apply could be a forbidden one: fail closed.
-  for t in texts {
-    if bytes.starts_with(t, "<known after ") { return "<unknown>" }
-  }
   b := strings.Builder{}
   n: usize = 0
+  unknown := false
   for t in texts {
+    if pol_text_unknown(t) {
+      unknown = true
+      continue
+    }
     if pol_any_expected(m, t) {
       if n > 0 { strings.append(arena, &b, ", ") }
       strings.append(arena, &b, t)
       n += 1
     }
   }
+  // A value not known at policy time could be a forbidden one: the caller
+  // fails closed unless the rule allows unknowns.
+  if n == 0 && unknown { return "<unknown>" }
   return strings.bytes(&b)
 }
 
@@ -902,6 +1015,17 @@ fn pol_check_preds(arena: *mem.Arena, ctx: *PolCtx, rule: *const PolicyRule, t: 
 
   for rv in rule.require_values {
     found := pol_lookup_prop(props, rv.key)
+    // `empty`/`nonempty` on a list or table count its elements, known or not.
+    counted := rv.mode.len > 0 && (dcf.kind(found) == .List || dcf.kind(found) == .Table)
+    if pol_has_unknown(found) && !counted {
+      // Known elements that already satisfy the rule decide it; otherwise an
+      // unknown value might or might not: fail closed unless allowed.
+      known := pol_known_part(arena, found)
+      if known != nil && pol_require_problem(arena, &rv, known).len == 0 { continue }
+      if rule.unknown_allow { continue }
+      pol_push(arena, ctx, rule, t, "", pol_unknown_msg(arena, rv.key, found))
+      continue
+    }
     why := pol_require_problem(arena, &rv, found)
     if why.len == 0 { continue }
     if bytes.equal(why, "unset") {
@@ -917,10 +1041,16 @@ fn pol_check_preds(arena: *mem.Arena, ctx: *PolCtx, rule: *const PolicyRule, t: 
 
   for fv in rule.forbid_values {
     found := pol_lookup_prop(props, fv.key)
-    hits := pol_forbid_hits(arena, &fv, found)
+    hits: str = ""
+    if bytes.equal(fv.mode, "empty") && pol_has_unknown(found) && dcf.kind(found) != .List {
+      hits = "<unknown>"
+    } else {
+      hits = pol_forbid_hits(arena, &fv, found)
+    }
     if hits.len == 0 { continue }
     if bytes.equal(hits, "<unknown>") {
-      pol_push(arena, ctx, rule, t, "", strings.format(arena, "property '{}' is not known until apply, so the policy cannot rule out a forbidden value; make it static", fv.key))
+      if rule.unknown_allow { continue }
+      pol_push(arena, ctx, rule, t, "", pol_unknown_msg(arena, fv.key, found))
     } else if bytes.equal(hits, "<empty>") {
       pol_push(arena, ctx, rule, t, "", strings.format(arena, "property '{}' is empty or unset", fv.key))
     } else if bytes.equal(hits, "<set>") {
@@ -982,6 +1112,36 @@ fn pol_list_has(arena: *mem.Arena, list: *const dcf.Value, x: *const dcf.Value) 
   return false
 }
 
+// Like pol_equal, with the unknown parts of `a` matching anything: an unknown
+// scalar fits any value, and a list fits when its known elements are in `b`.
+fn pol_fits(arena: *mem.Arena, a: *const dcf.Value, b: *const dcf.Value) bool {
+  if !pol_has_unknown(a) { return pol_equal(arena, a, b) }
+  ka := dcf.kind(a)
+  if ka == .Table {
+    if b == nil || dcf.is_missing(b) || dcf.kind(b) != .Table { return false }
+    c := a.first
+    for c != nil {
+      if !pol_fits(arena, c, dcf.get(b, c.key)) { return false }
+      c = c.next
+    }
+    d := b.first
+    for d != nil {
+      if dcf.is_missing(dcf.get(a, d.key)) && !pol_is_empty(d) { return false }
+      d = d.next
+    }
+    return true
+  }
+  if ka == .List {
+    c := a.first
+    for c != nil {
+      if !pol_has_unknown(c) && !pol_list_has(arena, b, c) { return false }
+      c = c.next
+    }
+    return true
+  }
+  return true
+}
+
 fn pol_has_preds(rule: *const PolicyRule) bool {
   return rule.require_props.len > 0 || rule.forbid_props.len > 0 || rule.require_values.len > 0 || rule.forbid_values.len > 0 || rule.has_allow_only
 }
@@ -1026,6 +1186,11 @@ fn pol_check_resource(arena: *mem.Arena, ctx: *PolCtx, rule: *const PolicyRule, 
     if shown_coll != nil { array.push(&shown_items, shown_coll) }
   } else {
     if pol_excepted(arena, rule, ctx.stack, res.address, nil) { return }
+    if pol_has_unknown(coll) {
+      if rule.unknown_allow { return }
+      pol_push(arena, ctx, rule, &t, "", pol_unknown_msg(arena, rule.each_prop, coll))
+      return
+    }
     pol_push(arena, ctx, rule, &t, "", strings.format(arena, "property '{}' must be a list of items for `each`, not '{}'", rule.each_prop, pol_display_value(arena, res.sensitive, shown_props, rule.each_prop, pol_val_to_str(arena, coll))))
     return
   }
@@ -1054,6 +1219,20 @@ fn pol_check_resource(arena: *mem.Arena, ctx: *PolCtx, rule: *const PolicyRule, 
       allowed := false
       for a in rule.allow_only {
         if pol_equal(arena, item, a) { allowed = true }
+      }
+      if !allowed && pol_has_unknown(item) {
+        // An entry the item's known fields fit might be what the unknown ones
+        // resolve to: allowed when the rule allows unknowns, else unknown.
+        fits := false
+        for a in rule.allow_only {
+          if pol_fits(arena, item, a) { fits = true }
+        }
+        if fits {
+          if !rule.unknown_allow {
+            pol_push(arena, ctx, rule, &it, "", strings.format(arena, "item value unknown at policy time: {} (make it static, or set unknown = \"allow\" on the rule to skip unknown values)", pol_unknown_refs(arena, item)))
+          }
+          continue
+        }
       }
       if !allowed {
         view := item
@@ -1209,26 +1388,52 @@ pub fn evaluate_policy_for_stack(
   if exp.ok { work_stack = exp.stack }
   resolved := array.make<ResourceSpec>(arena)
   shown := array.make<*const dcf.Value>(arena)
+  unevaluated := array.make<PolicyViolation>(arena)
   for r in work_stack.resources {
     rr := r
     masked_props: *const dcf.Value = nil
     if r.props != nil {
-      ev := eval_value(arena, r.props, in_res.inputs, no_live, nil, true, false)
-      if ev.ok && ev.value != nil {
-        rr.props = ev.value
-        if ev.has_sensitive {
-          // Rules check the real values; messages show the redacted ones.
-          masked := eval_value(arena, r.props, in_res.inputs, no_live, nil, true, true)
-          masked_props = make_table_val(arena)
-          if masked.ok && masked.value != nil { masked_props = masked.value }
-        }
+      // A secret dam can't resolve here is unknown, like a ref: rules on it
+      // fail closed instead of matching the raw `${...}` text.
+      ev := eval_value_mode(arena, r.props, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !ev.ok || ev.value == nil {
+        // Rules can't be checked against props dam could not evaluate: deny.
+        array.push(
+          &unevaluated,
+          PolicyViolation{
+          rule: "prop_resolution",
+          severity: "deny",
+          stack: stack.name,
+          address: r.address,
+          kind: r.kind,
+          item: -1,
+          message: strings.format(arena, "props could not be evaluated, so no rule can be checked: {}", ev.error),
+        },
+        )
+        continue
+      }
+      rr.props = ev.value
+      if ev.has_sensitive {
+        // Rules check the real values; messages show the redacted ones.
+        masked := eval_value_mode(arena, r.props, in_res.inputs, no_live, nil, true, true, SecretsOrUnknown)
+        masked_props = make_table_val(arena)
+        if masked.ok && masked.value != nil { masked_props = masked.value }
       }
     }
     array.push(&resolved, rr)
     array.push(&shown, masked_props)
   }
   work_stack.resources = resolved.items
-  return evaluate_policy_shown(arena, &work_stack, shown.items, policy)
+  rep := evaluate_policy_shown(arena, &work_stack, shown.items, policy)
+  if unevaluated.items.len == 0 { return rep }
+  all := array.make<PolicyViolation>(arena)
+  for v in unevaluated.items { array.push(&all, v) }
+  for v in rep.violations { array.push(&all, v) }
+  rep.violations = all.items
+  rep.denies += unevaluated.items.len
+  rep.checked_resources += unevaluated.items.len
+  rep.ok = false
+  return rep
 }
 
 fn pol_location(arena: *mem.Arena, v: *const PolicyViolation) str {

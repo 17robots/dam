@@ -12,6 +12,10 @@ schemas:
     {{dcf}} schema schemas/provider.schema.dcf
     {{dcf}} schema schemas/resource.schema.dcf
     {{dcf}} schema schemas/stack.schema.dcf
+    {{dcf}} schema schemas/policy.schema.dcf
+    {{dcf}} schema schemas/prices.schema.dcf
+    {{dcf}} schema schemas/approved.schema.dcf
+    {{dcf}} schema schemas/providers/digitalocean.schema.dcf
     {{dcf}} check examples/local_stack.dcf
     {{dcf}} check examples/prod_stack.dcf
 
@@ -22,6 +26,7 @@ check:
 # Run Dyn unit tests
 test: schemas
     {{dyn}} test core
+    {{dyn}} test plugins/digitalocean
 
 # Build the dam binary and pure-Dyn provider plugins
 build:
@@ -32,6 +37,7 @@ build:
     {{dyn}} build plugins/cloudflare --output build/dam-provider-cloudflare
     {{dyn}} build plugins/aws --output build/dam-provider-aws
     {{dyn}} build plugins/gcp --output build/dam-provider-gcp
+    {{dyn}} build plugins/digitalocean --output build/dam-provider-do
     {{dyn}} build plugins/draw --output build/dam-provider-draw
     {{dyn}} build plugins/desk --output build/dam-provider-desk
     {{dyn}} build plugins/dial --output build/dam-provider-dial
@@ -48,6 +54,7 @@ release:
     {{dyn}} build plugins/cloudflare --release --output build/dam-provider-cloudflare
     {{dyn}} build plugins/aws --release --output build/dam-provider-aws
     {{dyn}} build plugins/gcp --release --output build/dam-provider-gcp
+    {{dyn}} build plugins/digitalocean --release --output build/dam-provider-do
     {{dyn}} build plugins/draw --release --output build/dam-provider-draw
     {{dyn}} build plugins/desk --release --output build/dam-provider-desk
     {{dyn}} build plugins/dial --release --output build/dam-provider-dial
@@ -64,6 +71,7 @@ install: release
     install -m 755 build/dam-provider-cloudflare ~/.local/bin/dam-provider-cloudflare
     install -m 755 build/dam-provider-aws ~/.local/bin/dam-provider-aws
     install -m 755 build/dam-provider-gcp ~/.local/bin/dam-provider-gcp
+    install -m 755 build/dam-provider-do ~/.local/bin/dam-provider-do
     install -m 755 build/dam-provider-draw ~/.local/bin/dam-provider-draw
     install -m 755 build/dam-provider-desk ~/.local/bin/dam-provider-desk
     install -m 755 build/dam-provider-dial ~/.local/bin/dam-provider-dial
@@ -82,6 +90,7 @@ fmt:
     {{dyn}} fmt plugins/cloudflare
     {{dyn}} fmt plugins/aws
     {{dyn}} fmt plugins/gcp
+    {{dyn}} fmt plugins/digitalocean
     {{dyn}} fmt plugins/draw
     {{dyn}} fmt plugins/desk
     {{dyn}} fmt plugins/dial
@@ -99,6 +108,8 @@ site:
 verify: test build
     ./scripts/smoke.sh ./build/dam
     ./scripts/smoke_v08.sh ./build/dam ./build/dam-provider-aws
+    ./scripts/smoke_policy.sh ./build/dam
+    ./scripts/smoke_digitalocean.sh ./build/dam
     ./scripts/smoke_podman_and_desk.sh ./build/dam ./build/dam-provider-podman ../desk/build/desk
 
 # End-to-end smoke of dial/desk/door/draw resources and tool versions (DAM_SMOKE_TOOLS=installed: offline)

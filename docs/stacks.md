@@ -12,6 +12,10 @@ Reference inputs, secrets, and upstream resource outputs directly inside string 
 - `${ref.<resource>.<attr>}` — output attribute from another resource (automatically adds a DAG edge!)
 - `${each.index}`, `${each.key}`, `${each.value}` — dynamic expansion variables inside `count` / `for_each` resources
 
+A literal `${` is written `$${`: `"echo $${HOME}"` renders as `echo ${HOME}`, which keeps shell
+variables in `user_data` and templates intact. An escaped `$${ref.x.y}` is text, not a
+reference, so it adds no dependency. Other `$` characters are left as they are.
+
 ## Dynamic Resources (`count`, `for_each`, `when`), `data` Sources & `moved` Blocks
 
 ```dcf
@@ -93,8 +97,8 @@ resources {
 }
 ```
 
-- **`prevent_destroy = true`**: blocks `dam destroy` or resource removal until explicitly disabled.
-- **`create_before_destroy = true`**: provisions the replacement resource before tearing down the old one. If the old one cannot be deleted, apply fails and keeps it in state as a deposed record that later applies retry (see [State](state.md)).
+- **`prevent_destroy = true`**: blocks `dam destroy`, resource removal and replacements (`--replace`, or a change the provider can only make with a new object) until explicitly disabled.
+- **`create_before_destroy = true`**: for a replacement (`-/+` in the plan: `--replace`, or a prop the provider declares it can't change in place, see [Replacements](providers.md#replacements)), provisions the new resource before tearing down the old one. If the old one cannot be deleted, apply fails and keeps it in state as a deposed record that later applies retry (see [State](state.md)).
 - **`ignore_changes = [prop]`**: suppresses diffs for externally managed properties. Ignored props keep their previously applied values, including real values of secret-bearing props. Drift that a provider reports is still repaired unless every drifted key it lists (`drifted_keys`) is ignored.
 - **`sensitive = [prop]`**: redacts values as `(sensitive)` in plan diffs (alongside automatic redaction of common secret keys like `*password*`, `*token*`, `*secret*`).
 

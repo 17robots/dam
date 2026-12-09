@@ -1,0 +1,339 @@
+// Regression tests for provider-declared replacements (GET /info), the
+// per-provider plugin environment, and typed validation of provider kinds.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+fn props_of(arena: *mem.Arena, src: str) *const dcf.Value {
+  return parse_stored_dcf(arena, src)
+}
+
+fn keys_text(arena: *mem.Arena, keys: []const str) str {
+  b := strings.Builder{}
+  for i in 0..keys.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, keys[i])
+  }
+  return strings.bytes(&b)
+}
+
+fn test_parse_provider_info_rules() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  rules := parse_provider_info(arena, "{\"provider\":\"x\",\"replace_on\":{\"x.vm\":[\"image\",{\"key\":\"ipv6\",\"from\":true,\"to\":false,\"default\":false},{\"key\":\"vpc\",\"set_only\":true},{\"key\":\"keys\",\"unordered\":true},7,{\"nokey\":1}],\"x.key\":[\"*\"]}}")
+  testing.expect(rules.len == 5, strings.format(arena, "five well-formed rules, got {}", rules.len))
+  testing.expect(bytes.equal(rules[0].kind, "x.vm") && bytes.equal(rules[0].key, "image"), "string entry")
+  testing.expect(rules[1].has_from && bytes.equal(rules[1].from_val, "true") && rules[1].has_to && bytes.equal(rules[1].to_val, "false") && rules[1].has_default, "conditional entry")
+  testing.expect(rules[2].set_only && rules[3].unordered, "flags")
+  testing.expect(rules[4].any_key && bytes.equal(rules[4].kind, "x.key"), "\"*\" entry")
+  bad: [4]str = ["", "[]", "{\"replace_on\":[]}", "not json"]
+  for b in bad {
+    testing.expect(parse_provider_info(arena, b).len == 0, strings.format(arena, "no rules from {}", b))
+  }
+}
+
+fn test_replacement_keys_rules() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  rules := parse_provider_info(arena, "{\"replace_on\":{\"x.vm\":[\"image\",{\"key\":\"monitoring\",\"default\":false},{\"key\":\"ipv6\",\"from\":true,\"to\":false,\"default\":false},{\"key\":\"vpc\",\"set_only\":true},{\"key\":\"keys\",\"unordered\":true}],\"x.key\":[\"*\"]}}")
+  no_drift: []str
+  no_ignore: []str
+  base := props_of(arena, "image = a\nname = n\nipv6 = true\nvpc = v1\nkeys = [k1, k2]\n")
+
+  // In-place changes force nothing.
+  k := replacement_keys(arena, rules, "x.vm", base, props_of(arena, "image = a\nname = m\nipv6 = true\nvpc = v1\nkeys = [k2, k1]\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 0, strings.format(arena, "rename and reordered keys stay in place, got {}", keys_text(arena, k)))
+  // A plain key.
+  k = replacement_keys(arena, rules, "x.vm", base, props_of(arena, "image = b\nname = n\nipv6 = true\nvpc = v1\nkeys = [k1, k2]\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 1 && bytes.equal(k[0], "image"), "image forces replacement")
+  // An ignored key never counts.
+  ign: [1]str = ["image"]
+  k = replacement_keys(arena, rules, "x.vm", base, props_of(arena, "image = b\nname = n\nipv6 = true\nvpc = v1\nkeys = [k1, k2]\n"), false, no_drift, ign[..])
+  testing.expect(k.len == 0, "ignore_changes keys never force replacement")
+  // Conditional: true -> false (or unset, which defaults to false) replaces; false -> true does not.
+  k = replacement_keys(arena, rules, "x.vm", base, props_of(arena, "image = a\nname = n\nvpc = v1\nkeys = [k1, k2]\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 1 && bytes.equal(k[0], "ipv6"), "ipv6 true -> unset (false) replaces")
+  k = replacement_keys(arena, rules, "x.vm", props_of(arena, "image = a\nipv6 = \"false\"\n"), props_of(arena, "image = a\nipv6 = true\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 0, "ipv6 false -> true is in place")
+  // default: unset and the default are the same value; "true" and true agree.
+  k = replacement_keys(arena, rules, "x.vm", props_of(arena, "image = a\n"), props_of(arena, "image = a\nmonitoring = false\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 0, "unset monitoring equals its default false")
+  k = replacement_keys(arena, rules, "x.vm", props_of(arena, "image = a\nmonitoring = \"true\"\n"), props_of(arena, "image = a\nmonitoring = true\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 0, "\"true\" and true are the same value")
+  k = replacement_keys(arena, rules, "x.vm", props_of(arena, "image = a\n"), props_of(arena, "image = a\nmonitoring = true\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 1 && bytes.equal(k[0], "monitoring"), "monitoring turned on replaces")
+  // set_only: adding or removing is in place, changing between values replaces.
+  k = replacement_keys(arena, rules, "x.vm", props_of(arena, "image = a\n"), props_of(arena, "image = a\nvpc = v2\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 0, "adding a set_only prop is in place")
+  k = replacement_keys(arena, rules, "x.vm", props_of(arena, "image = a\nvpc = v1\n"), props_of(arena, "image = a\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 0, "removing a set_only prop is in place")
+  k = replacement_keys(arena, rules, "x.vm", props_of(arena, "image = a\nvpc = v1\n"), props_of(arena, "image = a\nvpc = v2\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 1 && bytes.equal(k[0], "vpc"), "changing a set_only prop replaces")
+  // unordered: a different set replaces.
+  k = replacement_keys(arena, rules, "x.vm", props_of(arena, "image = a\nkeys = [k1, k2]\n"), props_of(arena, "image = a\nkeys = [k1, k3]\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 1 && bytes.equal(k[0], "keys"), "a changed key set replaces")
+  // A value only known after apply may force replacement.
+  k = replacement_keys(arena, rules, "x.vm", base, props_of(arena, "image = \"<known after apply>\"\nname = n\nipv6 = true\nvpc = v1\nkeys = [k1, k2]\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 1 && bytes.equal(k[0], "image"), "an unknown image counts as a change")
+  // Drift on a declared key replaces (unless the desired value rules it out); other kinds are untouched.
+  dk: [2]str = ["image", "name"]
+  k = replacement_keys(arena, rules, "x.vm", base, base, true, dk[..], no_ignore)
+  testing.expect(k.len == 1 && bytes.equal(k[0], "image (drifted)"), keys_text(arena, k))
+  dk6: [1]str = ["ipv6"]
+  k = replacement_keys(arena, rules, "x.vm", base, base, true, dk6[..], no_ignore)
+  testing.expect(k.len == 0, "ipv6 drift while ipv6 = true is wanted is an in-place repair")
+  k = replacement_keys(arena, rules, "x.other", base, props_of(arena, "image = z\n"), true, dk[..], no_ignore)
+  testing.expect(k.len == 0, "kinds without rules never replace")
+  // "*": every prop.
+  k = replacement_keys(arena, rules, "x.key", props_of(arena, "name = a\n"), props_of(arena, "name = a\ngrants = [g]\n"), false, no_drift, no_ignore)
+  testing.expect(k.len == 1 && bytes.equal(k[0], "grants"), "\"*\" covers added props")
+  k = replacement_keys(arena, rules, "x.key", props_of(arena, "name = a\n"), props_of(arena, "name = a\n"), true, no_drift, no_ignore)
+  testing.expect(k.len == 1, "\"*\" turns drift without key detail into a replacement")
+  testing.expect(bytes.equal(replacement_note(arena, k), "* (drifted) forces replacement"), replacement_note(arena, k))
+  two: [2]str = ["image", "region"]
+  testing.expect(bytes.equal(replacement_note(arena, two[..]), "image, region force replacement"), "plural note")
+}
+
+// The local provider stands in for a plugin: the test hands it rules as if its
+// /info had declared them, so the whole plan/apply path runs without HTTP.
+fn with_local_rules(arena: *mem.Arena, stack: *StackSpec, info: str) {
+  provs := array.make<ProviderSpec>(arena)
+  for p in stack.providers { array.push(&provs, p) }
+  array.push(&provs, ProviderSpec{ kind: "builtin", name: "local", replace_rules: parse_provider_info(arena, info) })
+  stack.providers = provs.items
+}
+
+fn exec_stack(arena: *mem.Arena, tag: str, lifecycle: str) str {
+  return strings.format(
+    arena,
+    "name = rep\nresources {{\n  job {{\n    kind = local.exec\n{}    create_cmd = [\"sh\", \"-c\", \"echo create-{} >> /tmp/dam-rep/log; echo id-{}\"]\n    destroy_cmd = [\"sh\", \"-c\", \"echo destroy >> /tmp/dam-rep/log\"]\n  }}\n}}\n",
+    lifecycle,
+    tag,
+    tag,
+  )
+}
+
+fn read_log(arena: *mem.Arena) str {
+  empty: []u8
+  return fs.read_all(arena, "/tmp/dam-rep/log", 4096) catch empty
+}
+
+const ExecInfo: str = "{\"replace_on\":{\"local.exec\":[\"create_cmd\"]}}"
+
+fn test_declared_replacement_plans_and_applies_as_replace() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all("/tmp/dam-rep") catch {}
+  _ = fs.remove("/tmp/dam-rep/log") catch {}
+  defer {
+    _ = fs.remove("/tmp/dam-rep/log") catch {}
+    _ = fs.remove("/tmp/dam-rep/plan.json") catch {}
+    _ = fs.remove_directory("/tmp/dam-rep") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  l1 := parse_stack_source(arena, exec_stack(arena, "1", ""), "rep.dcf")
+  testing.expect(l1.ok, l1.error)
+  with_local_rules(arena, &l1.stack, ExecInfo)
+  ap1 := apply_stack(arena, &store, &l1.stack, [], nil)
+  testing.expect(ap1.ok && ap1.created == 1, ap1.error)
+
+  l2 := parse_stack_source(arena, exec_stack(arena, "2", ""), "rep.dcf")
+  testing.expect(l2.ok, l2.error)
+  with_local_rules(arena, &l2.stack, ExecInfo)
+  plan := plan_stack(arena, &store, &l2.stack, [], nil)
+  testing.expect(plan.ok && plan.updates == 1 && plan.items.len == 1 && plan.items[0].replace, plan.error)
+  shown := format_plan(arena, &plan)
+  testing.expect(bytes.contains(shown, "-/+ job: replace local.exec (create_cmd forces replacement)"), shown)
+
+  // Without the provider's rules the same change is an in-place update.
+  l2_plain := parse_stack_source(arena, exec_stack(arena, "2", ""), "rep.dcf")
+  plain := plan_stack(arena, &store, &l2_plain.stack, [], nil)
+  testing.expect(plain.ok && plain.items.len == 1 && !plain.items[0].replace, "no rules: an update")
+
+  // Change policies see the replacement and block it.
+  ps := parse_policy_source(arena, "changes { forbid = [replace] }\n", "p.dcf")
+  testing.expect(ps.ok, ps.error)
+  ch := plan_policy_changes(arena, &plan)
+  testing.expect(ch.len == 1 && bytes.equal(ch[0].action, "replace"), "policy sees replace")
+  popts := EngineOptions{ change_policy: &ps }
+  denied := apply_stack_opts(arena, &store, &l2.stack, [], nil, &popts)
+  testing.expect(!denied.ok && denied.policy.denies == 1, "a forbidden replacement is refused")
+  testing.expect(bytes.equal(read_log(arena), "create-1\n"), "nothing ran")
+
+  // Saved plans record it, and a saved in-place plan does not match a replacement.
+  opts := EngineOptions{}
+  save_ok := true
+  save_plan_file(arena, "/tmp/dam-rep/plan.json", "rep.dcf", &l2.stack, &store, [], nil, "", &opts, &plan) catch { save_ok = false }
+  testing.expect(save_ok, "save_plan_file")
+  pf := load_plan_file(arena, "/tmp/dam-rep/plan.json")
+  testing.expect(pf.ok && pf.actions.len == 1 && pf.actions[0].replace, "saved plan records replace = true")
+  same := compare_plan_actions(arena, pf.actions, &plan)
+  testing.expect(same.len == 0, same)
+  stale := compare_plan_actions(arena, pf.actions, &plain)
+  testing.expect(bytes.contains(stale, "planned as a replacement but would now be an in-place change"), stale)
+
+  // prevent_destroy refuses it.
+  lp := parse_stack_source(arena, exec_stack(arena, "2", "    lifecycle { prevent_destroy = true }\n"), "rep.dcf")
+  testing.expect(lp.ok, lp.error)
+  with_local_rules(arena, &lp.stack, ExecInfo)
+  pp := plan_stack(arena, &store, &lp.stack, [], nil)
+  testing.expect(!pp.ok && bytes.contains(pp.error, "refusing to replace 'job': lifecycle.prevent_destroy is true (create_cmd forces replacement)"), pp.error)
+  apd := apply_stack(arena, &store, &lp.stack, [], nil)
+  testing.expect(!apd.ok, "apply refuses too")
+  testing.expect(bytes.equal(read_log(arena), "create-1\n"), "prevent_destroy: nothing ran")
+
+  // Apply deletes the old object first, then creates the new one.
+  ap2 := apply_stack(arena, &store, &l2.stack, [], nil)
+  testing.expect(ap2.ok && ap2.updated == 1, ap2.error)
+  testing.expect(bytes.equal(read_log(arena), "create-1\ndestroy\ncreate-2\n"), read_log(arena))
+  st := get_resource(arena, &store, "job") catch {
+    testing.expect(false, "job in state")
+    return
+  }
+  testing.expect(bytes.contains(st.props_dcf, "create-2"), "state holds the new object")
+
+  // create_before_destroy creates first.
+  lc := parse_stack_source(arena, exec_stack(arena, "3", "    lifecycle { create_before_destroy = true }\n"), "rep.dcf")
+  testing.expect(lc.ok, lc.error)
+  with_local_rules(arena, &lc.stack, ExecInfo)
+  pc := plan_stack(arena, &store, &lc.stack, [], nil)
+  testing.expect(pc.ok && pc.items.len == 1 && bytes.contains(pc.items[0].summary, "create_cmd forces replacement; create_before_destroy"), pc.items[0].summary)
+  ap3 := apply_stack(arena, &store, &lc.stack, [], nil)
+  testing.expect(ap3.ok, ap3.error)
+  testing.expect(bytes.equal(read_log(arena), "create-1\ndestroy\ncreate-2\ncreate-3\ndestroy\n"), read_log(arena))
+  settled := plan_stack(arena, &store, &lc.stack, [], nil)
+  testing.expect(settled.ok && !settled.has_changes, "plan settles after the replacement")
+}
+
+fn test_unplanned_replacement_is_still_checked() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  keys: [1]str = ["image"]
+  plan := StackPlan{ ok: true }
+  guarded := ResourceSpec{ kind: "x.vm", lifecycle: LifecycleSpec{ prevent_destroy: true } }
+  opts := EngineOptions{}
+  e := check_unplanned_replace(arena, &plan, "s", &guarded, "vm", keys[..], &opts)
+  testing.expect(bytes.contains(e, "refusing to replace 'vm': lifecycle.prevent_destroy is true (image forces replacement)"), e)
+  ps := parse_policy_source(arena, "changes { forbid = [replace] }\n", "p.dcf")
+  popts := EngineOptions{ change_policy: &ps }
+  plain := ResourceSpec{ kind: "x.vm" }
+  e = check_unplanned_replace(arena, &plan, "s", &plain, "vm", keys[..], &popts)
+  testing.expect(bytes.contains(e, "policy denied replacing 'vm'"), e)
+  e = check_unplanned_replace(arena, &plan, "s", &plain, "vm", keys[..], &opts)
+  testing.expect(e.len == 0, "no policy, no prevent_destroy: allowed")
+  items: [1]ResourcePlanItem = [ResourcePlanItem{ kind: .Update, address: "vm", replace: true }]
+  planned := StackPlan{ ok: true, items: items[..] }
+  e = check_unplanned_replace(arena, &planned, "s", &plain, "vm", keys[..], &popts)
+  testing.expect(e.len == 0, "a planned replacement was already checked against the policy")
+}
+
+fn env_has(list: []const []const u8, name: str) bool {
+  for e in list {
+    if e.len > name.len && bytes.starts_with(e, name) && e[name.len] == '=' { return true }
+  }
+  return false
+}
+
+fn test_plugin_env_is_per_provider() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  environ: [14]str = [
+    "PATH=/bin", "HOME=/h", "SECRET_THING=x",
+    "DIGITALOCEAN_TOKEN=do", "DO_API_ENDPOINT=http://x", "SPACES_ACCESS_KEY_ID=sp",
+    "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk",
+    "GOOGLE_OAUTH_ACCESS_TOKEN=g", "CLOUDSDK_CORE_PROJECT=p", "GCP_PROJECT=p2",
+    "CLOUDFLARE_API_TOKEN=cf", "DOOR_TOKEN=door", "FOO_TOKEN=foo",
+  ]
+  no_extra: []str
+  do_env := select_plugin_env(arena, "do", "dam-provider-do", no_extra, environ[..])
+  testing.expect(env_has(do_env, "DIGITALOCEAN_TOKEN") && env_has(do_env, "DO_API_ENDPOINT") && env_has(do_env, "SPACES_ACCESS_KEY_ID"), "do gets its own")
+  testing.expect(!env_has(do_env, "AWS_ACCESS_KEY_ID") && !env_has(do_env, "CLOUDFLARE_API_TOKEN") && !env_has(do_env, "GOOGLE_OAUTH_ACCESS_TOKEN"), "do gets no other cloud's")
+  testing.expect(env_has(do_env, "PATH") && env_has(do_env, "DOOR_TOKEN") && !env_has(do_env, "SECRET_THING") && !env_has(do_env, "FOO_TOKEN"), "common list only")
+
+  aws_env := select_plugin_env(arena, "aws", "dam-provider-aws", no_extra, environ[..])
+  testing.expect(env_has(aws_env, "AWS_ACCESS_KEY_ID") && env_has(aws_env, "AWS_SECRET_ACCESS_KEY"), "aws gets its own")
+  testing.expect(!env_has(aws_env, "DIGITALOCEAN_TOKEN") && !env_has(aws_env, "SPACES_ACCESS_KEY_ID") && !env_has(aws_env, "CLOUDFLARE_API_TOKEN"), "aws gets no other cloud's")
+
+  gcp_env := select_plugin_env(arena, "gcp", "dam-provider-gcp", no_extra, environ[..])
+  testing.expect(env_has(gcp_env, "GOOGLE_OAUTH_ACCESS_TOKEN") && env_has(gcp_env, "CLOUDSDK_CORE_PROJECT") && env_has(gcp_env, "GCP_PROJECT"), "gcp gets its own")
+  testing.expect(!env_has(gcp_env, "AWS_ACCESS_KEY_ID") && !env_has(gcp_env, "DIGITALOCEAN_TOKEN"), "gcp gets no other cloud's")
+
+  cf_env := select_plugin_env(arena, "cloudflare", "dam-provider-cloudflare", no_extra, environ[..])
+  testing.expect(env_has(cf_env, "CLOUDFLARE_API_TOKEN") && !env_has(cf_env, "AWS_ACCESS_KEY_ID") && !env_has(cf_env, "DIGITALOCEAN_TOKEN"), "cloudflare gets only its own")
+
+  // Third-party providers get nothing extra unless the stack names it.
+  x_env := select_plugin_env(arena, "x", "dam-provider-x", no_extra, environ[..])
+  testing.expect(!env_has(x_env, "FOO_TOKEN") && !env_has(x_env, "AWS_ACCESS_KEY_ID") && !env_has(x_env, "DIGITALOCEAN_TOKEN"), "unknown provider: common list only")
+  extra: [1]str = ["FOO_TOKEN"]
+  x2 := select_plugin_env(arena, "x", "dam-provider-x", extra[..], environ[..])
+  testing.expect(env_has(x2, "FOO_TOKEN") && !env_has(x2, "SECRET_THING"), "declared env names reach the plugin")
+  // An aliased provider still gets its binary's prefixes.
+  alias := select_plugin_env(arena, "mydo", "/opt/bin/dam-provider-do", no_extra, environ[..])
+  testing.expect(env_has(alias, "DIGITALOCEAN_TOKEN") && !env_has(alias, "AWS_ACCESS_KEY_ID"), "binary name picks the prefixes")
+
+  src := "name = envs\nproviders {\n  x {\n    kind = plugin\n    env = [\"FOO_TOKEN\"]\n  }\n}\nresources {\n  w { kind = x.widget }\n}\n"
+  l := parse_stack_source(arena, src, "envs.dcf")
+  testing.expect(l.ok, l.error)
+  p := find_provider_spec(&l.stack, "x")
+  testing.expect(p != nil && bytes.equal(p.binary, "dam-provider-x") && p.env.len == 1 && bytes.equal(p.env[0], "FOO_TOKEN"), "providers { x { kind = plugin, env = [...] } } keeps the discovered binary")
+}
+
+fn test_digitalocean_kinds_validate_typed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  good := "name = d\nresources {\n  web {\n    kind = do.droplet\n    name = web\n    region = nyc3\n    size = s-1vcpu-1gb\n    image = ubuntu-24-04-x64\n    user_data = \"#!/bin/sh\"\n  }\n  fw {\n    kind = do.firewall\n    name = fw\n    inbound_rules = [{ protocol = tcp, ports = \"22\", source_addresses = [\"10.0.0.0/8\"] }]\n  }\n}\n"
+  lg := parse_stack_source(arena, good, "d.dcf")
+  testing.expect(lg.ok, lg.error)
+  typo := "name = d\nresources {\n  web {\n    kind = do.droplet\n    name = web\n    region = nyc3\n    size = s-1vcpu-1gb\n    image = ubuntu-24-04-x64\n    user_dat = \"#!/bin/sh\"\n  }\n}\n"
+  lt := parse_stack_source(arena, typo, "d.dcf")
+  testing.expect(!lt.ok && bytes.contains(lt.error, "resources.web.user_dat") && bytes.contains(lt.error, "no rule for key"), lt.error)
+  fw_typo := "name = d\nresources {\n  fw {\n    kind = do.firewall\n    name = fw\n    inbound = [{ protocol = tcp, ports = \"22\" }]\n  }\n}\n"
+  lf := parse_stack_source(arena, fw_typo, "d.dcf")
+  testing.expect(!lf.ok && bytes.contains(lf.error, "resources.fw.inbound"), lf.error)
+}
+
+const AcmeSchemaScript: str = "#!/bin/sh\nif [ \"$1\" = --schema ]; then\ncat <<'X'\ntype AcmeWidget = {\n  /// A widget.\n  kind: \"acme.widget\"\n  size: u32\n  color?: string\n}\nX\nfi\n"
+
+fn test_third_party_kinds_validate_against_published_schema() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all("/tmp/dam-acme") catch {}
+  defer {
+    _ = fs.remove("/tmp/dam-acme/dam-provider-acme") catch {}
+    _ = fs.remove_directory("/tmp/dam-acme") catch {}
+  }
+  good := "name = a\nresources {\n  w {\n    kind = acme.widget\n    size = 3\n  }\n}\n"
+  typo := "name = a\nresources {\n  w {\n    kind = acme.widget\n    size = 3\n    colour = red\n  }\n}\n"
+  // No binary: generic validation.
+  ln := parse_stack_source(arena, typo, "/tmp/dam-acme/stack.dcf")
+  testing.expect(ln.ok, "without a provider binary the kind stays generic")
+
+  wrote := true
+  _ = fs.remove("/tmp/dam-acme/dam-provider-acme") catch {}
+  f := fs.create_private_executable("/tmp/dam-acme/dam-provider-acme") catch {
+    testing.expect(false, "create fake provider")
+    return
+  }
+  fs.write(&f, AcmeSchemaScript) catch { wrote = false }
+  fs.close(&f)
+  testing.expect(wrote, "write fake provider")
+  lg := parse_stack_source(arena, good, "/tmp/dam-acme/stack.dcf")
+  testing.expect(lg.ok, lg.error)
+  lt := parse_stack_source(arena, typo, "/tmp/dam-acme/stack.dcf")
+  testing.expect(!lt.ok && bytes.contains(lt.error, "resources.w.colour"), lt.error)
+  lm := parse_stack_source(arena, "name = a\nresources {\n  w { kind = acme.widget }\n}\n", "/tmp/dam-acme/stack.dcf")
+  testing.expect(!lm.ok && bytes.contains(lm.error, "size"), lm.error)
+
+  testing.expect(compile_plugin_schema(arena, "acme", "") == nil, "no schema: generic")
+  testing.expect(compile_plugin_schema(arena, "acme", "type Broken = {\n  kind: \"acme.x\"\n  size: nosuchtype\n}\n") == nil, "a schema that does not compile: generic")
+}

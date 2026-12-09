@@ -1,0 +1,296 @@
+// Provider-declared replacements.
+//
+// A provider answers `GET /info` with the props whose change cannot be applied
+// in place, per resource kind:
+//
+//   {"replace_on": {"do.droplet": ["image", "region",
+//                                  {"key": "ipv6", "from": true, "to": false, "default": false}]}}
+//
+// A string entry names a top-level prop: any change of it forces replacement.
+// "*" means every prop. An object entry narrows that down:
+//   key       the prop (required)
+//   default   the value an unset prop stands for (so unset -> default is no change)
+//   from, to  only a change from this value and/or to this value forces replacement
+//   set_only  adding or removing the prop never forces replacement, only a change
+//             between two set values (for props the provider fills in itself)
+//   unordered compare lists as sets (reordering is not a change)
+// The engine plans such an update as a replacement (`-/+`), so
+// lifecycle.prevent_destroy, create_before_destroy, saved plans and change
+// policies all see it. A provider without /info (404, or an older provider)
+// has no rules: every change stays an update.
+
+use "core/bytes"
+use "core/sort"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use dcf "../deps/dcf"
+
+pub struct ReplaceRule {
+  kind: str,
+  key: str,
+  // "*": any prop.
+  any_key: bool,
+  has_default: bool,
+  default_val: str,
+  has_from: bool,
+  from_val: str,
+  has_to: bool,
+  to_val: str,
+  set_only: bool,
+  unordered: bool,
+}
+
+// Text of a JSON scalar as the rules compare it ("true", "false", "22", "x").
+fn json_scalar_text(arena: *mem.Arena, v: *const json.Value, ok: *bool) str {
+  if json.is_bool(v) {
+    if v.boolean { return "true" }
+    return "false"
+  }
+  if json.is_string(v) { return v.text }
+  if v != nil && v.kind == .Number { return strings.clone(arena, v.text) }
+  ok.* = false
+  return ""
+}
+
+// Parses a provider's `/info` JSON body into replacement rules. Malformed
+// entries are skipped; a body that is not a JSON object yields no rules.
+pub fn parse_provider_info(arena: *mem.Arena, body: str) []ReplaceRule {
+  out := array.make<ReplaceRule>(arena)
+  parsed := json.parse(arena, body) catch { return out.items }
+  if !json.is_object(parsed) { return out.items }
+  ro := json.object_get(parsed, "replace_on")
+  if !json.is_object(ro) { return out.items }
+  kind_v := ro.first
+  for kind_v != nil {
+    if kind_v.key.len > 0 && json.is_array(kind_v) {
+      it := kind_v.first
+      for it != nil {
+        r := ReplaceRule{ kind: strings.clone(arena, kind_v.key) }
+        good := true
+        if json.is_string(it) {
+          r.key = strings.clone(arena, it.text)
+        } else if json.is_object(it) {
+          kv := json.object_get(it, "key")
+          if json.is_string(kv) { r.key = strings.clone(arena, kv.text) }
+          dv := json.object_get(it, "default")
+          if dv != nil && dv.kind != .Missing && dv.kind != .Null {
+            r.has_default = true
+            r.default_val = json_scalar_text(arena, dv, &good)
+          }
+          fv := json.object_get(it, "from")
+          if fv != nil && fv.kind != .Missing && fv.kind != .Null {
+            r.has_from = true
+            r.from_val = json_scalar_text(arena, fv, &good)
+          }
+          tv := json.object_get(it, "to")
+          if tv != nil && tv.kind != .Missing && tv.kind != .Null {
+            r.has_to = true
+            r.to_val = json_scalar_text(arena, tv, &good)
+          }
+          so := json.object_get(it, "set_only")
+          if json.is_bool(so) { r.set_only = so.boolean }
+          uo := json.object_get(it, "unordered")
+          if json.is_bool(uo) { r.unordered = uo.boolean }
+        } else {
+          good = false
+        }
+        if r.key.len == 0 { good = false }
+        if bytes.equal(r.key, "*") { r.any_key = true }
+        if good { array.push(&out, r) }
+        it = it.next
+      }
+    }
+    kind_v = kind_v.next
+  }
+  return out.items
+}
+
+// Asks an `http` provider for its replacement rules (`GET /info`). Any failure
+// (unreachable, non-2xx, not JSON) means no rules.
+pub fn fetch_provider_info(arena: *mem.Arena, prov: *const ProviderSpec) []ReplaceRule {
+  none: []ReplaceRule
+  if !bytes.equal(prov.kind, "http") { return none }
+  ep := parse_http_endpoint(prov.endpoint)
+  if !ep.ok { return none }
+  addr_str := strings.format(arena, "{}:{}", ep.host, ep.port)
+  sock_addr := socket.parse_ipv4(addr_str) catch { return none }
+  conn := net.connect_tcp_ipv4(&sock_addr) catch { return none }
+  defer net.connection_close(&conn)
+  target := strings.format(arena, "{}/info", ep.prefix)
+  resp := http.client_do_connection(arena, &conn, "GET", target, addr_str, "") catch { return none }
+  if resp.status < 200 || resp.status >= 300 { return none }
+  return parse_provider_info(arena, resp.body)
+}
+
+fn rule_str_less(a: str, b: str) bool {
+  n := a.len
+  if b.len < n { n = b.len }
+  for i in 0..n {
+    if a[i] != b[i] { return a[i] < b[i] }
+  }
+  return a.len < b.len
+}
+
+const UnsetText: str = "\x00unset"
+
+// The comparable text of a prop value: scalars by their text (so `true` and
+// "true", 22 and "22" agree), lists in order or as a sorted set, tables in
+// canonical DCF form. A missing prop is UnsetText.
+fn rule_value_text(arena: *mem.Arena, v: *const dcf.Value, unordered: bool) str {
+  if v == nil || dcf.is_missing(v) { return UnsetText }
+  case dcf.kind(v) {
+    .String => return v.text
+    .Bool => {
+      if v.boolean { return "true" }
+      return "false"
+    }
+    .List => {
+      items := array.make<str>(arena)
+      it := v.first
+      for it != nil {
+        array.push(&items, rule_value_text(arena, it, unordered))
+        it = it.next
+      }
+      if unordered { sort.sort_by(items.items, rule_str_less) }
+      b := strings.Builder{}
+      strings.append(arena, &b, "[")
+      for i in 0..items.items.len {
+        if i > 0 { strings.append(arena, &b, "\x1f") }
+        strings.append(arena, &b, items.items[i])
+      }
+      strings.append(arena, &b, "]")
+      return strings.bytes(&b)
+    }
+    _ => return format_inline_val(arena, v)
+  }
+}
+
+fn rule_value(arena: *mem.Arena, r: *const ReplaceRule, props: *const dcf.Value, key: str) str {
+  t := rule_value_text(arena, dcf.get(props, key), r.unordered)
+  if bytes.equal(t, UnsetText) && r.has_default { return r.default_val }
+  return t
+}
+
+fn rule_unset(t: str) bool {
+  return t.len == 0 || bytes.equal(t, UnsetText)
+}
+
+// Whether changing `key` from `old_props` to `new_props` forces replacement under `r`.
+fn rule_forces(arena: *mem.Arena, r: *const ReplaceRule, key: str, old_props: *const dcf.Value, new_props: *const dcf.Value) bool {
+  o := rule_value(arena, r, old_props, key)
+  n := rule_value(arena, r, new_props, key)
+  if bytes.equal(o, n) { return false }
+  if r.set_only && (rule_unset(o) || rule_unset(n)) { return false }
+  if r.has_from && !bytes.equal(o, r.from_val) { return false }
+  if r.has_to && !bytes.equal(n, r.to_val) { return false }
+  return true
+}
+
+// Whether drift of `key` forces replacement under `r`: the live value is
+// unknown here, so only the desired side (`to`, `set_only`) can rule it out.
+fn rule_forces_on_drift(arena: *mem.Arena, r: *const ReplaceRule, key: str, new_props: *const dcf.Value) bool {
+  n := rule_value(arena, r, new_props, key)
+  if r.set_only && rule_unset(n) { return false }
+  if r.has_to && !bytes.equal(n, r.to_val) { return false }
+  return true
+}
+
+fn push_unique(list: *array.Array<str>, s: str) {
+  for x in list.items {
+    if bytes.equal(x, s) { return }
+  }
+  array.push(list, s)
+}
+
+fn rules_for_kind(rules: []const ReplaceRule, kind: str) bool {
+  for r in rules {
+    if bytes.equal(r.kind, kind) { return true }
+  }
+  return false
+}
+
+// The props whose change (old -> new) or drift forces `kind` to be replaced,
+// in the order the rules name them. Drifted keys are reported as
+// "<key> (drifted)"; keys in `ignore` never count. Empty: an in-place update.
+pub fn replacement_keys(
+  arena: *mem.Arena,
+  rules: []const ReplaceRule,
+  kind: str,
+  old_props: *const dcf.Value,
+  new_props: *const dcf.Value,
+  drifted: bool,
+  drifted_keys: []const str,
+  ignore: []const str,
+) []str {
+  out := array.make<str>(arena)
+  if !rules_for_kind(rules, kind) { return out.items }
+  for ri in 0..rules.len {
+    r := &rules[ri]
+    if !bytes.equal(r.kind, kind) { continue }
+    if r.any_key {
+      // Every key on either side.
+      nc: *const dcf.Value = nil
+      if dcf.kind(new_props) == .Table { nc = new_props.first }
+      for nc != nil {
+        if !str_in_slice(ignore, nc.key) && rule_forces(arena, r, nc.key, old_props, new_props) { push_unique(&out, nc.key) }
+        nc = nc.next
+      }
+      oc: *const dcf.Value = nil
+      if dcf.kind(old_props) == .Table { oc = old_props.first }
+      for oc != nil {
+        if !str_in_slice(ignore, oc.key) && rule_forces(arena, r, oc.key, old_props, new_props) { push_unique(&out, oc.key) }
+        oc = oc.next
+      }
+    } else if !str_in_slice(ignore, r.key) && rule_forces(arena, r, r.key, old_props, new_props) {
+      push_unique(&out, r.key)
+    }
+  }
+  if drifted {
+    if drifted_keys.len == 0 {
+      // Drift with no per-key detail: only a "*" rule can tell it needs a new object.
+      for r in rules {
+        if bytes.equal(r.kind, kind) && r.any_key {
+          push_unique(&out, "* (drifted)")
+          break
+        }
+      }
+    }
+    for dk in drifted_keys {
+      if str_in_slice(ignore, dk) { continue }
+      for ri in 0..rules.len {
+        r := &rules[ri]
+        if !bytes.equal(r.kind, kind) { continue }
+        if !r.any_key && !bytes.equal(r.key, dk) { continue }
+        if rule_forces_on_drift(arena, r, dk, new_props) {
+          push_unique(&out, strings.format(arena, "{} (drifted)", dk))
+          break
+        }
+      }
+    }
+  }
+  return out.items
+}
+
+// The rules of the provider that manages `provider_name`.
+pub fn provider_replace_rules(stack: *const StackSpec, provider_name: str) []ReplaceRule {
+  none: []ReplaceRule
+  p := find_provider_spec(stack, provider_name)
+  if p == nil { return none }
+  return p.replace_rules
+}
+
+// "image forces replacement" / "image, region force replacement".
+pub fn replacement_note(arena: *mem.Arena, keys: []const str) str {
+  b := strings.Builder{}
+  for i in 0..keys.len {
+    if i > 0 { strings.append(arena, &b, ", ") }
+    strings.append(arena, &b, keys[i])
+  }
+  if keys.len == 1 { strings.append(arena, &b, " forces replacement") } else { strings.append(arena, &b, " force replacement") }
+  return strings.bytes(&b)
+}

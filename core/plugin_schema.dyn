@@ -1,0 +1,199 @@
+// Typed validation of third-party provider resources.
+//
+// The providers that ship with dam have their schemas embedded in the stack
+// schema (schemas/resource.schema.dcf). For any other provider, dam asks its
+// plugin binary for `--schema` and checks that provider's resources against
+// the types it publishes. A provider without a binary, without a schema or
+// with one that does not compile keeps the open `GenericResource` validation.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use "std/time"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+// Providers whose resource types are part of the embedded stack schema.
+const EmbeddedProviders: [11]str = ["local", "aws", "gcp", "cloudflare", "podman", "ssh", "draw", "desk", "dial", "door", "do"]
+
+fn schema_ident_char(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn schema_name_seen(list: []const str, target: str) bool {
+  for item in list {
+    if bytes.equal(item, target) { return true }
+  }
+  return false
+}
+
+// Injects `use ../resource_meta.schema.dcf` into each `type <Name> = {` block that does not
+// already inherit `resource_meta.schema.dcf`, so third-party `--schema` plugins stay concise.
+pub fn normalize_provider_schema(arena: *mem.Arena, src: []const u8) str {
+  if bytes.contains(src, "resource_meta.schema.dcf") { return src }
+  out := strings.Builder{}
+  start: usize = 0
+  for start < src.len {
+    nl := start
+    for nl < src.len && src[nl] != '\n' { nl += 1 }
+    line := src[start..nl]
+    trimmed := trim_ascii(line)
+    strings.append(arena, &out, line)
+    if nl < src.len { strings.append(arena, &out, "\n") }
+    if bytes.starts_with(trimmed, "type ") && bytes.ends_with(trimmed, "{") && bytes.contains(trimmed, "=") {
+      strings.append(arena, &out, "  use ../resource_meta.schema.dcf\n")
+    }
+    if nl >= src.len { break }
+    start = nl + 1
+  }
+  return strings.bytes(&out)
+}
+
+// Extracts top-level `type <Name> = { ... kind: "..." ... }` names from a provider schema file.
+pub fn extract_resource_type_names(arena: *mem.Arena, src: []const u8, out: *array.Array<str>) {
+  cur_name: str = ""
+  in_block := false
+  depth: usize = 0
+  has_kind_lit := false
+  start: usize = 0
+  for start < src.len {
+    nl := start
+    for nl < src.len && src[nl] != '\n' { nl += 1 }
+    line := src[start..nl]
+    trimmed := trim_ascii(line)
+    if !in_block && bytes.starts_with(trimmed, "type ") && bytes.contains(trimmed, "=") && bytes.contains(trimmed, "{") {
+      rest := trim_ascii(trimmed[5..])
+      end_id: usize = 0
+      for end_id < rest.len && schema_ident_char(rest[end_id]) { end_id += 1 }
+      if end_id > 0 {
+        cur_name = rest[..end_id]
+        in_block = true
+        depth = 0
+        has_kind_lit = false
+      }
+    }
+    if in_block {
+      if bytes.starts_with(trimmed, "kind:") && bytes.contains(trimmed, "\"") {
+        has_kind_lit = true
+      }
+      for c in line {
+        if c == '{' { depth += 1 }
+        if c == '}' && depth > 0 { depth -= 1 }
+      }
+      if depth == 0 {
+        if has_kind_lit && cur_name.len > 0 && !schema_name_seen(out.items, cur_name) {
+          array.push(out, cur_name)
+        }
+        in_block = false
+        cur_name = ""
+        has_kind_lit = false
+      }
+    }
+    if nl >= src.len { break }
+    start = nl + 1
+  }
+}
+
+struct PluginSchemaLoader {
+  prov: str,
+  src: str,
+}
+
+fn plugin_schema_loader_fn(arena: *mem.Arena, user: rawptr, _base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
+  l := #cast(*PluginSchemaLoader, user)
+  if bytes.ends_with(import_path, "resource_meta.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.ResourceMetaSchemaSrc, resolved_path: "embedded/resource_meta.schema.dcf" }
+  }
+  want := strings.format(arena, "providers/{}.schema.dcf", l.prov)
+  if bytes.ends_with(import_path, want) {
+    return dcf.SchemaLoadResult{ ok: true, source: l.src, resolved_path: strings.format(arena, "dam-provider-{} --schema", l.prov) }
+  }
+  return dcf.SchemaLoadResult{ ok: false, resolved_path: import_path, error_message: strings.format(arena, "unknown schema '{}'", import_path) }
+}
+
+// A schema that types `resources` with the provider's published types (and
+// accepts anything else), or nil when the published schema is unusable.
+pub fn compile_plugin_schema(arena: *mem.Arena, prov: str, published: str) *const dcf.Schema {
+  if published.len == 0 || !bytes.contains(published, "type ") || !bytes.contains(published, "kind:") { return nil }
+  src := normalize_provider_schema(arena, published)
+  names := array.make<str>(arena)
+  extract_resource_type_names(arena, src, &names)
+  if names.items.len == 0 { return nil }
+  syn := strings.Builder{}
+  strings.append(arena, &syn, strings.format(arena, "use ./providers/{}.schema.dcf\n", prov))
+  strings.append(arena, &syn, "type GenericResource = {\n  use ./resource_meta.schema.dcf\n  kind: string min 1 max 128\n  ...: any\n}\n")
+  strings.append(arena, &syn, "type PluginResourceDecl = ")
+  for n in names.items {
+    strings.append(arena, &syn, n)
+    strings.append(arena, &syn, " | ")
+  }
+  strings.append(arena, &syn, "GenericResource\nresources?: map { PluginResourceDecl }\n...: any\n")
+  l := PluginSchemaLoader{ prov: prov, src: src }
+  loader := dcf.SchemaLoader{ load: plugin_schema_loader_fn, user: #cast(rawptr, &l) }
+  prob: dcf.Problem
+  _ = prob
+  no: *const dcf.Schema = nil
+  sch := dcf.schema_with_loader(arena, strings.bytes(&syn), "embedded/plugin.schema.dcf", &loader, &prob) catch no
+  return sch
+}
+
+// Runs `<binary> --schema` (2 s at most). "" when it fails or prints nothing.
+fn plugin_published_schema(arena: *mem.Arena, exe: str) str {
+  argv: [2][]const u8 = [exe, "--schema"]
+  cap := process.capture(
+    arena,
+    exe,
+    argv[..],
+    process.Options{ group: true },
+    process.CaptureOptions{ timeout: 2 * time.Second, output_limit: 512 * 1024, error_limit: 16 * 1024 },
+  ) catch { return "" }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 { return "" }
+  return trim_ascii(cap.output)
+}
+
+fn kind_provider(kind: str) str {
+  for i in 0..kind.len {
+    if kind[i] == '.' { return kind[..i] }
+  }
+  return ""
+}
+
+// Checks `raw_val` (a parsed stack) against the published schemas of the
+// third-party providers its resources use. "" when every check passes or no
+// provider publishes a usable schema; otherwise the problems, one per line.
+pub fn check_plugin_resource_schemas(arena: *mem.Arena, raw_val: *const dcf.Value, stack: *const StackSpec) str {
+  res_v := dcf.get(raw_val, "resources")
+  if dcf.kind(res_v) != .Table { return "" }
+  seen := array.make<str>(arena)
+  b := strings.Builder{}
+  count: usize = 0
+  rc := res_v.first
+  for rc != nil {
+    kv := dcf.get(rc, "kind")
+    prov: str = ""
+    if dcf.kind(kv) == .String { prov = kind_provider(kv.text) }
+    rc = rc.next
+    if prov.len == 0 || schema_name_seen(EmbeddedProviders[..], prov) || schema_name_seen(seen.items, prov) { continue }
+    array.push(&seen, prov)
+    binary: str = strings.format(arena, "dam-provider-{}", prov)
+    declared := find_provider_spec(stack, prov)
+    if declared != nil {
+      // A declared HTTP endpoint has no binary to ask.
+      if !bytes.equal(declared.kind, "plugin") { continue }
+      if declared.binary.len > 0 { binary = declared.binary }
+    }
+    exe := resolve_plugin_binary(arena, stack.base_dir, binary)
+    if exe.len == 0 { continue }
+    sch := compile_plugin_schema(arena, prov, plugin_published_schema(arena, exe))
+    if sch == nil { continue }
+    problems := dcf.check_all(arena, raw_val, sch)
+    for i in 0..problems.len {
+      if count > 0 { strings.append(arena, &b, "\n") }
+      strings.append(arena, &b, dcf.describe(arena, &problems[i]))
+      count += 1
+    }
+  }
+  return strings.bytes(&b)
+}

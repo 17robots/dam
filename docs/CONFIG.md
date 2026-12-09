@@ -10,7 +10,7 @@ Install `dam`'s core + provider schemas once:
 ```bash
 dam schemas
 # -> writes ~/.dam/schemas/{stack,input,provider,resource,policy,prices,approved}.schema.dcf
-# -> writes ~/.dam/schemas/providers/{podman,aws,gcp,cloudflare,ssh}.schema.dcf
+# -> writes ~/.dam/schemas/providers/{podman,aws,gcp,do,cloudflare,ssh}.schema.dcf
 ```
 
 Add `//@schema` on line 1 (added automatically by `dam init`):
@@ -100,8 +100,28 @@ Reads `GCP_ACCESS_TOKEN` (and optional `api_base` for emulators/tests).
 | **`gcp.compute_instance`** | `project`, `zone`, `name`, `machine_type` (`e2-small`), `image?`, `desk_server?`, `desk_token?`, `desk_labels?`, `api_base?` | `name`, `zone`, `project`, `ip` |
 | **`gcp.sql_instance`** | `project`, `name`, `region`, `database_version` (`POSTGRES_16`), `tier` (`db-f1-micro`), `api_base?` | `name`, `region`, `connection_name` |
 
+### `dam-provider-do`
+
+Takes a `token` prop or `DIGITALOCEAN_TOKEN`, and an optional `endpoint` prop or `DO_API_ENDPOINT`. Spaces buckets take `spaces_access_key_id` / `spaces_secret_access_key` props or `SPACES_ACCESS_KEY_ID` / `SPACES_SECRET_ACCESS_KEY`.
+
+An auto-launched `dam-provider-do` gets dam's `DIGITALOCEAN_*`, `DO_*` and `SPACES_*` variables (each bundled cloud plugin gets only its own cloud's; see [providers.md](providers.md#credentials-from-the-environment)). Changes a kind can't make in place, such as a new droplet `image` or `user_data`, are planned as replacements (`-/+`); see [providers.md](providers.md#replacements).
+
+| Kind | Key Props | Outputs |
+|---|---|---|
+| **`do.project`** | `name`, `description?`, `purpose?`, `environment?`, `is_default?` | `id`, `urn`, `name` |
+| **`do.project_resources`** | `project_id` (or `project`), `resources` | `project_id`, `resources` |
+| **`do.vpc`** | `name`, `region`, `ip_range?`, `description?` | `id`, `urn`, `ip_range` |
+| **`do.tag`** | `name` | `name`, `urn` |
+| **`do.firewall`** | `name`, `tags?`, `droplet_ids?`, `inbound_rules?`, `outbound_rules?` | `id`, `status` |
+| **`do.droplet`** | `name`, `region`, `size`, `image`, `vpc_uuid?`, `ssh_keys?`, `tags?`, `user_data?`, `monitoring?`, `ipv6?`, `backups?`, `allow_resize?`, `graceful_shutdown?` | `id`, `urn`, `ipv4_address`, `ipv4_address_private`, `ipv6_address` |
+| **`do.reserved_ip`** | `region` | `ip_address`, `urn` |
+| **`do.reserved_ip_assignment`** | `ip_address`, `droplet_id` | `ip_address`, `droplet_id` |
+| **`do.spaces_bucket`** | `name`, `region`, `acl?`, `versioning?`, `lifecycle_rules?` | `name`, `urn`, `endpoint`, `bucket_domain_name` |
+| **`do.spaces_key`** | `name`, `grants?` | `access_key`; `secret_key` (ephemeral) |
+| **`do.ssh_key`** (data) | `name?`, `fingerprint?` | `id`, `fingerprint`, `public_key` |
+
 ### `dam-provider-cloudflare` & `dam-provider-ssh`
-- **`cloudflare.dns_record`**: `zone_id`, `name`, `type`, `content`, `proxied?`, `ttl?` (reads `CLOUDFLARE_API_TOKEN`).
+- **`cloudflare.dns_record`**: `zone_id`, `name`, `type`, `content`, `proxied?`, `ttl?`, `api_token?` (default: `CLOUDFLARE_API_TOKEN`).
 - **`ssh.exec`**: `host`, `user`, `cmd`, `key?`.
 - **`ssh.desk_agent`**: `host`, `user`, `node_name`, `desk_server`, `desk_token`, `key?` (bootstraps a `desk agent` worker over SSH).
 
@@ -157,10 +177,12 @@ dam plan <stack.dcf> [--out plan.json] [--json] [--detailed-exitcode] [--target 
 dam drift <stack.dcf> [--json] [--var k=v]      # Read-only CI drift audit (exits 2 on drift)
 dam apply <stack.dcf|plan.json> [--target ADDR] [--replace ADDR]
 dam refresh <stack.dcf>                         # Refresh state from live providers
-dam destroy <stack.dcf> [--target ADDR]         # Reverse-DAG parallel destroy
+dam destroy <stack.dcf> [--target ADDR] [--policy p.dcf]  # Reverse-DAG parallel destroy
 dam output [name] [--dcf]                       # Print outputs (or valid .dcf)
 dam import <stack.dcf> <addr> <id> [--generate] # Adopt live resource (+ emit typed DCF)
-dam state list|show|mv|rm|pull|push|force-unlock
+dam state list|show|mv|rm|force-unlock
+dam state pull <stack.dcf> [--out FILE|-]       # Copy remote state (S3 or --pg-url) locally
+dam state push <stack.dcf> FILE [--force]      # Upload a state file, lock held
 dam workspace show|list|new|select|delete [name]
 dam history                                     # View past apply/refresh/destroy runs
 dam secret set|get|list|rm ...                  # AEAD-encrypted stack secrets

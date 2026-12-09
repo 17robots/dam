@@ -1,9 +1,19 @@
 // dam-provider-door: Pure-Dyn HTTP Provider Plugin for `dam`.
 // Declaratively runs & configures the `door` zero-trust access gateway right inside `dam`'s DAG:
-//   - door.server (host?, bind?, port?, tunnel_port?, ui?, dev?, config?, dial_addr?, admin_token?, state?, version?)
-//   - door.target (server?, token?, name, protocol?, address, description?, allowed_roles?, require_approval?, record_session?, max_session_secs?)
+//   - door.server (host?, bind?, port?, tunnel_port?, connector_port?, tls_cert?, tls_key?, ui?, dev?, config?,
+//                  dial_addr?, admin_token?, state?, version?) -> addr, ui_url, connector_addr, tls_pin, ...
+//   - door.target (server?, token?, ca?, pin?, name, protocol?, address, via?, description?, allowed_roles?,
+//                  require_approval?, record_session?, max_session_secs?)
+//   - door.connector (server?, token?, ca?, pin?, name, description?, rotate?) -> the connector's `dcn_`
+//                  token ONLY in ephemeral_outputs (`token`): never in dam's plain state
+//
+// door 0.4.0 added outbound connectors and TLS. The door.server flags for them (--tls-cert,
+// --tls-key, --connector-port) are version-gated (service_host gate_error): an older door
+// gets none of them and the apply fails with a clear error, rather than silently serving
+// plain HTTP. door.target `via` and door.connector check the gateway for the connectors API.
 
 use "core/bytes"
+use "core/crypto/sha256"
 use "core/io"
 use "core/parse"
 use "heap/container/array"
@@ -27,9 +37,18 @@ struct DoorProviderApp {
 
 const ProviderSchema: []const u8 = schemas.DoorProviderSchemaSrc
 
-door_routes: [6]http.Route<DoorProviderApp> = [
+// Props whose change cannot be applied in place, per kind (`GET /info`, see dam's
+// core/replace.dyn). A connector's token can only be minted again by revoking it and
+// creating it anew, which is what a replacement does (delete revokes, create mints).
+const ProviderInfo: []const u8 = "{\"provider\":\"door\",\"replace_on\":{\"door.connector\":[\"name\",\"server\",\"rotate\"]}}"
+
+// The first door release with connectors and TLS.
+const ConnectorsSince: str = "0.4.0"
+
+door_routes: [7]http.Route<DoorProviderApp> = [
   http.get("/health", handle_health),
   http.get("/schema", handle_schema),
+  http.get("/info", handle_info),
   http.post("/read", handle_read),
   http.post("/create", handle_create),
   http.post("/update", handle_update),
@@ -51,30 +70,169 @@ fn env_str(arena: *mem.Arena, k: str, fallback: str) str {
   return fallback
 }
 
+// --- Gateway API client ---
+
+// Where a door.target / door.connector talks to the gateway, and how it checks its TLS.
+struct DoorClient {
+  server: str,
+  token: str,
+  tls: ApiTlsOpts,
+  error: str,
+}
+
+fn resolve_door_server(arena: *mem.Arena, props: *const json.Value) str {
+  s := svc.prop_str(arena, props, "server", "")
+  if s.len > 0 { return s }
+  return env_str(arena, "DOOR_ADDR", "http://127.0.0.1:9200")
+}
+
+fn resolve_door_token(arena: *mem.Arena, props: *const json.Value) str {
+  t := svc.prop_str(arena, props, "token", "")
+  if t.len > 0 { return t }
+  return env_str(arena, "DOOR_TOKEN", "")
+}
+
+// The gateway client for `props`: server and admin token (props or DOOR_ADDR / DOOR_TOKEN),
+// and the TLS checks (props `ca` / `pin`, or DOOR_CA / DOOR_PIN). `error` is set when they
+// are unusable: a malformed pin, a missing CA file, or `ca`/`pin` on a plain http:// server
+// (which would send the admin token in the clear while the stack asks for a checked TLS).
+fn door_client(arena: *mem.Arena, base_dir: str, props: *const json.Value) DoorClient {
+  c := DoorClient{ server: resolve_door_server(arena, props), token: resolve_door_token(arena, props) }
+  ca_prop := svc.prop_str(arena, props, "ca", "")
+  pin_prop := svc.prop_str(arena, props, "pin", "")
+  ca := ca_prop
+  if ca.len > 0 {
+    ca = svc.resolve_rel(arena, base_dir, ca)
+  } else {
+    ca = env_str(arena, "DOOR_CA", "")
+  }
+  pin := pin_prop
+  if pin.len == 0 { pin = env_str(arena, "DOOR_PIN", "") }
+  https := bytes.starts_with(c.server, "https://")
+  if (ca_prop.len > 0 || pin_prop.len > 0) && !https {
+    c.error = strings.format(arena, "props.ca and props.pin need an https:// server (props.server is '{}'); serve door with TLS (door.server tls_cert/tls_key) and use its addr", c.server)
+    return c
+  }
+  c.tls.ca_file = ca
+  if pin.len > 0 && !parse_pin(&c.tls, pin) {
+    c.error = "props.pin (or DOOR_PIN) must be sha256:<64 hex digits>, the SHA-256 of the gateway certificate's public key (door.server's tls_pin output)"
+    return c
+  }
+  if https && ca.len > 0 && !fs.exists(ca) {
+    c.error = strings.format(arena, "CA file '{}' (props.ca or DOOR_CA) does not exist", ca)
+  }
+  return c
+}
+
 struct DoorResp {
   status: u16,
   body: []u8,
   ok: bool,
+  // False when no HTTP answer came back; `error` says why (TLS checks included).
+  reached: bool,
+  // The gateway answered TLS that failed dam's checks (chain, name or pin), or the TLS
+  // options themselves were unusable: never a reason to treat a resource as gone.
+  tls_failed: bool,
+  error: str,
 }
 
-fn door_http(arena: *mem.Arena, addr: str, tok: str, method: str, path: str, body: str) DoorResp!io.IoErr {
+fn door_http(arena: *mem.Arena, cl: *const DoorClient, method: str, path: str, body: str) DoorResp {
   req_arena := mem.arena_alloc(0)
   defer mem.arena_release(req_arena)
-  base := addr
+  base := cl.server
   if bytes.ends_with(base, "/") { base = base[..base.len - 1] }
   url := strings.format(req_arena, "{}{}", base, path)
   hdrs := array.make<http.Header>(req_arena)
-  if tok.len > 0 {
-    array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(req_arena, "Bearer {}", tok) })
+  if cl.token.len > 0 {
+    array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(req_arena, "Bearer {}", cl.token) })
   }
   if body.len > 0 {
     array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
   }
-  pool := http.ClientPool{ tls_insecure_skip_verify: true, timeout_ns: 15 * time.Second }
+  // An https:// gateway is always verified: system roots, `ca`, and/or `pin`.
+  pool := http.ClientPool{ timeout_ns: 15 * time.Second }
   defer http.pool_close(&pool)
-  r := try http.client_fetch(arena, &pool, url, strings.clone(req_arena, method), hdrs.items, strings.clone(req_arena, body), 5)
-  return DoorResp{ status: r.status, body: r.body, ok: r.status >= 200 && r.status < 300 }
+  if bytes.starts_with(base, "https://") {
+    terr := pool_apply_tls(req_arena, &pool, &cl.tls)
+    if terr.len > 0 { return DoorResp{ tls_failed: true, error: strings.clone(arena, terr) } }
+  }
+  _ = take_tls_error(req_arena)
+  r := http.client_fetch(arena, &pool, url, strings.clone(req_arena, method), hdrs.items, strings.clone(req_arena, body), 5) catch {
+    why := take_tls_error(arena)
+    if why.len > 0 { return DoorResp{ tls_failed: true, error: strings.format(arena, "door server at {}: {}", cl.server, why) } }
+    return DoorResp{ error: strings.format(arena, "failed to reach door server at {}", cl.server) }
+  }
+  return DoorResp{ status: r.status, body: r.body, ok: r.status >= 200 && r.status < 300, reached: true }
 }
+
+// No HTTP answer and no failed TLS check: the gateway is not running (yet), as when its
+// door.server is down and this apply is about to start it again.
+fn gateway_down(r: *const DoorResp) bool {
+  return !r.reached && !r.tls_failed
+}
+
+// An error text for a failed call: the transport error, or the gateway's {"error": ...}.
+fn resp_error(arena: *mem.Arena, r: *const DoorResp) str {
+  if !r.reached { return r.error }
+  parsed := json.parse(arena, r.body) catch { return strings.format(arena, "door server answered HTTP {}: {}", r.status, svc.trim_ascii(r.body)) }
+  msg := json.get<str>(parsed, "error") catch ""
+  if msg.len > 0 { return strings.format(arena, "door server answered HTTP {}: {}", r.status, msg) }
+  return strings.format(arena, "door server answered HTTP {}", r.status)
+}
+
+// "" when the gateway has the connectors API (door 0.4.0+: /v1/health reports
+// `connector_port`), else why not. `what` names the prop or kind that needs it.
+fn require_connectors(arena: *mem.Arena, cl: *const DoorClient, what: str) str {
+  r := door_http(arena, cl, "GET", "/v1/health", "")
+  if !r.reached { return r.error }
+  if r.ok {
+    parsed := json.parse(arena, r.body) catch nil
+    if parsed != nil && json.object_get(parsed, "connector_port") != nil { return "" }
+  }
+  return strings.format(arena, "{} needs door {} or newer on the gateway, and the door server at {} has no connectors (upgrade it)", what, ConnectorsSince, cl.server)
+}
+
+fn json_list_csv(arena: *mem.Arena, items: []const str) str {
+  b := strings.Builder{}
+  for i in 0..items.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, svc.trim_ascii(items[i]))
+  }
+  return strings.bytes(&b)
+}
+
+/// A `via` prop (one connector name, a list, or a comma-separated string) as door's
+/// comma-separated form, without blanks.
+pub fn via_csv(arena: *mem.Arena, props: *const json.Value) str {
+  parts := array.make<str>(arena)
+  for item in svc.prop_str_list(arena, props, "via") {
+    pos: usize = 0
+    for pos < item.len {
+      e := pos
+      for e < item.len && item[e] != ',' { e += 1 }
+      v := svc.trim_ascii(item[pos..e])
+      if v.len > 0 { array.push(&parts, v) }
+      pos = e + 1
+    }
+  }
+  return json_list_csv(arena, parts.items)
+}
+
+/// Connector names: 1 to 64 letters, digits, `.`, `_` and `-` (door's rule).
+pub fn valid_connector_name(name: str) bool {
+  if name.len == 0 || name.len > 64 { return false }
+  for c in name {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn exists_false(arena: *mem.Arena, pid: str) str {
+  return strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid))
+}
+
+// --- door.server ---
 
 fn door_server_addr_host(arena: *mem.Arena, props: *const json.Value) str {
   host := svc.prop_str(arena, props, "host", "")
@@ -82,6 +240,27 @@ fn door_server_addr_host(arena: *mem.Arena, props: *const json.Value) str {
   bind := svc.prop_str(arena, props, "bind", "127.0.0.1")
   if bytes.equal(bind, "0.0.0.0") || bytes.equal(bind, "::") { return "127.0.0.1" }
   return bind
+}
+
+fn door_server_tls(arena: *mem.Arena, props: *const json.Value) bool {
+  return svc.prop_str(arena, props, "tls_cert", "").len > 0 || svc.prop_str(arena, props, "tls_key", "").len > 0
+}
+
+/// "" when door.server's TLS and connector props are consistent, else the error.
+pub fn check_door_server_props(arena: *mem.Arena, props: *const json.Value) str {
+  cert := svc.prop_str(arena, props, "tls_cert", "")
+  key := svc.prop_str(arena, props, "tls_key", "")
+  if (cert.len > 0) != (key.len > 0) {
+    return "door.server: props.tls_cert and props.tls_key go together (the PEM certificate chain and its private key)"
+  }
+  if svc.has_control(cert) || svc.has_control(key) {
+    return "door.server: props.tls_cert and props.tls_key must be paths without newlines or control characters"
+  }
+  cport := svc.prop_str(arena, props, "connector_port", "")
+  if cport.len > 0 && !bytes.equal(cport, "0") && !svc.valid_port(cport) {
+    return "door.server: props.connector_port must be a port number (1-65535), or 0 to turn connectors off"
+  }
+  return ""
 }
 
 fn build_door_server_spec(arena: *mem.Arena, base_dir: str, props: *const json.Value) svc.ServiceSpec {
@@ -154,6 +333,30 @@ fn build_door_server_spec(arena: *mem.Arena, base_dir: str, props: *const json.V
     array.push(&args, "--dial-ca-pubkey")
     array.push(&args, dial_pub)
   }
+
+  // door 0.4.0 flags: passed only to a release known to have them (svc.gate_error).
+  gated := array.make<str>(arena)
+  gated_names := array.make<str>(arena)
+  tls_cert := svc.prop_str(arena, props, "tls_cert", "")
+  tls_key := svc.prop_str(arena, props, "tls_key", "")
+  if tls_cert.len > 0 || tls_key.len > 0 {
+    if is_local {
+      tls_cert = svc.resolve_rel(arena, base_dir, tls_cert)
+      tls_key = svc.resolve_rel(arena, base_dir, tls_key)
+    }
+    array.push(&gated, "--tls-cert")
+    array.push(&gated, tls_cert)
+    array.push(&gated, "--tls-key")
+    array.push(&gated, tls_key)
+    array.push(&gated_names, "props.tls_cert/tls_key")
+  }
+  cport := svc.prop_str(arena, props, "connector_port", "")
+  if cport.len > 0 {
+    array.push(&gated, "--connector-port")
+    array.push(&gated, cport)
+    array.push(&gated_names, "props.connector_port")
+  }
+
   // Passed as --admin-token or DOOR_ADMIN_TOKEN, per the door version (svc.secrets_via_env).
   secrets := array.make<svc.SecretArg>(arena)
   admin_tok := svc.prop_str(arena, props, "admin_token", "")
@@ -169,7 +372,9 @@ fn build_door_server_spec(arena: *mem.Arena, base_dir: str, props: *const json.V
   if bytes.equal(probe_host, "0.0.0.0") || bytes.equal(probe_host, "::") { probe_host = "127.0.0.1" }
   hurl: str = ""
   if is_local {
-    hurl = strings.format(arena, "http://{}:{}/v1/health", probe_host, port)
+    scheme := "http"
+    if tls_cert.len > 0 { scheme = "https" }
+    hurl = strings.format(arena, "{}://{}:{}/v1/health", scheme, probe_host, port)
   }
 
   empty_envs: []const str
@@ -187,6 +392,9 @@ fn build_door_server_spec(arena: *mem.Arena, base_dir: str, props: *const json.V
     args: args.items,
     secret_args: secrets.items,
     envs: empty_envs,
+    gated_args: gated.items,
+    gated_since: ConnectorsSince,
+    gated_props: json_list_csv(arena, gated_names.items),
     mkdir_paths: mkdirs.items,
     upload_remote_path: upload_remote,
     upload_content: upload_bytes,
@@ -198,28 +406,185 @@ fn build_door_server_spec(arena: *mem.Arena, base_dir: str, props: *const json.V
   }
 }
 
+const PinMarker: str = "(for --pin / DOOR_PIN): "
+
+/// The last `sha256:<hex>` pin a door server printed in `log`
+/// ("door: TLS certificate public-key pin (for --pin / DOOR_PIN): sha256:..."), or "".
+pub fn pin_from_log(log: str) str {
+  found: str = ""
+  pos: usize = 0
+  for pos < log.len {
+    rel := bytes.find(log[pos..], PinMarker) catch { break }
+    start := pos + rel + PinMarker.len
+    e := start
+    for e < log.len && log[e] != '\n' && log[e] != '\r' && log[e] != ' ' { e += 1 }
+    cand := log[start..e]
+    if bytes.starts_with(cand, "sha256:") && cand.len == 7 + 64 { found = cand }
+    pos = e
+  }
+  return found
+}
+
+// The pin the running server printed at start: its local log, or (over SSH) the journal of
+// the unit's current run, waiting up to ~5 s for the line. "" when TLS is off or unknown.
+fn door_server_pin(arena: *mem.Arena, base_dir: str, props: *const json.Value, spec: *const svc.ServiceSpec) str {
+  if !door_server_tls(arena, props) { return "" }
+  if spec.host.len == 0 {
+    empty_b: []u8
+    for _ in 0..20 {
+      log := fs.read_all(arena, svc.local_log_path(arena, base_dir, spec.unit_name), 1 * mem.MiB) catch empty_b
+      p := pin_from_log(log)
+      if p.len > 0 { return strings.clone(arena, p) }
+      time.sleep(250 * time.Millisecond)
+    }
+    return ""
+  }
+  q_unit := svc.sh_quote(arena, spec.unit_name)
+  cmd := strings.format(
+    arena,
+    "I=$(systemctl show -p InvocationID --value -- {} 2>/dev/null || true)\nfor _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ -n \"$I\" ]; then L=$(journalctl _SYSTEMD_INVOCATION_ID=\"$I\" -o cat --no-pager 2>/dev/null | grep -F 'DOOR_PIN): ' | tail -n 1); if [ -n \"$L\" ]; then printf '%s\\n' \"$L\"; exit 0; fi; fi; sleep 0.25; done\nexit 0\n",
+    q_unit,
+  )
+  empty: []u8
+  ssh_bin: str = process.find_executable(arena, "ssh") catch empty
+  if ssh_bin.len == 0 { ssh_bin = "/usr/bin/ssh" }
+  cap := svc.ssh_capture(arena, ssh_bin, spec.host, spec.user, spec.ssh_port, spec.key, true, cmd, true) catch { return "" }
+  return pin_from_log(cap.output)
+}
+
+// door.server's outputs (without braces): addresses, ports, TLS and the certificate pin.
+fn door_server_outputs(arena: *mem.Arena, base_dir: str, props: *const json.Value, spec: *const svc.ServiceSpec, mode: str) str {
+  ah := door_server_addr_host(arena, props)
+  port := svc.prop_str(arena, props, "port", "9200")
+  tport := svc.prop_str(arena, props, "tunnel_port", "9202")
+  cport := svc.prop_str(arena, props, "connector_port", "9203")
+  tls_on := door_server_tls(arena, props)
+  scheme := "http"
+  tls_s := "false"
+  if tls_on {
+    scheme = "https"
+    tls_s = "true"
+  }
+  addr := strings.format(arena, "{}://{}:{}", scheme, ah, port)
+  connector_addr: str = ""
+  if !bytes.equal(cport, "0") { connector_addr = strings.format(arena, "{}:{}", ah, cport) }
+  return strings.format(
+    arena,
+    "\"addr\":{},\"ui_url\":{},\"tunnel_port\":{},\"host\":{},\"port\":{},\"connector_port\":{},\"connector_addr\":{},\"tls\":{},\"tls_pin\":{},\"mode\":{},\"unit\":{}",
+    json.write_string(arena, addr),
+    json.write_string(arena, strings.format(arena, "{}/ui", addr)),
+    json.write_string(arena, tport),
+    json.write_string(arena, ah),
+    json.write_string(arena, port),
+    json.write_string(arena, cport),
+    json.write_string(arena, connector_addr),
+    tls_s,
+    json.write_string(arena, door_server_pin(arena, base_dir, props, spec)),
+    json.write_string(arena, mode),
+    json.write_string(arena, spec.unit_name),
+  )
+}
+
+// --- door.target ---
+
 fn compile_roles_csv(arena: *mem.Arena, props: *const json.Value) str {
   items := svc.prop_str_list(arena, props, "allowed_roles")
   if items.len == 0 { return "admin" }
-  b := strings.Builder{}
-  for i in 0..items.len {
-    if i > 0 { strings.append(arena, &b, ",") }
-    strings.append(arena, &b, items[i])
+  return json_list_csv(arena, items)
+}
+
+// The target named `name` in a GET /v1/targets body, or nil.
+fn find_named(arena: *mem.Arena, body: str, list_key: str, name: str) *const json.Value {
+  parsed := json.parse(arena, body) catch { return nil }
+  list := json.object_get(parsed, list_key)
+  if list == nil || !json.is_array(list) { return nil }
+  it := list.first
+  for it != nil {
+    n := json.get<str>(it, "name") catch ""
+    if bytes.equal(n, name) { return it }
+    it = it.next
   }
-  return strings.bytes(&b)
+  return nil
 }
 
-fn resolve_door_server(arena: *mem.Arena, props: *const json.Value) str {
-  s := svc.prop_str(arena, props, "server", "")
-  if s.len > 0 { return s }
-  return env_str(arena, "DOOR_ADDR", "http://127.0.0.1:9200")
+fn target_outputs(arena: *mem.Arena, name: str, proto: str, addr: str, via: str, srv: str) str {
+  return strings.format(
+    arena,
+    "\"name\":{},\"protocol\":{},\"address\":{},\"via\":{},\"server\":{}",
+    json.write_string(arena, name),
+    json.write_string(arena, proto),
+    json.write_string(arena, addr),
+    json.write_string(arena, via),
+    json.write_string(arena, srv),
+  )
 }
 
-fn resolve_door_token(arena: *mem.Arena, props: *const json.Value) str {
-  t := svc.prop_str(arena, props, "token", "")
-  if t.len > 0 { return t }
-  return env_str(arena, "DOOR_TOKEN", "")
+// --- door.connector ---
+
+fn connector_outputs(arena: *mem.Arena, name: str, srv: str, c: *const json.Value) str {
+  status: str = "unknown"
+  connected := false
+  last_seen: i64 = 0
+  version: str = ""
+  remote: str = ""
+  if c != nil {
+    status = json.get<str>(c, "status") catch "unknown"
+    connected = json.get<bool>(c, "connected") catch false
+    last_seen = json.get<i64>(c, "last_seen") catch 0
+    version = json.get<str>(c, "version") catch ""
+    remote = json.get<str>(c, "remote_addr") catch ""
+  }
+  cs := "false"
+  if connected { cs = "true" }
+  return strings.format(
+    arena,
+    "\"name\":{},\"server\":{},\"status\":{},\"connected\":{},\"last_seen\":{},\"version\":{},\"remote_addr\":{}",
+    json.write_string(arena, name),
+    json.write_string(arena, srv),
+    json.write_string(arena, status),
+    cs,
+    last_seen,
+    json.write_string(arena, version),
+    json.write_string(arena, remote),
+  )
 }
+
+// GET /v1/connectors, and the entry for `name` (nil when absent). `err` is set when the
+// gateway could not be asked.
+struct ConnectorLookup {
+  entry: *const json.Value,
+  err: str,
+  // The gateway did not answer at all (see gateway_down).
+  down: bool,
+}
+
+fn lookup_connector(arena: *mem.Arena, cl: *const DoorClient, name: str) ConnectorLookup {
+  r := door_http(arena, cl, "GET", "/v1/connectors", "")
+  if !r.ok {
+    if gateway_down(&r) { return ConnectorLookup{ err: r.error, down: true } }
+    if r.reached && r.status == 404 {
+      return ConnectorLookup{ err: strings.format(arena, "door.connector needs door {} or newer on the gateway, and the door server at {} has no connectors API (upgrade it)", ConnectorsSince, cl.server) }
+    }
+    return ConnectorLookup{ err: resp_error(arena, &r) }
+  }
+  return ConnectorLookup{ entry: find_named(arena, r.body, "connectors", name) }
+}
+
+// A connector whose token works: listed, not revoked, with a token.
+fn connector_live(c: *const json.Value) bool {
+  if c == nil { return false }
+  revoked := json.get<bool>(c, "revoked") catch false
+  has_tok := json.get<bool>(c, "has_token") catch false
+  return has_tok && !revoked
+}
+
+fn sha256_hex_str(arena: *mem.Arena, data: str) str {
+  d: [32]u8
+  _ = sha256.sum(d[..], data)
+  return hex_lower(arena, d[..])
+}
+
+// --- Handlers ---
 
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
   try send_json(res, 404, "{\"error\":\"not found\"}")
@@ -229,8 +594,12 @@ fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *DoorProv
   try http.respond(res, ProviderSchema, http.ResponseOptions{ status: 200, content_type: "text/plain; charset=utf-8" })
 }
 
+fn handle_info(res: *http.Response, _req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  try send_json(res, 200, ProviderInfo)
+}
+
 fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"door\",\"resources\":[\"door.server\",\"door.target\"]}")
+  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"door\",\"resources\":[\"door.server\",\"door.target\",\"door.connector\"]}")
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
@@ -248,70 +617,85 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProvide
     spec := build_door_server_spec(arena, base_dir, props)
     rr := svc.read_service(arena, &spec, pid)
     if !rr.exists {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+      try send_json(res, 200, exists_false(arena, pid))
       return
     }
-    ah := door_server_addr_host(arena, props)
-    port := svc.prop_str(arena, props, "port", "9200")
-    tport := svc.prop_str(arena, props, "tunnel_port", "9202")
-    addr := strings.format(arena, "http://{}:{}", ah, port)
-    ui_url := strings.format(arena, "{}/ui", addr)
     drifted_s: str = "false"
     if rr.drifted { drifted_s = "true" }
-    try send_json(
-      res,
-      200,
-      strings.format(
-      arena,
-      "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"addr\":{},\"ui_url\":{},\"tunnel_port\":{},\"host\":{},\"port\":{},\"mode\":{},\"unit\":{}}}}}",
-      drifted_s,
-      json.write_string(arena, pid),
-      json.write_string(arena, addr),
-      json.write_string(arena, ui_url),
-      json.write_string(arena, tport),
-      json.write_string(arena, ah),
-      json.write_string(arena, port),
-      json.write_string(arena, rr.mode),
-      json.write_string(arena, spec.unit_name),
-    ),
-    )
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{{}}}}}", drifted_s, json.write_string(arena, pid), door_server_outputs(arena, base_dir, props, &spec, rr.mode)))
     return
   }
 
   if bytes.equal(kind, "door.target") {
-    srv := resolve_door_server(arena, props)
-    tok := resolve_door_token(arena, props)
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
     name := svc.prop_str(arena, props, "name", pid)
-    proto := svc.prop_str(arena, props, "protocol", "tcp")
-    addr := svc.prop_str(arena, props, "address", "")
-    r := door_http(arena, srv, tok, "GET", "/v1/targets", "") catch {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    r := door_http(arena, &cl, "GET", "/v1/targets", "")
+    if !r.ok {
+      if gateway_down(&r) {
+        // Drift, so the apply re-asserts the target once its door.server is back up.
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), target_outputs(arena, name, svc.prop_str(arena, props, "protocol", "tcp"), svc.prop_str(arena, props, "address", ""), via_csv(arena, props), cl.server)))
+        return
+      }
+      // A 401/403/5xx or a failed TLS check is an error, never "the target is gone".
+      if r.reached && r.status == 404 {
+        try send_json(res, 200, exists_false(arena, pid))
+        return
+      }
+      try send_json(res, 502, json_err(arena, resp_error(arena, &r)))
       return
     }
-    if !r.ok || !bytes.contains(r.body, strings.format(arena, "\"{}\"", name)) {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+    t := find_named(arena, r.body, "targets", name)
+    if t == nil {
+      try send_json(res, 200, exists_false(arena, pid))
       return
     }
-    try send_json(
-      res,
-      200,
-      strings.format(
-      arena,
-      "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"protocol\":{},\"address\":{},\"server\":{}}}}}",
-      json.write_string(arena, name),
-      json.write_string(arena, name),
-      json.write_string(arena, proto),
-      json.write_string(arena, addr),
-      json.write_string(arena, srv),
-    ),
-    )
+    want_via := via_csv(arena, props)
+    have_via := json.get<str>(t, "via") catch ""
+    // A target that lost its `via` would be dialed by the gateway itself: that is drift.
+    drifted := !bytes.equal(want_via, have_via)
+    ds := "false"
+    if drifted { ds = "true" }
+    proto := json.get<str>(t, "protocol") catch ""
+    addr := json.get<str>(t, "address") catch ""
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{{}}}}}", ds, json.write_string(arena, name), target_outputs(arena, name, proto, addr, have_via, cl.server)))
+    return
+  }
+
+  if bytes.equal(kind, "door.connector") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    name := svc.prop_str(arena, props, "name", pid)
+    lk := lookup_connector(arena, &cl, name)
+    if lk.down {
+      // Drift, so the apply checks the connector again once its door.server is back up
+      // (an update keeps the token dam stored; a revoked connector gets a new one).
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), connector_outputs(arena, name, cl.server, nil)))
+      return
+    }
+    if lk.err.len > 0 {
+      try send_json(res, 502, json_err(arena, lk.err))
+      return
+    }
+    // Revoked, or never given a token: dam's token no longer works, so create a new one.
+    if !connector_live(lk.entry) {
+      try send_json(res, 200, exists_false(arena, pid))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), connector_outputs(arena, name, cl.server, lk.entry)))
     return
   }
 
   try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
 }
 
-fn apply_door(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+fn apply_door(res: *http.Response, req: *const http.Request, is_update: bool) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
@@ -319,34 +703,29 @@ fn apply_door(res: *http.Response, req: *const http.Request, _app: *DoorProvider
   }
   kind := json.get<str>(parsed, "kind") catch ""
   base_dir := json.get<str>(parsed, "base_dir") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
   props := json.object_get(parsed, "props")
 
   if bytes.equal(kind, "door.server") {
+    perr := check_door_server_props(arena, props)
+    if perr.len > 0 {
+      try send_json(res, 400, json_err(arena, perr))
+      return
+    }
     spec := build_door_server_spec(arena, base_dir, props)
     ar := svc.apply_service(arena, &spec)
     if !ar.ok {
       try send_json(res, 500, json_err(arena, ar.error))
       return
     }
-    ah := door_server_addr_host(arena, props)
-    port := svc.prop_str(arena, props, "port", "9200")
-    tport := svc.prop_str(arena, props, "tunnel_port", "9202")
-    addr := strings.format(arena, "http://{}:{}", ah, port)
-    ui_url := strings.format(arena, "{}/ui", addr)
     try send_json(
       res,
       200,
       strings.format(
       arena,
-      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"addr\":{},\"ui_url\":{},\"tunnel_port\":{},\"host\":{},\"port\":{},\"mode\":{},\"unit\":{},\"config_sha256\":{}}}}}",
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{},\"config_sha256\":{}}}}}",
       json.write_string(arena, ar.provider_id),
-      json.write_string(arena, addr),
-      json.write_string(arena, ui_url),
-      json.write_string(arena, tport),
-      json.write_string(arena, ah),
-      json.write_string(arena, port),
-      json.write_string(arena, ar.mode),
-      json.write_string(arena, spec.unit_name),
+      door_server_outputs(arena, base_dir, props, &spec, ar.mode),
       json.write_string(arena, ar.config_sha256),
     ),
     )
@@ -354,13 +733,25 @@ fn apply_door(res: *http.Response, req: *const http.Request, _app: *DoorProvider
   }
 
   if bytes.equal(kind, "door.target") {
-    srv := resolve_door_server(arena, props)
-    tok := resolve_door_token(arena, props)
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
     name := svc.prop_str(arena, props, "name", "")
     addr := svc.prop_str(arena, props, "address", "")
     if name.len == 0 || addr.len == 0 {
       try send_json(res, 400, json_err(arena, "door.target requires props.name and props.address"))
       return
+    }
+    via := via_csv(arena, props)
+    if via.len > 0 {
+      // An older gateway would drop `via` and dial the target itself.
+      gerr := require_connectors(arena, &cl, "door.target props.via")
+      if gerr.len > 0 {
+        try send_json(res, 400, json_err(arena, gerr))
+        return
+      }
     }
     proto := svc.prop_str(arena, props, "protocol", "tcp")
     desc := svc.prop_str(arena, props, "description", "")
@@ -372,9 +763,11 @@ fn apply_door(res: *http.Response, req: *const http.Request, _app: *DoorProvider
     if req_app { ra_s = "true" }
     rs_s: str = "false"
     if rec_sess { rs_s = "true" }
+    via_field: str = ""
+    if via.len > 0 { via_field = strings.format(arena, ",\"via\":{}", json.write_string(arena, via)) }
     body := strings.format(
       arena,
-      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"allowed_roles\":{},\"require_approval\":{},\"record_session\":{},\"max_session_secs\":{}}}",
+      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"allowed_roles\":{},\"require_approval\":{},\"record_session\":{},\"max_session_secs\":{}{}}}",
       json.write_string(arena, name),
       json.write_string(arena, proto),
       json.write_string(arena, addr),
@@ -383,26 +776,76 @@ fn apply_door(res: *http.Response, req: *const http.Request, _app: *DoorProvider
       ra_s,
       rs_s,
       max_secs,
+      via_field,
     )
-    r := door_http(arena, srv, tok, "POST", "/v1/targets", body) catch {
-      try send_json(res, 500, json_err(arena, strings.format(arena, "failed to reach door server at {}", srv)))
-      return
-    }
+    r := door_http(arena, &cl, "POST", "/v1/targets", body)
     if !r.ok {
-      try send_json(res, 500, json_err(arena, svc.trim_ascii(r.body)))
+      try send_json(res, 500, json_err(arena, resp_error(arena, &r)))
       return
     }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), target_outputs(arena, name, proto, addr, via, cl.server)))
+    return
+  }
+
+  if bytes.equal(kind, "door.connector") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    name := svc.prop_str(arena, props, "name", "")
+    if !valid_connector_name(name) {
+      try send_json(res, 400, json_err(arena, "door.connector: props.name must be 1 to 64 letters, digits, '.', '_' and '-'"))
+      return
+    }
+    if is_update {
+      // name, server and rotate replace the connector (GET /info), so an update only
+      // changes how dam reaches the gateway. The token is not shown again: dam keeps the
+      // one it stored when the connector was created.
+      lk := lookup_connector(arena, &cl, name)
+      if lk.err.len > 0 {
+        try send_json(res, 502, json_err(arena, lk.err))
+        return
+      }
+      if connector_live(lk.entry) {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), connector_outputs(arena, name, cl.server, lk.entry)))
+        return
+      }
+      _ = pid
+    }
+    body := strings.format(arena, "{{\"name\":{},\"description\":{}}}", json.write_string(arena, name), json.write_string(arena, svc.prop_str(arena, props, "description", "")))
+    r := door_http(arena, &cl, "POST", "/v1/connectors", body)
+    if !r.ok {
+      if r.reached && r.status == 404 {
+        try send_json(res, 400, json_err(arena, strings.format(arena, "door.connector needs door {} or newer on the gateway, and the door server at {} has no connectors API (upgrade it)", ConnectorsSince, cl.server)))
+        return
+      }
+      if r.reached && r.status == 409 {
+        try send_json(res, 409, json_err(arena, strings.format(arena, "door connector '{}' already has an active token that dam did not mint, and a token is only shown once; revoke it on the gateway (`door connector revoke {}`) and apply again", name, name)))
+        return
+      }
+      try send_json(res, 500, json_err(arena, resp_error(arena, &r)))
+      return
+    }
+    cr := json.parse(arena, r.body) catch nil
+    tok: str = ""
+    if cr != nil { tok = json.get<str>(cr, "token") catch "" }
+    if !bytes.starts_with(tok, "dcn_") {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "door server at {} created connector '{}' but returned no token", cl.server, name)))
+      return
+    }
+    lk := lookup_connector(arena, &cl, name)
+    // The raw token goes ONLY in ephemeral_outputs: dam keeps it encrypted, never in plain state.
     try send_json(
       res,
       200,
       strings.format(
       arena,
-      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"protocol\":{},\"address\":{},\"server\":{}}}}}",
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{},\"token_sha256\":{}}},\"ephemeral_outputs\":{{\"token\":{}}}}}",
       json.write_string(arena, name),
-      json.write_string(arena, name),
-      json.write_string(arena, proto),
-      json.write_string(arena, addr),
-      json.write_string(arena, srv),
+      connector_outputs(arena, name, cl.server, lk.entry),
+      json.write_string(arena, sha256_hex_str(arena, tok)),
+      json.write_string(arena, tok),
     ),
     )
     return
@@ -411,18 +854,18 @@ fn apply_door(res: *http.Response, req: *const http.Request, _app: *DoorProvider
   try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
 }
 
-fn handle_create(res: *http.Response, req: *const http.Request, app: *DoorProviderApp) !io.IoErr {
-  try apply_door(res, req, app)
+fn handle_create(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  try apply_door(res, req, false)
 }
 
-fn handle_update(res: *http.Response, req: *const http.Request, app: *DoorProviderApp) !io.IoErr {
-  try apply_door(res, req, app)
+fn handle_update(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  try apply_door(res, req, true)
 }
 
 fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
-    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
   kind := json.get<str>(parsed, "kind") catch ""
@@ -442,12 +885,29 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DoorProvi
   }
 
   if bytes.equal(kind, "door.target") {
-    srv := resolve_door_server(arena, props)
-    tok := resolve_door_token(arena, props)
+    cl := door_client(arena, base_dir, props)
     name := svc.prop_str(arena, props, "name", pid)
-    if name.len > 0 {
-      no_r := DoorResp{}
-      _ = door_http(arena, srv, tok, "POST", "/v1/targets/delete", strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, name))) catch no_r
+    if name.len > 0 && cl.error.len == 0 {
+      _ = door_http(arena, &cl, "POST", "/v1/targets/delete", strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, name)))
+    }
+  }
+
+  if bytes.equal(kind, "door.connector") {
+    // Revoking drops the connector's link at once and cuts every tunnel it carries. Unlike
+    // a target, a connector that may still hold a working token must not leave dam's state
+    // until the gateway confirms it is revoked (or never knew it).
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    name := svc.prop_str(arena, props, "name", pid)
+    if valid_connector_name(name) {
+      r := door_http(arena, &cl, "POST", strings.format(arena, "/v1/connectors/{}/revoke", name), "{}")
+      if !r.ok && !(r.reached && r.status == 404) {
+        try send_json(res, 502, json_err(arena, strings.format(arena, "door.connector '{}': revoke failed: {}", name, resp_error(arena, &r))))
+        return
+      }
     }
   }
   try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
@@ -455,6 +915,13 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DoorProvi
 
 fn dispatch_door(res: *http.Response, req: *const http.Request, router: *http.Router<DoorProviderApp>) !io.IoErr {
   try http.dispatch(router, res, req)
+}
+
+
+// Requests over the 1 MiB body limit (plus head room) get a JSON error dam
+// can show, instead of a bare 413.
+fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
+  try http.respond(res, "{\"error\":\"request too large: provider requests are limited to 1 MiB\"}", http.ResponseOptions{ status: 413, content_type: "application/json" })
 }
 
 fn main() i32 {
@@ -485,6 +952,12 @@ fn main() i32 {
   config.send_size = 16 * mem.KiB
   config.overflow_send_size = 256 * mem.KiB
   config.overflow_send_count = config.connections_per_worker
+  // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
+  // receive buffer hands bigger ones to an upload block.
+  config.upload_size = 1 * mem.MiB + 64 * mem.KiB
+  config.upload_count = 2
+  config.request_arena_size = 16 * mem.MiB
+  config.on_too_large = handle_too_large
 
   workers: [1]evented.Worker
   srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)

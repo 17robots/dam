@@ -70,6 +70,7 @@ guardrail that silently never fires). `dam schemas` installs
 | `forbid_values` (aliases `forbid`, `forbid_any`) | `prop = value` (or a list): a match is a violation. |
 | `each.<prop> { ... }` | Apply the predicates above (and `allow_only`) to every item of list prop `<prop>`. |
 | `changes { forbid = [...] }` | Makes the rule a change rule (below). A change rule checks no props. |
+| `unknown` | `deny` (default): a value not known at policy time fails the rule closed; `allow`: such values are skipped. See [Values not known at policy time](#values-not-known-at-policy-time). |
 
 A rule with no predicates denies every matching resource (that is how
 `forbid_kinds` works). Prop names may be dotted paths (`tags.owner`).
@@ -93,10 +94,42 @@ Lists on either side:
 | a scalar | violation if it matches `v` (or any listed value) | must match `v` | must match one of them |
 | a list | violation if **any** element matches any listed value (list intersection) | must contain `v` | must contain **all** of them |
 
-A value only known after apply (`${ref.other.ip}`, shown as
-`<known after apply>` in plans) fails a `forbid` check: the policy cannot rule
-out that it resolves to a forbidden value. Make such values static, or
-allowlist the resource.
+### Values not known at policy time
+
+Some values aren't known when the policy runs: a `${ref.other.ip}` only known
+after apply, a `${data.*}` source not yet read, or a `${secret.*}` dam can't
+resolve where the check runs (no state store, dial or `DAM_SECRET_*`). Every
+other prop is still evaluated, so an unresolved secret never hides the value
+of an input next to it. A rule that depends on an unknown value fails closed:
+
+```
+[DENY] world (do.firewall @ fw outbound_rules[0]): property 'destination_addresses' value unknown at policy time: secret.gw_cidr (make it static, or set unknown = "allow" on the rule to skip unknown values)
+```
+
+- `forbid`: a known element that matches is a violation as usual; otherwise
+  an unknown element (or an unknown part of a string, as in
+  `"${ref.peer.ip}/32"`) denies.
+- `require`: known elements that already satisfy the rule decide it (a list
+  holding `"env:prod"` and an unknown tag passes `require { tags = "env:prod" }`);
+  otherwise an unknown value denies. `nonempty`/`empty` on a list or table count
+  its elements, known or not.
+- `allow_only`: an item with unknown fields that fits an allowed entry on its
+  known fields denies as unknown; one that fits no entry is not in the list.
+- Props dam can't evaluate at all (an unknown input name, a `${each.*}` outside
+  `count`/`for_each`) deny the resource under the rule `prop_resolution`.
+
+`unknown = "allow"` on a rule skips unknown values and checks only the known
+ones, element by element:
+
+```dcf
+"outbound-not-world-open" {
+  kinds = ["do.firewall"]
+  unknown = allow
+  each.outbound_rules {
+    forbid_any { destination_addresses = ["0.0.0.0/0", "::/0"] }
+  }
+}
+```
 
 ### `each.<prop>`: rules for list items
 
@@ -123,8 +156,8 @@ equal one of the listed entries.
 ```dcf
 each.outbound_rules {
   allow_only = [
-    { protocol = tcp, port_range = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },
-    { protocol = udp, port_range = "53", destination_addresses = ["0.0.0.0/0", "::/0"] },
+    { protocol = tcp, ports = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },
+    { protocol = udp, ports = "53", destination_addresses = ["0.0.0.0/0", "::/0"] },
   ]
 }
 ```
@@ -141,7 +174,7 @@ rule for several ports needs one entry per port.
 except = [
   { stack = "edge-web", address = "web_firewall" },                                    // the whole resource
   { stack = "edge-*", address = "lb_*" },                                              // globs
-  { stack = "edge-web", address = "web_firewall", item { protocol = tcp, port_range = "443" } },  // one list item
+  { stack = "edge-web", address = "web_firewall", item { protocol = tcp, ports = "443" } },  // one list item
   { stack = "sandbox" },                                                               // a whole stack
 ]
 ```
@@ -156,9 +189,9 @@ same matching as `require`. The stack is the `name` of the stack file.
 ```dcf
 rules {
   "protect-data" {
-    kinds = ["do.volume", "do.database*"]
+    kinds = ["do.spaces_bucket", "do.vpc"]
     changes { forbid = ["destroy", "replace"] }
-    except = [ { stack = "access", address = "scratch_volume" } ]
+    except = [ { stack = "access", address = "scratch_bucket" } ]
   }
 }
 changes { forbid = ["destroy"], kinds = ["do.droplet"], except = [ { address = "web" } ] }
@@ -166,11 +199,17 @@ teardown_stacks = ["sandbox-*"]
 ```
 
 Actions: `create`, `update`, `replace` (an update that deletes and recreates
-the object: `--replace`), `destroy`, `move`, `drift_repair`. Forbidding
+the object: `--replace`, or a change to a prop the provider declares it cannot
+change in place, shown as `-/+` in plans; see
+[Replacements](providers.md#replacements)), `destroy`, `move`, `drift_repair`. Forbidding
 `destroy` also forbids `replace`, since a replacement deletes the old object.
 Destroys and replacements in a stack named by `teardown_stacks` pass every
 change rule. A violation names the action:
-`[DENY] protect-data (do.volume @ data [destroy]): ...` (`"action": "destroy"` in JSON).
+`[DENY] protect-data (do.spaces_bucket @ data [destroy]): ...` (`"action": "destroy"` in JSON).
+
+`dam destroy --policy p.dcf` checks the change rules against every resource it
+is about to destroy (`teardown_stacks` and `except` apply) before it deletes
+anything; one deny destroys nothing and exits 3.
 
 Change rules need a plan. `dam policy check` without `--plan` evaluates only
 the static rules and prints `note: N change rule(s) skipped`. With
@@ -187,7 +226,7 @@ Text, one line per violation, then a summary:
 
 ```
 [DENY] inbound-not-world-open (do.firewall @ connector_firewall inbound_rules[1]): inbound rule opens the port to the whole internet (property 'source_addresses' has forbidden value '0.0.0.0/0')
-[DENY] outbound-access (do.firewall @ connector_firewall outbound_rules[1]): item {protocol = udp, port_range = 1-65535, destination_addresses = [0.0.0.0/0]} is not in the allow_only list
+[DENY] outbound-access (do.firewall @ connector_firewall outbound_rules[1]): item {protocol = udp, ports = 1-65535, destination_addresses = [0.0.0.0/0]} is not in the allow_only list
 policy check FAILED: 5 resource(s), 5 rule(s), 2 deny, 0 warn
 note: 1 change rule(s) skipped: no plan to check (pass --plan FILE, or use --policy with dam plan/apply)
 ```
@@ -209,9 +248,13 @@ props that look secret are shown as `<sensitive>`.
 
 The four guardrails below are the ones a team running DigitalOcean firewalls
 from Terraform enforced with Spacelift Rego plan policies, written as one dam
-policy. Prop names follow the `digitalocean_firewall` resource
-(`inbound_rules`/`outbound_rules`, `source_addresses`, `source_tags`,
-`port_range`, ...); use the names of the provider schema your stack uses.
+policy for `dam-provider-do` stacks. Prop names are the provider's
+(`inbound_rules`/`outbound_rules`, `ports`, `source_addresses`, `source_tags`,
+...; see [the `do.firewall` kind](providers.md#firewall-rules)). The provider
+also accepts Terraform's `port_range` as an alias of `ports`, but a policy
+compares props as they are written, so write rules and stacks with the same
+spelling: `ports` here. `scripts/smoke_digitalocean.sh` runs this policy
+against a DigitalOcean stack.
 
 ```dcf
 //@schema $dam/policy
@@ -224,7 +267,7 @@ rules {
       forbid_any { source_addresses = ["0.0.0.0/0", "::/0"] }
     }
     except = [
-      { stack = "edge-web", address = "web_firewall", item { protocol = tcp, port_range = "443" } },
+      { stack = "edge-web", address = "web_firewall", item { protocol = tcp, ports = "443" } },
     ]
     message = "inbound rule opens the port to the whole internet"
   }
@@ -243,7 +286,7 @@ rules {
       }
     }
     except = [
-      { stack = "edge-web", address = "web_firewall", item { protocol = tcp, port_range = "443" } },
+      { stack = "edge-web", address = "web_firewall", item { protocol = tcp, ports = "443" } },
     ]
     message = "inbound rules must be tag-scoped"
   }
@@ -255,8 +298,8 @@ rules {
     addresses = ["connector_firewall"]
     each.outbound_rules {
       allow_only = [
-        { protocol = tcp, port_range = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },
-        { protocol = udp, port_range = "53", destination_addresses = ["0.0.0.0/0", "::/0"] },
+        { protocol = tcp, ports = "443", destination_addresses = ["0.0.0.0/0", "::/0"] },
+        { protocol = udp, ports = "53", destination_addresses = ["0.0.0.0/0", "::/0"] },
       ]
     }
   }
@@ -272,9 +315,9 @@ rules {
   // 4. No destroys or replacements of network and data resources, except
   //    allowlisted addresses (and the teardown stacks below).
   "protect-network-and-data" {
-    kinds = ["do.firewall", "do.vpc", "do.volume", "do.spaces_bucket", "do.database*"]
+    kinds = ["do.firewall", "do.vpc", "do.reserved_ip", "do.spaces_bucket"]
     changes { forbid = ["destroy", "replace"] }
-    except = [ { stack = "access", address = "scratch_volume" } ]
+    except = [ { stack = "access", address = "scratch_bucket" } ]
     message = "a human must add this address to the destroy allowlist in a reviewed change"
   }
 }
@@ -293,7 +336,7 @@ policy check FAILED: 0 resource(s), 5 rule(s), 1 deny, 0 warn, 2 planned change(
 plan rejected by policy change rules (no plan file written)
 ```
 
-(`scratch_volume`, removed in the same plan, is allowlisted.) Differences from
+(`scratch_bucket`, removed in the same plan, is allowlisted.) Differences from
 the Rego original worth knowing: "whole internet" here is the exact list you
 write (add `"0.0.0.0/1"` and friends to it if you need to catch wide prefixes
 too); an `allow_only` entry is one exact rule, not one entry per set of ports;
@@ -305,14 +348,18 @@ rather than in a separate data document.
 ```bash
 dam cost <stack.dcf>... --prices prices.dcf [--plan saved-plan.json]
          [--ceiling N | --ceiling <cloud>=N ... | --approved approved.dcf]
-         [--var k=v] [--vars-file f.dcf] [--state PATH] [--json]
+         [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]
 ```
 
 `dam cost` prices every resource of the given stacks and reports, per cloud,
 the current monthly total (the stack's rows in the local state file) and the
 planned total (the stack's resources, inputs resolved and `count`/`for_each`
 expanded). The cloud is the kind's prefix: `do.droplet` is `do`,
-`aws.ec2_instance` is `aws`.
+`aws.ec2_instance` is `aws`. Prices never depend on secrets, so `dam cost`
+needs none: each `${secret.*}` is a placeholder. With several stacks, an
+unscoped `--var` goes to every stack that declares that input (an error when
+none does) and `--var STACK:key=value` to the stack named `STACK` only;
+`--vars-file` may be repeated, later files overriding earlier ones.
 
 With `--plan p.json` (one stack), the planned total follows the saved plan: a
 resource the plan destroys is not counted, one it creates or updates is

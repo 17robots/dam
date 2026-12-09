@@ -1,0 +1,197 @@
+// Regression tests for gaps a real port surfaced: the `$${` escape for a
+// literal `${` (shell variables in user_data), and `dam cost` pricing a stack
+// whose secrets dam can't resolve.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+const GtPrices: []const u8 = #load("testdata/policy/prices.dcf")
+
+fn gt_str(arena: *mem.Arena, src: str, stack_src: str, key: str) str {
+  loaded := parse_stack_source(arena, stack_src, "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  in_res := resolve_inputs(arena, &loaded.stack, [], nil)
+  testing.expect(in_res.ok, in_res.error)
+  _ = src
+  no_live: []ResourceOutputsEntry
+  exp := expand_stack_dynamic(arena, &loaded.stack, in_res.inputs, no_live, nil)
+  testing.expect(exp.ok, exp.error)
+  for r in exp.stack.resources {
+    ev := eval_value(arena, r.props, in_res.inputs, no_live, nil, true, false)
+    testing.expect(ev.ok, ev.error)
+    v := pol_lookup_prop(ev.value, key)
+    if v != nil { return v.text }
+  }
+  return ""
+}
+
+fn test_dollar_dollar_brace_renders_a_literal_token() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = s\ninputs {\n  who = world\n}\nresources {\n  a {\n    kind = cloud.vm\n    user_data = \"#!/bin/sh\\nNAME=$${HOSTNAME:-x} echo ${input.who} $${ref.b.id} $$5 $${each.key}\"\n  }\n}\n"
+  got := gt_str(arena, "", src, "user_data")
+  testing.expect(bytes.equal(got, "#!/bin/sh\nNAME=${HOSTNAME:-x} echo world ${ref.b.id} $$5 ${each.key}"), got)
+}
+
+fn test_escaped_refs_are_not_dependencies() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // `$${ref.missing.x}` is text, not a reference: the graph builds.
+  src := "name = s\nresources {\n  a {\n    kind = cloud.vm\n    user_data = \"x=$${ref.missing.id} y=${ref.b.id}\"\n  }\n  b {\n    kind = cloud.vm\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  refs := extract_resource_refs(arena, loaded.stack.resources[0].props)
+  testing.expect(refs.len == 1 && bytes.equal(refs[0], "b"), strings.format(arena, "refs: {}", refs.len))
+  attrs := extract_resource_attr_refs(arena, loaded.stack.resources[0].props)
+  testing.expect(attrs.len == 1 && bytes.equal(attrs[0].resource, "b"), "attr refs skip the escape")
+  g := build_graph(arena, &loaded.stack)
+  testing.expect(g.ok, g.error)
+}
+
+fn test_escape_survives_for_each_and_modules_rewrites() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = s\nresources {\n  a {\n    kind = cloud.vm\n    for_each = [x, y]\n    user_data = \"k=${each.key} lit=$${each.key}\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  no_live: []ResourceOutputsEntry
+  no_inputs: []InputValue
+  exp := expand_stack_dynamic(arena, &loaded.stack, no_inputs, no_live, nil)
+  testing.expect(exp.ok, exp.error)
+  testing.expect(exp.stack.resources.len == 2, "two instances")
+  ev := eval_value(arena, exp.stack.resources[0].props, no_inputs, no_live, nil, true, false)
+  testing.expect(ev.ok, ev.error)
+  got := pol_lookup_prop(ev.value, "user_data").text
+  testing.expect(bytes.equal(got, "k=x lit=${each.key}"), got)
+}
+
+fn test_cost_prices_a_stack_without_its_secrets() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  book := parse_prices_source(arena, GtPrices, "prices.dcf")
+  testing.expect(book.ok, book.error)
+  src := "name = s\nresources {\n  web {\n    kind = cloud.droplet\n    token = \"${secret.gt_never_set_secret}\"\n    size = s-1vcpu-2gb\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  lines := array.make<CostLine>(arena)
+  no_rows: []ResourceState
+  no_changes: []PolicyChange
+  err := cost_stack_lines(arena, &loaded.stack, [], nil, no_rows, false, no_changes, &book, &lines)
+  testing.expect(err.len == 0, err)
+  testing.expect(lines.items.len == 1 && lines.items[0].planned == 1200, "priced without the secret")
+}
+
+fn gt_big_props(arena: *mem.Arena, n: usize) *dcf.Value {
+  b := mem.push_bytes(arena, n)
+  for i in 0..n { b[i] = 'a' }
+  props := make_table_val(arena)
+  table_add(props, "user_data", make_string_val(arena, b))
+  return props
+}
+
+fn test_provider_requests_over_1_mib_fail_clearly_before_sending() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // Port 9 (discard) is closed: a request under the limit fails to connect,
+  // one over it never tries.
+  prov := ProviderSpec{ kind: "http", name: "do", endpoint: "http://127.0.0.1:9" }
+  big := http_provider_call(arena, &prov, "/create", ".", "web", "do.droplet", "", gt_big_props(arena, MaxProviderRequestBody + 1))
+  testing.expect(!big.ok && bytes.contains(big.error, "the /create request for 'web' is") && bytes.contains(big.error, "(1 MiB) limit for provider requests"), big.error)
+  ok := http_provider_call(arena, &prov, "/create", ".", "web", "do.droplet", "", gt_big_props(arena, 60 * 1024))
+  testing.expect(!ok.ok && bytes.contains(ok.error, "failed to connect"), ok.error)
+}
+
+// `dam destroy --policy`: change rules see every destroy first; one deny
+// destroys nothing; an allowlisted address or a teardown stack passes.
+fn test_destroy_evaluates_change_rules_first() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all("/tmp/dam-gap-destroy") catch {}
+  defer {
+    _ = fs.remove_directory("/tmp/dam-gap-destroy/keep") catch {}
+    _ = fs.remove_directory("/tmp/dam-gap-destroy/scratch") catch {}
+    _ = fs.remove_directory("/tmp/dam-gap-destroy") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  src := "name = gaps-destroy\nresources {\n  keep {\n    kind = local.dir\n    path = \"/tmp/dam-gap-destroy/keep\"\n  }\n  scratch {\n    kind = local.dir\n    path = \"/tmp/dam-gap-destroy/scratch\"\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  no_opts := EngineOptions{}
+  ap := apply_stack_opts(arena, &store, &loaded.stack, [], nil, &no_opts)
+  testing.expect(ap.ok, ap.error)
+
+  ps := parse_policy_source(arena, "changes { forbid = [destroy], except = [ { address = scratch } ] }\n", "p.dcf")
+  testing.expect(ps.ok, ps.error)
+  opts := EngineOptions{ change_policy: &ps }
+  denied := destroy_stack_full(arena, &store, &loaded.stack, [], nil, &opts)
+  testing.expect(!denied.ok && denied.policy_checked && denied.policy.denies == 1 && denied.destroyed == 0, denied.error)
+  testing.expect(bytes.contains(format_policy_report(arena, &denied.policy), "(local.dir @ keep [destroy])"), format_policy_report(arena, &denied.policy))
+  testing.expect(fs.exists("/tmp/dam-gap-destroy/keep") && fs.exists("/tmp/dam-gap-destroy/scratch"), "a deny destroys nothing, not even the allowlisted address")
+
+  targets: [1]str = ["scratch"]
+  topts := EngineOptions{ change_policy: &ps, targets: targets[..] }
+  allowed := destroy_stack_full(arena, &store, &loaded.stack, [], nil, &topts)
+  testing.expect(allowed.ok && allowed.policy_checked && allowed.destroyed == 1, allowed.error)
+  testing.expect(!fs.exists("/tmp/dam-gap-destroy/scratch"), "the allowlisted destroy ran")
+
+  tps := parse_policy_source(arena, "changes { forbid = [destroy] }\nteardown_stacks = [\"gaps-*\"]\n", "p.dcf")
+  testing.expect(tps.ok, tps.error)
+  tdopts := EngineOptions{ change_policy: &tps }
+  torn := destroy_stack_full(arena, &store, &loaded.stack, [], nil, &tdopts)
+  testing.expect(torn.ok && torn.destroyed == 1, torn.error)
+  testing.expect(!fs.exists("/tmp/dam-gap-destroy/keep"), "a teardown stack destroys")
+}
+
+// Several --vars-file: later files override earlier ones, key by key.
+fn test_vars_files_merge_later_wins() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := dcf.Problem{}
+  _ = p
+  a := dcf.parse_tree(arena, "region = nyc3\nsize = small\nkeep = yes\n", &p) catch nil
+  b := dcf.parse_tree(arena, "size = large\nextra = 1\n", &p) catch nil
+  testing.expect(a != nil && b != nil, "vars files parse")
+  m := merge_vars_tables(arena, a, b)
+  testing.expect(bytes.equal(dcf.get(m, "size").text, "large"), "the later file wins")
+  testing.expect(bytes.equal(dcf.get(m, "region").text, "nyc3") && bytes.equal(dcf.get(m, "keep").text, "yes"), "earlier keys stay")
+  testing.expect(!dcf.is_missing(dcf.get(m, "extra")), "later keys are added")
+  n := 0
+  c := m.first
+  for c != nil {
+    n += 1
+    c = c.next
+  }
+  testing.expect(n == 4, "no duplicate keys")
+}
+
+// `--var STACK:key=value` reaches only the stack named STACK.
+fn test_scoped_cli_vars() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  vars: [3]KvPair = [
+    KvPair{ key: "size", value: "s" },
+    KvPair{ key: "web:region", value: "nyc3" },
+    KvPair{ key: "db:region", value: "ams3" },
+  ]
+  w := scope_cli_vars(arena, vars[..], "web")
+  testing.expect(w.len == 2 && bytes.equal(w[1].key, "region") && bytes.equal(w[1].value, "nyc3"), "web gets its scoped var")
+  loaded := parse_stack_source(arena, "name = db\ninputs {\n  size = x\n  region = y\n}\n", "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  r := resolve_inputs(arena, &loaded.stack, vars[..], nil)
+  testing.expect(r.ok, r.error)
+  for iv in r.inputs {
+    if bytes.equal(iv.name, "region") { testing.expect(bytes.equal(iv.as_text, "ams3"), iv.as_text) }
+  }
+  bad: [1]KvPair = [KvPair{ key: "db:nope", value: "1" }]
+  r2 := resolve_inputs(arena, &loaded.stack, bad[..], nil)
+  testing.expect(!r2.ok && bytes.contains(r2.error, "unknown input variable 'nope'"), r2.error)
+}

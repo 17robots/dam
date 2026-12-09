@@ -42,6 +42,13 @@ pub struct ServiceSpec {
   /// the environment, depending on the tool version.
   secret_args: []const SecretArg,
   envs: []const str,
+  /// Flags that need release `gated_since` or newer of the tool (door's --tls-cert, say).
+  /// apply_service appends them to `args` once it knows the release that runs is at least
+  /// that, and otherwise fails with an error naming `gated_props` instead of starting a
+  /// server that would ignore them (see gate_error).
+  gated_args: []const str,
+  gated_since: str,
+  gated_props: str,
   mkdir_paths: []const str,
   upload_remote_path: str,
   upload_content: []const u8,
@@ -552,6 +559,88 @@ pub fn secrets_via_env(bin: str, want: str, resolved: str, bin_override: str) bo
   return compare_versions(ver, since) >= 0
 }
 
+// --- Version-gated flags ---
+
+/// The release a `<bin> version` output names: its first word that, less a leading "v",
+/// starts with a digit ("door 0.4.0" -> "0.4.0"), or "".
+pub fn parse_version_output(out: str) str {
+  i: usize = 0
+  for i < out.len {
+    for i < out.len && (out[i] == ' ' || out[i] == '\t' || out[i] == '\n' || out[i] == '\r') { i += 1 }
+    j := i
+    for j < out.len && out[j] != ' ' && out[j] != '\t' && out[j] != '\n' && out[j] != '\r' { j += 1 }
+    w := out[i..j]
+    if w.len > 1 && w[0] == 'v' { w = w[1..] }
+    if w.len > 0 && w[0] >= '0' && w[0] <= '9' && valid_version(w) { return w }
+    i = j
+  }
+  return ""
+}
+
+/// "" when `spec.gated_args` may be passed to release `ver` of the tool ("" = unknown),
+/// else why not. A tool that doesn't know a flag may ignore it, so an unknown release is
+/// refused rather than started without, say, TLS.
+pub fn gate_error(arena: *mem.Arena, spec: *const ServiceSpec, ver: str) str {
+  if spec.gated_args.len == 0 || spec.gated_since.len == 0 { return "" }
+  if ver.len == 0 {
+    return strings.format(
+      arena,
+      "{} need {} {} or newer, and dam could not tell which {} release will run (`{} version` printed none); pin props.version to {} or later",
+      spec.gated_props,
+      spec.tool_bin_name,
+      spec.gated_since,
+      spec.tool_bin_name,
+      spec.tool_bin_name,
+      spec.gated_since,
+    )
+  }
+  if compare_versions(ver, spec.gated_since) < 0 {
+    return strings.format(
+      arena,
+      "{} need {} {} or newer, but this server would run {} {}; set props.version to {} or later, or drop {}",
+      spec.gated_props,
+      spec.tool_bin_name,
+      spec.gated_since,
+      spec.tool_bin_name,
+      ver,
+      spec.gated_since,
+      spec.gated_props,
+    )
+  }
+  return ""
+}
+
+// `<bin_path> version` run locally, parsed by parse_version_output ("" when it fails).
+fn local_tool_version(arena: *mem.Arena, bin_path: str) str {
+  argv: [2][]const u8 = [bin_path, "version"]
+  cap := process.capture(
+    arena,
+    bin_path,
+    argv[..],
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 15 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch { return "" }
+  if !cap.exit.finished || cap.exit.code != 0 { return "" }
+  return parse_version_output(cap.output)
+}
+
+// `<bin_path> version` on the spec's host, parsed by parse_version_output ("" when it fails).
+fn remote_tool_version(arena: *mem.Arena, spec: *const ServiceSpec, bin_path: str) str {
+  cmd := strings.format(arena, "{} version 2>/dev/null || true\n", sh_quote(arena, bin_path))
+  cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, cmd) catch { return "" }
+  if !cap.exit.finished || cap.exit.code != 0 { return "" }
+  return parse_version_output(cap.output)
+}
+
+// spec.args plus spec.gated_args.
+fn args_with_gated(arena: *mem.Arena, spec: *const ServiceSpec) []const str {
+  if spec.gated_args.len == 0 { return spec.args }
+  all := array.make<str>(arena)
+  for a in spec.args { array.push(&all, a) }
+  for a in spec.gated_args { array.push(&all, a) }
+  return all.items
+}
+
 /// A command's arguments and environment once its secrets are placed.
 pub struct PlacedArgs {
   args: []str,
@@ -1010,6 +1099,9 @@ pub fn check_remote_spec(arena: *mem.Arena, spec: *const ServiceSpec) str {
     if has_control(mp) { return invalid(arena, "props.state", "paths must not contain newlines or control characters") }
   }
   if has_control(spec.upload_remote_path) { return invalid(arena, "props.config", "remote path must not contain control characters") }
+  for ga in spec.gated_args {
+    if has_control(ga) { return invalid(arena, spec.gated_props, "must not contain newlines or control characters") }
+  }
   return ""
 }
 
@@ -1026,6 +1118,11 @@ fn local_pid_file(arena: *mem.Arena, base_dir: str, unit_name: str) str {
 
 fn local_log_file(arena: *mem.Arena, base_dir: str, unit_name: str) str {
   return strings.format(arena, "{}/{}.log", local_svc_dir(arena, base_dir), sanitize_ident(arena, unit_name))
+}
+
+/// The log file a local-mode service writes (its stdout and stderr since its last start).
+pub fn local_log_path(arena: *mem.Arena, base_dir: str, unit_name: str) str {
+  return local_log_file(arena, base_dir, unit_name)
 }
 
 fn probe_http_health(url: str, accept_503: bool) bool {
@@ -1158,8 +1255,18 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
       bin_path = tb.path
       run_ver = tb.version
     }
+    if spec.gated_args.len > 0 {
+      // The release that runs: the pinned or resolved one, else what the binary reports
+      // ("installed", a `bin` override, or a "latest" that fell back to an older binary).
+      gver := run_ver
+      if spec.bin_override.len > 0 || gver.len == 0 { gver = local_tool_version(arena, bin_path) }
+      gerr := gate_error(arena, spec, gver)
+      if gerr.len > 0 {
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}': {}", unit, gerr), mode: "local" }
+      }
+    }
     via_env := secrets_via_env(spec.tool_bin_name, spec.tool_version, run_ver, spec.bin_override)
-    placed := place_secret_args(arena, spec.tool_bin_name, via_env, spec.args, spec.envs, spec.secret_args)
+    placed := place_secret_args(arena, spec.tool_bin_name, via_env, args_with_gated(arena, spec), spec.envs, spec.secret_args)
 
     sdir := local_svc_dir(arena, spec.base_dir)
     _ = fs.make_directory_all(sdir) catch {}
@@ -1283,8 +1390,17 @@ pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyRe
   // world-readable unit, `systemctl show`, or ssh's argv (the script travels on stdin). With
   // secrets_via_env they are plain variables the tool reads, so they are not in its argv
   // either; otherwise plan_exec references them from ExecStart as ${DAM_SECRET_N}.
+  if spec.gated_args.len > 0 {
+    // A pinned or resolved release is what the host installs; otherwise ask the binary there.
+    gver := remote_ver
+    if spec.bin_override.len > 0 || gver.len == 0 { gver = remote_tool_version(arena, spec, bin_path) }
+    gerr := gate_error(arena, spec, gver)
+    if gerr.len > 0 {
+      return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, gerr), mode: "ssh" }
+    }
+  }
   via_env := secrets_via_env(spec.tool_bin_name, spec.tool_version, remote_ver, spec.bin_override)
-  placed := place_secret_args(arena, spec.tool_bin_name, via_env, spec.args, spec.envs, spec.secret_args)
+  placed := place_secret_args(arena, spec.tool_bin_name, via_env, args_with_gated(arena, spec), spec.envs, spec.secret_args)
   plan := plan_exec(arena, bin_path, placed.args, placed.envs, "props")
   if plan.error.len > 0 {
     return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, plan.error), mode: "ssh" }

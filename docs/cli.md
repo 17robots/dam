@@ -10,16 +10,18 @@
 | `dam plan <stack.dcf> [--out plan.json] [--detailed-exitcode] [--json] [--policy p.dcf]` | Detect drift, preview creates/updates/moves/destroys, and optionally save a verified plan file. With `--policy`, static rules run first and change rules check the plan (a denied plan is not saved; exit 3). |
 | `dam apply <stack.dcf\|plan.json> [--target ADDR] [--replace ADDR] [--policy p.dcf]` | Provision and repair resources in topological DAG order (or apply an exact saved `plan.json` with drift verification). With `--policy`, change rules check the plan apply is about to run; nothing changes when one denies (exit 3). |
 | `dam refresh <stack.dcf>` | Query live providers to update state and report drift. |
-| `dam destroy <stack.dcf> [--target ADDR] [--var k=v] [--vars-file f.dcf]` | Tear down this stack's resources, dependents first (honoring `prevent_destroy`). The inputs let destroy expand `count`/`for_each` for ordering. |
+| `dam destroy <stack.dcf> [--target ADDR] [--var k=v] [--vars-file f.dcf] [--policy p.dcf]` | Tear down this stack's resources, dependents first (honoring `prevent_destroy`). The inputs let destroy expand `count`/`for_each` for ordering. With `--policy`, change rules (`destroy`, `teardown_stacks`) see every destroy first; one deny destroys nothing (exit 3). |
 | `dam policy check <stack.dcf> --policy p.dcf [--plan plan.json] [--json]` | Evaluate Policy-as-Code rules: static rules on the stack, change rules (destroy/replace guards) on a saved plan. Exit 3 when a rule denies. See [Policy as Code and the cost gate](policy.md). |
-| `dam cost <stack.dcf>... --prices prices.dcf [--plan plan.json] [--ceiling N\|--ceiling CLOUD=N\|--approved approved.dcf] [--json]` | Price the stack's current (state) and planned resources per cloud; exit 1 when a planned total is over its ceiling or approved value, or a priced kind has no price for its value. |
+| `dam cost <stack.dcf>... --prices prices.dcf [--plan plan.json] [--ceiling N\|--ceiling CLOUD=N\|--approved approved.dcf] [--json]` | Price the stack's current (state) and planned resources per cloud; exit 1 when a planned total is over its ceiling or approved value, or a priced kind has no price for its value. Needs no secrets: `${secret.*}` values are placeholders here. |
 | `dam output [name] [--stack NAME] [--dcf]` | Print stack outputs (or valid `.dcf` consumable by `desk`); every stack's outputs in the state file unless `--stack` picks one. |
 
 ## State, Workspaces, Imports, Secrets & Plugins
 
 | Command | Description |
 | --- | --- |
-| `dam state list\|show\|mv\|rm\|pull\|push [args]` | Inspect, rename/refactor (`mv`), sync, or drop state entries. |
+| `dam state list\|show\|mv\|rm\|force-unlock [args]` | Inspect, rename/refactor (`mv`), or drop state entries; release a stale lock. |
+| `dam state pull <stack.dcf> [--out FILE\|-]` | Copy the stack's remote state (S3 `state` block, or `--pg-url`) to FILE (default: the local state copy), or to stdout with `--out -`. |
+| `dam state push <stack.dcf> FILE [--force]` | Upload a state file to the stack's remote backend, with the remote lock held. Refused (unless `--force`) when the remote holds a run the file lacks: a newer or unrelated history. |
 | `dam workspace show\|list\|new\|select\|delete [name]` | Isolate state cleanly per environment workspace (`default`, `staging`, `prod`). |
 | `dam import <stack.dcf> <addr> <provider_id>` | Adopt an existing live resource into Dam state. |
 | `dam history` | Show recent apply/refresh/destroy runs. |
@@ -32,8 +34,8 @@
 
 - `--state PATH` — Override state SQLite database path.
 - `--pg-url URL` — Sync state to PostgreSQL with exclusive advisory locking.
-- `--var key=val` — Override a typed stack input (repeatable).
-- `--vars-file path.dcf` — Load input overrides from a DCF file.
+- `--var key=val` — Override a typed stack input (repeatable). `--var STACK:key=val` applies only to the stack named `STACK` (other stacks ignore it). With several stacks, `dam cost` gives an unscoped `--var` to each stack that declares that input, and fails when none does.
+- `--vars-file path.dcf` — Load input overrides from a DCF file (repeatable: a key in a later file overrides the same key in an earlier one; `--var` overrides both). Keys a stack does not declare are ignored.
 - `--target ADDR` / `--replace ADDR` — Scope plan/apply/destroy or force replacement (repeatable). Unknown addresses are errors.
 - `--policy p.dcf` — Policy file for `policy check`, `plan`, `apply` and `import` (repeatable; `DAM_POLICY_FILE` adds one). `--policy-json` prints the plan/apply policy report as JSON.
 - `--allow-other-stacks` — Treat state rows recorded by other stacks in the same state file as this stack's (see [State](state.md)).

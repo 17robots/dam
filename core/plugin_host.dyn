@@ -90,21 +90,137 @@ fn wait_plugin_healthy(arena: *mem.Arena, port: u16) bool {
   return false
 }
 
-fn inherit_plugin_env(arena: *mem.Arena) [][]const u8 {
-  scratch := mem.arena_alloc(8 * mem.KiB)
-  defer mem.arena_release(scratch)
+// Variables every auto-launched plugin gets.
+const CommonPluginEnv: [16]str = [
+  "PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "TMPDIR", "SSH_AUTH_SOCK",
+  "DIAL_ADDR", "DIAL_TOKEN", "DIAL_NAMESPACE", "DESK_ADDR", "DESK_TOKEN", "DOOR_ADDR", "DOOR_TOKEN",
+  // Tool resolution (plugins/service_host/tools.dyn) and its downloads.
+  "DAM_TOOLS_DIR", "DAM_OFFLINE", "SSL_CERT_FILE",
+]
+
+// Credential and tuning prefixes of the providers that ship with dam. Each
+// provider gets only its own, so one cloud's keys never reach another's plugin.
+const DoEnvPrefixes: [3]str = ["DIGITALOCEAN_", "DO_", "SPACES_"]
+const AwsEnvPrefixes: [1]str = ["AWS_"]
+const GcpEnvPrefixes: [4]str = ["GOOGLE_", "GCLOUD_", "CLOUDSDK_", "GCP_"]
+const CloudflareEnvPrefixes: [1]str = ["CLOUDFLARE_"]
+
+fn provider_env_prefixes(name: str) []const str {
+  none: []const str
+  if bytes.equal(name, "do") || bytes.equal(name, "digitalocean") { return DoEnvPrefixes[..] }
+  if bytes.equal(name, "aws") { return AwsEnvPrefixes[..] }
+  if bytes.equal(name, "gcp") { return GcpEnvPrefixes[..] }
+  if bytes.equal(name, "cloudflare") { return CloudflareEnvPrefixes[..] }
+  return none
+}
+
+// The provider a plugin binary implements: "dam-provider-do" -> "do".
+fn plugin_binary_provider(binary: str) str {
+  base := binary
+  for i in 0..binary.len {
+    if binary[i] == '/' { base = binary[i + 1..] }
+  }
+  if bytes.ends_with(base, ".exe") { base = base[..base.len - 4] }
+  if bytes.starts_with(base, "dam-provider-") { return base[13..] }
+  return ""
+}
+
+fn env_entry_name(entry: []const u8) []const u8 {
+  for i in 0..entry.len {
+    if entry[i] == '=' { return entry[..i] }
+  }
+  return entry
+}
+
+fn name_has_prefix(name: []const u8, prefixes: []const str) bool {
+  for pre in prefixes {
+    if name.len > pre.len && bytes.starts_with(name, pre) { return true }
+  }
+  return false
+}
+
+// The `NAME=value` entries of `environ` that the plugin for provider
+// `provider_name` (binary `binary`) may see: the common list, the provider's
+// own prefixes, and the names the stack lists in the provider's `env`.
+pub fn select_plugin_env(arena: *mem.Arena, provider_name: str, binary: str, extra: []const str, environ: []const []const u8) [][]const u8 {
   list := array.make<[]const u8>(arena)
-  keys: [16]str = [
-    "PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "TMPDIR", "SSH_AUTH_SOCK",
-    "DIAL_ADDR", "DIAL_TOKEN", "DIAL_NAMESPACE", "DESK_ADDR", "DESK_TOKEN", "DOOR_ADDR", "DOOR_TOKEN",
-    // Tool resolution (plugins/service_host/tools.dyn) and its downloads.
-    "DAM_TOOLS_DIR", "DAM_OFFLINE", "SSL_CERT_FILE",
-  ]
-  for k in keys {
-    val := process.environment(scratch, k) catch { continue }
-    array.push(&list, strings.format(arena, "{}={}", k, val))
+  own := provider_env_prefixes(provider_name)
+  bin_own := provider_env_prefixes(plugin_binary_provider(binary))
+  for entry in environ {
+    name := env_entry_name(entry)
+    if name.len == 0 || name.len == entry.len { continue }
+    keep := false
+    for k in CommonPluginEnv {
+      if bytes.equal(k, name) { keep = true }
+    }
+    for k in extra {
+      if bytes.equal(k, name) { keep = true }
+    }
+    if name_has_prefix(name, own) || name_has_prefix(name, bin_own) { keep = true }
+    if !keep { continue }
+    dup := false
+    for e in list.items {
+      if bytes.equal(env_entry_name(e), name) { dup = true }
+    }
+    if !dup { array.push(&list, entry) }
   }
   return list.items
+}
+
+fn valid_env_name(name: []const u8) bool {
+  if name.len == 0 { return false }
+  for i in 0..name.len {
+    c := name[i]
+    ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+    if !ok { return false }
+  }
+  return true
+}
+
+// This process's environment as `NAME=value` entries: /proc/self/environ on
+// Linux; elsewhere the names `env` prints, each read back with getenv (so a
+// multi-line value cannot fake a variable).
+fn current_environ(arena: *mem.Arena) [][]const u8 {
+  list := array.make<[]const u8>(arena)
+  empty: []u8
+  raw := fs.read_all(arena, "/proc/self/environ", 4 * mem.MiB) catch empty
+  if raw.len > 0 {
+    start: usize = 0
+    for i in 0..raw.len + 1 {
+      if i == raw.len || raw[i] == 0 {
+        if i > start { array.push(&list, raw[start..i]) }
+        start = i + 1
+      }
+    }
+    return list.items
+  }
+  env_bin := process.find_executable(arena, "env") catch empty
+  if env_bin.len == 0 { return list.items }
+  argv: [1][]const u8 = [env_bin]
+  cap := process.capture(
+    arena,
+    env_bin,
+    argv[..],
+    process.Options{ group: true },
+    process.CaptureOptions{ timeout: 2 * time.Second, output_limit: 4 * 1024 * 1024, error_limit: 16 * 1024 },
+  ) catch { return list.items }
+  out := cap.output
+  start: usize = 0
+  for i in 0..out.len + 1 {
+    if i == out.len || out[i] == '\n' {
+      line := out[start..i]
+      start = i + 1
+      eq := bytes.find_byte(line, '=') catch line.len
+      if eq == line.len || !valid_env_name(line[..eq]) { continue }
+      val := process.environment(arena, line[..eq]) catch { continue }
+      array.push(&list, strings.format(arena, "{}={}", line[..eq], val))
+    }
+  }
+  return list.items
+}
+
+fn inherit_plugin_env(arena: *mem.Arena, p: *const ProviderSpec) [][]const u8 {
+  return select_plugin_env(arena, p.name, p.binary, p.env, current_environ(arena))
 }
 
 pub fn auto_discover_stack_plugins(arena: *mem.Arena, stack: *StackSpec) {
@@ -169,7 +285,7 @@ pub fn start_stack_plugins(arena: *mem.Arena, stack: *StackSpec) PluginRuntime {
       input: process.redirect(dev_null.descriptor),
       output: process.redirect(dev_null.descriptor),
       error: process.redirect(dev_null.descriptor),
-      environment: inherit_plugin_env(arena),
+      environment: inherit_plugin_env(arena, p),
       group: true,
     }) catch {
       fs.close(&dev_null)
@@ -198,6 +314,12 @@ pub fn start_stack_plugins(arena: *mem.Arena, stack: *StackSpec) PluginRuntime {
     // Rewrite provider spec in memory so engine dispatches over HTTP seamlessly.
     p.kind = "http"
     p.endpoint = strings.format(arena, "http://127.0.0.1:{}", port)
+  }
+
+  // Replacement rules (`GET /info`) of every HTTP provider, launched or declared.
+  for i in 0..stack.providers.len {
+    p := &stack.providers[i]
+    if bytes.equal(p.kind, "http") { p.replace_rules = fetch_provider_info(arena, p) }
   }
 
   return PluginRuntime{ plugins: started.items, ok: true }

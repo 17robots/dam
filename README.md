@@ -2,7 +2,7 @@
 
 **DCF-native Infrastructure as Code engine** written in pure [Dyn](https://github.com/17robots/dyn).
 
-Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `cloudflare`, `ssh`, and `dam-operator-bridge`) with typed inputs, parallel DAG waves, colored attribute-level plan diffs (`--json` for CI), external drift detection & repair, AEAD-encrypted secrets, resource `import`, shared PostgreSQL remote state locking, and full `dcf lsp` autocomplete.
+Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (DigitalOcean), `cloudflare`, `ssh`, and `dam-operator-bridge`) with typed inputs, parallel DAG waves, colored attribute-level plan diffs (`--json` for CI), external drift detection & repair, AEAD-encrypted secrets, resource `import`, shared PostgreSQL remote state locking, and full `dcf lsp` autocomplete.
 
 > Works **100% standalone** as a Terraform replacement — and integrates cleanly with [`desk`](../desk) via `local.template_dcf` or `dam-operator-bridge` whenever you want both.
 
@@ -16,6 +16,7 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `cloudfl
 - **Real Cloud, Image & Workload Providers (Pure Dyn):**
   - **`dam-provider-aws`** (pure-Dyn **AWS Signature V4**, real in-place updates): `aws.vpc`, `aws.subnet`, `aws.security_group`, `aws.internet_gateway`, `aws.nat_gateway`, `aws.route_table`, `aws.iam_role`, `aws.iam_role_policy`, `aws.ecr_repository`, `aws.alb`, `aws.s3_bucket`, `aws.ec2_instance` (with `cloud-init`), `aws.rds_instance`, `aws.route53_record`, and `data` `aws.ami`.
   - **`dam-provider-gcp`** (in-place PATCH / `setLabels`): `gcp.network`, `gcp.firewall`, `gcp.storage_bucket`, `gcp.compute_instance`, `gcp.sql_instance`.
+  - **`dam-provider-do`** (DigitalOcean API + Spaces SigV4, in-place updates with gated resize): `do.project`, `do.project_resources`, `do.vpc`, `do.tag`, `do.firewall`, `do.droplet`, `do.reserved_ip`, `do.reserved_ip_assignment`, `do.spaces_bucket`, `do.spaces_key`, and `data` `do.ssh_key`.
   - **`dam-provider-cloudflare`** (in-place PUT): `cloudflare.dns_record`, `cloudflare.r2_bucket`.
   - **`dam-provider-draw`** (`draw.image`), **`dam-provider-desk`** (`desk.apply`, `desk.secret`), **`dam-provider-podman`** (`podman.*`), **`dam-provider-ssh`** (`ssh.exec`, `ssh.desk_agent`), and **`dam-operator-bridge`**.
 - **Team-Ready Encrypted Remote State & Adoption:** Local SQLite state with workspaces, **S3/R2/MinIO remote state** with conditional `If-None-Match: *` locking + **client-side ChaCha20-Poly1305 AEAD encryption** (`state.encrypt = true` / `DAM_STATE_KEY`), `dam state force-unlock`, PostgreSQL remote state (`--pg-url`), declarative `moved` blocks, and **`dam import --generate`** emitting ready-to-paste typed DCF.
@@ -65,6 +66,7 @@ dam destroy infra.dcf
 
 - **Migrating from Terraform / OpenTofu:** [docs/MIGRATING_FROM_TERRAFORM.md](docs/MIGRATING_FROM_TERRAFORM.md)
 - **Configuration & Provider Reference:** [docs/CONFIG.md](docs/CONFIG.md)
+- **Policy as Code & the Cost Gate:** [docs/policy.md](docs/policy.md)
 - **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ## Development

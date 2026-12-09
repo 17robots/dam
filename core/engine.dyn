@@ -541,6 +541,10 @@ pub struct DestroyResult {
   run_id: i64,
   ok: bool,
   error: str,
+  // Change-rule report when EngineOptions.change_policy was set; a deny
+  // destroys nothing.
+  policy: PolicyReport,
+  policy_checked: bool,
 }
 
 fn find_state(list: []const ResourceState, address: str) *const ResourceState {
@@ -548,6 +552,20 @@ fn find_state(list: []const ResourceState, address: str) *const ResourceState {
     if bytes.equal(list[i].address, address) { return &list[i] }
   }
   return nil
+}
+
+// The ephemeral outputs to keep (encrypted) for `address` after a create, replace or
+// update, as DCF text ("" for none). A create or replace stores what the provider
+// returned. An in-place update that returns none keeps the stored copy: a provider
+// can only hand out a secret once (a connector or API token, a generated key), so an
+// update that leaves it alone must not drop it, or every `${ref.<addr>.<attr>}` that
+// reads it would fail from then on.
+fn ephemeral_for_commit(arena: *mem.Arena, store: *const StateStore, address: str, is_update: bool, eph: *const dcf.Value) str {
+  if eph != nil && dcf.kind(eph) == .Table && eph.first != nil {
+    return dcf.format_value(arena, eph)
+  }
+  if is_update && store != nil { return get_internal_secret(arena, store, "ephemeral", address) }
+  return ""
 }
 
 // Stores `value` under an internal secret, or drops the secret when `value` is empty.
@@ -996,7 +1014,45 @@ pub fn plan_stack_opts(
         error: strings.format(arena, "resource '{}': provider read failed: {}", addr, rtask.copied_err),
       }
     }
-    if !read_res.exists {
+    ignore := spec.lifecycle.ignore_changes
+    drift_hit := read_res.exists && drift_counts(read_res.drifted, rtask.copied_drift_keys, ignore)
+    props_changed := eval_real.has_unknown || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind)
+    // Props the provider declares as not changeable in place (GET /info).
+    rkeys: []str
+    if read_res.exists && (drift_hit || props_changed) && bytes.equal(prev.kind, spec.kind) {
+      old_full := parse_stored_dcf(arena, prev_full_props(arena, store, prev))
+      rkeys = replacement_keys(arena, provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, row.effective_val, drift_hit, rtask.copied_drift_keys, ignore)
+    }
+    if rkeys.len > 0 {
+      note := replacement_note(arena, rkeys)
+      if spec.lifecycle.prevent_destroy {
+        return StackPlan{
+          stack_name: stack.name,
+          ok: false,
+          error: strings.format(arena, "refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note),
+        }
+      }
+      if spec.lifecycle.create_before_destroy { note = strings.format(arena, "{}; create_before_destroy", note) }
+      pk := PlanActionKind.Update
+      if drift_hit {
+        pk = .DriftRepair
+        drifts += 1
+      } else {
+        updates += 1
+      }
+      array.push(&items, ResourcePlanItem{
+        kind: pk,
+        address: addr,
+        resource_kind: spec.kind,
+        summary: strings.format(arena, "replace {} ({})", spec.kind, note),
+        replace: true,
+        diffs: compute_prop_diffs(arena, prev.props_dcf, props_for_diff, spec.sensitive),
+        old_hash: prev.props_hash,
+        new_hash: desired_hash,
+        has_unknown: eval_real.has_unknown,
+        has_sensitive: eval_real.has_sensitive,
+      })
+    } else if !read_res.exists {
       drifts += 1
       array.push(&items, ResourcePlanItem{
         kind: .DriftRepair,
@@ -1008,7 +1064,7 @@ pub fn plan_stack_opts(
         has_unknown: eval_real.has_unknown,
         has_sensitive: eval_real.has_sensitive,
       })
-    } else if drift_counts(read_res.drifted, rtask.copied_drift_keys, spec.lifecycle.ignore_changes) {
+    } else if drift_hit {
       drifts += 1
       array.push(&items, ResourcePlanItem{
         kind: .DriftRepair,
@@ -1151,6 +1207,10 @@ pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
         col = c_dim
       }
     }
+    if item.replace {
+      sym = "-/+"
+      col = c_red
+    }
     strings.append(arena, &b, strings.format(arena, "  {}{} {}: {}{}\n", col, sym, item.address, item.summary, c_reset))
     for d in item.diffs {
       dcol := c_yellow
@@ -1262,6 +1322,42 @@ fn run_apply_task(t: *ApplyTask) isize {
   t.deposed_err = dep_err
   sync.unlock(&t.ready_lock)
   return 0
+}
+
+fn plan_marks_replace(plan: *const StackPlan, addr: str) bool {
+  for it in plan.items {
+    if it.kind != .Move && bytes.equal(it.address, addr) { return it.replace }
+  }
+  return false
+}
+
+// Apply found that `addr` needs a replacement (props the provider declares as
+// not changeable in place). The plan normally said so already and its checks
+// ran; when it did not (a value only known during apply, such as an output of
+// a resource replaced earlier in this run), lifecycle.prevent_destroy and the
+// change policy are enforced here before anything is deleted.
+fn check_unplanned_replace(
+  arena: *mem.Arena,
+  plan: *const StackPlan,
+  stack_name: str,
+  spec: *const ResourceSpec,
+  addr: str,
+  rkeys: []const str,
+  opts: *const EngineOptions,
+) str {
+  note := replacement_note(arena, rkeys)
+  if spec.lifecycle.prevent_destroy {
+    return strings.format(arena, "refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note)
+  }
+  if plan_marks_replace(plan, addr) { return "" }
+  if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
+    ch: [1]PolicyChange = [PolicyChange{ address: addr, kind: spec.kind, action: "replace" }]
+    rep := evaluate_change_policy(arena, stack_name, ch[..], opts.change_policy)
+    if !rep.ok {
+      return strings.format(arena, "policy denied replacing '{}' ({}), which the plan did not show; nothing more was applied", addr, note)
+    }
+  }
+  return ""
 }
 
 // Keeps an object a create_before_destroy replace could not delete as a
@@ -1473,10 +1569,24 @@ pub fn apply_stack_opts(
               error: strings.format(arena, "resource '{}': provider read failed: {}", addr, read_res.error),
             }
           }
+          drift_hit := drift_counts(read_res.drifted, read_res.drifted_keys, ignore)
           if !read_res.exists {
             need_create = true
-          } else if drift_counts(read_res.drifted, read_res.drifted_keys, ignore) || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
-            need_update = true
+          } else if drift_hit || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
+            rkeys: []str
+            if bytes.equal(prev.kind, spec.kind) {
+              old_full := parse_stored_dcf(arena, prev_full_props(arena, store, prev))
+              rkeys = replacement_keys(arena, provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, effective_val, drift_hit, read_res.drifted_keys, ignore)
+            }
+            if rkeys.len > 0 {
+              rep_err := check_unplanned_replace(arena, &plan, stack_in.name, spec, addr, rkeys, opts)
+              if rep_err.len > 0 {
+                return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: rep_err }
+              }
+              need_replace = true
+            } else {
+              need_update = true
+            }
           }
         }
       }
@@ -1549,11 +1659,8 @@ pub fn apply_stack_opts(
       outs_dcf := dcf.format_value(arena, t.res.outputs)
       outs_copy := parse_stored_dcf(arena, outs_dcf)
       eph_copy: *const dcf.Value = nil
-      eph_dcf: str = ""
-      if t.res.ephemeral_outputs != nil && dcf.kind(t.res.ephemeral_outputs) == .Table {
-        eph_dcf = dcf.format_value(arena, t.res.ephemeral_outputs)
-        eph_copy = parse_stored_dcf(arena, eph_dcf)
-      }
+      eph_dcf := ephemeral_for_commit(arena, store, t.address, !t.is_create && !t.is_replace, t.res.ephemeral_outputs)
+      if eph_dcf.len > 0 { eph_copy = parse_stored_dcf(arena, eph_dcf) }
       mem.arena_release(t.worker_arena)
 
       // Record the old object before the new record overwrites its encrypted props.
@@ -1819,6 +1926,22 @@ pub fn destroy_stack_full(
     }
   }
 
+  // Change rules (`changes { forbid = ["destroy"] }`, teardown_stacks) see
+  // every destroy before any happens: one deny destroys nothing.
+  pol_rep := PolicyReport{}
+  pol_checked := false
+  if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
+    changes := array.make<PolicyChange>(arena)
+    for st in victims {
+      array.push(&changes, PolicyChange{ address: st.address, kind: st.kind, action: "destroy" })
+    }
+    pol_rep = evaluate_change_policy(arena, stack.name, changes.items, opts.change_policy)
+    pol_checked = true
+    if !pol_rep.ok {
+      return DestroyResult{ ok: false, error: "rejected by policy change rules; nothing was destroyed", policy: pol_rep, policy_checked: true }
+    }
+  }
+
   edges := array.make<GraphEdge>(arena)
   base_graph := build_graph(arena, stack)
   if base_graph.ok {
@@ -1897,6 +2020,8 @@ pub fn destroy_stack_full(
         destroyed: destroyed,
         ok: false,
         error: layer_err,
+        policy: pol_rep,
+        policy_checked: pol_checked,
       }
     }
   }
@@ -1905,5 +2030,5 @@ pub fn destroy_stack_full(
     _ = clear_outputs(store, stack.name, !ambiguous) catch {}
   }
   run_id := record_run(store, stack.name, "destroy", strings.format(arena, "destroyed={}", destroyed)) catch 0
-  return DestroyResult{ destroyed: destroyed, run_id: run_id, ok: true }
+  return DestroyResult{ destroyed: destroyed, run_id: run_id, ok: true, policy: pol_rep, policy_checked: pol_checked }
 }

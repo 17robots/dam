@@ -81,9 +81,10 @@ fn print_usage() {
   console.println("  dam drift     <stack.dcf> [--json] [--var k=v] [--state PATH]  Read-only CI drift audit (exit 2 on drift)")
   console.println("  dam apply     <stack.dcf|plan.json> [--policy p.dcf] [--target ADDR] [--replace ADDR] [--allow-other-stacks]")
   console.println("  dam refresh   <stack.dcf> [--state PATH]                    Refresh live state from providers")
-  console.println("  dam destroy   <stack.dcf> [--target ADDR] [--vars-file f.dcf] [--state PATH]  Destroy in reverse DAG order")
+  console.println("  dam destroy   <stack.dcf> [--policy p.dcf] [--target ADDR] [--vars-file f.dcf] [--state PATH]  Destroy in reverse DAG order")
   console.println("  dam output    [name] [--stack NAME] [--dcf] [--state PATH]  Print stack outputs (or valid .dcf)")
-  console.println("  dam state     list|show|mv|rm|pull|push [args]              Inspect or manage state entries")
+  console.println("  dam state     list|show|mv|rm|force-unlock [args]           Inspect or manage state entries")
+  console.println("  dam state     pull <stack.dcf> [--out F|-] | push <stack.dcf> F [--force]  Copy remote state to or from a file")
   console.println("  dam workspace show|list|new|select|delete [name]            Isolate state per environment workspace")
   console.println("  dam history   [--state PATH]                                Show apply/refresh/destroy runs")
   console.println("  dam rollback  [snapshot_id] [--list] [--state PATH]         List or restore pre-apply state snapshots")
@@ -180,19 +181,38 @@ fn collect_cli_vars(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
   return list.items
 }
 
+// Every `--vars-file`, merged in order: a key in a later file overrides the
+// same key in an earlier one. nil when there are none.
 fn load_optional_vars_file(arena: *mem.Arena, args: [][]const u8, ok_out: *bool) *const dcf.Value {
-  path := find_flag(args, "--vars-file", "")
-  if path.len == 0 {
-    ok_out.* = true
-    return nil
-  }
-  v := core.load_vars_dcf_file(arena, path) catch {
-    console.eprintln("error: failed to load --vars-file '{}'", path)
-    ok_out.* = false
-    return nil
-  }
+  paths := collect_repeated_flag(arena, args, "--vars-file")
   ok_out.* = true
-  return v
+  if paths.len == 0 { return nil }
+  merged: *const dcf.Value = nil
+  for path in paths {
+    v := core.load_vars_dcf_file(arena, path) catch {
+      console.eprintln("error: failed to load --vars-file '{}'", path)
+      ok_out.* = false
+      return nil
+    }
+    if paths.len == 1 { return v }
+    if dcf.kind(v) != .Table {
+      console.eprintln("error: --vars-file '{}' must be a table of input = value", path)
+      ok_out.* = false
+      return nil
+    }
+    merged = core.merge_vars_tables(arena, merged, v)
+  }
+  return merged
+}
+
+// The --vars-file paths as one string for a saved plan's record ("a.dcf,b.dcf").
+fn vars_file_paths(arena: *mem.Arena, args: [][]const u8) str {
+  b := strings.Builder{}
+  for p in collect_repeated_flag(arena, args, "--vars-file") {
+    if strings.bytes(&b).len > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, p)
+  }
+  return strings.bytes(&b)
 }
 
 fn discover_dam_state_path(arena: *mem.Arena) str {
@@ -516,7 +536,7 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
 
   out_plan := find_flag(args, "--out", find_flag(args, "-out", ""))
   if out_plan.len > 0 {
-    core.save_plan_file(arena, out_plan, path, &loaded.stack, &store, cli_vars, vars_file, find_flag(args, "--vars-file", ""), &eng_opts, &plan) catch {
+    core.save_plan_file(arena, out_plan, path, &loaded.stack, &store, cli_vars, vars_file, vars_file_paths(arena, args), &eng_opts, &plan) catch {
       console.eprintln("error: failed to write saved plan file '{}'", out_plan)
       return 1
     }
@@ -687,78 +707,11 @@ fn str_list_contains(list: []const str, target: str) bool {
   return false
 }
 
-// Injects `use ../resource_meta.schema.dcf` into each `type <Name> = {` block that does not
-// already inherit `resource_meta.schema.dcf`, so third-party `--schema` plugins stay concise.
-fn normalize_provider_schema(arena: *mem.Arena, src: []const u8) str {
-  if bytes.contains(src, "resource_meta.schema.dcf") { return src }
-  out := strings.Builder{}
-  start: usize = 0
-  for start < src.len {
-    nl := start
-    for nl < src.len && src[nl] != '\n' { nl += 1 }
-    line := src[start..nl]
-    trimmed := trim_ws(line)
-    strings.append(arena, &out, line)
-    if nl < src.len { strings.append(arena, &out, "\n") }
-    if bytes.starts_with(trimmed, "type ") && bytes.ends_with(trimmed, "{") && bytes.contains(trimmed, "=") {
-      strings.append(arena, &out, "  use ../resource_meta.schema.dcf\n")
-    }
-    if nl >= src.len { break }
-    start = nl + 1
-  }
-  return strings.bytes(&out)
-}
-
-// Extracts top-level `type <Name> = { ... kind: "..." ... }` names from a provider schema file.
-fn extract_resource_type_names(arena: *mem.Arena, src: []const u8, out: *array.Array<str>) {
-  cur_name: str = ""
-  in_block := false
-  depth: usize = 0
-  has_kind_lit := false
-  start: usize = 0
-  for start < src.len {
-    nl := start
-    for nl < src.len && src[nl] != '\n' { nl += 1 }
-    line := src[start..nl]
-    trimmed := trim_ws(line)
-    if !in_block && bytes.starts_with(trimmed, "type ") && bytes.contains(trimmed, "=") && bytes.contains(trimmed, "{") {
-      rest := trim_ws(trimmed[5..])
-      end_id: usize = 0
-      for end_id < rest.len && is_ident_char(rest[end_id]) { end_id += 1 }
-      if end_id > 0 {
-        cur_name = rest[..end_id]
-        in_block = true
-        depth = 0
-        has_kind_lit = false
-      }
-    }
-    if in_block {
-      if bytes.starts_with(trimmed, "kind:") && bytes.contains(trimmed, "\"") {
-        has_kind_lit = true
-      }
-      for c in line {
-        if c == '{' { depth += 1 }
-        if c == '}' && depth > 0 { depth -= 1 }
-      }
-      if depth == 0 {
-        if has_kind_lit && cur_name.len > 0 && !str_list_contains(out.items, cur_name) {
-          array.push(out, cur_name)
-        }
-        in_block = false
-        cur_name = ""
-        has_kind_lit = false
-      }
-    }
-    if nl >= src.len { break }
-    start = nl + 1
-  }
-}
-
 fn validate_provider_schema_file(arena: *mem.Arena, dir: str, prov: str, src: str) bool {
   // Build a tiny synthetic schema importing this provider + GenericResource to ensure
   // a malformed third-party plugin can never break ~/.dam/schemas/resource.schema.dcf.
   names := array.make<str>(arena)
-  extract_resource_type_names(arena, src, &names)
+  core.extract_resource_type_names(arena, src, &names)
   if names.items.len == 0 { return false }
   syn := strings.Builder{}
   strings.append(arena, &syn, strings.format(arena, "use ./providers/{}.schema.dcf\n", prov))
@@ -869,7 +822,7 @@ fn discover_path_provider_schemas(arena: *mem.Arena, pdir: str) []str {
         }
         continue
       }
-      norm := normalize_provider_schema(arena, raw)
+      norm := core.normalize_provider_schema(arena, raw)
       _ = fs.write_all(out_path, norm) catch { continue }
       array.push(&discovered, prov)
     }
@@ -882,14 +835,14 @@ fn assemble_resource_schema(arena: *mem.Arena, dir: str, pdir: str) SchemaInstal
   type_names := array.make<str>(arena)
 
   // Always start with deterministic order for built-in shipped providers, then any extra discovered ones.
-  builtins: [9]str = ["aws", "gcp", "cloudflare", "podman", "ssh", "draw", "desk", "dial", "door"]
+  builtins: [10]str = ["aws", "gcp", "cloudflare", "podman", "ssh", "draw", "desk", "dial", "door", "do"]
   for b in builtins {
     pfile := strings.format(arena, "{}/{}.schema.dcf", pdir, b)
     empty_s: []u8
     src := fs.read_all(arena, pfile, 4 * mem.MiB) catch empty_s
     if src.len > 0 && validate_provider_schema_file(arena, dir, b, src) {
       array.push(&prov_names, b)
-      extract_resource_type_names(arena, src, &type_names)
+      core.extract_resource_type_names(arena, src, &type_names)
     }
   }
 
@@ -909,7 +862,7 @@ fn assemble_resource_schema(arena: *mem.Arena, dir: str, pdir: str) SchemaInstal
       continue
     }
     array.push(&prov_names, pname)
-    extract_resource_type_names(arena, src, &type_names)
+    core.extract_resource_type_names(arena, src, &type_names)
   }
 
   out := strings.Builder{}
@@ -958,6 +911,7 @@ fn install_dam_schemas_with_discovery(arena: *mem.Arena, scan_path: bool) Schema
   _ = fs.write_all(strings.format(arena, "{}/desk.schema.dcf", pdir), schemas.DeskProviderSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/dial.schema.dcf", pdir), schemas.DialProviderSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/door.schema.dcf", pdir), schemas.DoorProviderSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/do.schema.dcf", pdir), schemas.DigitalOceanProviderSchemaSrc) catch {}
 
   var_disc: []str
   if scan_path {
@@ -1340,13 +1294,29 @@ fn push_remote_state(arena: *mem.Arena, rconn: *core.PgRemoteConn, s3conn: *core
 fn cmd_destroy(arena: *mem.Arena, args: [][]const u8) i32 {
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: dam destroy <stack.dcf> [--var k=v] [--vars-file f.dcf] [--state PATH]")
+    console.eprintln("usage: dam destroy <stack.dcf> [--policy p.dcf] [--policy-json] [--target ADDR] [--var k=v] [--vars-file f.dcf] [--state PATH]")
     return 2
   }
   loaded := core.load_stack_file(arena, path)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
+  }
+  // `--policy`: the change rules see every destroy first (exit 3 on a deny,
+  // with nothing destroyed). Static rules check desired props, so they don't
+  // apply to a destroy.
+  pol_paths := collect_policy_files(arena, args)
+  pol_set := core.PolicySet{}
+  pol_json := has_flag(args, "--policy-json")
+  if pol_paths.len > 0 {
+    pol_set = core.load_policy_files(arena, pol_paths)
+    if !pol_set.ok {
+      console.eprintln("policy error: {}", pol_set.error)
+      return 1
+    }
+    if core.policy_change_rule_count(&pol_set) == 0 {
+      console.eprintln("note: the policy has no change rules, so it allows every destroy")
+    }
   }
   vars_ok := true
   vars_file := load_optional_vars_file(arena, args, &vars_ok)
@@ -1388,8 +1358,18 @@ fn cmd_destroy(arena: *mem.Arena, args: [][]const u8) i32 {
   defer core.stop_stack_plugins(&plugins)
 
   eng_opts := collect_engine_opts(arena, args)
+  if pol_paths.len > 0 && core.policy_change_rule_count(&pol_set) > 0 {
+    eng_opts.change_policy = &pol_set
+  }
   res := core.destroy_stack_full(arena, &store, &loaded.stack, cli_vars, vars_file, &eng_opts)
   core.close_store(&store)
+  if res.policy_checked { print_gate_report(arena, &res.policy, pol_json) }
+  if res.policy_checked && !res.policy.ok {
+    // Nothing was destroyed: release the remote lock without a new version.
+    _ = core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
+    console.eprintln("destroy rejected by policy change rules (nothing destroyed)")
+    return 3
+  }
   // As with apply: a destroy that failed part-way already deleted objects, so push regardless.
   pushed := push_remote_state(arena, &rconn, &s3conn, db_path)
   if !res.ok {
@@ -1531,11 +1511,13 @@ fn stack_label(stack: str) str {
 
 fn cmd_state(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len == 0 {
-    console.eprintln("usage: dam state <list|show|rm> [address] [--state PATH]")
+    console.eprintln("usage: dam state <list|show|mv|rm|pull|push|force-unlock> [args] [--state PATH]")
     return 2
   }
   sub := args[0]
   rest := args[1..]
+  if bytes.equal(sub, "pull") { return cmd_state_pull(arena, rest) }
+  if bytes.equal(sub, "push") { return cmd_state_push(arena, rest) }
   db_path := resolve_state_path(arena, rest, "")
   store := core.open_sqlite_store(arena, db_path) catch {
     console.eprintln("error: cannot open state store '{}'", db_path)
@@ -1660,6 +1642,223 @@ fn cmd_state(arena: *mem.Arena, args: [][]const u8) i32 {
 
   console.eprintln("unknown state subcommand '{}'", sub)
   return 2
+}
+
+// The positional arguments of `args` (flags and their values skipped).
+fn positionals(arena: *mem.Arena, args: [][]const u8) []str {
+  out := array.make<str>(arena)
+  i: usize = 0
+  for i < args.len {
+    if is_value_flag(args[i]) {
+      i += 2
+      continue
+    }
+    if bytes.starts_with(args[i], "--") {
+      i += 1
+      continue
+    }
+    array.push(&out, args[i])
+    i += 1
+  }
+  return out.items
+}
+
+// Where a stack's remote state lives, for `dam state pull|push`.
+fn remote_state_name(arena: *mem.Arena, stack: *const core.StackSpec, pg_url: str) str {
+  if bytes.equal(stack.state_driver, "s3") {
+    ws := core.current_workspace(arena)
+    key := stack.state_s3.key
+    if key.len == 0 { key = "dam/state.db" }
+    if ws.len > 0 && !bytes.equal(ws, "default") { key = strings.format(arena, "workspaces/{}/{}", ws, key) }
+    return strings.format(arena, "s3://{}/{}", stack.state_s3.bucket, key)
+  }
+  if pg_url.len > 0 { return strings.format(arena, "postgres state of stack '{}'", stack.name) }
+  return ""
+}
+
+// A remote state transfer in progress: the remote copy downloaded to `tmp`
+// (next to the local state, so `.dam/master.key` resolves the same), with
+// the remote lock held when `locked`.
+struct RemoteXfer {
+  s3: core.S3StateConn,
+  pg: core.PgRemoteConn,
+  tmp: str,
+  found: bool,
+}
+
+// Downloads the stack's remote state to a temporary file beside `db_path`,
+// taking the remote lock when `lock` (always for S3, whose read goes through
+// the lock). "" on success, else the error.
+fn remote_fetch(arena: *mem.Arena, stack: *const core.StackSpec, db_path: str, pg_url: str, lock: bool, x: *RemoteXfer) str {
+  x.tmp = strings.format(arena, "{}.remote-{}", db_path, process.process_id())
+  _ = fs.remove(x.tmp) catch {}
+  pdir := core.parent_dir_of(db_path)
+  if pdir.len > 0 && !bytes.equal(pdir, ".") { _ = fs.make_directory_all(pdir) catch {} }
+  if bytes.equal(stack.state_driver, "s3") {
+    why: str = ""
+    x.s3 = core.s3_remote_begin_report(arena, &stack.state_s3, core.current_workspace(arena), x.tmp, &why) catch {
+      if why.len > 0 { return why }
+      return "cannot read the S3 remote state (check AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, and DAM_STATE_KEY for encrypted state)"
+    }
+  } else if pg_url.len > 0 {
+    if !core.remote_pg_pull(arena, pg_url, stack.name, x.tmp, lock, &x.pg) { return "cannot read the postgres remote state" }
+  } else {
+    return "the stack has no remote state backend (a `state { driver = s3 ... }` block, or --pg-url)"
+  }
+  x.found = fs.exists(x.tmp)
+  return ""
+}
+
+// Releases the remote lock without writing, and removes the temporary copy.
+fn remote_release(arena: *mem.Arena, x: *RemoteXfer) {
+  _ = core.s3_remote_commit_and_unlock(arena, &x.s3, x.tmp, false) catch {}
+  core.remote_pg_close(&x.pg)
+  _ = fs.remove(x.tmp) catch {}
+}
+
+fn cmd_state_pull(arena: *mem.Arena, args: [][]const u8) i32 {
+  pos := positionals(arena, args)
+  if pos.len != 1 {
+    console.eprintln("usage: dam state pull <stack.dcf> [--out FILE|-] [--pg-url URL] [--state PATH]")
+    console.eprintln("  copies the stack's remote state to FILE (default: its local state copy), or to stdout with --out -")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, pos[0])
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  pg_url := find_flag(args, "--pg-url", "")
+  db_path := resolve_state_path(arena, args, loaded.stack.state_path)
+  out := find_flag(args, "--out", db_path)
+  x := RemoteXfer{}
+  err := remote_fetch(arena, &loaded.stack, db_path, pg_url, false, &x)
+  if err.len > 0 {
+    remote_release(arena, &x)
+    console.eprintln("error: {}", err)
+    return 1
+  }
+  remote := remote_state_name(arena, &loaded.stack, pg_url)
+  if !x.found {
+    remote_release(arena, &x)
+    console.eprintln("error: {} does not exist yet (nothing to pull)", remote)
+    return 1
+  }
+  raw := fs.read_all(arena, x.tmp, 256 * mem.MiB) catch {
+    remote_release(arena, &x)
+    console.eprintln("error: cannot read the pulled state")
+    return 1
+  }
+  if bytes.equal(out, "-") {
+    remote_release(arena, &x)
+    console.print("{}", raw)
+    return 0
+  }
+  wrote := true
+  fs.write_all(out, raw) catch { wrote = false }
+  remote_release(arena, &x)
+  if !wrote {
+    console.eprintln("error: cannot write '{}'", out)
+    return 1
+  }
+  console.println("pulled {} to {} ({} bytes)", remote, out, raw.len)
+  return 0
+}
+
+// The newest run recorded in a state file (id 0 when none or unreadable).
+fn latest_run(arena: *mem.Arena, path: str) core.RunRecord {
+  st := core.open_sqlite_store(arena, path) catch { return core.RunRecord{} }
+  defer core.close_store(&st)
+  runs := core.list_runs(arena, &st, 1) catch []
+  if runs.len == 0 { return core.RunRecord{} }
+  return runs[0]
+}
+
+// True when state file `path` recorded run `r` (same id, stack, action and time).
+fn has_run(arena: *mem.Arena, path: str, r: *const core.RunRecord) bool {
+  st := core.open_sqlite_store(arena, path) catch { return false }
+  defer core.close_store(&st)
+  runs := core.list_runs(arena, &st, 1000000) catch []
+  for x in runs {
+    if x.id == r.id && x.created_at == r.created_at && bytes.equal(x.action, r.action) && bytes.equal(x.stack_name, r.stack_name) { return true }
+  }
+  return false
+}
+
+fn cmd_state_push(arena: *mem.Arena, args: [][]const u8) i32 {
+  pos := positionals(arena, args)
+  if pos.len != 2 {
+    console.eprintln("usage: dam state push <stack.dcf> <state-file> [--force] [--pg-url URL] [--state PATH]")
+    console.eprintln("  uploads a local state file to the stack's remote backend, with the remote lock held;")
+    console.eprintln("  --force overwrites a remote whose history the file does not contain")
+    return 2
+  }
+  loaded := core.load_stack_file(arena, pos[0])
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  file := pos[1]
+  if !fs.exists(file) {
+    console.eprintln("error: state file '{}' does not exist", file)
+    return 1
+  }
+  // Only a readable dam state file is pushed.
+  probe := core.open_sqlite_store(arena, file) catch {
+    console.eprintln("error: '{}' is not a dam state file", file)
+    return 1
+  }
+  rows_ok := true
+  rows := core.list_resources(arena, &probe) catch {
+    rows_ok = false
+    break []
+  }
+  core.close_store(&probe)
+  if !rows_ok {
+    console.eprintln("error: '{}' is not a dam state file", file)
+    return 1
+  }
+  pg_url := find_flag(args, "--pg-url", "")
+  db_path := resolve_state_path(arena, args, loaded.stack.state_path)
+  remote := remote_state_name(arena, &loaded.stack, pg_url)
+  x := RemoteXfer{}
+  err := remote_fetch(arena, &loaded.stack, db_path, pg_url, true, &x)
+  if err.len > 0 {
+    remote_release(arena, &x)
+    console.eprintln("error: {}", err)
+    return 1
+  }
+  if x.found {
+    none: []u8
+    cur := fs.read_all(arena, x.tmp, 256 * mem.MiB) catch none
+    mine := fs.read_all(arena, file, 256 * mem.MiB) catch none
+    if bytes.equal(cur, mine) {
+      remote_release(arena, &x)
+      console.println("{} already matches {}; nothing pushed", remote, file)
+      return 0
+    }
+    // Lineage: the file must descend from the remote, i.e. hold its newest run.
+    newest := latest_run(arena, x.tmp)
+    descends := newest.id == 0 || has_run(arena, file, &newest)
+    if !descends && !has_flag(args, "--force") {
+      remote_release(arena, &x)
+      console.eprintln("error: {} has run {} ({} of stack '{}' at {}) that '{}' does not; the remote is newer or from another history. Pull it first, or pass --force to overwrite it", remote, newest.id, newest.action, newest.stack_name, newest.created_at, file)
+      return 1
+    }
+  }
+  ok := true
+  if bytes.equal(loaded.stack.state_driver, "s3") {
+    core.s3_remote_commit_and_unlock(arena, &x.s3, file, true) catch { ok = false }
+  } else {
+    ok = core.remote_pg_push(arena, &x.pg, file)
+  }
+  remote_release(arena, &x)
+  if !ok {
+    console.eprintln("error: failed to push '{}' to {}", file, remote)
+    return 1
+  }
+  console.println("pushed {} ({} resource(s)) to {}", file, rows.len, remote)
+  return 0
 }
 
 fn cmd_history(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -1908,7 +2107,7 @@ fn cmd_plugin(arena: *mem.Arena, args: [][]const u8) i32 {
   if type_prefix.len == 0 { type_prefix = "Custom" }
   main_dyn := strings.format(
     arena,
-    "// dam-provider-{}: Pure-Dyn HTTP Provider Plugin for `dam`.\n// Build: dyn build . --output dam-provider-{}\n// Register schema with `dcf lsp`: put binary on PATH and run `dam schemas`.\n\nuse \"core/bytes\"\nuse \"core/io\"\nuse \"core/parse\"\nuse json \"heap/encoding/json\"\nuse \"heap/mem\"\nuse \"heap/strings\"\nuse \"std/console\"\nuse \"std/net/http\"\nuse \"std/net/http/evented\"\nuse \"std/net/socket\"\nuse \"std/process\"\nuse \"std/thread/posix\"\n\nconst ProviderSchema: []const u8 = \"type {}Item = {{\\n  /// Example resource managed by dam-provider-{}.\\n  kind: \\\"{}.item\\\"\\n  /// Display name of the resource.\\n  name?: string min 1\\n}}\\n\"\n\nstruct ProviderApp {{\n  name: str,\n}}\n\nroutes: [6]http.Route<ProviderApp> = [\n  http.get(\"/health\", handle_health),\n  http.get(\"/schema\", handle_schema),\n  http.post(\"/read\", handle_read),\n  http.post(\"/create\", handle_create),\n  http.post(\"/update\", handle_update),\n  http.post(\"/delete\", handle_delete),\n]\n\nfn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {{\n  try http.respond(res, body, http.ResponseOptions{{ status: status, content_type: \"application/json\" }})\n}}\n\nfn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  try send_json(res, 404, \"{{\\\"error\\\":\\\"not found\\\"}}\")\n}}\n\nfn handle_schema(res: *http.Response, _req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  try http.respond(res, ProviderSchema, http.ResponseOptions{{ status: 200, content_type: \"text/plain; charset=utf-8\" }})\n}}\n\nfn handle_health(res: *http.Response, _req: *const http.Request, app: *ProviderApp) !io.IoErr {{\n  arena := evented.arena(res)\n  body := strings.format(arena, \"{{{{\\\"status\\\":\\\"ok\\\",\\\"provider\\\":{{}},\\\"resources\\\":[\\\"{{}}.item\\\"]}}}}\", json.write_string(arena, app.name), app.name)\n  try send_json(res, 200, body)\n}}\n\nfn handle_read(res: *http.Response, req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  arena := evented.arena(res)\n  parsed := json.parse(arena, req.body) catch {{\n    try send_json(res, 400, \"{{\\\"error\\\":\\\"invalid JSON\\\"}}\")\n    return\n  }}\n  pid := json.get<str>(parsed, \"provider_id\") catch \"\"\n  body := strings.format(arena, \"{{{{\\\"exists\\\":true,\\\"drifted\\\":false,\\\"provider_id\\\":{{}},\\\"outputs\\\":{{{{\\\"id\\\":{{}}}}}}}}}}\", json.write_string(arena, pid), json.write_string(arena, pid))\n  try send_json(res, 200, body)\n}}\n\nfn handle_create(res: *http.Response, req: *const http.Request, app: *ProviderApp) !io.IoErr {{\n  arena := evented.arena(res)\n  parsed := json.parse(arena, req.body) catch {{\n    try send_json(res, 400, \"{{\\\"error\\\":\\\"invalid JSON\\\"}}\")\n    return\n  }}\n  props := json.object_get(parsed, \"props\")\n  rname := json.get<str>(props, \"name\") catch \"default\"\n  pid := strings.format(arena, \"{{}}-{{}}\", app.name, rname)\n  body := strings.format(arena, \"{{{{\\\"exists\\\":true,\\\"drifted\\\":false,\\\"provider_id\\\":{{}},\\\"outputs\\\":{{{{\\\"id\\\":{{}},\\\"name\\\":{{}}}}}}}}}}\", json.write_string(arena, pid), json.write_string(arena, pid), json.write_string(arena, rname))\n  try send_json(res, 200, body)\n}}\n\nfn handle_update(res: *http.Response, req: *const http.Request, app: *ProviderApp) !io.IoErr {{\n  try handle_create(res, req, app)\n}}\n\nfn handle_delete(res: *http.Response, _req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  try send_json(res, 200, \"{{\\\"exists\\\":false,\\\"outputs\\\":{{}}}}\")\n}}\n\nfn dispatch(res: *http.Response, req: *const http.Request, router: *http.Router<ProviderApp>) !io.IoErr {{\n  try http.dispatch(router, res, req)\n}}\n\nfn main() i32 {{\n  program := process.start()\n  port: u16 = 18940\n  i: usize = 1\n  for i < program.args.len {{\n    if bytes.equal(program.args[i], \"--schema\") {{\n      console.print(\"{{}}\", ProviderSchema)\n      return 0\n    }}\n    if bytes.equal(program.args[i], \"--port\") && i + 1 < program.args.len {{\n      port = parse.value<u16>(program.args[i + 1]) catch 18940\n      i += 2\n      continue\n    }}\n    i += 1\n  }}\n\n  app := ProviderApp{{ name: \"{}\" }}\n  spawner := posix.spawner()\n  router := http.router(routes[..], &app)\n  router.fallback = handle_fallback\n\n  config := evented.default_config()\n  config.spawner = &spawner\n  config.connections_per_worker = 16\n  config.send_size = 16 * mem.KiB\n  config.overflow_send_size = 256 * mem.KiB\n  config.overflow_send_count = config.connections_per_worker\n\n  workers: [1]evented.Worker\n  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)\n  defer mem.arena_release(srv_arena)\n\n  console.println(\"dam-provider-{} listening on http://127.0.0.1:{{}}\", port)\n  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch, &router) catch {{\n    console.eprintln(\"error: dam-provider-{} server failed\")\n    return 1\n  }}\n  return 0\n}}\n",
+    "// dam-provider-{}: Pure-Dyn HTTP Provider Plugin for `dam`.\n// Build: dyn build . --output dam-provider-{}\n// Register schema with `dcf lsp`: put binary on PATH and run `dam schemas`.\n\nuse \"core/bytes\"\nuse \"core/io\"\nuse \"core/parse\"\nuse json \"heap/encoding/json\"\nuse \"heap/mem\"\nuse \"heap/strings\"\nuse \"std/console\"\nuse \"std/net/http\"\nuse \"std/net/http/evented\"\nuse \"std/net/socket\"\nuse \"std/process\"\nuse \"std/thread/posix\"\n\nconst ProviderSchema: []const u8 = \"type {}Item = {{\\n  /// Example resource managed by dam-provider-{}.\\n  kind: \\\"{}.item\\\"\\n  /// Display name of the resource.\\n  name?: string min 1\\n}}\\n\"\n\nstruct ProviderApp {{\n  name: str,\n}}\n\nroutes: [6]http.Route<ProviderApp> = [\n  http.get(\"/health\", handle_health),\n  http.get(\"/schema\", handle_schema),\n  http.post(\"/read\", handle_read),\n  http.post(\"/create\", handle_create),\n  http.post(\"/update\", handle_update),\n  http.post(\"/delete\", handle_delete),\n]\n\nfn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {{\n  try http.respond(res, body, http.ResponseOptions{{ status: status, content_type: \"application/json\" }})\n}}\n\nfn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  try send_json(res, 404, \"{{\\\"error\\\":\\\"not found\\\"}}\")\n}}\n\nfn handle_schema(res: *http.Response, _req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  try http.respond(res, ProviderSchema, http.ResponseOptions{{ status: 200, content_type: \"text/plain; charset=utf-8\" }})\n}}\n\nfn handle_health(res: *http.Response, _req: *const http.Request, app: *ProviderApp) !io.IoErr {{\n  arena := evented.arena(res)\n  body := strings.format(arena, \"{{{{\\\"status\\\":\\\"ok\\\",\\\"provider\\\":{{}},\\\"resources\\\":[\\\"{{}}.item\\\"]}}}}\", json.write_string(arena, app.name), app.name)\n  try send_json(res, 200, body)\n}}\n\nfn handle_read(res: *http.Response, req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  arena := evented.arena(res)\n  parsed := json.parse(arena, req.body) catch {{\n    try send_json(res, 400, \"{{\\\"error\\\":\\\"invalid JSON\\\"}}\")\n    return\n  }}\n  pid := json.get<str>(parsed, \"provider_id\") catch \"\"\n  body := strings.format(arena, \"{{{{\\\"exists\\\":true,\\\"drifted\\\":false,\\\"provider_id\\\":{{}},\\\"outputs\\\":{{{{\\\"id\\\":{{}}}}}}}}}}\", json.write_string(arena, pid), json.write_string(arena, pid))\n  try send_json(res, 200, body)\n}}\n\nfn handle_create(res: *http.Response, req: *const http.Request, app: *ProviderApp) !io.IoErr {{\n  arena := evented.arena(res)\n  parsed := json.parse(arena, req.body) catch {{\n    try send_json(res, 400, \"{{\\\"error\\\":\\\"invalid JSON\\\"}}\")\n    return\n  }}\n  props := json.object_get(parsed, \"props\")\n  rname := json.get<str>(props, \"name\") catch \"default\"\n  pid := strings.format(arena, \"{{}}-{{}}\", app.name, rname)\n  body := strings.format(arena, \"{{{{\\\"exists\\\":true,\\\"drifted\\\":false,\\\"provider_id\\\":{{}},\\\"outputs\\\":{{{{\\\"id\\\":{{}},\\\"name\\\":{{}}}}}}}}}}\", json.write_string(arena, pid), json.write_string(arena, pid), json.write_string(arena, rname))\n  try send_json(res, 200, body)\n}}\n\nfn handle_update(res: *http.Response, req: *const http.Request, app: *ProviderApp) !io.IoErr {{\n  try handle_create(res, req, app)\n}}\n\nfn handle_delete(res: *http.Response, _req: *const http.Request, _app: *ProviderApp) !io.IoErr {{\n  try send_json(res, 200, \"{{\\\"exists\\\":false,\\\"outputs\\\":{{}}}}\")\n}}\n\nfn dispatch(res: *http.Response, req: *const http.Request, router: *http.Router<ProviderApp>) !io.IoErr {{\n  try http.dispatch(router, res, req)\n}}\n\nfn main() i32 {{\n  program := process.start()\n  port: u16 = 18940\n  i: usize = 1\n  for i < program.args.len {{\n    if bytes.equal(program.args[i], \"--schema\") {{\n      console.print(\"{{}}\", ProviderSchema)\n      return 0\n    }}\n    if bytes.equal(program.args[i], \"--port\") && i + 1 < program.args.len {{\n      port = parse.value<u16>(program.args[i + 1]) catch 18940\n      i += 2\n      continue\n    }}\n    i += 1\n  }}\n\n  app := ProviderApp{{ name: \"{}\" }}\n  spawner := posix.spawner()\n  router := http.router(routes[..], &app)\n  router.fallback = handle_fallback\n\n  config := evented.default_config()\n  config.spawner = &spawner\n  config.connections_per_worker = 16\n  config.send_size = 16 * mem.KiB\n  config.overflow_send_size = 256 * mem.KiB\n  config.overflow_send_count = config.connections_per_worker\n  // Request bodies up to 1 MiB (dam sends at most that much).\n  config.upload_size = 1 * mem.MiB + 64 * mem.KiB\n  config.upload_count = 2\n  config.request_arena_size = 16 * mem.MiB\n\n  workers: [1]evented.Worker\n  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)\n  defer mem.arena_release(srv_arena)\n\n  console.println(\"dam-provider-{} listening on http://127.0.0.1:{{}}\", port)\n  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch, &router) catch {{\n    console.eprintln(\"error: dam-provider-{} server failed\")\n    return 1\n  }}\n  return 0\n}}\n",
     pname,
     pname,
     type_prefix,
@@ -2140,7 +2339,7 @@ fn all_positionals(arena: *mem.Arena, args: [][]const u8) []str {
 // dam cost <stack.dcf>... --prices prices.dcf [--plan saved.json] [--ceiling N|cloud=N]... [--approved approved.dcf] [--json]
 // Exit 0 when the gate passes (or no ceiling was given), 1 when it fails, 2 on usage errors.
 fn cmd_cost(arena: *mem.Arena, args: [][]const u8) i32 {
-  usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf>] [--var k=v] [--vars-file f.dcf] [--state PATH] [--json]"
+  usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf>] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]"
   paths := all_positionals(arena, args)
   prices_path := find_flag(args, "--prices", "")
   if paths.len == 0 || prices_path.len == 0 {
@@ -2178,16 +2377,64 @@ fn cmd_cost(arena: *mem.Arena, args: [][]const u8) i32 {
   if !vars_ok { return 1 }
   base_vars := collect_cli_vars(arena, args)
 
-  lines := array.make<core.CostLine>(arena)
-  stack_names := array.make<str>(arena)
+  // Several stacks: an unscoped --var applies to each stack declaring that
+  // input (one no stack declares is an error); `--var STACK:key=value` to the
+  // stack named STACK only.
+  stacks := array.make<core.StackSpec>(arena)
   for path in paths {
     loaded := core.load_stack_file(arena, path)
     if !loaded.ok {
       console.eprintln("error: {}", loaded.error)
       return 1
     }
+    array.push(&stacks, loaded.stack)
+  }
+  for cv in base_vars {
+    scope: str = ""
+    name := cv.key
+    for i in 0..cv.key.len {
+      if cv.key[i] == ':' {
+        scope = cv.key[..i]
+        name = cv.key[i + 1..]
+        break
+      }
+    }
+    used := false
+    for st in stacks.items {
+      if scope.len > 0 && !bytes.equal(scope, st.name) { continue }
+      if scope.len > 0 { used = true }
+      for d in st.inputs {
+        if bytes.equal(d.name, name) { used = true }
+      }
+    }
+    if !used {
+      if scope.len > 0 {
+        console.eprintln("error: --var {}=...: no stack named '{}' is being priced", cv.key, scope)
+      } else {
+        console.eprintln("error: unknown input variable '{}' passed via --var (no stack declares it)", cv.key)
+      }
+      return 1
+    }
+  }
+
+  lines := array.make<core.CostLine>(arena)
+  stack_names := array.make<str>(arena)
+  for si in 0..stacks.items.len {
+    loaded := core.StackLoadResult{ ok: true, stack: stacks.items[si] }
     array.push(&stack_names, loaded.stack.name)
-    cli_vars := base_vars
+    stack_vars := array.make<core.KvPair>(arena)
+    for cv in base_vars {
+      scoped := false
+      for c in cv.key {
+        if c == ':' { scoped = true }
+      }
+      declared := false
+      for d in loaded.stack.inputs {
+        if bytes.equal(d.name, cv.key) { declared = true }
+      }
+      if scoped || declared || paths.len == 1 { array.push(&stack_vars, cv) }
+    }
+    cli_vars: []core.KvPair = stack_vars.items
     vars_file := base_vars_file
     has_plan := false
     changes: []core.PolicyChange

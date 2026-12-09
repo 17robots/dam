@@ -58,6 +58,16 @@ Dam acquires an exclusive lock, pulls the latest state snapshot, runs the plan/a
 - **S3 permissions**: the minimum IAM policy is `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the state key and its `.lock` object (`arn:aws:s3:::BUCKET/KEY` and `arn:aws:s3:::BUCKET/KEY.lock`, plus the workspace keys if you use workspaces). `s3:ListBucket` on the bucket is optional. The lock is the conditional `PUT` of `KEY.lock` with `If-None-Match: *`, which fails when another run holds it; the `GET` before it only names the holder. Without `s3:ListBucket`, S3 answers `403` instead of `404` for a missing object, so a `403` on the lock check is not an error. The state object is different: without `s3:ListBucket`, dam cannot tell a missing state object from a denied one, so the first run against a new key needs `s3:ListBucket` (or an existing state object). After that, `GetObject`/`PutObject`/`DeleteObject` are enough.
 - Only a definite "no state yet" starts from an empty state: an S3 `404`. Any other answer to the state GET (`403`, `5xx`, a network error), or a failing PostgreSQL query, stops the command instead of planning every resource as new.
 
+Commands such as `dam output` read the local copy. To refresh it, or to copy the remote state elsewhere:
+
+```bash
+dam state pull infra/prod.dcf                      # into the stack's local state copy
+dam state pull infra/prod.dcf --out prod-state.db  # or a file, or stdout with --out -
+dam state push infra/prod.dcf prod-state.db        # upload a (repaired) state file
+```
+
+`pull` takes the lock for the moment it reads (so it fails while an apply holds it) and decrypts as a run would. `push` holds the lock while it uploads, and accepts only a dam state file. It refuses, unless you pass `--force`, a file that lacks the newest run recorded in the remote: the remote is newer than the file (another run happened since you pulled it) or comes from another history. A file identical to the remote is not pushed again.
+
 ## AEAD-Encrypted Secrets
 
 Store sensitive values encrypted at rest inside the state store and reference them via `${secret.<name>}`:

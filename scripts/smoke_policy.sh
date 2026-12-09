@@ -14,6 +14,8 @@
 #      --plan, reads an approved file, lists unpriced kinds
 #   6. --json shapes of `dam policy check` and `dam cost`
 #   7. existing flat rules still work (forbid_kinds, require_values)
+#   8. `dam destroy --policy`: a denied destroy exits 3 and destroys nothing;
+#      teardown_stacks lets it through
 #
 # Usage: scripts/smoke_policy.sh [path/to/dam]   (needs python3 and curl)
 set -euo pipefail
@@ -270,6 +272,37 @@ expect_rc 1 'approved total 22.00' "$DAM" cost "$TMP/big.dcf" --prices "$TMP/pri
 expect_rc 0 'cloud mock: current 22.00, planned 16.00 \(-6.00\), ceiling 16.00 OK' \
   "$DAM" cost "$TMP/v2.dcf" --prices "$TMP/prices.dcf" --state "$ST" --plan "$TMP/down.plan.json" --ceiling mock=16
 expect_rc 2 'not both' "$DAM" cost "$TMP/v1.dcf" --prices "$TMP/prices.dcf" --ceiling 1 --approved "$TMP/approved.dcf"
+# Several stacks: an unscoped --var reaches each stack declaring it, a
+# STACK:key one only that stack; several --vars-file merge, the last winning.
+write_sized() { # write_sized NAME EXTRA_INPUT_LINE
+  cat >"$TMP/$1.dcf" <<EOF
+name = $1
+providers = [ { kind = http, name = mock, endpoint = "http://127.0.0.1:$PORT" } ]
+inputs {
+  n = 1
+  size = s-1vcpu-1gb
+  $2
+}
+resources {
+  web {
+    kind = mock.droplet
+    count = "\${input.n}"
+    size = "\${input.size}"
+  }
+}
+EOF
+}
+write_sized sized-a 'only_a = x'
+write_sized sized-b ''
+printf 'n = 1\nsize = s-1vcpu-1gb\n' >"$TMP/base.vars.dcf"
+printf 'size = s-1vcpu-2gb\n' >"$TMP/big.vars.dcf"
+COST2=("$DAM" cost "$TMP/sized-a.dcf" "$TMP/sized-b.dcf" --prices "$TMP/prices.dcf" --state "$TMP/none.db")
+expect_rc 0 'planned 12.00' "${COST2[@]}"
+expect_rc 0 'planned 36.00' "${COST2[@]}" --var n=2 --var sized-b:size=s-1vcpu-2gb
+expect_rc 0 'planned 48.00' "${COST2[@]}" --vars-file "$TMP/base.vars.dcf" --vars-file "$TMP/big.vars.dcf" --var n=2
+expect_rc 0 'planned 12.00' "${COST2[@]}" --vars-file "$TMP/big.vars.dcf" --vars-file "$TMP/base.vars.dcf" --var only_a=y
+expect_rc 1 "unknown input variable 'nope' passed via --var \(no stack declares it\)" "${COST2[@]}" --var nope=1
+expect_rc 1 "no stack named 'sized-c'" "${COST2[@]}" --var sized-c:n=1
 
 echo "==> 6. --json shapes"
 "$DAM" policy check "$TMP/world.dcf" --policy "$TMP/world.policy.dcf" --json >"$TMP/pol.json" || true
@@ -322,5 +355,13 @@ rules {
 }
 EOF
 expect_rc 1 "unknown field 'forbid_vaules'" "$DAM" policy check "$TMP/v1.dcf" --policy "$TMP/typo.policy.dcf"
+
+echo "==> 8. dam destroy --policy"
+expect_rc 3 'DENY\] changes \(mock.droplet @ web\[0\] \[destroy\]\)' \
+  "$DAM" destroy "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf"
+expect_rc 3 'destroy rejected by policy change rules \(nothing destroyed\)' \
+  "$DAM" destroy "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf"
+expect_rc 0 'web\[0\]' "$DAM" state list --state "$ST"
+expect_rc 0 'destroyed [1-9]' "$DAM" destroy "$TMP/v2.dcf" --state "$ST" --policy "$TMP/teardown.policy.dcf"
 
 echo "smoke_policy: all checks passed"

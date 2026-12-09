@@ -19,6 +19,9 @@
 #  13. S3 lock works for credentials without s3:ListBucket
 #  14. stacks sharing a state file keep their own outputs and rollbacks;
 #      --target on an orphan destroys it
+#  15. an ephemeral output (a one-time token) fed into another resource's props stays
+#      out of state and plan output, and an in-place update of its producer that
+#      returns no ephemeral outputs keeps it
 #
 # Usage: scripts/smoke_engine_fixes.sh [path/to/dam]
 #   Provider plugins (dam-provider-cloudflare/aws/gcp) are taken from the dam
@@ -243,6 +246,29 @@ ctl "$P_S3" '{"fail_get": 403}'
 ctl "$P_S3" '{"fail_get": 0}'
 rm -rf "$TMP/s3work/.dam"
 (cd "$TMP/s3work" && expect_ok '0 create, 0 update, 0 drift, 0 destroy, 2 unchanged' "$DAM" plan stack.dcf)
+# dam state pull | push
+(cd "$TMP/s3work" && expect_ok 'pulled s3://st/fixes/state.db to ' "$DAM" state pull stack.dcf --out "$TMP/pulled.db")
+expect_ok 'second' "$DAM" state list --state "$TMP/pulled.db"
+(cd "$TMP/s3work" && "$DAM" state pull stack.dcf --out -) >"$TMP/pulled-stdout.db"
+cmp -s "$TMP/pulled.db" "$TMP/pulled-stdout.db" || fail "state pull --out - differs from state pull --out FILE"
+cp "$TMP/pulled.db" "$TMP/stale.db"
+"$DAM" state rm second --state "$TMP/pulled.db" >/dev/null
+# The pulled copy descends from the remote: pushed, and the lock is released.
+(cd "$TMP/s3work" && expect_ok 'pushed .*pulled.db \(1 resource\(s\)\) to s3://st/fixes/state.db' "$DAM" state push stack.dcf "$TMP/pulled.db")
+if curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/st/fixes/state.db.lock"; then fail "state push left the lock behind"; fi
+(cd "$TMP/s3work" && expect_ok 'already matches' "$DAM" state push stack.dcf "$TMP/pulled.db")
+(cd "$TMP/s3work" && expect_ok '1 create, 0 update' "$DAM" plan stack.dcf)
+# A held lock stops a push.
+curl -sS -X PUT --data-binary '{"holder":"someone-else"}' "http://127.0.0.1:$P_S3/st/fixes/state.db.lock" >/dev/null
+(cd "$TMP/s3work" && expect_fail 'locked by someone-else' "$DAM" state push stack.dcf "$TMP/stale.db" --force)
+curl -sS -X DELETE "http://127.0.0.1:$P_S3/st/fixes/state.db.lock" >/dev/null
+# After another run the remote holds history stale.db lacks: --force needed.
+(cd "$TMP/s3work" && expect_ok 'created 1' "$DAM" apply stack.dcf)
+(cd "$TMP/s3work" && expect_fail 'is newer or from another history.*--force' "$DAM" state push stack.dcf "$TMP/stale.db")
+(cd "$TMP/s3work" && expect_ok 'pushed ' "$DAM" state push stack.dcf "$TMP/stale.db" --force)
+rm -rf "$TMP/s3work/.dam"
+(cd "$TMP/s3work" && expect_ok '0 create, 0 update, 0 drift, 0 destroy, 2 unchanged' "$DAM" plan stack.dcf)
+expect_fail 'no remote state backend' "$DAM" state pull "$TMP/s1.dcf"
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 
 echo "==> 6. saved plans record and seal their inputs"
@@ -538,5 +564,70 @@ expect_ok 'destroyed 1' "$DAM" apply "$TMP/s14-app2.dcf" --target app_dir --stat
 [[ ! -d "$TMP/s14-app-dir" ]] || fail "--target on an orphan left it in place"
 [[ ! -d "$TMP/s14-keep" ]] || fail "--target created an untargeted resource"
 expect_ok "infra_dir" "$DAM" state list --state "$ST14"
+
+echo "==> 15. ephemeral outputs flowing into props stay out of state; updates keep them"
+ST15="$TMP/s15.db"
+# write_s15 NAME: the producer's name (a change is an in-place update in the mock).
+write_s15() {
+  cat >"$TMP/s15.dcf" <<EOF
+name = fixes-ephemeral
+$PROVIDERS
+resources {
+  conn {
+    kind = cloud.secret
+    name = $1
+  }
+  vm {
+    kind = cloud.vm
+    user_data = "#!/bin/sh\nexport CONNECTOR_TOKEN=\${ref.conn.token}\n"
+    note = "\${ref.conn.token}"
+  }
+}
+outputs {
+  tok = "\${ref.conn.token}"
+}
+EOF
+}
+write_s15 c1
+"$DAM" apply "$TMP/s15.dcf" --state "$ST15" >"$TMP/s15-apply.log" 2>&1 || { cat "$TMP/s15-apply.log" >&2; fail "s15 apply"; }
+curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log15.json"
+TOK15="$(python3 - "$TMP/log15.json" <<'PY'
+import json, sys
+creates = [e for e in json.load(open(sys.argv[1])) if e["op"] == "create" and e["address"] == "vm"]
+note = creates[-1]["props"]["note"]
+assert note.startswith("eph-s3cret-"), note
+print(note)
+PY
+)"
+# s15_no_token WHEN: the token is in no state file.
+s15_no_token() {
+  local f
+  for f in "$ST15" "$ST15-wal"; do
+    [[ -f "$f" ]] || continue
+    if grep -a -F "$TOK15" "$f" >/dev/null; then fail "$1: the ephemeral token is in $f in plain text"; fi
+  done
+}
+s15_no_token "after apply"
+grep -a -F 'note = "<ephemeral>"' "$ST15" >/dev/null || fail "the consumer's props are not stored redacted"
+for o in "$(cat "$TMP/s15-apply.log")" "$("$DAM" plan "$TMP/s15.dcf" --state "$ST15")" "$("$DAM" output --state "$ST15")"; do
+  if grep -F "$TOK15" >/dev/null <<<"$o"; then fail "the ephemeral token is in dam's output: $o"; fi
+done
+# A new consumer, planned against the stored token, shows it masked.
+sed 's/^resources {$/resources {\
+  vm2 { kind = cloud.vm, note = "${ref.conn.token}" }/' "$TMP/s15.dcf" >"$TMP/s15-more.dcf"
+expect_ok '\+ note = "<ephemeral>"' "$DAM" plan "$TMP/s15-more.dcf" --state "$ST15"
+# The producer changes in place; its update returns no ephemeral outputs (like a
+# connector whose token is shown only once), so dam must keep the stored token.
+write_s15 c2
+expect_ok 'updated 1' "$DAM" apply "$TMP/s15.dcf" --state "$ST15"
+expect_ok '0 create, 0 update, 0 drift, 0 destroy, 2 unchanged' "$DAM" plan "$TMP/s15.dcf" --state "$ST15"
+"$DAM" apply "$TMP/s15.dcf" --state "$ST15" --replace vm >"$TMP/s15-replace.log" 2>&1 || { cat "$TMP/s15-replace.log" >&2; fail "s15 replace after the producer's update"; }
+curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log15b.json"
+python3 - "$TMP/log15b.json" "$TOK15" <<'PY'
+import json, sys
+creates = [e for e in json.load(open(sys.argv[1])) if e["op"] == "create" and e["address"] == "vm"]
+assert len(creates) >= 2 and creates[-1]["props"]["note"] == sys.argv[2], creates[-1]
+PY
+s15_no_token "after the producer's update"
 
 echo "DAM ENGINE FIXES E2E PASSED!"

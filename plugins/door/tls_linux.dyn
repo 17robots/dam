@@ -1,0 +1,232 @@
+#target(kernel: linux)
+// Linux: dam-provider-door's HTTPS calls go through OpenSSL 3 (std/net/tls), the same way
+// the door CLI checks a gateway: system roots or `ca`, the host name or IP, and `pin`.
+
+use "core/crypto/sha256"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+use "std/net/http"
+use "std/net/tls"
+
+extern fn c_door_tls_client_method "TLS_client_method"() rawptr
+extern fn c_door_ssl_ctx_new "SSL_CTX_new"(method: rawptr) rawptr
+extern fn c_door_ssl_ctx_free "SSL_CTX_free"(ctx: rawptr)
+extern fn c_door_ssl_ctx_ctrl "SSL_CTX_ctrl"(ctx: rawptr, cmd: i32, larg: i64, parg: rawptr) i64
+extern fn c_door_ssl_ctx_default_verify_paths "SSL_CTX_set_default_verify_paths"(ctx: rawptr) i32
+extern fn c_door_ssl_ctx_load_verify_locations "SSL_CTX_load_verify_locations"(ctx: rawptr, ca_file: *const u8, ca_path: *const u8) i32
+extern fn c_door_ssl_ctx_set_verify "SSL_CTX_set_verify"(ctx: rawptr, mode: i32, cb: rawptr)
+extern fn c_door_ssl_new "SSL_new"(ctx: rawptr) rawptr
+extern fn c_door_ssl_free "SSL_free"(ssl: rawptr)
+extern fn c_door_ssl_set_fd "SSL_set_fd"(ssl: rawptr, fd: i32) i32
+extern fn c_door_ssl_ctrl "SSL_ctrl"(ssl: rawptr, cmd: i32, larg: i64, parg: rawptr) i64
+extern fn c_door_ssl_get0_param "SSL_get0_param"(ssl: rawptr) rawptr
+extern fn c_door_x509_vpm_set1_host "X509_VERIFY_PARAM_set1_host"(param: rawptr, name: *const u8, namelen: usize) i32
+extern fn c_door_x509_vpm_set1_ip_asc "X509_VERIFY_PARAM_set1_ip_asc"(param: rawptr, ipasc: *const u8) i32
+extern fn c_door_ssl_connect "SSL_connect"(ssl: rawptr) i32
+extern fn c_door_ssl_shutdown "SSL_shutdown"(ssl: rawptr) i32
+extern fn c_door_ssl_get_verify_result "SSL_get_verify_result"(ssl: rawptr) i64
+extern fn c_door_ssl_get1_peer_certificate "SSL_get1_peer_certificate"(ssl: rawptr) rawptr
+extern fn c_door_x509_free "X509_free"(x: rawptr)
+extern fn c_door_x509_get_x509_pubkey "X509_get_X509_PUBKEY"(x: rawptr) rawptr
+extern fn c_door_i2d_x509_pubkey "i2d_X509_PUBKEY"(pk: rawptr, out: *rawptr) i32
+extern fn c_door_x509_verify_cert_error_string "X509_verify_cert_error_string"(code: i64) *const u8
+extern fn c_door_err_get_error "ERR_get_error"() u64
+extern fn c_door_err_clear_error "ERR_clear_error"()
+
+const SslCtrlSetMinProtoVersion: i32 = 123
+const Tls12Version: i64 = 0x0303
+const SslCtrlSetTlsextHostname: i32 = 55
+const SslVerifyNone: i32 = 0
+const SslVerifyPeer: i32 = 1
+
+pub fn tls_pin_supported() bool {
+  return true
+}
+
+fn door_c_z(arena: *mem.Arena, s: str) *const u8 {
+  buf := mem.push_bytes(arena, s.len + 1)
+  for i in 0..s.len { buf[i] = s[i] }
+  buf[s.len] = 0
+  return #cast(*const u8, &buf[0])
+}
+
+fn door_c_text(arena: *mem.Arena, p: *const u8) str {
+  if p == nil { return "" }
+  raw := #slice(p, 512)
+  n: usize = 0
+  for n < 512 && raw[n] != 0 { n += 1 }
+  return strings.clone(arena, raw[..n])
+}
+
+fn is_ipv4_literal(s: str) bool {
+  if s.len == 0 { return false }
+  dots: usize = 0
+  for c in s {
+    if c == '.' {
+      dots += 1
+    } else if c < '0' || c > '9' { return false }
+  }
+  return dots == 3
+}
+
+fn spki_sha256_hex(arena: *mem.Arena, x509: rawptr) str {
+  if x509 == nil { return "" }
+  pk := c_door_x509_get_x509_pubkey(x509)
+  if pk == nil { return "" }
+  n := c_door_i2d_x509_pubkey(pk, nil)
+  if n <= 0 { return "" }
+  buf := mem.push_bytes(arena, #cast(usize, n))
+  p: rawptr = #cast(rawptr, &buf[0])
+  if c_door_i2d_x509_pubkey(pk, &p) != n { return "" }
+  d: [32]u8
+  _ = sha256.sum(d[..], buf)
+  return hex_lower(arena, d[..])
+}
+
+struct ClientSsl {
+  ctx: rawptr,
+  ssl: rawptr,
+  verify_chain: bool,
+  error: str,
+}
+
+fn client_ssl_release(cs: *ClientSsl) {
+  if cs.ssl != nil { c_door_ssl_free(cs.ssl) }
+  if cs.ctx != nil { c_door_ssl_ctx_free(cs.ctx) }
+  cs.ssl = nil
+  cs.ctx = nil
+}
+
+fn client_ssl_new(arena: *mem.Arena, opts: *const ApiTlsOpts, fd: isize, host: str) ClientSsl {
+  c_door_err_clear_error()
+  cs := ClientSsl{}
+  cs.ctx = c_door_ssl_ctx_new(c_door_tls_client_method())
+  if cs.ctx == nil {
+    cs.error = "TLS client setup failed"
+    return cs
+  }
+  _ = c_door_ssl_ctx_ctrl(cs.ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil)
+  // A pin alone pins the key; `ca`, or no pin, checks the chain.
+  cs.verify_chain = opts.ca_file.len > 0 || !opts.has_pin
+  if opts.ca_file.len > 0 {
+    if c_door_ssl_ctx_load_verify_locations(cs.ctx, door_c_z(arena, opts.ca_file), nil) != 1 {
+      cs.error = strings.format(arena, "cannot load CA file '{}'", opts.ca_file)
+      client_ssl_release(&cs)
+      return cs
+    }
+  } else if cs.verify_chain {
+    _ = c_door_ssl_ctx_default_verify_paths(cs.ctx)
+  }
+  if cs.verify_chain {
+    c_door_ssl_ctx_set_verify(cs.ctx, SslVerifyPeer, nil)
+  } else {
+    c_door_ssl_ctx_set_verify(cs.ctx, SslVerifyNone, nil)
+  }
+  cs.ssl = c_door_ssl_new(cs.ctx)
+  if cs.ssl == nil || c_door_ssl_set_fd(cs.ssl, #cast(i32, fd)) != 1 {
+    cs.error = "TLS client setup failed"
+    client_ssl_release(&cs)
+    return cs
+  }
+  hz := door_c_z(arena, host)
+  if cs.verify_chain {
+    vpm := c_door_ssl_get0_param(cs.ssl)
+    ok := vpm != nil
+    if ok && is_ipv4_literal(host) {
+      ok = c_door_x509_vpm_set1_ip_asc(vpm, hz) == 1
+    } else if ok {
+      ok = c_door_x509_vpm_set1_host(vpm, hz, host.len) == 1
+    }
+    if !ok {
+      cs.error = strings.format(arena, "cannot verify server name '{}'", host)
+      client_ssl_release(&cs)
+      return cs
+    }
+  }
+  if !is_ipv4_literal(host) && host.len > 0 {
+    _ = c_door_ssl_ctrl(cs.ssl, SslCtrlSetTlsextHostname, 0, #cast(rawptr, hz))
+  }
+  return cs
+}
+
+// After the handshake: the chain verdict (when checked) and the pin (when set).
+fn client_ssl_check(arena: *mem.Arena, cs: *const ClientSsl, opts: *const ApiTlsOpts) str {
+  if cs.verify_chain {
+    vr := c_door_ssl_get_verify_result(cs.ssl)
+    if vr != 0 {
+      return strings.format(arena, "door server certificate not trusted: {}", door_c_text(arena, c_door_x509_verify_cert_error_string(vr)))
+    }
+  }
+  if opts.has_pin {
+    peer := c_door_ssl_get1_peer_certificate(cs.ssl)
+    got := spki_sha256_hex(arena, peer)
+    if peer != nil { c_door_x509_free(peer) }
+    want := hex_lower(arena, opts.pin[..])
+    if got.len == 0 || !equal_constant_time(got, want) {
+      return strings.format(arena, "door server certificate pin mismatch: server presented sha256:{}, expected sha256:{}", got, want)
+    }
+  }
+  return ""
+}
+
+struct DoorTlsConn {
+  ssl: rawptr,
+}
+
+fn door_tls_close(handle: rawptr) {
+  c := #cast(*DoorTlsConn, handle)
+  if c.ssl != nil {
+    _ = c_door_ssl_shutdown(c.ssl)
+    tls.connection_release(&c.ssl)
+  }
+}
+
+fn door_tls_dial(arena: *mem.Arena, user: rawptr, conn: *net.Connection, host: []const u8) http.TlsTransport!io.IoErr {
+  opts := #cast(*const ApiTlsOpts, user)
+  cs := client_ssl_new(arena, opts, conn.descriptor, host)
+  if cs.error.len > 0 {
+    set_tls_error(cs.error)
+    fail .InvalidInput
+  }
+  c_door_err_clear_error()
+  if c_door_ssl_connect(cs.ssl) != 1 {
+    // A rejected chain aborts the handshake; report the verdict rather than "handshake failed".
+    msg := client_ssl_check(arena, &cs, opts)
+    if msg.len == 0 {
+      code := c_door_err_get_error()
+      if code != 0 { msg = strings.format(arena, "TLS handshake with the door server failed: {}", tls.error_string(arena, code)) }
+    }
+    client_ssl_release(&cs)
+    // No verdict and no TLS error: the peer closed the connection (a server stopping or
+    // not up yet), which the caller treats like an unreachable gateway.
+    if msg.len == 0 { fail .System(104) }
+    set_tls_error(msg)
+    fail .PermissionDenied
+  }
+  chk := client_ssl_check(arena, &cs, opts)
+  if chk.len > 0 {
+    set_tls_error(chk)
+    client_ssl_release(&cs)
+    fail .PermissionDenied
+  }
+  // The session holds its own reference to the context.
+  c_door_ssl_ctx_free(cs.ctx)
+  holder := mem.push<DoorTlsConn>(arena)
+  holder.ssl = cs.ssl
+  return http.TlsTransport{
+    handle: #cast(rawptr, holder),
+    reader: tls.reader(&holder.ssl),
+    writer: tls.writer(&holder.ssl),
+    close: door_tls_close,
+  }
+}
+
+/// Points the pool's HTTPS at OpenSSL with `opts` (which must outlive the pool). "" on
+/// success, else why not.
+pub fn pool_apply_tls(_arena: *mem.Arena, pool: *http.ClientPool, opts: *const ApiTlsOpts) str {
+  pool.tls_dial = door_tls_dial
+  pool.tls_dial_user = #cast(rawptr, opts)
+  return ""
+}

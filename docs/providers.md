@@ -31,15 +31,222 @@ providers {
 | --- | --- |
 | `dam-provider-dial` | `dial.server` (local or SSH systemd), `dial.transit_key`, `dial.pki_ca`, `dial.pki_cert`, `dial.token`, `dial.kv_secret` |
 | `dam-provider-desk` | `desk.control_plane` (local or SSH systemd), `desk.agent` (local or SSH systemd), `desk.apply`, `desk.secret` |
-| `dam-provider-door` | `door.server` (local or SSH systemd, auto-uploads `config` over SSH), `door.target` |
+| `dam-provider-door` | `door.server` (local or SSH systemd, auto-uploads `config` over SSH; TLS and connector port), `door.target` (incl. `via`), `door.connector` |
 | `dam-provider-draw` | `draw.image`, `draw.bake`, `draw.sbom`, `draw.verify` — invokes [Draw](https://17robots.github.io/draw/) to bake OCI, golden AWS/GCP/QEMU images, and multi-target bakes as first-class DAG nodes, plus SBOM and signature gates. |
 | `dam-provider-ssh` | `ssh.exec`, `ssh.file`, `ssh.systemd_unit`, `ssh.nftables_edge`, `ssh.nfs_export`, `ssh.desk_agent` |
 | `dam-provider-podman` | `podman.network`, `podman.volume`, `podman.image`, `podman.container` |
 | `dam-provider-aws` | `aws.vpc`, `aws.subnet`, `aws.security_group`, `aws.iam_role`, `aws.internet_gateway`, `aws.route_table`, `aws.iam_role_policy`, `aws.s3_bucket`, `aws.ec2_instance`, `aws.rds_instance`, `aws.route53_record`, `aws.nat_gateway`, `aws.ecr_repository`, `aws.alb` |
 | `dam-provider-gcp` | `gcp.network`, `gcp.firewall`, `gcp.storage_bucket`, `gcp.compute_instance`, `gcp.sql_instance` |
+| `dam-provider-do` | `do.project`, `do.project_resources`, `do.vpc`, `do.tag`, `do.firewall`, `do.droplet`, `do.reserved_ip`, `do.reserved_ip_assignment`, `do.spaces_bucket`, `do.spaces_key`, and `data` `do.ssh_key` (see [DigitalOcean](#digitalocean-dam-provider-do)) |
 | `dam-provider-cloudflare` | `cloudflare.dns_record`, `cloudflare.r2_bucket` |
 | `dam-provider-tf` | `tf.<any_terraform_resource>` — bridges any OpenTofu/Terraform Registry provider (UniFi, Proxmox, OPNsense, Azure, etc.) into Dam's DAG. |
 | `dam-operator-bridge` | Bridges Dam stacks into Desk as an HTTP CRD operator. |
+
+## Credentials from the environment
+
+When dam starts a plugin itself, the plugin gets a small common environment (`PATH`, `HOME`, `USER`, `TMPDIR`, `XDG_RUNTIME_DIR`, `SSH_AUTH_SOCK`, `SSL_CERT_FILE`, `DAM_TOOLS_DIR`, `DAM_OFFLINE`, and the `DIAL_*`, `DESK_*` and `DOOR_*` address and token variables) plus the variables of its own cloud. One cloud's credentials never reach another cloud's plugin:
+
+| Plugin | Variables passed (by prefix) | Credentials it reads | Prop that wins over the variable |
+| --- | --- | --- | --- |
+| `dam-provider-do` | `DIGITALOCEAN_*`, `DO_*`, `SPACES_*` | `DIGITALOCEAN_TOKEN` (or `DIGITALOCEAN_ACCESS_TOKEN`), `SPACES_ACCESS_KEY_ID`, `SPACES_SECRET_ACCESS_KEY` | `token`, `spaces_access_key_id`, `spaces_secret_access_key` |
+| `dam-provider-aws` | `AWS_*` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | `access_key`, `secret_key`, `session_token`, `region` |
+| `dam-provider-gcp` | `GOOGLE_*`, `GCLOUD_*`, `CLOUDSDK_*`, `GCP_*` | `GOOGLE_OAUTH_ACCESS_TOKEN` | `access_token` |
+| `dam-provider-cloudflare` | `CLOUDFLARE_*` | `CLOUDFLARE_API_TOKEN` | `api_token` |
+
+The prefixes follow the plugin binary's name, so a provider declared under another name (`providers { mydo { kind = plugin, binary = "dam-provider-do" } }`) gets the same variables. Any other plugin gets only the common environment, unless the stack names extra variables for it:
+
+```dcf
+providers {
+  // The auto-discovered dam-provider-stripe, plus two variables from dam's environment.
+  stripe { kind = plugin, env = ["STRIPE_API_KEY", "STRIPE_ACCOUNT"] }
+}
+```
+
+`env` also works with an explicit `binary`. A provider declared as an `http` endpoint runs outside dam, so it keeps whatever environment it was started with.
+
+## Replacements
+
+Some props can't change in place: a new droplet image or a bucket name means a new object. A provider declares these props per kind (see `GET /info` under [HTTP Provider Protocol](#http-provider-protocol)), and dam plans such a change as a replacement:
+
+```
+  -/+ web: replace do.droplet (user_data forces replacement)
+```
+
+A replacement is the same action as `dam apply --replace <address>`:
+
+- `apply` deletes the old object, then creates the new one. With `lifecycle { create_before_destroy = true }` it creates the new object first and deletes the old one after; if that delete fails, the old object stays in state as `<address>#deposed-<hash>` and the next apply retries it.
+- `lifecycle { prevent_destroy = true }` refuses the plan (`refusing to replace 'web': lifecycle.prevent_destroy is true (user_data forces replacement)`).
+- Change policies see the action `replace` (`changes { forbid = ["replace"] }`, or `"destroy"`, which also forbids replacements; see [Policy as code](policy.md#change-rules)).
+- A saved plan records `"replace": true`, and applying it fails if the change would now be in place, or the other way round.
+- A declared prop that drifts out of band (a droplet's `monitoring` toggled in the console, say) is also repaired by a replacement: `-/+ web: replace do.droplet (monitoring (drifted) forces replacement)`.
+- Props in `lifecycle.ignore_changes` never force a replacement.
+
+Declared replacements:
+
+| Kind | Props |
+| --- | --- |
+| `do.droplet` | `image`, `region`, `user_data`, `ssh_keys` (as a set), `droplet_agent`, `monitoring`, `vpc_uuid` (changed from one VPC to another), `ipv6` (turned off) |
+| `do.vpc` | `region`, `ip_range` (changed from one range to another) |
+| `do.tag` | `name` |
+| `do.reserved_ip` | `region` |
+| `do.reserved_ip_assignment` | `ip_address` |
+| `do.spaces_bucket` | `name`, `region` |
+| `do.spaces_key` | every prop (any change rotates the key) |
+| `aws.s3_bucket` | `bucket` |
+| `aws.iam_role`, `aws.ecr_repository` | `name` |
+| `gcp.storage_bucket` | `bucket` |
+| `gcp.network` | `name` |
+| `cloudflare.r2_bucket` | `name` |
+
+Adding `vpc_uuid` or `ip_range` where it was unset, or removing it, is not a replacement: the provider chose that value, and pinning it is fine. If the pinned value is not the live one, `dam-provider-do` refuses the update and asks for `dam apply --replace <address>`.
+
+A value only known during apply (an output of a resource that is itself replaced in the same run) can turn an update into a replacement that the plan did not show. Apply then still enforces `prevent_destroy` and the change policy before deleting anything.
+
+## DigitalOcean (`dam-provider-do`)
+
+Built from `plugins/digitalocean`. It talks to the DigitalOcean v2 API with curl and to Spaces with S3 Signature V4. Resource kinds use the `do.` prefix, so dam auto-discovers `dam-provider-do`.
+
+```dcf
+inputs {
+  do_token { type = string, sensitive = true }
+  web_user_data { type = string, sensitive = true }
+}
+
+data {
+  admin_key { kind = do.ssh_key, name = admin }
+}
+
+resources {
+  app { kind = do.project, name = app, environment = Production }
+  net { kind = do.vpc, name = app-net, region = nyc3, ip_range = "10.10.0.0/20" }
+  workload { kind = do.tag, name = workload }
+  web {
+    kind = do.droplet
+    name = web-1
+    region = nyc3
+    size = s-1vcpu-1gb
+    image = ubuntu-24-04-x64
+    vpc_uuid = "${ref.net.id}"
+    tags = ["${ref.workload.name}"]
+    ssh_keys = ["${data.admin_key.fingerprint}"]
+    user_data = "${input.web_user_data}"
+    monitoring = true
+  }
+  workload_fw {
+    kind = do.firewall
+    name = workload
+    tags = ["${ref.workload.name}"]
+    inbound_rules = [{ protocol = tcp, ports = "22", source_tags = ["${ref.workload.name}"] }]
+    outbound_rules = [{ protocol = tcp, ports = "all", destination_addresses = ["0.0.0.0/0", "::/0"] }]
+  }
+  edge_ip { kind = do.reserved_ip, region = nyc3 }
+  edge_ip_web { kind = do.reserved_ip_assignment, ip_address = "${ref.edge_ip.ip_address}", droplet_id = "${ref.web.id}" }
+  app_resources {
+    kind = do.project_resources
+    project_id = "${ref.app.id}"
+    resources = ["${ref.web.urn}", "${ref.edge_ip.urn}"]
+  }
+}
+```
+
+### Credentials
+
+| Setting | Prop (sensitive) | Environment |
+| --- | --- | --- |
+| API token | `token` | `DIGITALOCEAN_TOKEN` (or `DIGITALOCEAN_ACCESS_TOKEN`) |
+| API base URL | `endpoint` | `DO_API_ENDPOINT` (default `https://api.digitalocean.com`) |
+| Spaces keys (`do.spaces_bucket` only) | `spaces_access_key_id`, `spaces_secret_access_key` | `SPACES_ACCESS_KEY_ID`, `SPACES_SECRET_ACCESS_KEY` |
+| Spaces URL | `spaces_endpoint` | `DO_SPACES_ENDPOINT` (default `https://<region>.digitaloceanspaces.com`) |
+
+A prop wins over the environment. An auto-discovered `dam-provider-do` gets dam's `DIGITALOCEAN_*`, `DO_*` and `SPACES_*` variables (and no other cloud's; see [Credentials from the environment](#credentials-from-the-environment)), so exporting `DIGITALOCEAN_TOKEN` is enough. You can also pass the credentials as props from sensitive inputs (`token = "${input.do_token}"` on each `do.*` resource and data source, and the Spaces key props on `do.spaces_bucket`), or start the plugin yourself and declare it with `providers { do = "http://127.0.0.1:18950" }`.
+
+The token goes to curl on stdin, never in its arguments. It is never written to state, plan output or logs.
+
+Tuning variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DO_POLL_INTERVAL_MS` | 3000 | Poll interval while waiting for droplets and actions |
+| `DO_WAIT_TIMEOUT_SECS` | 900 | Longest wait for one droplet or action |
+| `DO_MAX_ATTEMPTS` | 5 | Attempts per request when the API answers 429 |
+| `DO_MAX_RETRY_WAIT_SECS` | 30 | Cap on a single `Retry-After` wait |
+
+### Kinds
+
+| Kind | Props | Outputs | Changes |
+| --- | --- | --- | --- |
+| `do.project` | `name`, `description?`, `purpose?` (`Web Application`), `environment?` (`Development`/`Staging`/`Production`), `is_default?` | `id`, `urn`, `name`, `purpose`, `environment` | In place (PATCH) |
+| `do.project_resources` | `project_id` (or `project`), `resources` (URNs) | `id`, `project_id`, `resources` | In place: assigns added URNs and moves removed ones back to the default project |
+| `do.vpc` | `name`, `region`, `ip_range?`, `description?` | `id`, `urn`, `name`, `region`, `ip_range` | `name` and `description` in place. `region` and `ip_range` replace the VPC. |
+| `do.tag` | `name` | `id`, `name`, `urn` | A rename replaces it |
+| `do.firewall` | `name`, `tags?`, `droplet_ids?`, `inbound_rules?`, `outbound_rules?` | `id`, `name`, `status`, `tags` | In place (PUT) |
+| `do.droplet` | `name`, `region`, `size`, `image`, `vpc_uuid?`, `ssh_keys?`, `tags?`, `user_data?`, `monitoring?`, `ipv6?`, `backups?`, `droplet_agent?`, `graceful_shutdown?`, `allow_resize?` | `id`, `urn`, `name`, `region`, `size`, `image`, `status`, `vpc_uuid`, `ipv4_address`, `ipv4_address_private`, `ipv6_address` | See below |
+| `do.reserved_ip` | `region` | `id`, `ip_address`, `urn`, `region` | `region` replaces it |
+| `do.reserved_ip_assignment` | `ip_address`, `droplet_id` | `id`, `ip_address`, `droplet_id` | A new `droplet_id` reassigns in place; a new `ip_address` replaces the assignment |
+| `do.spaces_bucket` | `name`, `region`, `acl?` (`private`/`public-read`), `versioning?`, `lifecycle_rules?` | `id`, `name`, `region`, `urn`, `endpoint`, `bucket_domain_name` | ACL, versioning and lifecycle in place. A name or region change replaces it. |
+| `do.spaces_key` | `name`, `grants?` (`[{ bucket, permission = read/readwrite/fullaccess }]`) | `id`, `access_key`, `name`; `secret_key` (ephemeral) | Any change replaces (rotates) the key |
+| `do.ssh_key` (data) | `name?`, `fingerprint?` (at least one) | `id`, `name`, `fingerprint`, `public_key` | Lookup only |
+
+#### Firewall rules
+
+Each rule takes:
+
+- `protocol` (`tcp`, `udp` or `icmp`)
+- `ports` (`"22"`, `"8000-9000"` or `"all"`). `port_range` is accepted as an alias.
+- For inbound rules, the `source_*` lists: `addresses`, `tags`, `droplet_ids`, `load_balancer_uids` and `kubernetes_ids`.
+- For outbound rules, the matching `destination_*` lists.
+
+Rules, and the addresses and tags inside them, are compared as sets, so reordering them is not a change. `"0"`, `"all"` and `"1-65535"` are treated as the same port range.
+
+#### Droplet changes
+
+| Change | What happens |
+| --- | --- |
+| `name`, `tags`, `backups`, or `ipv6` turned on | In place. Tags change through `/v2/tags/<tag>/resources`. |
+| `size` | Refused unless `allow_resize = true`. With it, the droplet powers off (a graceful shutdown when `graceful_shutdown = true`), resizes with `disk = false`, so the change can be reversed, then powers back on. |
+| `image`, `region`, `vpc_uuid`, `user_data`, `ssh_keys`, `droplet_agent`, `monitoring`, or `ipv6` turned off | **Replace** (`-/+` in the plan): dam deletes the old droplet, then creates a new one that the plugin waits on until `active` (with `create_before_destroy`, the other way round). |
+
+The new droplet gets a new `id`, `urn` and IP, and resources that reference them update in the same apply. A failed create is rolled back with a DELETE. `prevent_destroy` and change policies apply to these replacements (see [Replacements](#replacements)). `/update` itself only changes a droplet in place: a replace-only change that reaches it (from an older dam, say) fails with a 409 that names the prop.
+
+`user_data` is sent to curl on stdin, never in its arguments. dam keeps resource props in state, however, so pass `user_data` (and any secrets inside it) from a sensitive input or `${secret.*}` to keep it masked.
+
+#### Drift and provider IDs
+
+Each provider ID records the API id plus a short sha256 of each managed attribute as it was last applied, for example `<droplet id>|name=…;tags=…`.
+
+- `dam plan` and `dam drift` compare the live object with these digests. A change made outside dam shows as drift on the named keys, and `apply` puts the stored values back.
+- For an imported id with no digests, the live object is compared with the desired props.
+- Attributes the API never returns (`user_data`, `ssh_keys`, `droplet_agent`) are compared only with their digests.
+
+#### Project assignment
+
+`do.project_resources` manages the set of URNs it lists, using the provider ID `<project>|r=<urns>`.
+
+- It never removes resources it did not add.
+- On update and destroy, it moves the URNs it released back to the account's default project. DigitalOcean has no "unassign" call.
+- A listed URN found in another project counts as drift.
+
+#### Spaces
+
+- `do.spaces_bucket` uses path-style S3 requests signed with SigV4.
+- `force_destroy = true` is rejected. Destroying a bucket that still holds objects fails with "not empty", so empty it first.
+- `lifecycle_rules` take `id?`, `enabled?`, `prefix?`, `expiration_days?`, `noncurrent_version_expiration_days?` and `abort_incomplete_multipart_upload_days?`.
+
+`do.spaces_key` returns `secret_key` only as an ephemeral output: it is stored encrypted and never in plain state. DigitalOcean shows a secret only once, so any update deletes the key and creates a new one, which rotates the secret.
+
+#### Errors
+
+| Case | Result |
+| --- | --- |
+| Read gets a 404 | The object is gone: the plan shows `recreate (missing externally)` |
+| Read gets any other error, including an unreachable API | The plan fails |
+| Delete gets a 404 | Success |
+| Delete gets any other error | The resource stays in state |
+| 429 | Retried after `Retry-After`, up to `DO_MAX_ATTEMPTS` |
+| Unknown kind or empty provider ID | 400 |
+| List endpoint | Pages are followed through `links.pages.next` |
+
+`scripts/smoke_digitalocean.sh` runs the whole lifecycle against a stateful mock, `tests/mock_digitalocean.py`.
 
 ## Bare-Metal & Homelab SSH Resources (`dam-provider-ssh`)
 
@@ -156,8 +363,65 @@ Declaratively run and configure a [Dial](https://17robots.github.io/dial/) secre
 
 ### Door Provider (`dam-provider-door`)
 
-- `door.server` — run `door server` locally or over SSH (`host?`, `bind?`, `port?`, `tunnel_port?`, `ui?`, `dev?`, `config?` — auto-uploads local `door.dcf` over SSH with SHA-256 drift detection!, `dial_addr?`, `admin_token?`, `state?`, `version?` → outputs `addr`, `ui_url`, `tunnel_port`)
-- `door.target` — declaratively register zero-trust backend targets via Door's HTTP API (`server?`, `token?`, `name`, `protocol?`, `address`, `description?`, `allowed_roles?`, `require_approval?`, `record_session?`, `max_session_secs?`)
+- `door.server` — run `door server` locally or over SSH (`host?`, `bind?`, `port?`, `tunnel_port?`, `connector_port?`, `tls_cert?`, `tls_key?`, `ui?`, `dev?`, `config?` — auto-uploads local `door.dcf` over SSH with SHA-256 drift detection!, `dial_addr?`, `admin_token?`, `state?`, `version?` → outputs `addr`, `ui_url`, `tunnel_port`, `connector_port`, `connector_addr`, `tls`, `tls_pin`)
+- `door.target` — declaratively register zero-trust backend targets via Door's HTTP API (`server?`, `token?`, `ca?`, `pin?`, `name`, `protocol?`, `address`, `via?`, `description?`, `allowed_roles?`, `require_approval?`, `record_session?`, `max_session_secs?`)
+- `door.connector` — an outbound [connector](https://17robots.github.io/door/connectors.html) on the gateway (`server?`, `token?`, `ca?`, `pin?`, `name`, `description?`, `rotate?` → outputs `name`, `server`, `status`, `connected`, `last_seen`, `version`, `remote_addr`, `token_sha256`; `token` is ephemeral)
+
+**TLS and connectors (door 0.4.0+).** `tls_cert` and `tls_key` (PEM paths on the host; locally they resolve against the stack directory) turn on TLS for the API, the tunnel port and the connector port, and `connector_port` sets the port connectors link in on (door's default is 9203; `0` turns connectors off). With TLS, `addr` is `https://…`, and `tls_pin` is the `sha256:` public-key pin the server printed at start (read from its log locally, from the unit's journal over SSH). `connector_addr` is the `host:port` to give `door connector run --gateway`.
+
+These three props are **version-gated**: dam passes `--tls-cert`, `--tls-key` and `--connector-port` only to a door it knows is 0.4.0 or newer, the same way it decides whether secrets go through the environment (see **Secrets in process arguments** above). With a pinned or resolved release older than 0.4.0 the apply fails before anything starts, rather than run a server that would ignore the flags and serve plain HTTP. With `version = "installed"` or a `bin` override dam runs `door version` (locally, or on the host over SSH) to find out; if it can't tell, it refuses too. A door.server without these props works with any door version, as before.
+
+**Checking the gateway's certificate.** door.target and door.connector call the gateway's API with the admin `token`. For an `https://` server they always check its certificate: against the system roots by default, against `ca` (a PEM file; `DOOR_CA` otherwise), and/or against `pin` (`sha256:<hex>`, `DOOR_PIN` otherwise). A `pin` on its own replaces the chain check, like an SSH host key, so a self-signed certificate works; with `ca` both must hold. Setting `ca` or `pin` on a plain `http://` server is an error, since the admin token would travel unencrypted. `pin` needs the Linux build of the provider (on macOS, use `ca`). (Earlier releases of the provider did not check certificates on `https://` servers.)
+
+```dcf
+resources {
+  door {
+    kind = door.server
+    host = "gw.example.com"
+    bind = "0.0.0.0"
+    version = "0.4.0"
+    tls_cert = "/etc/door/tls/fullchain.pem"
+    tls_key = "/etc/door/tls/privkey.pem"
+    admin_token = "${input.door_admin_token}"
+    config = "./door.dcf"
+  }
+  vpc_a {
+    kind = door.connector
+    server = "${ref.door.addr}"
+    token = "${input.door_admin_token}"
+    pin = "${ref.door.tls_pin}"
+    name = "vpc-a"
+  }
+  trackr_db {
+    kind = door.target
+    server = "${ref.door.addr}"
+    token = "${input.door_admin_token}"
+    pin = "${ref.door.tls_pin}"
+    name = "trackr-db"
+    protocol = postgres
+    address = "10.20.0.21:5432"
+    via = ["vpc-a"]
+    allowed_roles = ["dba"]
+  }
+  connector_host {
+    kind = do.droplet
+    name = "vpc-a-connector"
+    region = nyc3
+    size = s-1vcpu-1gb
+    image = ubuntu-24-04-x64
+    // Reaches the droplet only through the ephemeral output: never in dam's state or plan.
+    user_data = "#!/bin/sh\ninstall -m 0600 /dev/null /etc/door/connector.token\nprintf '%s' '${ref.vpc_a.token}' > /etc/door/connector.token\n"
+  }
+}
+```
+
+- **The connector token** (`dcn_…`) is shown by door once, so `door.connector` returns it **only** as the ephemeral output `token`: dam keeps it AEAD-encrypted in the state's secrets table, and `${ref.<connector>.token}` resolves it for other resources. A prop that uses it is stored as `<ephemeral>` in the plain state rows and shown that way in plans, like a sensitive input; the real props are kept in the encrypted copy. An in-place update (a changed `description`, `ca`, `pin` or `token`) keeps the stored token.
+- **Rotating**: any change of `rotate` (or of `name` or `server`) replaces the connector: dam revokes the old token, which drops its link and cuts its tunnels (the old `door connector run` exits with code 3), then mints a new one. Resources that read `${ref.<connector>.token}` are updated with it in the same apply.
+- **Reads**: a connector that was revoked outside dam, or has no token, reads as missing, so the next apply mints a new token. A gateway that doesn't answer at all (its door.server stopped) makes door.connector and door.target read as drifted, so the apply that restarts the server then checks them again, keeping the stored token. A gateway that refuses the admin token, answers with an error, or fails the certificate check is an error, never "gone".
+- **Deletes** revoke the connector. A failed revoke fails the destroy and keeps the connector in state, since its token may still work.
+- **Creating** a connector that already has an active token that dam did not mint fails (door answers `409`): revoke it on the gateway (`door connector revoke <name>`) and apply again.
+- `via` takes one connector name or a list. dam checks that the gateway has connectors (door 0.4.0+) before it sends a `via` target, because an older gateway would drop `via` and dial the target itself; a target whose `via` was changed or removed outside dam reads as drift.
+- `description` is sent with the connector, but door 0.4.0 keeps descriptions only for connectors declared in `door.dcf`.
 
 ### Draw Provider (`dam-provider-draw`)
 
@@ -215,9 +479,15 @@ dyn build . --output dam-provider-stripe
 
 ### HTTP Provider Protocol
 
-Every provider plugin listens on `--port <PORT>` and implements 5 JSON endpoints:
+dam sends request bodies of up to 1 MiB (props such as `user_data` included) and fails a
+bigger one before sending, naming the resource. The bundled plugins accept that much; a
+plugin built on `std/net/http/evented` needs `upload_size`/`upload_count` in its server
+config for bodies over its 16 KiB receive buffer (`dam plugin init` sets them).
+
+Every provider plugin listens on `--port <PORT>` and implements these JSON endpoints:
 
 - `GET /health` → `{"status":"ok","provider":"...","resources":[...]}`
+- `GET /info` (optional) → the props whose change needs a new object, per kind: `{"replace_on":{"x.vm":["image",{"key":"ipv6","from":true,"to":false,"default":false}]}}`. dam asks every HTTP provider when it starts the stack's providers and plans such changes as [replacements](#replacements). A string names a top-level prop (`"*"`: every prop). A table narrows it: `default` is the value of an unset prop, `from`/`to` limit it to a change from/to that value, `set_only = true` ignores adding or removing the prop, and `unordered = true` compares a list as a set. Without `/info` (any non-2xx answer), every change stays an update.
 - `POST /read` → receives `{"address","kind","provider_id","base_dir","props"}` and returns `{"exists","drifted","provider_id","outputs"}`, optionally with `"drifted_keys":["prop",...]` so `lifecycle.ignore_changes` can ignore drift in just those props
 - `POST /create` / `POST /update` → returns `{"exists":true,"drifted":false,"provider_id","outputs"}`
 - `POST /delete` → returns `{"exists":false,"outputs":{}}`

@@ -1,0 +1,129 @@
+// Tests for values policy can't know when it runs: unresolved secrets and
+// refs fail closed in forbid, require and allow_only rules unless the rule
+// sets `unknown = "allow"`, lists are matched element by element around
+// their unknown elements, and props dam can't evaluate deny the resource.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+// No store, no DAM_SECRET_pu_never_set and no dial: this secret can't resolve.
+const PuSecret: str = "pu_never_set_secret"
+
+fn pu_eval(arena: *mem.Arena, policy_src: str, stack_src: str) PolicyReport {
+  ps := parse_policy_source(arena, policy_src, "p.dcf")
+  testing.expect(ps.ok, ps.error)
+  loaded := parse_stack_source(arena, stack_src, "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  return evaluate_policy_for_stack(arena, &loaded.stack, [], nil, &ps)
+}
+
+fn pu_count(rep: *const PolicyReport, rule: str, address: str, item: isize) usize {
+  n: usize = 0
+  for v in rep.violations {
+    if bytes.equal(v.rule, rule) && bytes.equal(v.address, address) && v.item == item { n += 1 }
+  }
+  return n
+}
+
+const PuWorld: str = "rules {\n  world {\n    kinds = [\"cloud.firewall\"]\n    each.outbound_rules {\n      forbid_any { destination_addresses = [\"0.0.0.0/0\", \"::/0\"] }\n    }\n  }\n}\n"
+const PuWorldAllow: str = "rules {\n  world {\n    kinds = [\"cloud.firewall\"]\n    unknown = allow\n    each.outbound_rules {\n      forbid_any { destination_addresses = [\"0.0.0.0/0\", \"::/0\"] }\n    }\n  }\n}\n"
+
+// The port's repro: a firewall whose token is an unresolvable secret and whose
+// destination is an input. The secret must not hide the input's value.
+fn test_policy_unresolved_secret_does_not_hide_other_props() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := strings.format(arena, "name = s\ninputs {{\n  cidr = \"0.0.0.0/0\"\n}}\nresources {{\n  fw {{\n    kind = cloud.firewall\n    token = \"${{secret.{}}}\"\n    outbound_rules = [ {{ protocol = tcp, ports = \"443\", destination_addresses = [\"${{input.cidr}}\"] }} ]\n  }}\n}}\n", PuSecret)
+  rep := pu_eval(arena, PuWorld, src)
+  testing.expect(pu_count(&rep, "world", "fw", 0) == 1, format_policy_report(arena, &rep))
+  testing.expect(bytes.contains(format_policy_report(arena, &rep), "forbidden value '0.0.0.0/0'"), format_policy_report(arena, &rep))
+}
+
+fn test_policy_secret_valued_prop_fails_closed_unless_allowed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := strings.format(arena, "name = s\nresources {{\n  fw {{\n    kind = cloud.firewall\n    outbound_rules = [ {{ protocol = tcp, destination_addresses = [\"${{secret.{}}}\"] }} ]\n  }}\n}}\n", PuSecret)
+  rep := pu_eval(arena, PuWorld, src)
+  txt := format_policy_report(arena, &rep)
+  testing.expect(pu_count(&rep, "world", "fw", 0) == 1, txt)
+  testing.expect(bytes.contains(txt, strings.format(arena, "property 'destination_addresses' value unknown at policy time: secret.{}", PuSecret)), txt)
+  rep2 := pu_eval(arena, PuWorldAllow, src)
+  testing.expect(rep2.ok, format_policy_report(arena, &rep2))
+}
+
+// Gap 9: a list with one unknown element. A known forbidden element is a
+// definite deny; known safe elements around an unknown one deny only as
+// unknown, and pass with unknown = allow.
+fn test_policy_lists_with_unknown_elements_match_element_wise() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = s\nresources {\n  peer {\n    kind = cloud.ip\n  }\n  fw {\n    kind = cloud.firewall\n    outbound_rules = [\n      { protocol = tcp, destination_addresses = [\"10.0.0.1/32\", \"${ref.peer.address}/32\"] },\n      { protocol = tcp, destination_addresses = [\"${ref.peer.address}\", \"0.0.0.0/0\"] },\n    ]\n  }\n}\n"
+  rep := pu_eval(arena, PuWorld, src)
+  txt := format_policy_report(arena, &rep)
+  testing.expect(pu_count(&rep, "world", "fw", 0) == 1, txt)
+  testing.expect(bytes.contains(txt, "outbound_rules[0]): property 'destination_addresses' value unknown at policy time: ref.peer.address"), txt)
+  testing.expect(bytes.contains(txt, "outbound_rules[1]): property 'destination_addresses' has forbidden value '0.0.0.0/0'"), txt)
+  rep2 := pu_eval(arena, PuWorldAllow, src)
+  txt2 := format_policy_report(arena, &rep2)
+  testing.expect(pu_count(&rep2, "world", "fw", 0) == 0, txt2)
+  testing.expect(pu_count(&rep2, "world", "fw", 1) == 1, "unknown = allow still denies a known forbidden element")
+}
+
+fn test_policy_require_with_unknown_values() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pol := "rules {\n  \"has-env\" {\n    kinds = [\"cloud.vm\"]\n    require { tags = \"env:prod\" }\n  }\n  named {\n    kinds = [\"cloud.vm\"]\n    require { name = \"prefix:web-\" }\n  }\n}\n"
+  src := "name = s\nresources {\n  peer {\n    kind = cloud.ip\n  }\n  a {\n    kind = cloud.vm\n    name = \"${ref.peer.name}\"\n    tags = [\"env:prod\", \"${ref.peer.tag}\"]\n  }\n  b {\n    kind = cloud.vm\n    name = \"web-1\"\n    tags = [\"${ref.peer.tag}\"]\n  }\n}\n"
+  rep := pu_eval(arena, pol, src)
+  txt := format_policy_report(arena, &rep)
+  testing.expect(pu_count(&rep, "has-env", "a", -1) == 0, "known elements that satisfy require decide it")
+  testing.expect(pu_count(&rep, "has-env", "b", -1) == 1, txt)
+  testing.expect(pu_count(&rep, "named", "a", -1) == 1, txt)
+  testing.expect(bytes.contains(txt, "property 'name' value unknown at policy time: ref.peer.name"), txt)
+  testing.expect(pu_count(&rep, "named", "b", -1) == 0, txt)
+  pol_ne := "rules {\n  tagged {\n    kinds = [\"cloud.vm\"]\n    require { tags = nonempty }\n  }\n  untagged {\n    kinds = [\"cloud.vm\"]\n    forbid { tags = nonempty }\n  }\n}\n"
+  rep_ne := pu_eval(arena, pol_ne, src)
+  testing.expect(pu_count(&rep_ne, "tagged", "b", -1) == 0, "a list holding only an unknown element is still non-empty")
+  testing.expect(pu_count(&rep_ne, "untagged", "b", -1) == 1, "and forbid nonempty denies it")
+  pol2 := "rules {\n  \"has-env\" {\n    kinds = [\"cloud.vm\"]\n    unknown = allow\n    require { tags = \"env:prod\" }\n  }\n}\n"
+  rep2 := pu_eval(arena, pol2, src)
+  testing.expect(rep2.ok, format_policy_report(arena, &rep2))
+}
+
+fn test_policy_allow_only_with_unknown_fields() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pol := "rules {\n  out {\n    kinds = [\"cloud.firewall\"]\n    each.outbound_rules {\n      allow_only = [ { protocol = tcp, ports = \"443\", destination_addresses = [\"10.0.0.0/8\"] } ]\n    }\n  }\n}\n"
+  src := "name = s\nresources {\n  peer {\n    kind = cloud.ip\n  }\n  fw {\n    kind = cloud.firewall\n    outbound_rules = [\n      { protocol = tcp, ports = \"443\", destination_addresses = [\"${ref.peer.address}\"] },\n      { protocol = udp, ports = \"1-65535\", destination_addresses = [\"${ref.peer.address}\"] },\n    ]\n  }\n}\n"
+  rep := pu_eval(arena, pol, src)
+  txt := format_policy_report(arena, &rep)
+  testing.expect(pu_count(&rep, "out", "fw", 0) == 1, txt)
+  testing.expect(bytes.contains(txt, "outbound_rules[0]): item value unknown at policy time: ref.peer.address"), txt)
+  testing.expect(pu_count(&rep, "out", "fw", 1) == 1, txt)
+  testing.expect(bytes.contains(txt, "outbound_rules[1]): item {protocol = udp"), txt)
+  pol2 := "rules {\n  out {\n    kinds = [\"cloud.firewall\"]\n    unknown = allow\n    each.outbound_rules {\n      allow_only = [ { protocol = tcp, ports = \"443\", destination_addresses = [\"10.0.0.0/8\"] } ]\n    }\n  }\n}\n"
+  rep2 := pu_eval(arena, pol2, src)
+  testing.expect(pu_count(&rep2, "out", "fw", 0) == 0, format_policy_report(arena, &rep2))
+  testing.expect(pu_count(&rep2, "out", "fw", 1) == 1, "an item whose known fields fit no entry is still denied")
+}
+
+fn test_policy_unevaluable_props_deny_the_resource() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = s\nresources {\n  fw {\n    kind = cloud.firewall\n    outbound_rules = [ { protocol = tcp, destination_addresses = [\"${input.nope}\"] } ]\n  }\n}\n"
+  rep := pu_eval(arena, PuWorld, src)
+  txt := format_policy_report(arena, &rep)
+  testing.expect(!rep.ok && pu_count(&rep, "prop_resolution", "fw", -1) == 1, txt)
+  testing.expect(bytes.contains(txt, "unknown input 'nope'"), txt)
+}
+
+fn test_policy_unknown_field_is_validated() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ps := parse_policy_source(arena, "rules {\n  r {\n    unknown = maybe\n    forbid { a = b }\n  }\n}\n", "p.dcf")
+  testing.expect(!ps.ok && bytes.contains(ps.error, "unknown must be \"deny\""), ps.error)
+  ok := parse_policy_source(arena, "rules {\n  r {\n    unknown = deny\n    forbid { a = b }\n  }\n}\n", "p.dcf")
+  testing.expect(ok.ok, ok.error)
+}

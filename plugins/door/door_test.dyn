@@ -1,0 +1,98 @@
+// Unit tests for dam-provider-door: connector/TLS props, version-gated server flags,
+// the certificate pin the server prints, and `via`.
+
+use "core/bytes"
+use json "heap/encoding/json"
+use "heap/mem"
+use "std/testing"
+
+fn props_of(arena: *mem.Arena, text: str) *const json.Value {
+  return json.parse(arena, text) catch { return nil }
+}
+
+fn test_server_spec_gates_tls_and_connector_flags() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  plain := build_door_server_spec(arena, "/srv/stack", props_of(arena, "{\"port\":\"9300\"}"))
+  testing.expect(plain.gated_args.len == 0, "no TLS or connector props: no gated flags, any door runs")
+  testing.expect(bytes.equal(plain.health_url, "http://127.0.0.1:9300/v1/health"), plain.health_url)
+  for a in plain.args {
+    testing.expect(!bytes.equal(a, "--tls-cert") && !bytes.equal(a, "--connector-port"), "new flags never go into the ungated args")
+  }
+
+  s := build_door_server_spec(arena, "/srv/stack", props_of(arena, "{\"tls_cert\":\"tls/c.pem\",\"tls_key\":\"/etc/k.pem\",\"connector_port\":\"9443\"}"))
+  testing.expect(bytes.equal(s.gated_since, "0.4.0"), "gated at door 0.4.0")
+  testing.expect(s.gated_args.len == 6, "tls cert, key and connector port are gated")
+  testing.expect(bytes.equal(s.gated_args[1], "/srv/stack/tls/c.pem") && bytes.equal(s.gated_args[3], "/etc/k.pem"), "local paths resolve against the stack dir")
+  testing.expect(bytes.equal(s.gated_args[4], "--connector-port") && bytes.equal(s.gated_args[5], "9443"), "connector port")
+  testing.expect(bytes.contains(s.gated_props, "props.tls_cert/tls_key") && bytes.contains(s.gated_props, "props.connector_port"), s.gated_props)
+  testing.expect(bytes.starts_with(s.health_url, "https://"), "the local health probe speaks TLS")
+
+  r := build_door_server_spec(arena, "/srv/stack", props_of(arena, "{\"host\":\"gw.example\",\"tls_cert\":\"/etc/door/c.pem\",\"tls_key\":\"/etc/door/k.pem\"}"))
+  testing.expect(bytes.equal(r.gated_args[1], "/etc/door/c.pem"), "remote paths are paths on the host")
+}
+
+fn test_check_door_server_props() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(check_door_server_props(arena, props_of(arena, "{}")).len == 0, "nothing set is fine")
+  testing.expect(bytes.contains(check_door_server_props(arena, props_of(arena, "{\"tls_cert\":\"c.pem\"}")), "go together"), "cert without key")
+  testing.expect(bytes.contains(check_door_server_props(arena, props_of(arena, "{\"tls_key\":\"k.pem\"}")), "go together"), "key without cert")
+  testing.expect(check_door_server_props(arena, props_of(arena, "{\"connector_port\":\"0\"}")).len == 0, "0 turns connectors off")
+  testing.expect(check_door_server_props(arena, props_of(arena, "{\"connector_port\":9203}")).len == 0, "a number")
+  testing.expect(bytes.contains(check_door_server_props(arena, props_of(arena, "{\"connector_port\":\"70000\"}")), "connector_port"), "out of range")
+}
+
+fn test_pin_from_log_takes_the_last_full_pin() {
+  pin_a := "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  pin_b := "sha256:3f1c00000000000000000000000000000000000000000000000000000000abcd"
+  log := "door gateway listening on https://127.0.0.1:9200\ndoor: TLS certificate public-key pin (for --pin / DOOR_PIN): sha256:0000000000000000000000000000000000000000000000000000000000000000\nrestart\ndoor: TLS certificate public-key pin (for --pin / DOOR_PIN): sha256:3f1c00000000000000000000000000000000000000000000000000000000abcd\n"
+  testing.expect(bytes.equal(pin_from_log(log), pin_b), "the most recent start wins")
+  testing.expect(pin_from_log("door gateway listening on http://127.0.0.1:9200\n").len == 0, "no TLS, no pin")
+  testing.expect(pin_from_log("(for --pin / DOOR_PIN): sha256:abc\n").len == 0, "a truncated pin is ignored")
+  _ = pin_a
+}
+
+fn test_parse_pin_accepts_door_and_openssl_forms() {
+  o := ApiTlsOpts{}
+  testing.expect(parse_pin(&o, "sha256:3f1c00000000000000000000000000000000000000000000000000000000abcd") && o.has_pin && o.pin[0] == 0x3f && o.pin[31] == 0xcd, "door's form")
+  o2 := ApiTlsOpts{}
+  testing.expect(parse_pin(&o2, "SHA256:3F:1C:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:AB:CD") && o2.pin[1] == 0x1c, "openssl's colon form")
+  o3 := ApiTlsOpts{}
+  testing.expect(!parse_pin(&o3, "sha256:3f1c") && !o3.has_pin, "too short")
+  o4 := ApiTlsOpts{}
+  testing.expect(!parse_pin(&o4, "sha256:zz1c00000000000000000000000000000000000000000000000000000000abcd"), "not hex")
+}
+
+fn test_door_client_refuses_ca_or_pin_on_plain_http() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  c := door_client(arena, "/srv", props_of(arena, "{\"server\":\"http://gw:9200\",\"pin\":\"sha256:3f1c00000000000000000000000000000000000000000000000000000000abcd\"}"))
+  testing.expect(bytes.contains(c.error, "need an https:// server"), c.error)
+  c2 := door_client(arena, "/srv", props_of(arena, "{\"server\":\"https://gw:9200\",\"pin\":\"sha256:nope\"}"))
+  testing.expect(bytes.contains(c2.error, "props.pin"), c2.error)
+  c3 := door_client(arena, "/srv", props_of(arena, "{\"server\":\"https://gw:9200\",\"ca\":\"missing-ca.pem\"}"))
+  testing.expect(bytes.contains(c3.error, "/srv/missing-ca.pem") && bytes.contains(c3.error, "does not exist"), c3.error)
+  c4 := door_client(arena, "/srv", props_of(arena, "{\"server\":\"https://gw:9200\",\"pin\":\"sha256:3f1c00000000000000000000000000000000000000000000000000000000abcd\"}"))
+  testing.expect(c4.error.len == 0 && c4.tls.has_pin, c4.error)
+}
+
+fn test_via_and_connector_names() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(via_csv(arena, props_of(arena, "{\"via\":\"vpc-a\"}")), "vpc-a"), "one name")
+  testing.expect(bytes.equal(via_csv(arena, props_of(arena, "{\"via\":[\"vpc-a\",\" vpc-a-2 \"]}")), "vpc-a,vpc-a-2"), "a list")
+  testing.expect(bytes.equal(via_csv(arena, props_of(arena, "{\"via\":\"vpc-a, ,vpc-b\"}")), "vpc-a,vpc-b"), "a comma-separated string without blanks")
+  testing.expect(via_csv(arena, props_of(arena, "{}")).len == 0, "no via")
+  testing.expect(valid_connector_name("vpc-a_1.x") && !valid_connector_name("") && !valid_connector_name("a/b") && !valid_connector_name("../x"), "connector names")
+}
+
+fn test_provider_info_declares_connector_replacements() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  info := json.parse(arena, ProviderInfo) catch nil
+  testing.expect(info != nil, "valid JSON")
+  ro := json.object_get(json.object_get(info, "replace_on"), "door.connector")
+  testing.expect(ro != nil && json.is_array(ro), "door.connector rules")
+  testing.expect(bytes.contains(ProviderInfo, "\"rotate\"") && bytes.contains(ProviderInfo, "\"name\""), "rotate and name replace")
+}

@@ -12,6 +12,8 @@ Test control:
     fail_delete: [address]   /delete answers HTTP 500 for these addresses
   GET  /_log  JSON list of {"op", "address", "provider_id", "props"} seen so far
   POST /_reset  forget objects, log and switches
+Kinds ending in ".secret" return a fresh {"token": "eph-s3cret-<n>"} ONLY in ephemeral_outputs on
+create (like dial.token or door.connector), so stacks can test secrets that flow into other props.
 """
 import http.server
 import json
@@ -82,7 +84,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             new_id = f"{kind.replace('.', '-')}-{counter[0]}"
             outs = {"id": new_id}
             objects[new_id] = {"address": addr, "props": props, "outputs": outs}
-            self._send({"exists": True, "provider_id": new_id, "outputs": outs})
+            reply = {"exists": True, "provider_id": new_id, "outputs": outs}
+            if kind.endswith(".secret"):
+                reply["ephemeral_outputs"] = {"token": f"eph-s3cret-{counter[0]}"}
+            self._send(reply)
         elif self.path == "/update":
             item = objects.setdefault(pid, {"address": addr, "outputs": {"id": pid}})
             item["props"] = props

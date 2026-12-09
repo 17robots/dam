@@ -917,7 +917,8 @@ pub fn plan_stack_opts(
       // Ignored keys keep their previous REAL values (the state snapshot may hold `<sensitive>`).
       effective_val = apply_ignore_changes(arena, eval_real.value, prev_full_props(arena, store, prev), spec.lifecycle.ignore_changes)
     }
-    desired_hash := compute_props_hash(arena, spec, effective_val)
+    prules := provider_replace_rules(stack, spec.provider_name)
+    desired_hash := desired_props_hash(arena, prules, spec, effective_val, prev)
     forced_replace := prev != nil && targeted(opts.replace, addr)
     ridx: isize = -1
     if prev != nil && !forced_replace {
@@ -957,7 +958,11 @@ pub fn plan_stack_opts(
       }
       diff_base = masked.value
     }
-    props_for_diff := redacted_view(arena, diff_base, prev, spec.lifecycle.ignore_changes)
+    // Credential props (provider /info) never show in a diff.
+    prules := provider_replace_rules(stack, spec.provider_name)
+    props_for_diff := without_credentials(arena, prules, spec.kind, redacted_view(arena, diff_base, prev, spec.lifecycle.ignore_changes))
+    prev_for_diff: str = ""
+    if prev != nil { prev_for_diff = without_credentials_text(arena, prules, spec.kind, prev.props_dcf) }
 
     if prev == nil {
       creates += 1
@@ -987,7 +992,7 @@ pub fn plan_stack_opts(
       updates += 1
       rep_note: str = "forced via --replace"
       if spec.lifecycle.create_before_destroy { rep_note = "create_before_destroy via --replace" }
-      rep_diffs := compute_prop_diffs(arena, prev.props_dcf, props_for_diff, spec.sensitive)
+      rep_diffs := compute_prop_diffs(arena, prev_for_diff, props_for_diff, spec.sensitive)
       array.push(&items, ResourcePlanItem{
         kind: .Update,
         address: addr,
@@ -1046,7 +1051,7 @@ pub fn plan_stack_opts(
         resource_kind: spec.kind,
         summary: strings.format(arena, "replace {} ({})", spec.kind, note),
         replace: true,
-        diffs: compute_prop_diffs(arena, prev.props_dcf, props_for_diff, spec.sensitive),
+        diffs: compute_prop_diffs(arena, prev_for_diff, props_for_diff, spec.sensitive),
         old_hash: prev.props_hash,
         new_hash: desired_hash,
         has_unknown: eval_real.has_unknown,
@@ -1078,7 +1083,7 @@ pub fn plan_stack_opts(
       })
     } else if eval_real.has_unknown || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
       updates += 1
-      diffs := compute_prop_diffs(arena, prev.props_dcf, props_for_diff, spec.sensitive)
+      diffs := compute_prop_diffs(arena, prev_for_diff, props_for_diff, spec.sensitive)
       array.push(&items, ResourcePlanItem{
         kind: .Update,
         address: addr,
@@ -1343,6 +1348,7 @@ fn check_unplanned_replace(
   spec: *const ResourceSpec,
   addr: str,
   rkeys: []const str,
+  old_props: *const dcf.Value,
   opts: *const EngineOptions,
 ) str {
   note := replacement_note(arena, rkeys)
@@ -1351,7 +1357,7 @@ fn check_unplanned_replace(
   }
   if plan_marks_replace(plan, addr) { return "" }
   if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
-    ch: [1]PolicyChange = [PolicyChange{ address: addr, kind: spec.kind, action: "replace" }]
+    ch: [1]PolicyChange = [PolicyChange{ address: addr, kind: spec.kind, action: "replace", props: old_props }]
     rep := evaluate_change_policy(arena, stack_name, ch[..], opts.change_policy)
     if !rep.ok {
       return strings.format(arena, "policy denied replacing '{}' ({}), which the plan did not show; nothing more was applied", addr, note)
@@ -1447,7 +1453,8 @@ pub fn apply_stack_opts(
   pol_rep := PolicyReport{ ok: true }
   pol_checked := false
   if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
-    pol_rep = evaluate_change_policy(arena, stack_in.name, plan_policy_changes(arena, &plan), opts.change_policy)
+    pchanges := attach_change_props(arena, plan_policy_changes(arena, &plan), store, stack_in, cli_vars, vars_file, opts.change_policy)
+    pol_rep = evaluate_change_policy(arena, stack_in.name, pchanges, opts.change_policy)
     pol_checked = true
     if !pol_rep.ok {
       return ApplyResult{ plan: plan, policy: pol_rep, policy_checked: true, ok: false, error: "policy denied the planned changes; nothing was applied" }
@@ -1546,7 +1553,7 @@ pub fn apply_stack_opts(
       // The encrypted full copy is kept whenever the snapshot differs from what is applied.
       full_props_dcf: str = ""
       if !bytes.equal(props_for_state_dcf, full_dcf) { full_props_dcf = full_dcf }
-      desired_hash := compute_props_hash(arena, spec, effective_val)
+      desired_hash := desired_props_hash(arena, provider_replace_rules(stack, spec.provider_name), spec, effective_val, prev)
 
       need_create := prev == nil
       need_update := false
@@ -1574,12 +1581,12 @@ pub fn apply_stack_opts(
             need_create = true
           } else if drift_hit || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
             rkeys: []str
+            old_full := parse_stored_dcf(arena, prev_full_props(arena, store, prev))
             if bytes.equal(prev.kind, spec.kind) {
-              old_full := parse_stored_dcf(arena, prev_full_props(arena, store, prev))
               rkeys = replacement_keys(arena, provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, effective_val, drift_hit, read_res.drifted_keys, ignore)
             }
             if rkeys.len > 0 {
-              rep_err := check_unplanned_replace(arena, &plan, stack_in.name, spec, addr, rkeys, opts)
+              rep_err := check_unplanned_replace(arena, &plan, stack_in.name, spec, addr, rkeys, old_full, opts)
               if rep_err.len > 0 {
                 return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: rep_err }
               }
@@ -1933,7 +1940,7 @@ pub fn destroy_stack_full(
   if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
     changes := array.make<PolicyChange>(arena)
     for st in victims {
-      array.push(&changes, PolicyChange{ address: st.address, kind: st.kind, action: "destroy" })
+      array.push(&changes, PolicyChange{ address: st.address, kind: st.kind, action: "destroy", props: parse_stored_dcf(arena, prev_full_props(arena, store, &st)) })
     }
     pol_rep = evaluate_change_policy(arena, stack.name, changes.items, opts.change_policy)
     pol_checked = true

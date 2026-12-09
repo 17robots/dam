@@ -31,11 +31,11 @@ providers {
 | --- | --- |
 | `dam-provider-dial` | `dial.server` (local or SSH systemd), `dial.transit_key`, `dial.pki_ca`, `dial.pki_cert`, `dial.token`, `dial.kv_secret` |
 | `dam-provider-desk` | `desk.control_plane` (local or SSH systemd), `desk.agent` (local or SSH systemd), `desk.apply`, `desk.secret` |
-| `dam-provider-door` | `door.server` (local or SSH systemd, auto-uploads `config` over SSH; TLS and connector port), `door.target` (incl. `via`), `door.connector` |
+| `dam-provider-door` | `door.server` (local or SSH systemd, auto-uploads `config` over SSH; TLS and connector port), `door.target` (incl. `via`), `door.connector`, `door.token` |
 | `dam-provider-draw` | `draw.image`, `draw.bake`, `draw.sbom`, `draw.verify` — invokes [Draw](https://17robots.github.io/draw/) to bake OCI, golden AWS/GCP/QEMU images, and multi-target bakes as first-class DAG nodes, plus SBOM and signature gates. |
 | `dam-provider-ssh` | `ssh.exec`, `ssh.file`, `ssh.systemd_unit`, `ssh.nftables_edge`, `ssh.nfs_export`, `ssh.desk_agent` |
 | `dam-provider-podman` | `podman.network`, `podman.volume`, `podman.image`, `podman.container` |
-| `dam-provider-aws` | `aws.vpc`, `aws.subnet`, `aws.security_group`, `aws.iam_role`, `aws.internet_gateway`, `aws.route_table`, `aws.iam_role_policy`, `aws.s3_bucket`, `aws.ec2_instance`, `aws.rds_instance`, `aws.route53_record`, `aws.nat_gateway`, `aws.ecr_repository`, `aws.alb` |
+| `dam-provider-aws` | `aws.vpc`, `aws.subnet`, `aws.security_group`, `aws.iam_role`, `aws.internet_gateway`, `aws.route_table`, `aws.iam_role_policy`, `aws.s3_bucket`, `aws.ec2_instance`, `aws.rds_instance`, `aws.route53_record`, `aws.nat_gateway`, `aws.ecr_repository`, `aws.alb`, `aws.default_security_group`, and `data` `aws.ami`, `aws.ssm_parameter` (see [AWS](#aws-dam-provider-aws)) |
 | `dam-provider-gcp` | `gcp.network`, `gcp.firewall`, `gcp.storage_bucket`, `gcp.compute_instance`, `gcp.sql_instance` |
 | `dam-provider-do` | `do.project`, `do.project_resources`, `do.vpc`, `do.tag`, `do.firewall`, `do.droplet`, `do.reserved_ip`, `do.reserved_ip_assignment`, `do.spaces_bucket`, `do.spaces_key`, and `data` `do.ssh_key` (see [DigitalOcean](#digitalocean-dam-provider-do)) |
 | `dam-provider-cloudflare` | `cloudflare.dns_record`, `cloudflare.r2_bucket` |
@@ -91,9 +91,15 @@ Declared replacements:
 | `do.reserved_ip` | `region` |
 | `do.reserved_ip_assignment` | `ip_address` |
 | `do.spaces_bucket` | `name`, `region` |
-| `do.spaces_key` | every prop (any change rotates the key) |
+| `do.spaces_key` | `grants` (as a set; a new `name` is changed in place) |
+| `door.connector` | `name`, `server`, `rotate` |
+| `door.token` | `subject`, `roles`, `ttl`, `no_expiry`, `server`, `rotate` |
 | `aws.s3_bucket` | `bucket` |
 | `aws.iam_role`, `aws.ecr_repository` | `name` |
+| `aws.ec2_instance` | `ami`, `instance_type`, `key_name`, `subnet_id`, `user_data`, `desk_*`, `root_volume`, `associate_public_ip`, `ipv6_address_count` |
+| `aws.security_group` | `name`, `description`, `vpc_id` |
+| `aws.default_security_group` | `vpc_id` |
+| `aws.vpc`, `aws.subnet` | every prop |
 | `gcp.storage_bucket` | `bucket` |
 | `gcp.network` | `name` |
 | `cloudflare.r2_bucket` | `name` |
@@ -101,6 +107,31 @@ Declared replacements:
 Adding `vpc_uuid` or `ip_range` where it was unset, or removing it, is not a replacement: the provider chose that value, and pinning it is fine. If the pinned value is not the live one, `dam-provider-do` refuses the update and asks for `dam apply --replace <address>`.
 
 A value only known during apply (an output of a resource that is itself replaced in the same run) can turn an update into a replacement that the plan did not show. Apply then still enforces `prevent_destroy` and the change policy before deleting anything.
+
+## Credentials in props
+
+A token or key in a resource's props (a DigitalOcean `token`, an AWS `secret_key`, a door admin `token`) says *how* to reach the API, not *what* the object is. A provider lists such props per kind as `credentials` in `GET /info`, and dam then:
+
+- leaves them out of the props hash, so rotating a credential plans **nothing** (no update, no replacement);
+- leaves them out of the plan's diff, even when something else changed;
+- still sends the current value with every call: the next real update, the reads, the delete all use the new credential;
+- never treats them as replacement props, even when the kind's `replace_on` is `"*"`.
+
+| Provider | Credential props |
+| --- | --- |
+| `dam-provider-do` | `token`, `spaces_access_key_id`, `spaces_secret_access_key` (every kind) |
+| `dam-provider-aws` | `access_key`, `secret_key`, `session_token` (every kind) |
+| `dam-provider-gcp` | `access_token` |
+| `dam-provider-cloudflare` | `api_token` |
+| `dam-provider-door` | `token` on `door.target`, `door.connector`, `door.token` (the `door.server` `admin_token` is the server's configuration, so changing it restarts the server) |
+| `dam-provider-dial` | `token` on `dial.transit_key`, `dial.pki_ca`, `dial.pki_cert`, `dial.token`, `dial.kv_secret` |
+| `dam-provider-desk` | `token` on `desk.apply`, `desk.secret` (the control plane's and agents' tokens are their configuration) |
+
+Notes:
+
+- State written before a provider declared its credentials still holds a hash over every prop. dam accepts that hash as long as nothing changed, so upgrading plans nothing; the first rotation after the upgrade is planned once as an update, and later ones plan nothing.
+- Deleting an object that is no longer in the stack (an orphan) uses the credential stored with it, since there is no current config to take it from. If that credential was revoked in the meantime, set the new one in the provider's environment variable (it is used when the prop is absent) or put the resource back and change the prop first.
+- Mark the credential `sensitive` (or pass it through a sensitive input) as before: `credentials` changes planning, not how the value is stored.
 
 ## DigitalOcean (`dam-provider-do`)
 
@@ -232,7 +263,7 @@ Each provider ID records the API id plus a short sha256 of each managed attribut
 - `force_destroy = true` is rejected. Destroying a bucket that still holds objects fails with "not empty", so empty it first.
 - `lifecycle_rules` take `id?`, `enabled?`, `prefix?`, `expiration_days?`, `noncurrent_version_expiration_days?` and `abort_incomplete_multipart_upload_days?`.
 
-`do.spaces_key` returns `secret_key` only as an ephemeral output: it is stored encrypted and never in plain state. DigitalOcean shows a secret only once, so any update deletes the key and creates a new one, which rotates the secret.
+`do.spaces_key` returns `secret_key` only as an ephemeral output: it is stored encrypted and never in plain state. DigitalOcean shows a secret only once. A new `name` is changed in place (`PUT /v2/spaces/keys/{access_key}`) and keeps the secret. A change of `grants` replaces the key (a new access key and secret; dependents get the new secret in the same apply), since DigitalOcean's documentation does not settle whether grants can be edited in place. Rotating the account `token` or the Spaces credentials plans nothing (see [Credentials in props](#credentials-in-props)).
 
 #### Errors
 
@@ -247,6 +278,79 @@ Each provider ID records the API id plus a short sha256 of each managed attribut
 | List endpoint | Pages are followed through `links.pages.next` |
 
 `scripts/smoke_digitalocean.sh` runs the whole lifecycle against a stateful mock, `tests/mock_digitalocean.py`.
+
+## AWS (`dam-provider-aws`)
+
+Built from `plugins/aws` (SigV4-signed calls through curl; `endpoint` points a resource at LocalStack or a mock). The EC2 networking kinds:
+
+```dcf
+data {
+  ubuntu { kind = aws.ssm_parameter, name = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id" }
+}
+resources {
+  vpc { kind = aws.vpc, name = main, cidr_block = "10.0.0.0/16", amazon_provided_ipv6 = true, enable_dns_hostnames = true }
+  subnet {
+    kind = aws.subnet
+    vpc_id = "${ref.vpc.vpc_id}"
+    cidr_block = "10.0.1.0/24"
+    availability_zone = "us-east-1a"
+    map_public_ip_on_launch = true
+  }
+  // Adopt the VPC's default group and strip its rules (nothing may use it by accident).
+  default_sg { kind = aws.default_security_group, vpc_id = "${ref.vpc.vpc_id}" }
+  bastion {
+    kind = aws.security_group
+    name = bastion
+    vpc_id = "${ref.vpc.vpc_id}"
+    ingress = [{ port = 22, cidr = "198.51.100.0/24" }]
+  }
+  web {
+    kind = aws.security_group
+    name = web
+    vpc_id = "${ref.vpc.vpc_id}"
+    ingress = [
+      { port = 443, cidr_blocks = ["0.0.0.0/0", "::/0"] },
+      { port = 22, source_security_group_id = "${ref.bastion.group_id}" },
+    ]
+    egress = [{ port = 443, cidr = "0.0.0.0/0" }]
+  }
+  app {
+    kind = aws.ec2_instance
+    name = app
+    ami = "${data.ubuntu.value}"
+    subnet_id = "${ref.subnet.subnet_id}"
+    security_group_ids = ["${ref.web.group_id}"]
+    root_volume { size_gb = 20, type = gp3 }
+    metadata_options { http_put_response_hop_limit = 2 }
+  }
+}
+```
+
+**Security group rules.** Each `ingress` / `egress` item names a `protocol` (`tcp` by default; `udp`, `icmp`, `icmpv6`, `all`, or a protocol number), `port` (`"443"` or `"8000-9000"`, or `from_port`/`to_port`; required for tcp and udp; icmp takes type and code in `from_port`/`to_port`, default all) and at least one source (for egress, destination): `cidr` / `cidr_blocks` (IPv4 or IPv6), `ipv6_cidr` / `ipv6_cidr_blocks`, `source_security_group_id` / `security_group_ids`, `prefix_list_ids`, or `self = true`. A rule with no source is an error; it is never opened to `0.0.0.0/0` by default (earlier releases did that).
+
+- A declared list is kept **exactly**: apply revokes rules that are not declared (added in the console, say) and authorizes the missing ones, revoking first so a failure leaves the group narrower, not wider. A read compares the live rules with the declared ones, so an out-of-band rule shows as drift.
+- An `ingress` or `egress` that is absent is left alone. Declaring `egress` (even `egress = []`) replaces the allow-all rule AWS gives every new group.
+- A new group whose rules or tags cannot be applied is deleted again, so a retry does not meet a half-configured duplicate. Its name, description and VPC cannot change in place: a change replaces the group.
+
+**`aws.default_security_group`** adopts a VPC's default group (found by `vpc_id`): dam cannot create or delete it. Its `ingress` and `egress` default to empty, so adopting it strips AWS's defaults (all traffic from the group itself, all egress); declare rules to keep some. Destroying the resource only forgets it and leaves its rules as they are.
+
+**`aws.ec2_instance`**
+
+| Prop | Effect |
+| --- | --- |
+| `security_group_ids` | The instance's groups (a list, or comma-separated). Changed in place (`ModifyInstanceAttribute`). |
+| `metadata_options` | `http_tokens` (`required` or `optional`), `http_endpoint` (`enabled` / `disabled`), `http_put_response_hop_limit` (1-64), `instance_metadata_tags`. **New instances are IMDSv2-only** (`http_tokens = "required"`) unless this says otherwise. Changed in place when declared; an instance created before this default is left as it is until `metadata_options` is declared. |
+| `root_volume` | `size_gb`, `type` (`gp2`, `gp3`, `io1`, `io2`, `st1`, `sc1`, `standard`), `encrypted` (default **true**), `kms_key_id`, `delete_on_termination` (default true), `device_name` (default: the AMI's root device, looked up with `DescribeImages`). Replaces the instance. |
+| `associate_public_ip` | Give the primary interface a public IPv4 address (true/false). Replaces the instance. |
+| `ipv6_address_count` | IPv6 addresses on the primary interface. Replaces the instance. |
+
+With `associate_public_ip` or `ipv6_address_count`, the subnet and groups go on the primary network interface (AWS refuses them at both levels). Outputs: `id`, `name`, `ip` (the public address, else the private one), `private_ip`, `public_ip`, `ipv6_address`, `instance_type`.
+
+**VPCs and subnets.** `aws.vpc` takes `amazon_provided_ipv6` (output `ipv6_cidr_block`, filled in by the next read), `enable_dns_hostnames`, `enable_dns_support`, `name` and `tags`. `aws.subnet` takes `availability_zone` (or `az`), `map_public_ip_on_launch`, `ipv6_cidr_block`, `assign_ipv6_address_on_creation` (needs `ipv6_cidr_block`), `name` and `tags`. A setting that cannot be applied removes the new VPC or subnet again. Any change to either kind replaces it.
+
+**Data lookups.** `aws.ami` (`name_filter`, `owner`) finds an image by name. `aws.ssm_parameter` (`name`) reads a Systems Manager parameter, such as AWS's public `/aws/service/...` AMI ids: outputs `value` (also `id`), `version`, `type`, `data_type`, `arn`. A `SecureString` parameter is refused, since data outputs are stored in plain state.
+
+`scripts/smoke_aws.sh` runs these kinds through dam against a stateful mock, `tests/mock_ec2.py`.
 
 ## Bare-Metal & Homelab SSH Resources (`dam-provider-ssh`)
 
@@ -443,6 +547,35 @@ resources {
 - `via` takes one connector name or a list. dam checks that the gateway has connectors (door 0.4.0+) before it sends a `via` target, because an older gateway would drop `via` and dial the target itself; a target whose `via` was changed or removed outside dam reads as drift.
 - `description` is sent with the connector, but door 0.4.0 keeps descriptions only for connectors declared in `door.dcf`.
 
+#### `door.token`
+
+A non-admin client token (`door token create`), such as a log shipper's or a CI job's:
+
+```dcf
+resources {
+  ship {
+    kind = door.token
+    server = "${ref.door.addr}"
+    token = "${input.door_admin_token}"
+    roles = ["log-shipper"]
+    ttl = "30d"
+    description = "vector on the edge hosts"
+  }
+  ship_token {
+    kind = ssh.file
+    host = "edge-1"
+    path = "/etc/vector/door.token"
+    mode = "0600"
+    content = "${ref.ship.token}"
+  }
+}
+```
+
+- `roles` is required (a list or one string; no commas inside a role). `subject` defaults to the resource address and must not start with `dial:` (door reserves that for dial-issued identities). `ttl` takes seconds or a number with `s`, `m`, `h`, `d` or `w` (default `24h`, at most `365d`); `no_expiry = true` mints a token that never expires and excludes `ttl`.
+- The token is **only** an ephemeral output: dam keeps it encrypted and never in plain state or plan output. The other outputs are `id`, `server`, `subject`, `roles`, `expires_at`, `description` and `token_sha256`.
+- A change of `subject`, `roles`, `ttl`, `no_expiry`, `server` or `rotate` replaces the token: dam revokes the old one, mints a new one, and updates the resources that read `${ref.<name>.token}` in the same apply. A new `description` is an in-place update that keeps the token (door 0.4.1 has no token descriptions, so it lives in dam's state only).
+- A token that expired or was revoked on the gateway reads as missing, so the next apply mints a new one. A gateway that does not answer reads as drifted (as for `door.target`). Deleting the resource revokes the token; a token the gateway no longer knows counts as revoked, and any other failure fails the destroy and keeps the token in state.
+
 ### Draw Provider (`dam-provider-draw`)
 
 - `draw.image` — build an OCI container or golden VM image (`recipe`, `push?`, `sign?`, `sign_key?`, `no_cache?`, `platforms?`, `cache_from?`, `cache_to?`, `args?`, `secrets?`, `emit_dcf?`, `allow_unenforced_policy?`, `remove_on_destroy?`). Build args, platforms, cache and secrets also feed the drift check, so changing one rebuilds the image.
@@ -507,7 +640,7 @@ config for bodies over its 16 KiB receive buffer (`dam plugin init` sets them).
 Every provider plugin listens on `--port <PORT>` and implements these JSON endpoints:
 
 - `GET /health` → `{"status":"ok","provider":"...","resources":[...]}`
-- `GET /info` (optional) → the props whose change needs a new object, per kind: `{"replace_on":{"x.vm":["image",{"key":"ipv6","from":true,"to":false,"default":false}]}}`. dam asks every HTTP provider when it starts the stack's providers and plans such changes as [replacements](#replacements). A string names a top-level prop (`"*"`: every prop). A table narrows it: `default` is the value of an unset prop, `from`/`to` limit it to a change from/to that value, `set_only = true` ignores adding or removing the prop, and `unordered = true` compares a list as a set. Without `/info` (any non-2xx answer), every change stays an update.
+- `GET /info` (optional) → the props whose change needs a new object, per kind: `{"replace_on":{"x.vm":["image",{"key":"ipv6","from":true,"to":false,"default":false}]}}`. dam asks every HTTP provider when it starts the stack's providers and plans such changes as [replacements](#replacements). A string names a top-level prop (`"*"`: every prop). A table narrows it: `default` is the value of an unset prop, `from`/`to` limit it to a change from/to that value, `set_only = true` ignores adding or removing the prop, and `unordered = true` compares a list as a set. Without `/info` (any non-2xx answer), every change stays an update. The same answer may list credential props per kind (`"*"`: every kind of the provider): `{"credentials":{"x.vm":["token"],"*":["api_key"]}}`. dam leaves them out of the props hash and the diff, so rotating one plans nothing, and still sends the current value (see [Credentials in props](#credentials-in-props)).
 - `POST /read` → receives `{"address","kind","provider_id","base_dir","props"}` and returns `{"exists","drifted","provider_id","outputs"}`, optionally with `"drifted_keys":["prop",...]` so `lifecycle.ignore_changes` can ignore drift in just those props
 - `POST /create` / `POST /update` → returns `{"exists":true,"drifted":false,"provider_id","outputs"}`
 - `POST /delete` → returns `{"exists":false,"outputs":{}}`

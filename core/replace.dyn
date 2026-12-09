@@ -18,6 +18,16 @@
 // lifecycle.prevent_destroy, create_before_destroy, saved plans and change
 // policies all see it. A provider without /info (404, or an older provider)
 // has no rules: every change stays an update.
+//
+// The same body may declare credential props, per kind ("*" for every kind of
+// the provider):
+//
+//   {"credentials": {"*": ["token"], "aws.vpc": ["session_token"]}}
+//
+// A credential (an API token, an access key) only authenticates the call: it
+// is left out of the props hash, the plan's diff and the replacement rules, so
+// rotating it plans nothing. Whatever value the config holds is still sent on
+// the next real create, update, read or delete.
 
 use "core/bytes"
 use "core/sort"
@@ -43,6 +53,8 @@ pub struct ReplaceRule {
   to_val: str,
   set_only: bool,
   unordered: bool,
+  // A credential prop (`credentials` in /info), not a replacement rule.
+  credential: bool,
 }
 
 // Text of a JSON scalar as the rules compare it ("true", "false", "22", "x").
@@ -63,6 +75,22 @@ pub fn parse_provider_info(arena: *mem.Arena, body: str) []ReplaceRule {
   out := array.make<ReplaceRule>(arena)
   parsed := json.parse(arena, body) catch { return out.items }
   if !json.is_object(parsed) { return out.items }
+  cr := json.object_get(parsed, "credentials")
+  if json.is_object(cr) {
+    ck := cr.first
+    for ck != nil {
+      if ck.key.len > 0 && json.is_array(ck) {
+        it := ck.first
+        for it != nil {
+          if json.is_string(it) && it.text.len > 0 && !bytes.equal(it.text, "*") {
+            array.push(&out, ReplaceRule{ kind: strings.clone(arena, ck.key), key: strings.clone(arena, it.text), credential: true })
+          }
+          it = it.next
+        }
+      }
+      ck = ck.next
+    }
+  }
   ro := json.object_get(parsed, "replace_on")
   if !json.is_object(ro) { return out.items }
   kind_v := ro.first
@@ -209,9 +237,65 @@ fn push_unique(list: *array.Array<str>, s: str) {
 
 fn rules_for_kind(rules: []const ReplaceRule, kind: str) bool {
   for r in rules {
-    if bytes.equal(r.kind, kind) { return true }
+    if !r.credential && bytes.equal(r.kind, kind) { return true }
   }
   return false
+}
+
+// Whether top-level prop `key` of `kind` is a credential its provider declared.
+pub fn is_credential_key(rules: []const ReplaceRule, kind: str, key: str) bool {
+  for r in rules {
+    if r.credential && (bytes.equal(r.kind, kind) || bytes.equal(r.kind, "*")) && bytes.equal(r.key, key) { return true }
+  }
+  return false
+}
+
+fn has_credentials(rules: []const ReplaceRule, kind: str) bool {
+  for r in rules {
+    if r.credential && (bytes.equal(r.kind, kind) || bytes.equal(r.kind, "*")) { return true }
+  }
+  return false
+}
+
+// `props` without its credential props (the same value when it has none).
+pub fn without_credentials(arena: *mem.Arena, rules: []const ReplaceRule, kind: str, props: *const dcf.Value) *const dcf.Value {
+  if props == nil || dcf.kind(props) != .Table || !has_credentials(rules, kind) { return props }
+  found := false
+  c := props.first
+  for c != nil {
+    if is_credential_key(rules, kind, c.key) { found = true }
+    c = c.next
+  }
+  if !found { return props }
+  out := make_table_val(arena)
+  c = props.first
+  for c != nil {
+    if !is_credential_key(rules, kind, c.key) { table_add(out, c.key, clone_dcf_node(arena, c)) }
+    c = c.next
+  }
+  return out
+}
+
+// Stored props text without credential props (unchanged when there are none).
+pub fn without_credentials_text(arena: *mem.Arena, rules: []const ReplaceRule, kind: str, text: str) str {
+  if !has_credentials(rules, kind) { return text }
+  v := parse_stored_dcf(arena, text)
+  w := without_credentials(arena, rules, kind, v)
+  if w == v { return text }
+  return dcf.format_value(arena, w)
+}
+
+// The props hash of `spec` with `props`, credentials left out. State written
+// before the provider declared its credentials holds a hash over them too:
+// when that older hash still matches, it is returned unchanged, so an upgrade
+// plans no update (the next real update stores the credential-free hash).
+pub fn desired_props_hash(arena: *mem.Arena, rules: []const ReplaceRule, spec: *const ResourceSpec, props: *const dcf.Value, prev: *const ResourceState) str {
+  stripped := without_credentials(arena, rules, spec.kind, props)
+  h := compute_props_hash(arena, spec, stripped)
+  if stripped == props || prev == nil || bytes.equal(h, prev.props_hash) { return h }
+  legacy := compute_props_hash(arena, spec, props)
+  if bytes.equal(legacy, prev.props_hash) { return legacy }
+  return h
 }
 
 // The props whose change (old -> new) or drift forces `kind` to be replaced,
@@ -231,22 +315,22 @@ pub fn replacement_keys(
   if !rules_for_kind(rules, kind) { return out.items }
   for ri in 0..rules.len {
     r := &rules[ri]
-    if !bytes.equal(r.kind, kind) { continue }
+    if r.credential || !bytes.equal(r.kind, kind) { continue }
     if r.any_key {
-      // Every key on either side.
+      // Every key on either side, except credentials (rotating one is no change).
       nc: *const dcf.Value = nil
       if dcf.kind(new_props) == .Table { nc = new_props.first }
       for nc != nil {
-        if !str_in_slice(ignore, nc.key) && rule_forces(arena, r, nc.key, old_props, new_props) { push_unique(&out, nc.key) }
+        if !str_in_slice(ignore, nc.key) && !is_credential_key(rules, kind, nc.key) && rule_forces(arena, r, nc.key, old_props, new_props) { push_unique(&out, nc.key) }
         nc = nc.next
       }
       oc: *const dcf.Value = nil
       if dcf.kind(old_props) == .Table { oc = old_props.first }
       for oc != nil {
-        if !str_in_slice(ignore, oc.key) && rule_forces(arena, r, oc.key, old_props, new_props) { push_unique(&out, oc.key) }
+        if !str_in_slice(ignore, oc.key) && !is_credential_key(rules, kind, oc.key) && rule_forces(arena, r, oc.key, old_props, new_props) { push_unique(&out, oc.key) }
         oc = oc.next
       }
-    } else if !str_in_slice(ignore, r.key) && rule_forces(arena, r, r.key, old_props, new_props) {
+    } else if !str_in_slice(ignore, r.key) && !is_credential_key(rules, kind, r.key) && rule_forces(arena, r, r.key, old_props, new_props) {
       push_unique(&out, r.key)
     }
   }
@@ -254,17 +338,17 @@ pub fn replacement_keys(
     if drifted_keys.len == 0 {
       // Drift with no per-key detail: only a "*" rule can tell it needs a new object.
       for r in rules {
-        if bytes.equal(r.kind, kind) && r.any_key {
+        if !r.credential && bytes.equal(r.kind, kind) && r.any_key {
           push_unique(&out, "* (drifted)")
           break
         }
       }
     }
     for dk in drifted_keys {
-      if str_in_slice(ignore, dk) { continue }
+      if str_in_slice(ignore, dk) || is_credential_key(rules, kind, dk) { continue }
       for ri in 0..rules.len {
         r := &rules[ri]
-        if !bytes.equal(r.kind, kind) { continue }
+        if r.credential || !bytes.equal(r.kind, kind) { continue }
         if !r.any_key && !bytes.equal(r.key, dk) { continue }
         if rule_forces_on_drift(arena, r, dk, new_props) {
           push_unique(&out, strings.format(arena, "{} (drifted)", dk))

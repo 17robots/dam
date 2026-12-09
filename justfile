@@ -27,6 +27,7 @@ check:
 test: schemas
     {{dyn}} test core
     {{dyn}} test plugins/digitalocean
+    {{dyn}} test plugins/aws
 
 # Build the dam binary and pure-Dyn provider plugins
 build:
@@ -110,6 +111,7 @@ verify: test build
     ./scripts/smoke_v08.sh ./build/dam ./build/dam-provider-aws
     ./scripts/smoke_policy.sh ./build/dam
     ./scripts/smoke_digitalocean.sh ./build/dam
+    ./scripts/smoke_aws.sh ./build/dam
     ./scripts/smoke_podman_and_desk.sh ./build/dam ./build/dam-provider-podman ../desk/build/desk
 
 # End-to-end smoke of dial/desk/door/draw resources and tool versions (DAM_SMOKE_TOOLS=installed: offline)

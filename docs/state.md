@@ -58,6 +58,22 @@ Dam acquires an exclusive lock, pulls the latest state snapshot, runs the plan/a
 - **S3 permissions**: the minimum IAM policy is `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the state key and its `.lock` object (`arn:aws:s3:::BUCKET/KEY` and `arn:aws:s3:::BUCKET/KEY.lock`, plus the workspace keys if you use workspaces). `s3:ListBucket` on the bucket is optional. The lock is the conditional `PUT` of `KEY.lock` with `If-None-Match: *`, which fails when another run holds it; the `GET` before it only names the holder. Without `s3:ListBucket`, S3 answers `403` instead of `404` for a missing object, so a `403` on the lock check is not an error. The state object is different: without `s3:ListBucket`, dam cannot tell a missing state object from a denied one, so the first run against a new key needs `s3:ListBucket` (or an existing state object). After that, `GetObject`/`PutObject`/`DeleteObject` are enough.
 - Only a definite "no state yet" starts from an empty state: an S3 `404`. Any other answer to the state GET (`403`, `5xx`, a network error), or a failing PostgreSQL query, stops the command instead of planning every resource as new.
 
+### Checking the lock: `dam state lock-test`
+
+The lock is only as good as the endpoint's support for conditional writes. AWS S3 and Cloudflare R2 answer a conditional `PUT` of an existing key with `412 Precondition Failed`; some S3-compatible servers ignore `If-None-Match` and overwrite, so two runs would both "hold" the lock. Check an endpoint before you trust it:
+
+```bash
+$ dam state lock-test infra/prod.dcf
+lock test on https://s3.us-east-1.amazonaws.com (prod/state.db.locktest-4242-1765300000)
+  conditional PUT of a new object: HTTP 200 (created)
+  conditional PUT of the existing object: HTTP 412 (refused, as a lock needs)
+  read back: the object is unchanged
+  deleted the temporary object: HTTP 204
+lock test PASSED: the endpoint honours If-None-Match: *, so dam's S3 state lock works
+```
+
+It writes a temporary key next to the state key (`<key>.locktest-<pid>-<time>`, so it needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` there, like the lock itself), never touches the state or `.lock` objects, and deletes the key whatever the result (a warning names it if the delete fails). It exits 0 when the second write gets `412`, 1 when the endpoint overwrites (`2xx`) or answers anything else, and 2 when the stack has no S3 `state` block. `scripts/smoke_engine_fixes.sh` runs it against `tests/mock_s3.py` in both modes.
+
 Commands such as `dam output` read the local copy. To refresh it, or to copy the remote state elsewhere:
 
 ```bash

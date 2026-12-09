@@ -42,6 +42,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(log)
         elif self.path == "/health":
             self._send({"status": "ok"})
+        elif self.path == "/info":
+            # cloud.vm's `token` only authenticates: rotating it plans nothing.
+            self._send({"credentials": {"cloud.vm": ["token"]}, "replace_on": {}})
         else:
             self._send({"error": "not found"}, 404)
 

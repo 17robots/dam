@@ -55,6 +55,11 @@ pub struct PolicyRule {
   // `unknown = "allow"`: values not known at policy time (refs, unresolved
   // secrets) are skipped instead of denied.
   unknown_allow: bool,
+  // `when { tags = [...], props.<k> = ... }` on a change rule: the rule applies
+  // only to resources carrying one of `when_tags` and matching every `when_props`.
+  has_when: bool,
+  when_tags: []str,
+  when_props: []PolicyValueMatch,
 }
 
 pub struct PolicySet {
@@ -100,13 +105,17 @@ pub struct PolicyChange {
   kind: str,
   // "create", "update", "replace", "destroy", "move" or "drift_repair".
   action: str,
+  // The props `when` scopes look at: the stored ones for an object that exists
+  // (update, replace, destroy, ...), the desired ones for a create. nil when
+  // unknown, which fails a `when`-scoped rule closed (it applies).
+  props: *const dcf.Value,
 }
 
 const ChangeActions: [6]str = ["create", "update", "replace", "destroy", "move", "drift_repair"]
 
-const RuleFields: [17]str = [
+const RuleFields: [18]str = [
   "kind", "kinds", "severity", "message", "require_props", "forbid_props", "require_values", "forbid_values",
-  "require", "forbid", "forbid_any", "stacks", "addresses", "except", "each", "changes", "unknown",
+  "require", "forbid", "forbid_any", "stacks", "addresses", "except", "each", "changes", "unknown", "when",
 ]
 
 const EachFields: [8]str = ["require_props", "forbid_props", "require_values", "forbid_values", "require", "forbid", "forbid_any", "allow_only"]
@@ -303,6 +312,43 @@ fn pol_make_match(arena: *mem.Arena, key: str, v: *const dcf.Value) PolicyValueM
   return PolicyValueMatch{ key: key, expected: exp.items, list: is_list, mode: mode, shown: shown }
 }
 
+// "" when `v` is a well-formed value matcher, else why not (a malformed
+// `wider_than:`/`cidr_in:` would otherwise be a guardrail that never fires).
+fn pol_matcher_problem(arena: *mem.Arena, v: str) str {
+  if bytes.starts_with(v, "wider_than:") {
+    if !pol_parse_wider(v[11..]).ok {
+      return strings.format(arena, "'{}' is not a valid matcher (expected wider_than:/N, or wider_than:/N,/M with M the IPv6 length)", v)
+    }
+  }
+  if bytes.starts_with(v, "cidr_in:") {
+    arg := v[8..]
+    if !bytes.contains(arg, "/") || !pol_parse_cidr(arg).ok {
+      return strings.format(arena, "'{}' is not a valid matcher (expected cidr_in:<address>/<length>)", v)
+    }
+  }
+  if bytes.starts_with(v, "glob:") && v.len == 5 {
+    return "'glob:' needs a pattern"
+  }
+  return ""
+}
+
+// The first malformed matcher anywhere in `node` (allow_only entries, when
+// values), "" when none.
+fn pol_tree_matcher_problem(arena: *mem.Arena, node: *const dcf.Value) str {
+  if node == nil || dcf.is_missing(node) { return "" }
+  k := dcf.kind(node)
+  if k == .String { return pol_matcher_problem(arena, node.text) }
+  if k == .List || k == .Table {
+    c := node.first
+    for c != nil {
+      why := pol_tree_matcher_problem(arena, c)
+      if why.len > 0 { return why }
+      c = c.next
+    }
+  }
+  return ""
+}
+
 fn pol_collect_matches(arena: *mem.Arena, out: *array.Array<PolicyValueMatch>, node: *const dcf.Value) {
   if node == nil || dcf.is_missing(node) || dcf.kind(node) != .Table { return }
   c := node.first
@@ -342,7 +388,11 @@ fn pol_parse_preds(arena: *mem.Arena, body: *const dcf.Value, allow_only_ok: boo
     if !pol_check_table(node) {
       return PolPreds{ error: strings.format(arena, "'{}' must be a table of key = value", t) }
     }
+    why := pol_tree_matcher_problem(arena, node)
+    if why.len > 0 { return PolPreds{ error: strings.format(arena, "{}: {}", t, why) } }
   }
+  ao_why := pol_tree_matcher_problem(arena, dcf.get(body, "allow_only"))
+  if ao_why.len > 0 { return PolPreds{ error: strings.format(arena, "allow_only: {}", ao_why) } }
   pol_collect_matches(arena, &req, dcf.get(body, "require_values"))
   pol_collect_matches(arena, &req, dcf.get(body, "require"))
   pol_collect_matches(arena, &fbd, dcf.get(body, "forbid_values"))
@@ -423,6 +473,11 @@ fn pol_parse_excepts(arena: *mem.Arena, node: *const dcf.Value, has_each: bool, 
         why.* = "'except' item must be a table of key = value"
         return out.items
       }
+      mwhy := pol_tree_matcher_problem(arena, it)
+      if mwhy.len > 0 {
+        why.* = strings.format(arena, "'except' item: {}", mwhy)
+        return out.items
+      }
       ms := array.make<PolicyValueMatch>(arena)
       pol_collect_matches(arena, &ms, it)
       ex.item = ms.items
@@ -473,6 +528,53 @@ fn pol_parse_changes(arena: *mem.Arena, node: *const dcf.Value, why: *str) []str
   }
   if out.items.len == 0 { why.* = "'changes' needs forbid = [\"destroy\", ...]" }
   return out.items
+}
+
+// Flattens `props { a { b = x } }` (what `props.a.b = x` parses to) into
+// matches keyed by dotted path.
+fn pol_collect_when_props(arena: *mem.Arena, out: *array.Array<PolicyValueMatch>, prefix: str, node: *const dcf.Value) {
+  c := node.first
+  for c != nil {
+    key := c.key
+    if prefix.len > 0 { key = strings.format(arena, "{}.{}", prefix, c.key) }
+    if dcf.kind(c) == .Table && c.first != nil {
+      pol_collect_when_props(arena, out, key, c)
+    } else {
+      array.push(out, pol_make_match(arena, key, c))
+    }
+    c = c.next
+  }
+}
+
+// Parses `when { tags = [...], props.<k> = ... }` into `rule`. Returns "" or an error.
+fn pol_parse_when(arena: *mem.Arena, node: *const dcf.Value, rule: *PolicyRule) str {
+  if dcf.kind(node) != .Table || node.first == nil {
+    return "'when' must be a table { tags = [...], props.<prop> = ... }"
+  }
+  props := array.make<PolicyValueMatch>(arena)
+  c := node.first
+  for c != nil {
+    if bytes.equal(c.key, "tags") {
+      if dcf.kind(c) != .String && dcf.kind(c) != .List {
+        return "'when' tags must be a tag or a list of tags"
+      }
+      rule.when_tags = pol_collect_str_list(arena, c)
+      if rule.when_tags.len == 0 { return "'when' tags must name at least one tag" }
+    } else if bytes.equal(c.key, "props") {
+      if dcf.kind(c) != .Table || c.first == nil {
+        return "'when' props must be a table: props.<prop> = value"
+      }
+      pol_collect_when_props(arena, &props, "", c)
+    } else {
+      return strings.format(arena, "unknown field '{}' in 'when' (expected tags, props.<prop>)", c.key)
+    }
+    c = c.next
+  }
+  why := pol_tree_matcher_problem(arena, node)
+  if why.len > 0 { return strings.format(arena, "'when': {}", why) }
+  rule.when_props = props.items
+  rule.has_when = true
+  return ""
 }
 
 // Parses one rule body (a `rules.<name>` table). An `each` with several
@@ -530,6 +632,14 @@ fn pol_parse_rule(arena: *mem.Arena, out: *array.Array<PolicyRule>, name: str, r
   }
 
   ch := dcf.get(r, "changes")
+  when_v := dcf.get(r, "when")
+  if !dcf.is_missing(when_v) {
+    if dcf.is_missing(ch) {
+      return strings.format(arena, "policy rule '{}': 'when' scopes change rules only (add changes {{ forbid = [...] }}, or scope a static rule with kinds/addresses)", name)
+    }
+    wwhy := pol_parse_when(arena, when_v, &base)
+    if wwhy.len > 0 { return strings.format(arena, "policy rule '{}': {}", name, wwhy) }
+  }
   if !dcf.is_missing(ch) {
     if has_each || preds.require_props.len + preds.forbid_props.len + preds.require_values.len + preds.forbid_values.len > 0 {
       return strings.format(arena, "policy rule '{}': a 'changes' rule cannot also check props; write a separate rule", name)
@@ -741,6 +851,15 @@ fn pol_lookup_prop(props: *const dcf.Value, key_path: str) *const dcf.Value {
 }
 
 fn pol_value_matches(actual: str, expected: str) bool {
+  if bytes.starts_with(expected, "wider_than:") {
+    return pol_wider_than(actual, expected[11..])
+  }
+  if bytes.starts_with(expected, "cidr_in:") {
+    return pol_cidr_in(actual, expected[8..])
+  }
+  if bytes.starts_with(expected, "glob:") {
+    return policy_glob(expected[5..], actual)
+  }
   if bytes.starts_with(expected, "contains:") {
     needle := expected[9..]
     return needle.len > 0 && bytes.contains(actual, needle)
@@ -1062,9 +1181,11 @@ fn pol_check_preds(arena: *mem.Arena, ctx: *PolCtx, rule: *const PolicyRule, t: 
   }
 }
 
-// Value equality for `allow_only`: tables compare field by field, lists as
-// sets (order and duplicates ignored), a scalar equals a one-element list,
-// scalars compare by text, and a missing field equals "", [] or {}.
+// Whether actual value `a` matches `allow_only` entry value `b`: tables compare
+// field by field, lists as sets (order and duplicates ignored), a scalar equals
+// a one-element list, and a missing field equals "", [] or {}. Scalars compare
+// by text, where an entry scalar may be a matcher (`prefix:`, `glob:`,
+// `cidr_in:`, `wider_than:`, `contains:`; `exact:` for the literal text).
 fn pol_equal(arena: *mem.Arena, a: *const dcf.Value, b: *const dcf.Value) bool {
   ae := pol_is_empty(a)
   be := pol_is_empty(b)
@@ -1080,18 +1201,19 @@ fn pol_equal(arena: *mem.Arena, a: *const dcf.Value, b: *const dcf.Value) bool {
     }
     d := b.first
     for d != nil {
-      if !pol_equal(arena, d, dcf.get(a, d.key)) { return false }
+      if !pol_equal(arena, dcf.get(a, d.key), d) { return false }
       d = d.next
     }
     return true
   }
   if ka == .List || kb == .List {
-    return pol_list_covers(arena, a, b) && pol_list_covers(arena, b, a)
+    return pol_list_covers(arena, a, b) && pol_entries_matched(arena, b, a)
   }
-  return bytes.equal(pol_val_to_str(arena, a), pol_val_to_str(arena, b))
+  return pol_value_matches(pol_val_to_str(arena, a), pol_val_to_str(arena, b))
 }
 
-// Every element of `a` (a list, or a scalar as a one-element list) equals some element of `b`.
+// Every element of actual `a` (a list, or a scalar as a one-element list)
+// matches some element of entry `b`.
 fn pol_list_covers(arena: *mem.Arena, a: *const dcf.Value, b: *const dcf.Value) bool {
   if dcf.kind(a) != .List { return pol_list_has(arena, b, a) }
   c := a.first
@@ -1102,11 +1224,33 @@ fn pol_list_covers(arena: *mem.Arena, a: *const dcf.Value, b: *const dcf.Value) 
   return true
 }
 
+// Some element of entry `list` (or the entry itself, when not a list) matches actual `x`.
 fn pol_list_has(arena: *mem.Arena, list: *const dcf.Value, x: *const dcf.Value) bool {
-  if dcf.kind(list) != .List { return pol_equal(arena, list, x) }
+  if dcf.kind(list) != .List { return pol_equal(arena, x, list) }
   c := list.first
   for c != nil {
-    if pol_equal(arena, c, x) { return true }
+    if pol_equal(arena, x, c) { return true }
+    c = c.next
+  }
+  return false
+}
+
+// Every element of entry `b` is matched by some element of actual `a`.
+fn pol_entries_matched(arena: *mem.Arena, b: *const dcf.Value, a: *const dcf.Value) bool {
+  if dcf.kind(b) != .List { return pol_actual_has(arena, a, b) }
+  d := b.first
+  for d != nil {
+    if !pol_actual_has(arena, a, d) { return false }
+    d = d.next
+  }
+  return true
+}
+
+fn pol_actual_has(arena: *mem.Arena, a: *const dcf.Value, entry: *const dcf.Value) bool {
+  if dcf.kind(a) != .List { return pol_equal(arena, a, entry) }
+  c := a.first
+  for c != nil {
+    if pol_equal(arena, c, entry) { return true }
     c = c.next
   }
   return false
@@ -1279,6 +1423,61 @@ fn evaluate_policy_shown(arena: *mem.Arena, stack: *const StackSpec, shown: []co
   }
 }
 
+// The tag texts a `when { tags = ... }` scope compares: list elements, a scalar,
+// or for a table of tags (`tags { protected = "true" }`) each key and `key=value`.
+fn pol_tag_texts(arena: *mem.Arena, v: *const dcf.Value) []str {
+  out := array.make<str>(arena)
+  if v == nil || dcf.is_missing(v) { return out.items }
+  if dcf.kind(v) == .Table {
+    c := v.first
+    for c != nil {
+      if !pol_has_unknown(c) {
+        array.push(&out, c.key)
+        array.push(&out, strings.format(arena, "{}={}", c.key, pol_val_to_str(arena, c)))
+      }
+      c = c.next
+    }
+    return out.items
+  }
+  for t in pol_texts(arena, v) {
+    if !pol_text_unknown(t) { array.push(&out, t) }
+  }
+  return out.items
+}
+
+// Whether change `ch` is in the `when` scope of `rule`: 1 yes, 0 no, -1
+// unknown (no props, or a value not known at policy time decides it).
+fn pol_when_scope(arena: *mem.Arena, rule: *const PolicyRule, ch: *const PolicyChange) isize {
+  if !rule.has_when { return 1 }
+  if ch.props == nil || dcf.kind(ch.props) != .Table { return -1 }
+  unknown := false
+  if rule.when_tags.len > 0 {
+    tv := pol_lookup_prop(ch.props, "tags")
+    hit := false
+    for t in pol_tag_texts(arena, tv) {
+      for w in rule.when_tags {
+        if pol_value_matches(t, w) { hit = true }
+      }
+    }
+    if !hit {
+      if !pol_has_unknown(tv) { return 0 }
+      unknown = true
+    }
+  }
+  for m in rule.when_props {
+    found := pol_lookup_prop(ch.props, m.key)
+    if pol_has_unknown(found) {
+      known := pol_known_part(arena, found)
+      if known != nil && pol_require_problem(arena, &m, known).len == 0 { continue }
+      unknown = true
+      continue
+    }
+    if pol_require_problem(arena, &m, found).len > 0 { return 0 }
+  }
+  if unknown { return -1 }
+  return 1
+}
+
 // Evaluates the change rules of `policy` against planned `changes` of stack
 // `stack_name`. Static rules are not evaluated here.
 pub fn evaluate_change_policy(arena: *mem.Arena, stack_name: str, changes: []const PolicyChange, policy: *const PolicySet) PolicyReport {
@@ -1300,8 +1499,16 @@ pub fn evaluate_change_policy(arena: *mem.Arena, stack_name: str, changes: []con
       deletes := bytes.equal(ch.action, "destroy") || bytes.equal(ch.action, "replace")
       if deletes && teardown { continue }
       if pol_excepted(arena, rule, stack_name, ch.address, nil) { continue }
+      // A `when` scope that can't be decided (props unknown) applies the rule:
+      // a protected resource must not slip through because its tags weren't known.
+      scope := pol_when_scope(arena, rule, &ch)
+      if scope == 0 || (scope < 0 && rule.unknown_allow) { continue }
       t := PolTarget{ address: ch.address, kind: ch.kind, item: -1 }
-      pol_push(arena, &ctx, rule, &t, ch.action, strings.format(arena, "the plan would {} this resource, which policy forbids", ch.action))
+      detail := strings.format(arena, "the plan would {} this resource, which policy forbids", ch.action)
+      if scope < 0 {
+        detail = strings.format(arena, "the plan would {} this resource, which policy forbids for resources in the rule's `when` scope; its props are not known at policy time (for a saved plan, pass --state with the state it was made against), so the rule applies", ch.action)
+      }
+      pol_push(arena, &ctx, rule, &t, ch.action, detail)
     }
   }
   return PolicyReport{
@@ -1336,6 +1543,83 @@ pub fn saved_plan_policy_changes(arena: *mem.Arena, pf: *const SavedPlanFile) []
     action := a.action
     if a.replace { action = "replace" }
     array.push(&out, PolicyChange{ address: a.address, kind: a.kind, action: action })
+  }
+  return out.items
+}
+
+// Whether any change rule of `policy` is scoped with `when` (and so needs the
+// props of each change: see `attach_change_props`).
+pub fn policy_change_rules_need_props(policy: *const PolicySet) bool {
+  for rule in policy.rules {
+    if pol_is_change_rule(&rule) && rule.has_when { return true }
+  }
+  return false
+}
+
+// Fills `props` on each change for `when` scopes: a create gets the desired
+// props of the stack's resource as policy evaluates them (inputs resolved,
+// unresolvable secrets and refs unknown); every other action the stored props
+// of the object (the real values when the state keeps them). `store` may be
+// nil or closed; a change left without props keeps nil, which applies a
+// `when`-scoped rule (fail closed).
+pub fn attach_change_props(
+  arena: *mem.Arena,
+  changes: []const PolicyChange,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  policy: *const PolicySet,
+) []PolicyChange {
+  out := array.make<PolicyChange>(arena)
+  for ch in changes { array.push(&out, ch) }
+  if !policy_change_rules_need_props(policy) { return out.items }
+  desired: []ResourceSpec
+  have_desired := false
+  for i in 0..out.items.len {
+    ch := &out.items[i]
+    if ch.props != nil { continue }
+    if !bytes.equal(ch.action, "create") {
+      // Never the desired props here: a new config that drops a protected tag
+      // must not unprotect the object it is about to change or delete.
+      if store == nil || !store.open { continue }
+      row_ok := true
+      row := get_resource(arena, store, ch.address) catch {
+        row_ok = false
+        break ResourceState{}
+      }
+      if row_ok { ch.props = parse_stored_dcf(arena, prev_full_props(arena, store, &row)) }
+      continue
+    }
+    if stack == nil { continue }
+    if !have_desired {
+      desired = pol_desired_resources(arena, stack, cli_vars, vars_file)
+      have_desired = true
+    }
+    for r in desired {
+      if bytes.equal(r.address, ch.address) { ch.props = r.props }
+    }
+  }
+  return out.items
+}
+
+// The stack's resources (count/for_each expanded) with props evaluated as
+// static policy sees them; props are nil where they can't be evaluated.
+fn pol_desired_resources(arena: *mem.Arena, stack: *const StackSpec, cli_vars: []const KvPair, vars_file: *const dcf.Value) []ResourceSpec {
+  out := array.make<ResourceSpec>(arena)
+  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
+  if !in_res.ok { return out.items }
+  no_live: []ResourceOutputsEntry
+  exp := expand_stack_dynamic(arena, stack, in_res.inputs, no_live, nil)
+  if !exp.ok { return out.items }
+  for r in exp.stack.resources {
+    rr := r
+    rr.props = nil
+    if r.props != nil {
+      ev := eval_value_mode(arena, r.props, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if ev.ok { rr.props = ev.value }
+    }
+    array.push(&out, rr)
   }
   return out.items
 }

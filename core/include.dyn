@@ -1,0 +1,537 @@
+// Load-time text: `${file('PATH')}`, `${template('PATH')}` and
+// `${locals.NAME}`.
+//
+// file() inserts a file's text verbatim. dam escapes every `${` in it as
+// `$${`, which renders back to `${`, so shell `${var}` expansions in a script
+// reach the host as written and are never dam tokens. template() inserts the
+// text as stack text instead: its `${...}` are dam tokens (`$${` is a literal
+// `${`), and it may read files itself, relative to the template. The path is
+// relative to the DCF file whose text holds the token (the stack, or a file
+// it `use`s), and the file must be a regular file inside the project root:
+// the nearest directory above the stack that holds `.git` or `.jj`; outside a
+// repository, the working directory when the stack is under it, else the
+// stack's own directory. Absolute paths, paths that climb out of the root and
+// symbolic links are refused, so a stack can't read the runner's files into
+// what it sends to a provider.
+//
+// A DCF value doesn't record which file it came from, so while the stack
+// loads each DCF file's `${file(` and `${template(` are tagged with that
+// file's index (`${file@3(`); after the parse every tagged token in the tree
+// is replaced, wherever a `$locals.*` reference copied it.
+//
+// `${locals.NAME}` (a dotted path into `locals`) is replaced next, by the
+// local's text: a stack-specific value inside a shared string, such as a
+// reboot time in a file a shared cloud-config fragment writes. A string that
+// is only that token takes the local's value whatever its type, like
+// `$locals.NAME`.
+
+use "core/bytes"
+use "core/unicode/utf8"
+use "heap/container/array"
+use "heap/mem"
+use incpath "heap/path"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use dcf "../deps/dcf"
+
+// The largest file file() or template() reads.
+const MaxIncludeBytes: usize = 4 * mem.MiB
+// How deep templates may read templates, and locals name locals.
+const MaxIncludeDepth: usize = 8
+
+pub struct IncludeCtx {
+  arena: *mem.Arena,
+  // The DCF files read so far, by index (as the loader names them).
+  files: array.Array<str>,
+  // The stack file, and (computed on first use) the working directory and
+  // the project root, both absolute.
+  stack_path: str,
+  cwd: str,
+  root: str,
+  root_shown: str,
+  // Why that directory is the root, for errors.
+  root_why: str,
+}
+
+pub fn make_include_ctx(arena: *mem.Arena, stack_path: str) IncludeCtx {
+  return IncludeCtx{ arena: arena, files: array.make_in<str>(arena), stack_path: stack_path }
+}
+
+fn include_register(ctx: *IncludeCtx, file: str) usize {
+  array.push(&ctx.files, file)
+  return ctx.files.items.len - 1
+}
+
+// `source` with each `${file(` and `${template(` (not escaped as `$${`)
+// tagged with file index `idx`.
+pub fn anchor_include_tokens(arena: *mem.Arena, source: []const u8, idx: usize) []const u8 {
+  if !bytes.contains(source, "${file(") && !bytes.contains(source, "${template(") { return source }
+  b := strings.Builder{ arena: arena }
+  i: usize = 0
+  for i < source.len {
+    if is_escaped_token(source, i) {
+      strings.push(&b, "$${")
+      i += 3
+      continue
+    }
+    rest := source[i..]
+    if bytes.starts_with(rest, "${file(") {
+      strings.push(&b, strings.format(arena, "${{file@{}(", idx))
+      i += 7
+      continue
+    }
+    if bytes.starts_with(rest, "${template(") {
+      strings.push(&b, strings.format(arena, "${{template@{}(", idx))
+      i += 11
+      continue
+    }
+    strings.push_byte(&b, source[i])
+    i += 1
+  }
+  return strings.bytes(&b)
+}
+
+fn include_dir_of(p: str) str {
+  i := p.len
+  for i > 0 {
+    i -= 1
+    if p[i] == '/' {
+      if i == 0 { return "/" }
+      return p[..i]
+    }
+  }
+  return "."
+}
+
+/// The DCF loader for stacks: reads a `use`d file like fs_loader_fn and tags
+/// its file() and template() tokens with the file's index.
+pub fn include_loader_fn(arena: *mem.Arena, user: rawptr, base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
+  ctx := #cast(*IncludeCtx, user)
+  res := fs_loader_fn(arena, nil, base_path, import_path)
+  if !res.ok { return res }
+  idx := include_register(ctx, res.resolved_path)
+  res.source = anchor_include_tokens(arena, res.source, idx)
+  return res
+}
+
+/// The stack's own source, tagged as file 0 (call before the parse).
+pub fn anchor_stack_source(ctx: *IncludeCtx, source: []const u8) []const u8 {
+  idx := include_register(ctx, ctx.stack_path)
+  return anchor_include_tokens(ctx.arena, source, idx)
+}
+
+fn path_within(p: str, root: str) bool {
+  if bytes.equal(root, "/") { return p.len > 0 && p[0] == '/' }
+  if bytes.equal(p, root) { return true }
+  return p.len > root.len && bytes.starts_with(p, root) && p[root.len] == '/'
+}
+
+fn has_vcs_dir(arena: *mem.Arena, dir: str) bool {
+  return fs.exists(incpath.join(arena, dir, ".git")) || fs.exists(incpath.join(arena, dir, ".jj"))
+}
+
+fn include_cwd(arena: *mem.Arena) str {
+  d := process.current_directory(arena) catch { return "/" }
+  return d
+}
+
+// Finds the working directory and the project root (see the top of the file).
+fn include_root(ctx: *IncludeCtx) {
+  if ctx.root.len > 0 { return }
+  arena := ctx.arena
+  cwd := include_cwd(arena)
+  ctx.cwd = incpath.clean(arena, cwd)
+  sdir := include_dir_of(ctx.stack_path)
+  if !incpath.is_absolute(sdir) { sdir = incpath.join(arena, ctx.cwd, sdir) }
+  sdir = incpath.clean(arena, sdir)
+  d := sdir
+  for {
+    if has_vcs_dir(arena, d) {
+      ctx.root = d
+      ctx.root_why = "the nearest directory above the stack with .git or .jj"
+      break
+    }
+    if bytes.equal(d, "/") || d.len == 0 { break }
+    d = incpath.clean(arena, incpath.dirname(d))
+  }
+  if ctx.root.len == 0 {
+    if path_within(sdir, ctx.cwd) {
+      ctx.root = ctx.cwd
+      ctx.root_why = "no directory above the stack has .git or .jj, so the working directory"
+    } else {
+      ctx.root = sdir
+      ctx.root_why = "no directory above the stack has .git or .jj, and it is outside the working directory, so its own directory"
+    }
+  }
+  ctx.root_shown = ctx.root
+  if path_within(ctx.root, ctx.cwd) {
+    ctx.root_shown = incpath.relative(arena, ctx.cwd, ctx.root) catch ctx.root
+  }
+}
+
+// The text of the file `rel` names, relative to the directory `from_dir`, or
+// "" with the reason in `err`. `shown` gets the path to show for it.
+fn include_read(ctx: *IncludeCtx, from_dir: str, rel: str, shown: *str, err: *str) str {
+  arena := ctx.arena
+  if rel.len == 0 {
+    err.* = "the path is empty"
+    return ""
+  }
+  if rel[0] == '/' || rel[0] == '~' || bytes.contains(rel, "\\") || bytes.contains(rel, "\x00") {
+    err.* = "the path must be relative (to the file that holds the token), with `/` separators"
+    return ""
+  }
+  include_root(ctx)
+  joined := incpath.clean(arena, join_path(arena, from_dir, rel))
+  shown.* = joined
+  abs := joined
+  if !incpath.is_absolute(abs) { abs = incpath.clean(arena, incpath.join(arena, ctx.cwd, joined)) }
+  if !path_within(abs, ctx.root) {
+    err.* = strings.format(arena, "{} is outside the project root ({}: {})", joined, ctx.root_shown, ctx.root_why)
+    return ""
+  }
+  // No symbolic link on the way down from the root, nor the file itself.
+  at := ctx.root.len
+  for at < abs.len {
+    next := at + 1
+    for next < abs.len && abs[next] != '/' { next += 1 }
+    prefix := abs[..next]
+    md := fs.link_metadata(prefix) catch {
+      err.* = strings.format(arena, "cannot read {}", joined)
+      return ""
+    }
+    if fs.is_symbolic_link(md) {
+      err.* = strings.format(arena, "{} is reached through a symbolic link ({}); file() and template() read only regular files inside the project root", joined, prefix)
+      return ""
+    }
+    at = next
+  }
+  md := fs.metadata(abs) catch {
+    err.* = strings.format(arena, "cannot read {}", joined)
+    return ""
+  }
+  if !fs.is_file(md) {
+    err.* = strings.format(arena, "{} is not a regular file", joined)
+    return ""
+  }
+  data := fs.read_all(arena, abs, MaxIncludeBytes) catch {
+    err.* = strings.format(arena, "cannot read {} (at most {} bytes)", joined, MaxIncludeBytes)
+    return ""
+  }
+  if !utf8.valid(data) || bytes.contains(data, "\x00") {
+    err.* = strings.format(arena, "{} is not UTF-8 text", joined)
+    return ""
+  }
+  return data
+}
+
+// `${` as `$${` everywhere in `text`: what file() inserts.
+pub fn escape_dam_tokens(arena: *mem.Arena, text: str) str {
+  if !bytes.contains(text, "${") { return text }
+  return strings.replace(arena, text, "${", "$${")
+}
+
+struct IncludeCall {
+  // "file" or "template"; "" when the token is not a call to either.
+  name: str,
+  // The file index after `@`, or -1 (a token in a template's text).
+  idx: isize,
+  path: str,
+  // Set when the token names file or template but is malformed.
+  bad: bool,
+}
+
+fn include_skip_ws(s: str, i: *usize) {
+  for i.* < s.len && (s[i.*] == ' ' || s[i.*] == '\t') { i.* += 1 }
+}
+
+// Parses a token body: `file('p')`, `file@3("p")`, `template('p')`.
+fn parse_include_call(body: str) IncludeCall {
+  name: str = ""
+  if bytes.starts_with(body, "file") {
+    name = "file"
+  } else if bytes.starts_with(body, "template") {
+    name = "template"
+  } else {
+    return IncludeCall{ idx: -1 }
+  }
+  i := name.len
+  if i >= body.len || (body[i] != '(' && body[i] != '@' && body[i] != ' ') { return IncludeCall{ idx: -1 } }
+  call := IncludeCall{ name: name, idx: -1, bad: true }
+  if body[i] == '@' {
+    i += 1
+    n: isize = 0
+    digits: usize = 0
+    for i < body.len && body[i] >= '0' && body[i] <= '9' && digits < 9 {
+      n = n * 10 + (body[i] - '0')
+      i += 1
+      digits += 1
+    }
+    if digits == 0 { return call }
+    call.idx = n
+  }
+  include_skip_ws(body, &i)
+  if i >= body.len || body[i] != '(' { return call }
+  i += 1
+  include_skip_ws(body, &i)
+  if i >= body.len || (body[i] != '\'' && body[i] != '"') { return call }
+  q := body[i]
+  i += 1
+  start := i
+  for i < body.len && body[i] != q { i += 1 }
+  if i >= body.len { return call }
+  p := body[start..i]
+  i += 1
+  include_skip_ws(body, &i)
+  if i >= body.len || body[i] != ')' { return call }
+  i += 1
+  include_skip_ws(body, &i)
+  if i != body.len { return call }
+  call.path = p
+  call.bad = false
+  return call
+}
+
+// `text` with its file() and template() tokens replaced. `dir` is the
+// directory untagged tokens are relative to (a template's own).
+fn expand_include_text(ctx: *IncludeCtx, text: str, dir: str, depth: usize, err: *str) str {
+  if !bytes.contains(text, "${file") && !bytes.contains(text, "${template") { return text }
+  arena := ctx.arena
+  b := strings.Builder{ arena: arena }
+  i: usize = 0
+  for i < text.len {
+    if is_escaped_token(text, i) {
+      strings.push(&b, "$${")
+      i += 3
+      continue
+    }
+    if i + 1 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close < text.len {
+        body := trim_ascii(text[i + 2..close])
+        call := parse_include_call(body)
+        if call.name.len > 0 {
+          if call.bad {
+            err.* = strings.format(arena, "malformed '${{{}}}': write ${{{}('relative/path')}}", body, call.name)
+            return ""
+          }
+          from := dir
+          if call.idx >= 0 {
+            if #cast(usize, call.idx) >= ctx.files.items.len {
+              err.* = strings.format(arena, "malformed '${{{}}}'", body)
+              return ""
+            }
+            from = include_dir_of(ctx.files.items[#cast(usize, call.idx)])
+          }
+          shown: str = ""
+          rerr: str = ""
+          content := include_read(ctx, from, call.path, &shown, &rerr)
+          if rerr.len > 0 {
+            err.* = strings.format(arena, "{}('{}'): {}", call.name, call.path, rerr)
+            return ""
+          }
+          if bytes.equal(call.name, "file") {
+            strings.push(&b, escape_dam_tokens(arena, content))
+          } else {
+            if depth >= MaxIncludeDepth {
+              err.* = strings.format(arena, "template('{}'): templates nest more than {} deep", call.path, MaxIncludeDepth)
+              return ""
+            }
+            inner := expand_include_text(ctx, content, include_dir_of(shown), depth + 1, err)
+            if err.len > 0 {
+              err.* = strings.format(arena, "in template {}: {}", shown, err.*)
+              return ""
+            }
+            strings.push(&b, inner)
+          }
+          i = close + 1
+          continue
+        }
+      }
+    }
+    strings.push_byte(&b, text[i])
+    i += 1
+  }
+  return strings.bytes(&b)
+}
+
+fn tree_path(arena: *mem.Arena, prefix: str, v: *const dcf.Value, idx: usize) str {
+  if v.key.len > 0 {
+    if prefix.len == 0 { return v.key }
+    return strings.format(arena, "{}.{}", prefix, v.key)
+  }
+  return strings.format(arena, "{}[{}]", prefix, idx)
+}
+
+fn expand_includes_walk(ctx: *IncludeCtx, v: *dcf.Value, where: str, err: *str) {
+  if dcf.kind(v) == .String {
+    out := expand_include_text(ctx, v.text, include_dir_of(ctx.stack_path), 0, err)
+    if err.len > 0 {
+      err.* = strings.format(ctx.arena, "{}: {}", where, err.*)
+      return
+    }
+    v.text = out
+    return
+  }
+  if dcf.kind(v) != .Table && dcf.kind(v) != .List { return }
+  c := v.first
+  n: usize = 0
+  for c != nil {
+    expand_includes_walk(ctx, c, tree_path(ctx.arena, where, c, n), err)
+    if err.len > 0 { return }
+    n += 1
+    c = c.next
+  }
+}
+
+fn tree_has_text(v: *const dcf.Value, needle: str) bool {
+  if dcf.kind(v) == .String { return bytes.contains(v.text, needle) }
+  c: *const dcf.Value = nil
+  if dcf.kind(v) == .Table || dcf.kind(v) == .List { c = v.first }
+  for c != nil {
+    if tree_has_text(c, needle) { return true }
+    c = c.next
+  }
+  return false
+}
+
+// A local named by a dotted `path` under `locals`, or nil.
+fn lookup_local(locals: *const dcf.Value, p: str) *const dcf.Value {
+  cur := locals
+  rest := p
+  for rest.len > 0 {
+    d: usize = 0
+    for d < rest.len && rest[d] != '.' { d += 1 }
+    cur = dcf.get(cur, rest[..d])
+    if dcf.is_missing(cur) { return nil }
+    if d >= rest.len { break }
+    rest = rest[d + 1..]
+  }
+  return cur
+}
+
+fn local_token_name(body: str) str {
+  if !bytes.starts_with(body, "locals.") { return "" }
+  name := body[7..]
+  if name.len == 0 { return "" }
+  for c in name {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+    if !ok { return "" }
+  }
+  return name
+}
+
+// `text` with its `${locals.NAME}` tokens replaced by the locals' text.
+fn expand_locals_text(arena: *mem.Arena, locals: *const dcf.Value, text: str, depth: usize, err: *str) str {
+  if !bytes.contains(text, "${locals.") { return text }
+  if depth >= MaxIncludeDepth {
+    err.* = strings.format(arena, "${{locals.*}} nest more than {} deep (does a local name itself?)", MaxIncludeDepth)
+    return ""
+  }
+  b := strings.Builder{ arena: arena }
+  i: usize = 0
+  for i < text.len {
+    if is_escaped_token(text, i) {
+      strings.push(&b, "$${")
+      i += 3
+      continue
+    }
+    if i + 1 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close < text.len {
+        name := local_token_name(trim_ascii(text[i + 2..close]))
+        if name.len > 0 {
+          lv := lookup_local(locals, name)
+          if lv == nil {
+            err.* = strings.format(arena, "${{locals.{}}}: no such local", name)
+            return ""
+          }
+          if dcf.kind(lv) == .Table || dcf.kind(lv) == .List {
+            err.* = strings.format(arena, "${{locals.{}}} is a {} inside text; only a whole value may be one (or write $locals.{})", name, yaml_kind_name(lv), name)
+            return ""
+          }
+          inner := value_to_interp_text(arena, lv)
+          if dcf.kind(lv) == .String {
+            inner = expand_locals_text(arena, locals, inner, depth + 1, err)
+            if err.len > 0 { return "" }
+          }
+          strings.push(&b, inner)
+          i = close + 1
+          continue
+        }
+      }
+    }
+    strings.push_byte(&b, text[i])
+    i += 1
+  }
+  return strings.bytes(&b)
+}
+
+fn expand_locals_walk(arena: *mem.Arena, locals: *const dcf.Value, v: *dcf.Value, where: str, depth: usize, err: *str) {
+  if dcf.kind(v) == .String {
+    t := trim_ascii(v.text)
+    if bytes.starts_with(t, "${") && find_close_brace(t, 2) == t.len - 1 {
+      name := local_token_name(trim_ascii(t[2..t.len - 1]))
+      if name.len > 0 {
+        lv := lookup_local(locals, name)
+        if lv != nil && (dcf.kind(lv) == .Table || dcf.kind(lv) == .List) {
+          if depth >= MaxIncludeDepth {
+            err.* = strings.format(arena, "{}: ${{locals.*}} nest more than {} deep (does a local name itself?)", where, MaxIncludeDepth)
+            return
+          }
+          // A whole value: the local itself, whatever its type.
+          repl := clone_dcf_node(arena, lv)
+          expand_locals_walk(arena, locals, repl, where, depth + 1, err)
+          if err.len > 0 { return }
+          saved_key := v.key
+          saved_next := v.next
+          saved_line := v.line
+          saved_col := v.column
+          v.* = repl.*
+          v.key = saved_key
+          v.next = saved_next
+          v.line = saved_line
+          v.column = saved_col
+          return
+        }
+      }
+    }
+    out := expand_locals_text(arena, locals, v.text, depth, err)
+    if err.len > 0 {
+      err.* = strings.format(arena, "{}: {}", where, err.*)
+      return
+    }
+    v.text = out
+    return
+  }
+  if dcf.kind(v) != .Table && dcf.kind(v) != .List { return }
+  c := v.first
+  n: usize = 0
+  for c != nil {
+    expand_locals_walk(arena, locals, c, tree_path(arena, where, c, n), depth, err)
+    if err.len > 0 { return }
+    n += 1
+    c = c.next
+  }
+}
+
+/// The parsed stack `root` with its load-time tokens replaced: file() and
+/// template() first, then `${locals.NAME}`. Problems go to `err`.
+pub fn expand_load_time_tokens(ctx: *IncludeCtx, root: *const dcf.Value, err: *str) *const dcf.Value {
+  has_inc := tree_has_text(root, "${file") || tree_has_text(root, "${template")
+  has_loc := tree_has_text(root, "${locals.")
+  if !has_inc && !has_loc { return root }
+  arena := ctx.arena
+  out := clone_dcf_node(arena, root)
+  if has_inc {
+    expand_includes_walk(ctx, out, "", err)
+    if err.len > 0 { return root }
+  }
+  if has_loc || tree_has_text(out, "${locals.") {
+    locals := clone_dcf_node(arena, dcf.get(out, "locals"))
+    expand_locals_walk(arena, locals, out, "", 0, err)
+    if err.len > 0 { return root }
+  }
+  return out
+}

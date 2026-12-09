@@ -1176,7 +1176,8 @@ expect_ok '^tok = off' "$DAM" output --state "$ST23"
 ctl "$P_PROV" '{"fail_read": false}'
 "$DAM" plan "$TMP/s23.dcf" --state "$ST23" --var log_shipping=true --refresh=false >"$TMP/s23-plan.txt" 2>&1 || { cat "$TMP/s23-plan.txt" >&2; fail "s23 plan"; }
 for pat in 'note: "" -> "<known after apply: ref.shipper_token.token>"' \
-  "SHIPPER_TOKEN=<known after apply: ref.shipper_token.token>' > /etc/connector.env\"" \
+  "+ echo 'SHIPPER_TOKEN=<known after apply: ref.shipper_token.token>' > /etc/connector.env" \
+  'user_data: 1 removed, 1 added (2 -> 2 lines)' \
   'image: img-default -> "<known after data read: data.ami.id>"'; do
   grep -F -- "$pat" "$TMP/s23-plan.txt" >/dev/null || { cat "$TMP/s23-plan.txt" >&2; fail "s23 plan lacks $pat"; }
 done

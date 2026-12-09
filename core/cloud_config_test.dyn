@@ -1,0 +1,558 @@
+// Cloud-config values (cloud_config.dyn): the YAML emitter's scalar styles,
+// block scalars and document shape, fragment merging, evaluation inside a
+// stack (tokens, typed values, sensitive and ephemeral masking, max_bytes),
+// schema checks and plan diffs of the rendered text.
+
+use "core/bytes"
+use "core/unicode/utf8"
+use "heap/container/array"
+use gzip "heap/compress/gzip"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+use dcf "../deps/dcf"
+
+// --- a decoder for exactly what the emitter writes: the test oracle -------
+
+fn ydec_hex(s: str) u32 {
+  n: u32 = 0
+  for c in s {
+    d: u32 = 0
+    if c >= '0' && c <= '9' {
+      d = c - '0'
+    } else if c >= 'a' && c <= 'f' {
+      d = #cast(u32, c - 'a') + 10
+    } else if c >= 'A' && c <= 'F' {
+      d = #cast(u32, c - 'A') + 10
+    }
+    n = n * 16 + d
+  }
+  return n
+}
+
+fn ydec_push_cp(b: *strings.Builder, cp: u32) {
+  buf: [4]u8 = [0, 0, 0, 0]
+  w := utf8.encode(buf[..], cp)
+  strings.push(b, buf[..w])
+}
+
+/// The string a one-line scalar written by yaml_string stands for.
+pub fn ydec_scalar(arena: *mem.Arena, t: str) str {
+  if t.len >= 2 && t[0] == '\'' && t[t.len - 1] == '\'' {
+    return strings.replace(arena, t[1..t.len - 1], "''", "'")
+  }
+  if t.len >= 2 && t[0] == '"' && t[t.len - 1] == '"' {
+    b := strings.Builder{ arena: arena }
+    s := t[1..t.len - 1]
+    i: usize = 0
+    for i < s.len {
+      c := s[i]
+      if c != '\\' || i + 1 >= s.len {
+        strings.push_byte(&b, c)
+        i += 1
+        continue
+      }
+      e := s[i + 1]
+      i += 2
+      if e == 'n' {
+        strings.push(&b, "\n")
+      } else if e == 't' {
+        strings.push(&b, "\t")
+      } else if e == 'r' {
+        strings.push(&b, "\r")
+      } else if e == '0' {
+        strings.push_byte(&b, 0)
+      } else if e == 'x' && i + 2 <= s.len {
+        ydec_push_cp(&b, ydec_hex(s[i..i + 2]))
+        i += 2
+      } else if e == 'u' && i + 4 <= s.len {
+        ydec_push_cp(&b, ydec_hex(s[i..i + 4]))
+        i += 4
+      } else {
+        strings.push_byte(&b, e)
+      }
+    }
+    return strings.bytes(&b)
+  }
+  return t
+}
+
+/// The string a block scalar written by yaml_emit_block at `indent` stands
+/// for (`text` starts at the header's ` |`).
+pub fn ydec_block(arena: *mem.Arena, text: str, indent: usize) str {
+  nl: usize = 0
+  for nl < text.len && text[nl] != '\n' { nl += 1 }
+  header := text[..nl]
+  chomp: u8 = ' '
+  if bytes.ends_with(header, "-") { chomp = '-' }
+  if bytes.ends_with(header, "+") { chomp = '+' }
+  rest := text[nl + 1..]
+  if rest.len > 0 && rest[rest.len - 1] == '\n' { rest = rest[..rest.len - 1] }
+  lines := strings.split(arena, rest, "\n")
+  b := strings.Builder{ arena: arena }
+  for l in lines {
+    if l.len >= indent { strings.push(&b, l[indent..]) } else { strings.push(&b, l) }
+    strings.push(&b, "\n")
+  }
+  v := strings.bytes(&b)
+  if chomp == '+' { return v }
+  e := v.len
+  for e > 0 && v[e - 1] == '\n' { e -= 1 }
+  if chomp == '-' { return v[..e] }
+  return strings.format(arena, "{}\n", v[..e])
+}
+
+/// Emits `s` the way a mapping value is and checks that the decoder gets
+/// `s` back; returns what was emitted after `k:`.
+pub fn yaml_roundtrip_string(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{ arena: arena }
+  err: str = ""
+  v := make_string_val(arena, s)
+  v.key = "k"
+  yaml_emit_node(arena, &b, v, 0, &err)
+  out := strings.bytes(&b)
+  if !utf8.valid(s) { return out }
+  got: str = ""
+  if bytes.starts_with(out, " |") {
+    got = ydec_block(arena, out, 2)
+  } else {
+    testing.expect(out.len >= 2 && out[0] == ' ' && out[out.len - 1] == '\n', out)
+    one := out[1..out.len - 1]
+    testing.expect(!bytes.contains(one, "\n"), strings.format(arena, "one line: {}", out))
+    got = ydec_scalar(arena, one)
+  }
+  testing.expect(bytes.equal(got, s), strings.format(arena, "{} came back as {}", out, got))
+  // In a flow sequence too.
+  if !bytes.contains(s, "\n") {
+    fls := yaml_string(arena, s, true, false, &err)
+    testing.expect(bytes.equal(ydec_scalar(arena, fls), s), strings.format(arena, "flow {} -> {}", s, fls))
+    if fls.len > 0 && fls[0] != '\'' && fls[0] != '"' {
+      for c in fls { testing.expect(c != ',' && c != '[' && c != ']', strings.format(arena, "flow plain {}", fls)) }
+    }
+  }
+  return out
+}
+
+fn ys(arena: *mem.Arena, s: str) str {
+  err: str = ""
+  return yaml_string(arena, s, false, true, &err)
+}
+
+fn test_yaml_plain_and_quoted_scalars() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  plain: [12]str = [
+    "abc", "/bin/bash", "ALL=(ALL) NOPASSWD:ALL", "--now", "a#b", "it's", "cloudlab admin",
+    "unattended-upgrades", "x:y", "ca-certificates", "é ünïcode", "-x",
+  ]
+  for p in plain {
+    testing.expect(bytes.equal(ys(arena, p), p), strings.format(arena, "{} stays plain, got {}", p, ys(arena, p)))
+  }
+  quoted: [34]str = [
+    "", " lead", "trail ", "true", "False", "YES", "no", "On", "off", "y", "N", "null", "Null", "~", "0644", "04:00",
+    "1.5", ".5", ".inf", "-1", "+1", "1e3", "2001-12-14", "a: b", "a:", "a #b", "- x", "-", "? x", "&a", "*a", "!tag", "%x", "---",
+  ]
+  for q in quoted {
+    got := ys(arena, q)
+    testing.expect(got.len > 0 && (got[0] == '\'' || got[0] == '"'), strings.format(arena, "{} is quoted, got {}", q, got))
+    testing.expect(bytes.equal(ydec_scalar(arena, got), q), strings.format(arena, "{} round trips, got {}", q, got))
+  }
+  testing.expect(bytes.equal(ys(arena, "it's: x"), "'it''s: x'"), ys(arena, "it's: x"))
+  testing.expect(bytes.equal(ys(arena, "a\tb"), "\"a\\tb\""), ys(arena, "a\tb"))
+  testing.expect(bytes.equal(ys(arena, "a\x01b\x7f"), "\"a\\x01b\\x7F\""), ys(arena, "a\x01b\x7f"))
+  testing.expect(bytes.equal(ys(arena, "q\"\\"), "q\"\\"), ys(arena, "q\"\\"))
+  testing.expect(bytes.equal(ys(arena, "\"q\\"), "'\"q\\'"), ys(arena, "\"q\\"))
+  testing.expect(bytes.equal(ys(arena, "\r\n"), "\"\\r\\n\""), ys(arena, "\r\n"))
+  // Line and paragraph separators, NEL and a BOM are escaped, never raw.
+  testing.expect(bytes.equal(ys(arena, "a\u{2028}b"), "\"a\\u2028b\""), ys(arena, "a\u{2028}b"))
+  testing.expect(bytes.equal(ys(arena, "a\u{85}b"), "\"a\\x85b\""), ys(arena, "a\u{85}b"))
+  testing.expect(bytes.equal(ys(arena, "\u{feff}x"), "\"\\uFEFFx\""), ys(arena, "\u{feff}x"))
+  // In a flow sequence the flow indicators need quotes too.
+  err: str = ""
+  testing.expect(bytes.equal(yaml_string(arena, "a,b", true, true, &err), "'a,b'"), "flow comma")
+  testing.expect(bytes.equal(yaml_string(arena, "a,b", false, true, &err), "a,b"), "block comma")
+  testing.expect(bytes.equal(yaml_string(arena, "k:v", true, true, &err), "'k:v'"), "flow colon")
+  testing.expect(bytes.equal(yaml_string(arena, "--now", true, true, &err), "--now"), "flow option")
+  testing.expect(err.len == 0, err)
+  bad := yaml_string(arena, "\xff", false, true, &err)
+  testing.expect(err.len > 0 && bytes.contains(err, "UTF-8"), err)
+  testing.expect(bytes.equal(bad, "\"\\uFFFD\""), bad)
+}
+
+fn test_yaml_block_scalars() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "a\nb\n"), " |\n  a\n  b\n"), "clip")
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "a\nb"), " |-\n  a\n  b\n"), "strip")
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "a\n\n\n"), " |+\n  a\n\n\n"), "keep")
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "  x\ny\n"), " |2\n    x\n  y\n"), "indentation indicator")
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "\n\n  x\n"), " |2\n\n\n    x\n"), "leading empty lines")
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "a\n\nb\n"), " |\n  a\n\n  b\n"), "inner empty line")
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "a\n  \n"), " |\n  a\n    \n"), "a line of spaces")
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "\tx: ${y} # z\n"), " |2\n  \tx: ${y} # z\n"), "tabs, colons and hashes")
+  // Not a block: carriage returns, only newlines, unprintable characters.
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "a\r\nb\n"), " \"a\\r\\nb\\n\"\n"), "CR")
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "\n\n"), " \"\\n\\n\"\n"), "only newlines")
+  testing.expect(bytes.equal(yaml_roundtrip_string(arena, "a\n\x1bb\n"), " \"a\\n\\x1Bb\\n\"\n"), "escape char")
+  samples: [8]str = ["#!/bin/sh\nset -eu\necho \"${HOME}\" 'x'\n", "x", "- a\n- b", "key: value\n", "---\n...\n", " ", "a \n b \n", "é\nü"]
+  for s in samples { _ = yaml_roundtrip_string(arena, s) }
+}
+
+fn cc_parse(arena: *mem.Arena, src: str) *const dcf.Value {
+  problem: dcf.Problem
+  v := dcf.parse_tree(arena, src, &problem) catch {
+    testing.expect(false, dcf.describe(arena, &problem))
+    return nil
+  }
+  return v
+}
+
+const CcDoc: str = "disable_root = true\nssh_pwauth = false\ntimezone = America/Toronto\npackages = [chrony, curl]\nusers = [\n  { name = admin, groups = [sudo], sudo = \"ALL=(ALL) NOPASSWD:ALL\", ssh_authorized_keys = [\"ssh-ed25519 AAAA x@y\"] }\n  { name = svc, system = true, no_create_home = true }\n]\nwrite_files = [\n  { path = /etc/x.env, permissions = \"0644\", content = \"A=1\\nB=${HOME}\\n\" }\n  { path = /etc/empty, content = \"\" }\n]\nruncmd = [\n  [systemctl, enable, \"--now\", x.service]\n  [install, \"0.6.0\", \"04:00\"]\n  \"echo one\"\n]\nbootcmd = []\nmounts {}\nretries = 3\nratio = 1.5\nwait = 30s\n"
+
+const CcWant: str = "#cloud-config\ndisable_root: true\nssh_pwauth: false\ntimezone: America/Toronto\npackages:\n  - chrony\n  - curl\nusers:\n  - name: admin\n    groups:\n      - sudo\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    ssh_authorized_keys:\n      - ssh-ed25519 AAAA x@y\n  - name: svc\n    system: true\n    no_create_home: true\nwrite_files:\n  - path: /etc/x.env\n    permissions: '0644'\n    content: |\n      A=1\n      B=${HOME}\n  - path: /etc/empty\n    content: ''\nruncmd:\n  - [systemctl, enable, --now, x.service]\n  - [install, '0.6.0', '04:00']\n  - echo one\nbootcmd: []\nmounts: {}\nretries: 3\nratio: 1.5\nwait: '30s'\n"
+
+fn test_render_cloud_config_document() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  err: str = ""
+  got := render_cloud_config(arena, cc_parse(arena, CcDoc), &err)
+  testing.expect(err.len == 0, err)
+  testing.expect(bytes.equal(got, CcWant), got)
+  // The same document renders to the same text.
+  again := render_cloud_config(arena, cc_parse(arena, CcDoc), &err)
+  testing.expect(bytes.equal(got, again), "deterministic")
+  // Nested lists that are not all scalars stay in block style.
+  nested := render_cloud_config(arena, cc_parse(arena, "x = [[a, [b]], [\"m\\nn\"], [{ k = v }]]\n"), &err)
+  testing.expect(bytes.equal(nested, "#cloud-config\nx:\n  - - a\n    - [b]\n  - - |-\n      m\n      n\n  - - k: v\n"), nested)
+  empty := render_cloud_config(arena, cc_parse(arena, ""), &err)
+  testing.expect(bytes.equal(empty, "#cloud-config\n{}\n"), empty)
+  testing.expect(bytes.equal(yaml_float(arena, "1e3"), "1.0e+3"), yaml_float(arena, "1e3"))
+  testing.expect(bytes.equal(yaml_float(arena, "-2.5E-4"), "-2.5e-4"), yaml_float(arena, "-2.5E-4"))
+}
+
+fn test_merge_cloud_fragments() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "f = [\n  { a = 1, users = [x], write_files = [{ path = /a }], t { k = 1, l = [p] } }\n  { a = 2, users = [y], b = z, t { l = [q], m = 2 } }\n]\n"
+  err: str = ""
+  m := merge_cloud_fragments(arena, dcf.get(cc_parse(arena, src), "f"), &err)
+  testing.expect(err.len == 0, err)
+  got := render_cloud_config(arena, m, &err)
+  testing.expect(bytes.equal(got, "#cloud-config\na: 2\nusers:\n  - x\n  - 'y'\nwrite_files:\n  - path: /a\nt:\n  k: 1\n  l:\n    - p\n    - q\n  m: 2\nb: z\n"), got)
+  bad := "f = [{ users = [x] }, { users = nope }]\n"
+  err = ""
+  _ = merge_cloud_fragments(arena, dcf.get(cc_parse(arena, bad), "f"), &err)
+  testing.expect(bytes.contains(err, "'users' is a list in an earlier fragment and a string in fragment 1"), err)
+  err = ""
+  _ = merge_cloud_fragments(arena, dcf.get(cc_parse(arena, "f = [{ a = 1 }, 3]\n"), "f"), &err)
+  testing.expect(bytes.contains(err, "fragment 1 is a integer, not a table") || bytes.contains(err, "fragment 1 is"), err)
+  err = ""
+  _ = merge_cloud_fragments(arena, dcf.get(cc_parse(arena, "f = 3\n"), "f"), &err)
+  testing.expect(bytes.contains(err, "must be a table or a list of tables"), err)
+  // The inputs are left as they were.
+  orig := cc_parse(arena, src)
+  _ = merge_cloud_fragments(arena, dcf.get(orig, "f"), &err)
+  testing.expect(bytes.contains(dcf.format_value(arena, orig), "a = 1"), "first fragment unchanged")
+}
+
+// --- inside a stack -----------------------------------------------------
+
+const CcStack: str = "name = cc\ninputs {\n  tz = UTC\n  pkgs { type = list, default = [curl, jq] }\n  upgrade = true\n  pass { type = string, default = hunter2, sensitive = true }\n}\nlocals {\n  head { package_update = true, packages = \"${input.pkgs}\", timezone = \"${input.tz}\" }\n}\nresources {\n  tok {\n    kind = cloud.token\n  }\n  vm {\n    kind = cloud.vm\n    for_each = { a = \"04:00\", b = \"05:00\" }\n    name = \"vm-${each.key}\"\n    user_data {\n      cloud_config = [\n        $locals.head\n        {\n          package_upgrade = \"${input.upgrade}\"\n          write_files = [\n            { path = /etc/reboot, content = \"time=${each.value}\\nshell=$${HOME}\\n\" }\n            { path = /etc/token, permissions = \"0600\", content = \"${ref.tok.secret}\\n\" }\n            { path = /etc/pass, content = \"${input.pass}\\n\" }\n          ]\n          runcmd = [[echo, \"${each.key}\"]]\n        }\n      ]\n      max_bytes = 64KiB\n    }\n  }\n}\n"
+
+fn cc_stack_eval(arena: *mem.Arena, src: str, live: []const ResourceOutputsEntry, allow_unknown: bool, mask: bool, addr: str) EvalResult {
+  loaded := parse_stack_source(arena, src, "cc.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  in_res := resolve_inputs(arena, &loaded.stack, [], nil)
+  testing.expect(in_res.ok, in_res.error)
+  no_live: []ResourceOutputsEntry
+  exp := expand_stack_dynamic(arena, &loaded.stack, in_res.inputs, no_live, nil)
+  testing.expect(exp.ok, exp.error)
+  for r in exp.stack.resources {
+    if bytes.equal(r.address, addr) {
+      return eval_value(arena, r.props, in_res.inputs, live, nil, allow_unknown, mask)
+    }
+  }
+  testing.expect(false, strings.format(arena, "no resource {}", addr))
+  return EvalResult{}
+}
+
+fn test_cloud_config_prop_evaluates_and_renders() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // Before `tok` exists: the token is unknown, everything else is known.
+  no_live: []ResourceOutputsEntry
+  ev := cc_stack_eval(arena, CcStack, no_live, true, false, "vm[b]")
+  testing.expect(ev.ok, ev.error)
+  testing.expect(ev.has_unknown && ev.has_sensitive, "unknown token, sensitive input")
+  ud := dcf.get(ev.value, "user_data")
+  testing.expect(dcf.kind(ud) == .String, "rendered to a string")
+  want := "#cloud-config\npackage_update: true\npackages:\n  - curl\n  - jq\ntimezone: UTC\npackage_upgrade: true\nwrite_files:\n  - path: /etc/reboot\n    content: |\n      time=05:00\n      shell=${HOME}\n  - path: /etc/token\n    permissions: '0600'\n    content: |\n      <known after apply>\n  - path: /etc/pass\n    content: |\n      hunter2\nruncmd:\n  - [echo, b]\n"
+  testing.expect(bytes.equal(ud.text, want), ud.text)
+  // The other props are untouched.
+  testing.expect(bytes.equal(dcf.get(ev.value, "name").text, "vm-b"), "name")
+
+  // Once `tok` is applied, its ephemeral secret is in the real text and
+  // masked in the masked one (what plans show and state keeps).
+  outs := make_table_val(arena)
+  table_add(outs, "id", make_string_val(arena, "tok-1"))
+  eph := make_table_val(arena)
+  table_add(eph, "secret", make_string_val(arena, "s3cr3t-ephemeral"))
+  live: [1]ResourceOutputsEntry = [ResourceOutputsEntry{ address: "tok", outputs: outs, ephemeral_outputs: eph }]
+  real := cc_stack_eval(arena, CcStack, live[..], false, false, "vm[a]")
+  testing.expect(real.ok, real.error)
+  testing.expect(!real.has_unknown && real.has_sensitive, "known and sensitive")
+  rt := dcf.get(real.value, "user_data").text
+  testing.expect(bytes.contains(rt, "      s3cr3t-ephemeral\n") && bytes.contains(rt, "time=04:00") && bytes.contains(rt, "hunter2"), rt)
+  masked := cc_stack_eval(arena, CcStack, live[..], false, true, "vm[a]")
+  testing.expect(masked.ok, masked.error)
+  mt := dcf.get(masked.value, "user_data").text
+  testing.expect(!bytes.contains(mt, "s3cr3t") && !bytes.contains(mt, "hunter2"), mt)
+  testing.expect(bytes.contains(mt, "<ephemeral>") && bytes.contains(mt, "<sensitive>"), mt)
+}
+
+fn test_cloud_config_max_bytes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = mb\ninputs {\n  limit = 40\n}\nresources {\n  vm {\n    kind = cloud.vm\n    user_data {\n      cloud_config { runcmd = [[echo, aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]] }\n      max_bytes = \"${input.limit}\"\n    }\n  }\n}\n"
+  no_live: []ResourceOutputsEntry
+  ev := cc_stack_eval(arena, src, no_live, true, false, "vm")
+  testing.expect(!ev.ok, "over the limit")
+  testing.expect(bytes.contains(ev.error, "user_data: cloud_config renders to 65 bytes, over its max_bytes (40 bytes)"), ev.error)
+  ok_src := strings.replace(arena, src, "limit = 40", "limit = 65")
+  ev2 := cc_stack_eval(arena, ok_src, no_live, true, false, "vm")
+  testing.expect(ev2.ok, ev2.error)
+  // A size literal, and an unknown value that defers the check.
+  sz := strings.replace(arena, src, "max_bytes = \"${input.limit}\"", "max_bytes = 1KiB")
+  testing.expect(cc_stack_eval(arena, sz, no_live, true, false, "vm").ok, "1KiB")
+  unk := strings.replace(arena, src, "[echo, aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]", "[echo, \"${ref.other.x}\", aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]")
+  unk = strings.replace(arena, unk, "resources {\n", "resources {\n  other {\n    kind = cloud.vm\n  }\n")
+  testing.expect(cc_stack_eval(arena, unk, no_live, true, false, "vm").ok, "unknown: checked later")
+  badlim := strings.replace(arena, src, "max_bytes = \"${input.limit}\"", "max_bytes = lots")
+  bl := cc_stack_eval(arena, badlim, no_live, true, false, "vm")
+  testing.expect(!bl.ok && bytes.contains(bl.error, "max_bytes must be a size"), bl.error)
+}
+
+fn test_cloud_config_schema_and_graph() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // A DigitalOcean droplet takes it (the embedded schema types it).
+  src := "name = s\nresources {\n  conn {\n    kind = door.connector\n    name = c\n  }\n  web {\n    kind = do.droplet\n    name = web\n    region = tor1\n    size = s-1vcpu-1gb\n    image = ubuntu-24-04-x64\n    user_data.cloud_config { runcmd = [[echo, \"${ref.conn.token}\"]] }\n    sensitive = [user_data]\n  }\n}\n"
+  loaded := parse_stack_source(arena, src, "s.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  // A reference inside is a dependency like any other.
+  g := build_graph(arena, &loaded.stack)
+  testing.expect(g.ok, g.error)
+  found := false
+  for e in g.edges {
+    if bytes.equal(e.from, "conn") && bytes.equal(e.to, "web") { found = true }
+    if bytes.equal(e.from, "web") && bytes.equal(e.to, "conn") { found = true }
+  }
+  testing.expect(found, "web depends on conn")
+  // A cloud-config value with a key that is not cloud_config or max_bytes is
+  // just a table, which the droplet's schema refuses.
+  bad := strings.replace(arena, src, "user_data.cloud_config { runcmd = [[echo, \"${ref.conn.token}\"]] }", "user_data { cloud_config { a = 1 }, other = 2 }")
+  bl := parse_stack_source(arena, bad, "s.dcf")
+  testing.expect(!bl.ok, "a plain table is not user data")
+  // A kind with no schema of its own takes it as a prop value too.
+  gen := parse_stack_source(arena, "name = g\nresources {\n  x {\n    kind = cloud.vm\n    meta { \"user-data\" { cloud_config { a = 1 } } }\n  }\n}\n", "g.dcf")
+  testing.expect(gen.ok, gen.error)
+  no_live: []ResourceOutputsEntry
+  in_res := resolve_inputs(arena, &gen.stack, [], nil)
+  ev := eval_value(arena, gen.stack.resources[0].props, in_res.inputs, no_live, nil, true, false)
+  testing.expect(ev.ok, ev.error)
+  ud := dcf.get(dcf.get(ev.value, "meta"), "user-data")
+  testing.expect(bytes.equal(ud.text, "#cloud-config\na: 1\n"), ud.text)
+}
+
+fn test_text_diff_of_multiline_strings() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  old_t := make_table_val(arena)
+  table_add(old_t, "user_data", make_string_val(arena, "#cloud-config\na: 1\nb: 2\nc: 3\n"))
+  table_add(old_t, "name", make_string_val(arena, "web"))
+  new_t := make_table_val(arena)
+  table_add(new_t, "user_data", make_string_val(arena, "#cloud-config\na: 1\nb: 20\nc: 3\nd: 4\n"))
+  table_add(new_t, "name", make_string_val(arena, "web"))
+  out := array.make_in<str>(arena)
+  no_sens: []str
+  diff_dcf_values(arena, old_t, new_t, "", no_sens, &out)
+  joined := strings.join(arena, out.items, "|")
+  testing.expect(bytes.equal(joined, "~ user_data: 1 removed, 2 added (4 -> 5 lines)|    @@ line 3|    - b: 2|    + b: 20|    @@ line 5|    + d: 4"), joined)
+  // A sensitive prop shows no text.
+  out2 := array.make_in<str>(arena)
+  sens: [1]str = ["user_data"]
+  diff_dcf_values(arena, old_t, new_t, "", sens[..], &out2)
+  testing.expect(out2.items.len == 1 && bytes.equal(out2.items[0], "~ user_data: <sensitive> -> <sensitive>"), strings.join(arena, out2.items, "|"))
+}
+
+fn test_provider_limits() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  lims := parse_provider_limits(arena, "{\"limits\":{\"do.droplet\":{\"user_data\":{\"max_bytes\":10},\"bad\":{\"max_bytes\":\"x\"}},\"x\":3}}")
+  testing.expect(lims.len == 1 && lims[0].max_bytes == 10 && bytes.equal(lims[0].key, "user_data"), "one limit")
+  testing.expect(parse_provider_limits(arena, "nope").len == 0, "not JSON")
+  provs := array.make_borrowing<ProviderSpec>(arena)
+  array.push(&provs, ProviderSpec{ kind: "http", name: "do", limits: lims })
+  stack := StackSpec{ name: "s", providers: provs.items }
+  spec := ResourceSpec{ address: "web", kind: "do.droplet", provider_name: "do" }
+  long_t := make_table_val(arena)
+  table_add(long_t, "user_data", make_string_val(arena, "0123456789x"))
+  e := check_prop_limits(arena, &stack, &spec, long_t)
+  testing.expect(bytes.contains(e, "resource 'web' (do.droplet): user_data is 11 bytes; the do provider accepts at most 10 bytes"), e)
+  short_t := make_table_val(arena)
+  table_add(short_t, "user_data", make_string_val(arena, "0123456789"))
+  testing.expect(check_prop_limits(arena, &stack, &spec, short_t).len == 0, "at the limit")
+  unk := make_table_val(arena)
+  table_add(unk, "user_data", make_string_val(arena, "0123456789 <known after apply>"))
+  testing.expect(check_prop_limits(arena, &stack, &spec, unk).len == 0, "not known yet")
+}
+
+// --- compress = gzip --------------------------------------------------------
+
+fn cc_props(arena: *mem.Arena, src: str) *const dcf.Value {
+  problem: dcf.Problem
+  _ = problem
+  v := dcf.parse_tree(arena, src, &problem) catch { return make_table_val(arena) }
+  return v
+}
+
+fn test_gzip_round_trip_and_determinism() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  doc := cc_props(arena, "runcmd = [[echo, hello]]\nwrite_files = [{ path = /etc/x, content = \"a\\nb\\n\" }]\n")
+  err: str = ""
+  text := render_cloud_config(arena, doc, &err)
+  testing.expect(err.len == 0, err)
+  z := gzip_cloud_config(arena, text)
+  // gunzip gives the text back.
+  back := gzip.decompress(arena, z) catch {
+    testing.expect(false, "decompresses")
+    return
+  }
+  testing.expect(bytes.equal(back.value, text), back.value)
+  // The same text, the same bytes: no file name (FLG 0) and mtime 0.
+  testing.expect(bytes.equal(z, gzip_cloud_config(arena, text)), "deterministic")
+  testing.expect(z.len > 10 && z[0] == 0x1f && z[1] == 0x8b && z[3] == 0, "a gzip member without FNAME")
+  testing.expect(z[4] == 0 && z[5] == 0 && z[6] == 0 && z[7] == 0, "mtime 0")
+  // A repetitive document shrinks.
+  big := make_table_val(arena)
+  rc := make_list_val(arena)
+  for i in 0..200 {
+    cmd := make_list_val(arena)
+    list_add(cmd, make_string_val(arena, "echo"))
+    list_add(cmd, make_string_val(arena, strings.format(arena, "line-{}", i)))
+    list_add(rc, cmd)
+  }
+  table_add(big, "runcmd", rc)
+  bt := render_cloud_config(arena, big, &err)
+  testing.expect(gzip_cloud_config(arena, bt).len * 4 < bt.len, "compresses")
+}
+
+fn test_compress_keeps_text_and_counts_gzip_bytes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // 200 near-identical lines: about 4 KB of text, a few hundred gzip bytes.
+  src := "name = gz\ninputs {\n  limit = 1KiB\n}\nresources {\n  vm {\n    kind = cloud.vm\n    user_data {\n      cloud_config { runcmd = [[echo, \"${each.key}\"]], write_files = [{ path = /x, content = \"__BODY__\" }] }\n      max_bytes = \"${input.limit}\"\n      compress = gzip\n    }\n    for_each = { a = 1 }\n  }\n}\n"
+  b := strings.Builder{ arena: arena }
+  for i in 0..200 { strings.push(&b, strings.format(arena, "line number {} of the same file\\n", i)) }
+  src = strings.replace(arena, src, "__BODY__", strings.bytes(&b))
+  no_live: []ResourceOutputsEntry
+  ev := cc_stack_eval(arena, src, no_live, true, false, "vm[a]")
+  // Under 1 KiB compressed, though the text is far longer: the value stays text.
+  testing.expect(ev.ok, ev.error)
+  ud := dcf.get(ev.value, "user_data")
+  testing.expect(dcf.kind(ud) == .String && bytes.starts_with(ud.text, "#cloud-config\n") && ud.text.len > 4000, "readable text")
+  // Masked (plans, state): the same readable text.
+  mv := cc_stack_eval(arena, src, no_live, true, true, "vm[a]")
+  testing.expect(mv.ok && bytes.equal(dcf.get(mv.value, "user_data").text, ud.text), "masked is text too")
+  // Over the limit compressed: the message says both sizes.
+  small := strings.replace(arena, src, "limit = 1KiB", "limit = 100")
+  e2 := cc_stack_eval(arena, small, no_live, true, false, "vm[a]")
+  testing.expect(!e2.ok && bytes.contains(e2.error, "gzip-compressed, over its max_bytes (100 bytes)"), e2.error)
+  // Without compress the text itself counts, and 1 KiB is too little.
+  plain := strings.replace(arena, src, "      compress = gzip\n", "")
+  e3 := cc_stack_eval(arena, plain, no_live, true, false, "vm[a]")
+  testing.expect(!e3.ok && bytes.contains(e3.error, "over its max_bytes (1024 bytes)") && !bytes.contains(e3.error, "gzip"), e3.error)
+  // Only gzip.
+  bad := strings.replace(arena, src, "compress = gzip", "compress = zstd")
+  e4 := cc_stack_eval(arena, bad, no_live, true, false, "vm[a]")
+  testing.expect(!e4.ok && bytes.contains(e4.error, "compress must be gzip"), e4.error)
+}
+
+fn test_compress_wire_props_and_provider_support() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  raw := cc_props(arena, "name = web\nuser_data { cloud_config { runcmd = [[echo, hi]] }, compress = gzip }\ntags = [a]\n")
+  keys := compressed_props(arena, raw)
+  testing.expect(keys.len == 1 && bytes.equal(keys[0], "user_data"), "user_data is compressed")
+  text := "#cloud-config\nruncmd:\n  - [echo, hi]\n"
+  ev := make_table_val(arena)
+  table_add(ev, "name", make_string_val(arena, "web"))
+  table_add(ev, "user_data", make_string_val(arena, text))
+  // To an HTTP provider: base64 of the gzip bytes, named in binary_props.
+  wire := wire_props(arena, ev, keys, true)
+  b64 := dcf.get(wire, "user_data").text
+  z := base64.decode(arena, b64) catch {
+    testing.expect(false, "base64")
+    return
+  }
+  back := gzip.decompress(arena, z) catch {
+    testing.expect(false, "gzip")
+    return
+  }
+  testing.expect(bytes.equal(back.value, text), back.value)
+  testing.expect(bytes.equal(dcf.get(wire, "name").text, "web") && bytes.equal(dcf.get(ev, "user_data").text, text), "the rest kept, the evaluated props untouched")
+  body := provider_request_body_binary(arena, "/srv", "web", "aws.ec2_instance", "", wire, nil, keys)
+  testing.expect(bytes.contains(body, "\"binary_props\":[\"user_data\"]") && bytes.contains(body, b64), body)
+  testing.expect(!bytes.contains(provider_request_body(arena, "/srv", "web", "x.vm", "", ev, nil), "binary_props"), "none without compress")
+  // To local.file: the bytes themselves.
+  testing.expect(bytes.equal(dcf.get(wire_props(arena, ev, keys, false), "user_data").text, z), "raw bytes")
+
+  // DigitalOcean declares no binary props: refused, naming the provider.
+  bins := parse_provider_binary(arena, "{\"binary\":{\"aws.ec2_instance\":[\"user_data\"],\"x\":3}}")
+  testing.expect(bins.len == 1 && bytes.equal(bins[0].kind, "aws.ec2_instance"), "one binary prop")
+  provs := array.make_borrowing<ProviderSpec>(arena)
+  array.push(&provs, ProviderSpec{ kind: "http", name: "digitalocean", info_read: true, limits: parse_provider_limits(arena, "{\"limits\":{\"do.droplet\":{\"user_data\":{\"max_bytes\":65536}}}}") })
+  array.push(&provs, ProviderSpec{ kind: "http", name: "aws", info_read: true, binary_props: bins, limits: parse_provider_limits(arena, "{\"limits\":{\"aws.ec2_instance\":{\"user_data\":{\"max_bytes\":300}}}}") })
+  array.push(&provs, ProviderSpec{ kind: "http", name: "later" })
+  stack := StackSpec{ name: "s", providers: provs.items }
+  do_spec := ResourceSpec{ address: "web", kind: "do.droplet", provider_name: "digitalocean", props: raw }
+  e := check_prop_limits(arena, &stack, &do_spec, ev)
+  testing.expect(bytes.contains(e, "resource 'web' (do.droplet): user_data has compress = gzip, but the digitalocean provider takes user_data only as text"), e)
+  // Not asked yet (a plan without a refresh): not refused here.
+  later := ResourceSpec{ address: "web", kind: "do.droplet", provider_name: "later", props: raw }
+  testing.expect(check_prop_limits(arena, &stack, &later, ev).len == 0, "unknown until the provider is asked")
+  // AWS takes it, and its limit counts the gzip bytes: text over 300 bytes passes...
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "#cloud-config\nruncmd:\n")
+  for i in 0..40 { strings.push(&b, strings.format(arena, "  - [echo, same-line-{}]\n", i % 4)) }
+  long_t := make_table_val(arena)
+  table_add(long_t, "user_data", make_string_val(arena, strings.bytes(&b)))
+  aws := ResourceSpec{ address: "conn", kind: "aws.ec2_instance", provider_name: "aws", props: raw }
+  testing.expect(strings.bytes(&b).len > 300, "the text is over the limit")
+  testing.expect(check_prop_limits(arena, &stack, &aws, long_t).len == 0, check_prop_limits(arena, &stack, &aws, long_t))
+  // ...and uncompressed, the same text is refused.
+  plain := cc_props(arena, "user_data { cloud_config { runcmd = [] } }\n")
+  aws_plain := ResourceSpec{ address: "conn", kind: "aws.ec2_instance", provider_name: "aws", props: plain }
+  ep := check_prop_limits(arena, &stack, &aws_plain, long_t)
+  testing.expect(bytes.contains(ep, "user_data is ") && bytes.contains(ep, "accepts at most 300 bytes") && !bytes.contains(ep, "gzip"), ep)
+  // Compressed and still too big: the gzip size is what is reported.
+  noisy := strings.Builder{ arena: arena }
+  for i in 0..400 { strings.push(&noisy, strings.format(arena, "{}-{}\n", i * 7919, i * 104729)) }
+  nt := make_table_val(arena)
+  table_add(nt, "user_data", make_string_val(arena, strings.bytes(&noisy)))
+  en := check_prop_limits(arena, &stack, &aws, nt)
+  testing.expect(bytes.contains(en, "bytes gzip-compressed; the aws provider accepts at most 300 bytes"), en)
+  // local.file takes content as bytes; another local kind does not.
+  lraw := cc_props(arena, "content { cloud_config { a = 1 }, compress = gzip }\n")
+  lf := ResourceSpec{ address: "f", kind: "local.file", provider_name: "local", props: lraw }
+  testing.expect(check_prop_limits(arena, &stack, &lf, ev).len == 0, "local.file")
+  lt := ResourceSpec{ address: "t", kind: "local.template_dcf", provider_name: "local", props: lraw }
+  testing.expect(bytes.contains(check_prop_limits(arena, &stack, &lt, ev), "the local provider takes content only as text"), "template_dcf")
+  // Only a whole prop.
+  nested := cc_props(arena, "meta { inner { cloud_config { a = 1 }, compress = gzip } }\n")
+  ns := ResourceSpec{ address: "n", kind: "x.vm", provider_name: "later", props: nested }
+  testing.expect(bytes.contains(check_prop_limits(arena, &stack, &ns, ev), "meta.inner: compress works only on a whole prop"), check_prop_limits(arena, &stack, &ns, ev))
+}
+

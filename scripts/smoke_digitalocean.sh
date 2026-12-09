@@ -485,6 +485,51 @@ must_apply "worker user_data change"
 [[ "$(py "'$WORKER_OLD' in s['droplets']")" == False ]] || fail "the old worker was not deleted"
 [[ "$(py '[len(d["user_data"]) for d in s["droplets"].values() if d["name"]=="access-nyc3-connector-a"][0]')" == "${#UD_WORKER}" ]] || fail "the 60 KiB worker user_data did not reach the API whole"
 idempotent "after the worker replacement"
+# Over 64 KiB, the limit the plugin declares in /info stops the plan, and
+# the plugin refuses it at create too.
+UD_WORKER_OK="$UD_WORKER"
+UD_WORKER="#cloud-config
+#$(printf '%66000s' '' | tr ' ' x)"
+set_vars
+out="$(plan 2>&1)" && { echo "$out" >&2; fail "plan accepted a 64 KiB+ user_data"; }
+grep -F "resource 'worker' (do.droplet): user_data is 66015 bytes; the" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the user_data limit error"; }
+grep -F "accepts at most 65536 bytes" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the user_data limit error lacks the limit"; }
+grep -F "xxxxxxxx" >/dev/null <<<"$out" && fail "the limit error printed user_data"
+python3 -c 'import json; print(json.dumps({"address": "big", "kind": "do.droplet", "props": {"name": "big", "region": "nyc3", "size": "s-1vcpu-1gb", "image": "ubuntu-24-04-x64", "token": "t", "user_data": "x" * 65537}}))' >"$TMP/big_ud.json"
+code="$("$REAL_CURL" -s -o "$TMP/big_ud.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary @"$TMP/big_ud.json" "$PROVIDER_URL/create")"
+[[ "$code" == 400 ]] || fail "a 64 KiB+ user_data create got HTTP $code, not 400: $(cat "$TMP/big_ud.out")"
+grep -F 'DigitalOcean accepts at most 65536 bytes' "$TMP/big_ud.out" >/dev/null || fail "the plugin's user_data limit error: $(cat "$TMP/big_ud.out")"
+UD_WORKER="$UD_WORKER_OK"
+set_vars
+idempotent "after the refused user_data"
+# compress = gzip: DigitalOcean takes user_data as text, so the plugin
+# declares no binary props and dam refuses it at plan time; the plugin refuses
+# a request that names one anyway.
+mkdir -p "$TMP/gz"
+cat >"$TMP/gz/stack.dcf" <<EOF
+name = do-gzip
+providers {
+  do = "$PROVIDER_URL"
+}
+resources {
+  gz {
+    kind = do.droplet
+    token = "do-test-token"
+    name = gz
+    region = nyc3
+    size = s-1vcpu-1gb
+    image = "ubuntu-24-04-x64"
+    user_data { cloud_config { runcmd = [[echo, hi]] }, compress = gzip }
+  }
+}
+EOF
+rc=0
+out="$("$DAM" plan "$TMP/gz/stack.dcf" --state "$TMP/gz/state.db" 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] || { echo "$out" >&2; fail "plan accepted compress = gzip on a droplet"; }
+grep -F "resource 'gz' (do.droplet): user_data has compress = gzip, but the do provider takes user_data only as text" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the compress refusal"; }
+code="$("$REAL_CURL" -s -o "$TMP/gz.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary '{"address":"gz","kind":"do.droplet","props":{"name":"gz","region":"nyc3","size":"s-1vcpu-1gb","image":"ubuntu-24-04-x64","token":"t","user_data":"H4sIAAAAAAAC/w=="},"binary_props":["user_data"]}' "$PROVIDER_URL/create")"
+[[ "$code" == 400 ]] || fail "a binary user_data create got HTTP $code, not 400: $(cat "$TMP/gz.out")"
+grep -F 'takes no binary props' "$TMP/gz.out" >/dev/null || fail "the plugin's binary refusal: $(cat "$TMP/gz.out")"
 
 echo "==> 4. a size change needs allow_resize"
 WEB_SIZE=s-2vcpu-4gb

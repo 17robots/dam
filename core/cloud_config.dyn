@@ -1,0 +1,737 @@
+// Cloud-init user data written as DCF data.
+//
+// A prop value that is a table whose keys are `cloud_config` and, optionally,
+// `max_bytes` is a cloud-config document:
+//
+//   user_data {
+//     cloud_config = [$locals.cloud_head, { runcmd = [[systemctl, daemon-reload]] }]
+//     max_bytes = 64KiB
+//   }
+//
+// It is evaluated like any other prop value: its `${...}` tokens resolve,
+// whole-value tokens keep their type (a list input is a YAML sequence), and
+// sensitive or ephemeral values stay masked wherever dam masks them (plans,
+// state). Then it is rendered as text, `#cloud-config`, a newline and the
+// document as block YAML (yaml_emit_document), so a provider receives a plain
+// string. A list of tables is merged in order first (merge_cloud_fragments):
+// tables merge by key, lists append, and a later scalar replaces an earlier
+// one. `max_bytes` (a size such as 64KiB, or a number of bytes) fails the
+// evaluation when the rendered text is longer and known.
+//
+// `compress = gzip` compresses the document for the provider only: plans,
+// state and diffs keep the readable text (or its masked form), and the
+// request to the provider carries the gzip bytes (base64 in the JSON body,
+// named in `binary_props`; local.file writes them as they are). The gzip
+// member has no file name and a zero mtime, so the same text always gives
+// the same bytes. `max_bytes` and a provider's limit then count the gzip
+// bytes, and only a provider that declares the prop binary (`binary` in its
+// GET /info) takes it; see compressed_props and wire_props.
+//
+// The YAML emitter quotes every scalar that a YAML 1.1 or 1.2 reader (PyYAML,
+// which cloud-init uses, included) could read as anything but that string:
+// numbers, booleans, null, timestamps, indicators, `: ` and ` #`. Multi-line
+// strings become literal block scalars (`|`, with the chomping and
+// indentation indicators they need); text with control or other unprintable
+// characters is double-quoted with escapes. Keys keep the order they are
+// written in, and the same document always renders to the same text.
+
+use "core/bytes"
+use "core/unicode/utf8"
+use gzip "heap/compress/gzip"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub const CloudConfigKey: str = "cloud_config"
+pub const CloudConfigMaxBytesKey: str = "max_bytes"
+pub const CloudConfigHeader: str = "#cloud-config\n"
+pub const CloudConfigCompressKey: str = "compress"
+// The deflate level of `compress = gzip` (fixed: other levels give other bytes).
+const CloudConfigGzipLevel: i32 = 9
+
+/// Whether `v` is a cloud-config value: a table with a `cloud_config` member
+/// and no other member but `max_bytes` and `compress`.
+pub fn is_cloud_config_table(v: *const dcf.Value) bool {
+  if dcf.kind(v) != .Table { return false }
+  has := false
+  c := v.first
+  for c != nil {
+    if bytes.equal(c.key, CloudConfigKey) {
+      has = true
+    } else if !bytes.equal(c.key, CloudConfigMaxBytesKey) && !bytes.equal(c.key, CloudConfigCompressKey) {
+      return false
+    }
+    c = c.next
+  }
+  return has
+}
+
+fn yaml_kind_name(v: *const dcf.Value) str {
+  case dcf.kind(v) {
+    .String => return "string"
+    .Integer => return "integer"
+    .Float => return "float"
+    .Bool => return "bool"
+    .Duration => return "duration"
+    .Size => return "size"
+    .List => return "list"
+    .Table => return "table"
+    _ => return "missing value"
+  }
+}
+
+fn cc_path(arena: *mem.Arena, prefix: str, key: str) str {
+  if prefix.len == 0 { return key }
+  return strings.format(arena, "{}.{}", prefix, key)
+}
+
+fn cc_member(tbl: *dcf.Value, key: str) *dcf.Value {
+  c := tbl.first
+  for c != nil {
+    if bytes.equal(c.key, key) { return c }
+    c = c.next
+  }
+  return nil
+}
+
+fn is_container(v: *const dcf.Value) bool {
+  return dcf.kind(v) == .Table || dcf.kind(v) == .List
+}
+
+// Merges `overlay` (fragment `n`) into the table `base` in place.
+fn merge_cloud_table(arena: *mem.Arena, base: *dcf.Value, overlay: *const dcf.Value, path: str, n: usize) str {
+  m := overlay.first
+  for m != nil {
+    p := cc_path(arena, path, m.key)
+    existing := cc_member(base, m.key)
+    if existing == nil {
+      table_add(base, m.key, clone_dcf_node(arena, m))
+    } else if dcf.kind(existing) == .Table && dcf.kind(m) == .Table {
+      err := merge_cloud_table(arena, existing, m, p, n)
+      if err.len > 0 { return err }
+    } else if dcf.kind(existing) == .List && dcf.kind(m) == .List {
+      it := m.first
+      for it != nil {
+        list_add(existing, clone_dcf_node(arena, it))
+        it = it.next
+      }
+    } else if is_container(existing) || is_container(m) {
+      return strings.format(arena, "'{}' is a {} in an earlier fragment and a {} in fragment {}", p, yaml_kind_name(existing), yaml_kind_name(m), n)
+    } else {
+      repl := clone_dcf_node(arena, m)
+      saved_next := existing.next
+      saved_key := existing.key
+      existing.* = repl.*
+      existing.next = saved_next
+      existing.key = saved_key
+    }
+    m = m.next
+  }
+  return ""
+}
+
+/// The document `doc` stands for: a table as it is, or a list of tables
+/// (fragments) merged in order. Tables merge by key, lists append, and a
+/// later scalar replaces an earlier one; a key that is a table or list in one
+/// fragment and something else in another is an error (in `err`).
+pub fn merge_cloud_fragments(arena: *mem.Arena, doc: *const dcf.Value, err: *str) *const dcf.Value {
+  if dcf.kind(doc) == .Table { return doc }
+  if dcf.kind(doc) != .List {
+    err.* = strings.format(arena, "cloud_config must be a table or a list of tables (fragments merged in order), not a {}", yaml_kind_name(doc))
+    return doc
+  }
+  out := make_table_val(arena)
+  n: usize = 0
+  it := doc.first
+  for it != nil {
+    if dcf.kind(it) != .Table {
+      err.* = strings.format(arena, "cloud_config fragment {} is a {}, not a table", n, yaml_kind_name(it))
+      return doc
+    }
+    e := merge_cloud_table(arena, out, it, "", n)
+    if e.len > 0 {
+      err.* = strings.format(arena, "cloud_config fragments: {}", e)
+      return doc
+    }
+    n += 1
+    it = it.next
+  }
+  return out
+}
+
+/// The byte limit `max_bytes` names: a size (64KiB), a non-negative integer,
+/// or a string of digits. False when it is none of these.
+fn cloud_config_limit(v: *const dcf.Value, out: *u64) bool {
+  case dcf.kind(v) {
+    .Size => {
+      out.* = v.magnitude
+      return true
+    }
+    .Integer => {
+      if v.negative { return false }
+      out.* = v.magnitude
+      return true
+    }
+    .String => {
+      t := v.text
+      if t.len == 0 || t.len > 18 { return false }
+      n: u64 = 0
+      for c in t {
+        if c < '0' || c > '9' { return false }
+        n = n * 10 + (c - '0')
+      }
+      out.* = n
+      return true
+    }
+    _ => return false
+  }
+}
+
+/// Evaluates the cloud-config value `val` (see is_cloud_config_table) like
+/// any prop value, then renders it: the result is a string.
+pub fn eval_cloud_config(
+  arena: *mem.Arena,
+  val: *const dcf.Value,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  allow_unknown: bool,
+  mask_sensitive: bool,
+  secrets: u8,
+) EvalResult {
+  ev := eval_value_mode(arena, dcf.get(val, CloudConfigKey), inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+  if !ev.ok { return ev }
+  merr: str = ""
+  doc := merge_cloud_fragments(arena, ev.value, &merr)
+  if merr.len > 0 { return EvalResult{ ok: false, error: merr } }
+  rerr: str = ""
+  text := render_cloud_config(arena, doc, &rerr)
+  if rerr.len > 0 { return EvalResult{ ok: false, error: strings.format(arena, "cloud_config: {}", rerr) } }
+  cerr: str = ""
+  compressed := cloud_config_compresses(val, &cerr)
+  if cerr.len > 0 { return EvalResult{ ok: false, error: cerr } }
+  mx := dcf.get(val, CloudConfigMaxBytesKey)
+  if !dcf.is_missing(mx) {
+    mev := eval_value_mode(arena, mx, inputs, live_outputs, store, allow_unknown, false, secrets)
+    if !mev.ok { return mev }
+    limit: u64 = 0
+    if !mev.has_unknown {
+      if !cloud_config_limit(mev.value, &limit) {
+        return EvalResult{ ok: false, error: strings.format(arena, "cloud_config max_bytes must be a size (64KiB) or a number of bytes, not a {}", yaml_kind_name(mev.value)) }
+      }
+      // Only the real text counts: masked values and unknown ones have
+      // other lengths. A plan checks once everything is known; apply always.
+      // Compressed, the bytes the provider gets count.
+      if !ev.has_unknown && !mask_sensitive {
+        if compressed {
+          n := gzip_cloud_config(arena, text).len
+          if n > limit {
+            return EvalResult{
+              ok: false,
+              error: strings.format(arena, "cloud_config renders to {} bytes, {} gzip-compressed, over its max_bytes ({} bytes)", text.len, n, limit),
+            }
+          }
+        } else if text.len > limit {
+          return EvalResult{
+            ok: false,
+            error: strings.format(arena, "cloud_config renders to {} bytes, over its max_bytes ({} bytes)", text.len, limit),
+          }
+        }
+      }
+    }
+  }
+  return EvalResult{ value: make_string_val(arena, text), has_unknown: ev.has_unknown, has_sensitive: ev.has_sensitive, ok: true }
+}
+
+/// Whether the cloud-config value `val` says `compress = gzip`; any other
+/// `compress` is an error in `err`.
+pub fn cloud_config_compresses(val: *const dcf.Value, err: *str) bool {
+  c := dcf.get(val, CloudConfigCompressKey)
+  if dcf.is_missing(c) { return false }
+  if dcf.kind(c) == .String && bytes.equal(c.text, "gzip") { return true }
+  err.* = "cloud_config compress must be gzip (or left out)"
+  return false
+}
+
+/// `text` as one gzip member: no file name, mtime 0, deflate level 9, so
+/// the same text always gives the same bytes.
+pub fn gzip_cloud_config(arena: *mem.Arena, text: str) []u8 {
+  return gzip.compress(arena, text, CloudConfigGzipLevel)
+}
+
+/// The top-level props of the raw (unevaluated) `props` that are
+/// cloud-config values with `compress = gzip`.
+pub fn compressed_props(arena: *mem.Arena, props: *const dcf.Value) []str {
+  if dcf.kind(props) != .Table { return [] }
+  n: usize = 0
+  c := props.first
+  for c != nil {
+    e: str = ""
+    if is_cloud_config_table(c) && cloud_config_compresses(c, &e) { n += 1 }
+    c = c.next
+  }
+  if n == 0 { return [] }
+  out := mem.push_array<str>(arena, n)
+  i: usize = 0
+  c = props.first
+  for c != nil {
+    e: str = ""
+    if is_cloud_config_table(c) && cloud_config_compresses(c, &e) {
+      out[i] = c.key
+      i += 1
+    }
+    c = c.next
+  }
+  return out
+}
+
+/// The path of a cloud-config value with `compress` below the top level of
+/// the raw `props` ("" when there is none): only a whole prop can be sent
+/// compressed. Call it with depth 1 for `props`, whose own props are at 2.
+pub fn nested_compress_path(arena: *mem.Arena, v: *const dcf.Value, path: str, depth: usize) str {
+  k := dcf.kind(v)
+  if k != .Table && k != .List { return "" }
+  if depth > 2 && k == .Table && is_cloud_config_table(v) && !dcf.is_missing(dcf.get(v, CloudConfigCompressKey)) { return path }
+  c := v.first
+  i: usize = 0
+  for c != nil {
+    sub_path := path
+    if k == .Table {
+      if path.len == 0 { sub_path = c.key } else { sub_path = strings.format(arena, "{}.{}", path, c.key) }
+    } else {
+      sub_path = strings.format(arena, "{}[{}]", path, i)
+    }
+    found := nested_compress_path(arena, c, sub_path, depth + 1)
+    if found.len > 0 { return found }
+    c = c.next
+    i += 1
+  }
+  return ""
+}
+
+/// The evaluated `props` as a provider gets them: each of `keys` (see
+/// compressed_props) that holds a known string is replaced by its gzip
+/// bytes, base64-encoded when `as_base64` (for a JSON request body). The
+/// other props keep their values (the table entries are copies; their
+/// children are shared).
+pub fn wire_props(arena: *mem.Arena, props: *const dcf.Value, keys: []const str, as_base64: bool) *const dcf.Value {
+  if keys.len == 0 || dcf.kind(props) != .Table { return props }
+  out := make_table_val(arena)
+  c := props.first
+  for c != nil {
+    v := mem.push<dcf.Value>(arena)
+    v.* = c.*
+    if dcf.kind(c) == .String && !is_unresolved_text(c.text) {
+      for k in keys {
+        if bytes.equal(k, c.key) {
+          z := gzip_cloud_config(arena, c.text)
+          if as_base64 { v = make_string_val(arena, base64.encode(arena, z)) } else { v = make_string_val(arena, z) }
+          break
+        }
+      }
+    }
+    table_add(out, c.key, v)
+    c = c.next
+  }
+  return out
+}
+
+/// `#cloud-config`, a newline and `doc` as block YAML. Problems (text that
+/// is not UTF-8) are reported in `err`.
+pub fn render_cloud_config(arena: *mem.Arena, doc: *const dcf.Value, err: *str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, CloudConfigHeader)
+  yaml_emit_document(arena, &b, doc, err)
+  return strings.bytes(&b)
+}
+
+/// Appends `v` as a block YAML document (no `---`) to `b`.
+pub fn yaml_emit_document(arena: *mem.Arena, b: *strings.Builder, v: *const dcf.Value, err: *str) {
+  case dcf.kind(v) {
+    .Table => {
+      if v.count == 0 {
+        strings.push(b, "{}\n")
+      } else {
+        yaml_emit_map(arena, b, v, 0, false, err)
+      }
+    }
+    .List => {
+      if v.count == 0 {
+        strings.push(b, "[]\n")
+      } else {
+        yaml_emit_seq(arena, b, v, 0, false, err)
+      }
+    }
+    .String => {
+      // A top-level string stays on one line: a block scalar would need an
+      // indentation of its own.
+      strings.push(b, yaml_string(arena, v.text, false, true, err))
+      strings.push(b, "\n")
+    }
+    _ => {
+      strings.push(b, yaml_scalar(arena, v, false, err))
+      strings.push(b, "\n")
+    }
+  }
+}
+
+fn yaml_indent(b: *strings.Builder, n: usize) {
+  for _ in 0..n { strings.push_byte(b, ' ') }
+}
+
+// The members of `tbl`, each `key:` at `indent`. With `inline_first` the
+// first one continues a line that already holds a sequence dash.
+fn yaml_emit_map(arena: *mem.Arena, b: *strings.Builder, tbl: *const dcf.Value, indent: usize, inline_first: bool, err: *str) {
+  first := true
+  c := tbl.first
+  for c != nil {
+    if !(first && inline_first) { yaml_indent(b, indent) }
+    first = false
+    strings.push(b, yaml_string(arena, c.key, false, true, err))
+    strings.push(b, ":")
+    yaml_emit_node(arena, b, c, indent, err)
+    c = c.next
+  }
+}
+
+// The items of `list`, each `- ` at `indent`. With `inline_first` the first
+// one continues a line that already holds a sequence dash.
+fn yaml_emit_seq(arena: *mem.Arena, b: *strings.Builder, list: *const dcf.Value, indent: usize, inline_first: bool, err: *str) {
+  first := true
+  it := list.first
+  for it != nil {
+    if !(first && inline_first) { yaml_indent(b, indent) }
+    first = false
+    strings.push(b, "-")
+    yaml_emit_node(arena, b, it, indent, err)
+    it = it.next
+  }
+}
+
+// The node after `key:` or `-` (at column `indent`): a scalar on the same
+// line, a block scalar, or a nested collection two columns in. A list item of
+// a list that holds only one-line scalars is a flow sequence, `[a, b]`, the
+// shape of `runcmd` commands.
+fn yaml_emit_node(arena: *mem.Arena, b: *strings.Builder, v: *const dcf.Value, indent: usize, err: *str) {
+  is_item := v.key.len == 0
+  case dcf.kind(v) {
+    .Table => {
+      if v.count == 0 {
+        strings.push(b, " {}\n")
+      } else if is_item {
+        strings.push(b, " ")
+        yaml_emit_map(arena, b, v, indent + 2, true, err)
+      } else {
+        strings.push(b, "\n")
+        yaml_emit_map(arena, b, v, indent + 2, false, err)
+      }
+    }
+    .List => {
+      if v.count == 0 {
+        strings.push(b, " []\n")
+      } else if is_item && yaml_flow_ok(v) {
+        strings.push(b, " ")
+        strings.push(b, yaml_flow_seq(arena, v, err))
+        strings.push(b, "\n")
+      } else if is_item {
+        strings.push(b, " ")
+        yaml_emit_seq(arena, b, v, indent + 2, true, err)
+      } else {
+        strings.push(b, "\n")
+        yaml_emit_seq(arena, b, v, indent + 2, false, err)
+      }
+    }
+    .String => {
+      if yaml_block_ok(v.text) {
+        yaml_emit_block(b, v.text, indent + 2)
+      } else {
+        strings.push(b, " ")
+        strings.push(b, yaml_string(arena, v.text, false, true, err))
+        strings.push(b, "\n")
+      }
+    }
+    _ => {
+      strings.push(b, " ")
+      strings.push(b, yaml_scalar(arena, v, false, err))
+      strings.push(b, "\n")
+    }
+  }
+}
+
+fn yaml_flow_ok(list: *const dcf.Value) bool {
+  it := list.first
+  for it != nil {
+    if is_container(it) { return false }
+    if dcf.kind(it) == .String && bytes.contains(it.text, "\n") { return false }
+    it = it.next
+  }
+  return true
+}
+
+fn yaml_flow_seq(arena: *mem.Arena, list: *const dcf.Value, err: *str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "[")
+  it := list.first
+  first := true
+  for it != nil {
+    if !first { strings.push(&b, ", ") }
+    first = false
+    if dcf.kind(it) == .String {
+      strings.push(&b, yaml_string(arena, it.text, true, true, err))
+    } else {
+      strings.push(&b, yaml_scalar(arena, it, true, err))
+    }
+    it = it.next
+  }
+  strings.push(&b, "]")
+  return strings.bytes(&b)
+}
+
+/// A non-string scalar as YAML: integers and booleans plainly, floats in a
+/// form YAML 1.1 reads as a float, durations and sizes as strings.
+fn yaml_scalar(arena: *mem.Arena, v: *const dcf.Value, flow: bool, err: *str) str {
+  case dcf.kind(v) {
+    .String => return yaml_string(arena, v.text, flow, true, err)
+    .Integer => {
+      if v.negative { return strings.format(arena, "-{}", v.magnitude) }
+      return strings.format(arena, "{}", v.magnitude)
+    }
+    .Float => return yaml_float(arena, v.text)
+    .Bool => {
+      if v.boolean { return "true" }
+      return "false"
+    }
+    .Duration => return yaml_string(arena, v.text, flow, true, err)
+    .Size => return yaml_string(arena, v.text, flow, true, err)
+    _ => return "null"
+  }
+}
+
+// A float's text with a `.` and a signed exponent, as YAML 1.1 wants
+// (`1e3` is a string there; `1.0e+3` is a float in both versions).
+fn yaml_float(arena: *mem.Arena, t: str) str {
+  if t.len == 0 { return "0.0" }
+  e := t.len
+  for i in 0..t.len {
+    if t[i] == 'e' || t[i] == 'E' {
+      e = i
+      break
+    }
+  }
+  mant := t[..e]
+  if !bytes.contains(mant, ".") { mant = strings.format(arena, "{}.0", mant) }
+  if e == t.len { return mant }
+  exp := t[e + 1..]
+  if exp.len > 0 && (exp[0] == '+' || exp[0] == '-') { return strings.format(arena, "{}e{}", mant, exp) }
+  return strings.format(arena, "{}e+{}", mant, exp)
+}
+
+// Whether code point `cp` may appear as it is in a quoted or plain scalar:
+// printable, and not a YAML 1.1 line break (NEL, LS, PS) or a byte order mark.
+fn yaml_printable(cp: u32) bool {
+  if cp >= 0x20 && cp <= 0x7e { return true }
+  if cp < 0xa0 { return false }
+  if cp == 0x2028 || cp == 0x2029 || cp == 0xfeff { return false }
+  if cp <= 0xd7ff { return true }
+  if cp >= 0xe000 && cp <= 0xfffd { return true }
+  return cp >= 0x10000 && cp <= 0x10ffff
+}
+
+// Whether `s` holds anything but printable code points (and, when allowed,
+// tabs and newlines). Invalid UTF-8 counts as unprintable.
+fn yaml_has_unprintable(s: str, allow_tab: bool, allow_newline: bool) bool {
+  i: usize = 0
+  for i < s.len {
+    d := utf8.decode(s, i)
+    if !d.valid { return true }
+    cp := d.codepoint
+    if !yaml_printable(cp) {
+      if !(cp == '\t' && allow_tab) && !(cp == '\n' && allow_newline) { return true }
+    }
+    i += d.width
+  }
+  return false
+}
+
+fn yaml_indicator(c: u8) bool {
+  return c == '-' || c == '?' || c == ':' || c == ',' || c == '[' || c == ']' || c == '{' || c == '}' || c == '#' ||
+    c == '&' || c == '*' || c == '!' || c == '|' || c == '>' || c == '\'' || c == '"' || c == '%' || c == '@' || c == '`'
+}
+
+fn ascii_lower_equals(s: str, word: str) bool {
+  if s.len != word.len { return false }
+  for i in 0..s.len {
+    c := s[i]
+    if c >= 'A' && c <= 'Z' { c = c + 32 }
+    if c != word[i] { return false }
+  }
+  return true
+}
+
+fn is_digit(c: u8) bool {
+  return c >= '0' && c <= '9'
+}
+
+// Whether a YAML 1.1 or 1.2 reader could resolve the plain scalar `s` to
+// something other than a string (bool, null, int, float, timestamp, merge or
+// value key). Errs on the side of quoting: anything starting like a number.
+fn yaml_resolves_special(s: str) bool {
+  words: [12]str = ["true", "false", "yes", "no", "on", "off", "y", "n", "null", "~", "<<", "="]
+  for w in words {
+    if ascii_lower_equals(s, w) { return true }
+  }
+  c0 := s[0]
+  if is_digit(c0) || c0 == '.' { return true }
+  if (c0 == '+' || c0 == '-') && s.len > 1 && (is_digit(s[1]) || s[1] == '.') { return true }
+  return false
+}
+
+// Whether `s` (printable, one line) reads back as itself unquoted. In a flow
+// sequence (`flow`) the flow indicators end a plain scalar too.
+fn yaml_plain_ok(s: str, flow: bool) bool {
+  if s.len == 0 { return false }
+  c0 := s[0]
+  if c0 == ' ' || s[s.len - 1] == ' ' { return false }
+  if yaml_indicator(c0) {
+    // `-x` (an option such as --now) is plain; `-`, `- x` and every other
+    // indicator are not.
+    if c0 != '-' || s.len == 1 || s[1] == ' ' { return false }
+  }
+  if bytes.starts_with(s, "---") || bytes.starts_with(s, "...") { return false }
+  if yaml_resolves_special(s) { return false }
+  for i in 0..s.len {
+    c := s[i]
+    if c == ':' && (i + 1 == s.len || s[i + 1] == ' ') { return false }
+    if c == '#' && i > 0 && s[i - 1] == ' ' { return false }
+    if flow && (c == ',' || c == '[' || c == ']' || c == '{' || c == '}' || c == '?' || c == ':' || c == '#') { return false }
+  }
+  return true
+}
+
+fn yaml_hex(arena: *mem.Arena, b: *strings.Builder, prefix: str, cp: u32, width: usize) {
+  h := strings.format_u64_base(arena, cp, 16, true)
+  strings.push(b, prefix)
+  if h.len < width {
+    for _ in h.len..width { strings.push_byte(b, '0') }
+  }
+  strings.push(b, h)
+}
+
+// `s` as a double-quoted scalar: `\` and `"` escaped, every unprintable code
+// point as an escape. Invalid UTF-8 bytes become U+FFFD (the caller reports
+// them).
+fn yaml_double_quoted(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "\"")
+  i: usize = 0
+  for i < s.len {
+    d := utf8.decode(s, i)
+    cp := d.codepoint
+    if cp == '\\' {
+      strings.push(&b, "\\\\")
+    } else if cp == '"' {
+      strings.push(&b, "\\\"")
+    } else if cp == '\n' {
+      strings.push(&b, "\\n")
+    } else if cp == '\t' {
+      strings.push(&b, "\\t")
+    } else if cp == '\r' {
+      strings.push(&b, "\\r")
+    } else if cp == 0 {
+      strings.push(&b, "\\0")
+    } else if !d.valid {
+      strings.push(&b, "\\uFFFD")
+    } else if yaml_printable(cp) {
+      strings.push(&b, s[i..i + d.width])
+    } else if cp <= 0xff {
+      yaml_hex(arena, &b, "\\x", cp, 2)
+    } else {
+      yaml_hex(arena, &b, "\\u", cp, 4)
+    }
+    i += d.width
+  }
+  strings.push(&b, "\"")
+  return strings.bytes(&b)
+}
+
+fn yaml_single_quoted(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "'")
+  for c in s {
+    if c == '\'' {
+      strings.push(&b, "''")
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
+  strings.push(&b, "'")
+  return strings.bytes(&b)
+}
+
+/// `s` as a one-line YAML scalar: plain when it reads back as the same
+/// string, else single-quoted, else (unprintable characters, tabs, line
+/// breaks) double-quoted. `flow`: the scalar is an item of a flow sequence.
+/// With `report`, text that is not UTF-8 is an error in `err`.
+pub fn yaml_string(arena: *mem.Arena, s: str, flow: bool, report: bool, err: *str) str {
+  if !utf8.valid(s) && report && err.len == 0 {
+    err.* = "a string is not valid UTF-8 text, which YAML can't hold"
+  }
+  if yaml_has_unprintable(s, false, false) { return yaml_double_quoted(arena, s) }
+  if yaml_plain_ok(s, flow) { return s }
+  return yaml_single_quoted(arena, s)
+}
+
+// The text before the trailing newlines of `s`.
+fn yaml_trim_newlines(s: str) str {
+  e := s.len
+  for e > 0 && s[e - 1] == '\n' { e -= 1 }
+  return s[..e]
+}
+
+// Whether the multi-line string `s` can be a literal block scalar: it has a
+// line break and something before its trailing ones, and nothing that must
+// be escaped (tabs are fine).
+fn yaml_block_ok(s: str) bool {
+  if !bytes.contains(s, "\n") { return false }
+  if yaml_trim_newlines(s).len == 0 { return false }
+  return !yaml_has_unprintable(s, true, true)
+}
+
+// `s` as a literal block scalar whose lines are at column `indent`: ` |`, an
+// indentation indicator when the first line that holds anything starts with
+// a space or a tab, the chomping indicator for its trailing newlines (`-` none, `+`
+// more than one), then the lines.
+fn yaml_emit_block(b: *strings.Builder, s: str, indent: usize) {
+  body := yaml_trim_newlines(s)
+  trailing := s.len - body.len
+  strings.push(b, " |")
+  first_char: u8 = 0
+  for c in body {
+    if c != '\n' {
+      first_char = c
+      break
+    }
+  }
+  // Leading whitespace would be taken for indentation (libyaml refuses a
+  // leading tab outright): say how deep the indentation is.
+  if first_char == ' ' || first_char == '\t' { strings.push(b, "2") }
+  if trailing == 0 { strings.push(b, "-") }
+  if trailing > 1 { strings.push(b, "+") }
+  strings.push(b, "\n")
+  start: usize = 0
+  for i in 0..body.len + 1 {
+    if i == body.len || body[i] == '\n' {
+      line := body[start..i]
+      if line.len > 0 {
+        yaml_indent(b, indent)
+        strings.push(b, line)
+      }
+      strings.push(b, "\n")
+      start = i + 1
+    }
+  }
+  if trailing > 1 {
+    for _ in 1..trailing { strings.push(b, "\n") }
+  }
+}

@@ -1,0 +1,160 @@
+// Load-time text (include.dyn): file() verbatim, template() with live
+// tokens, paths relative to the DCF file that holds them, confinement to the
+// project root, and `${locals.NAME}`.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+const IncScript: str = "#!/bin/sh\nset -eu\nasset=\"${tool}-${version}.tar.gz\" # shell, not dam\necho $${PID} '\"\"\"' \\\\ \\t ${ref.not.a.token}\n"
+
+fn inc_write(p: str, text: str) {
+  fs.write_all(p, text) catch { testing.expect(false, p) }
+}
+
+// A project: <root>/.git, <root>/stacks/app/stack.dcf, <root>/stacks/lib/...
+fn inc_project(arena: *mem.Arena, name: str) str {
+  root := strings.format(arena, "/tmp/dam-include-test-{}", name)
+  fs.remove_tree_in(arena, root) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/.git", root)) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/stacks/app", root)) catch {}
+  fs.make_directory_all(strings.format(arena, "{}/stacks/lib/parts", root)) catch {}
+  inc_write(strings.format(arena, "{}/stacks/lib/parts/run.sh", root), IncScript)
+  inc_write(strings.format(arena, "{}/stacks/lib/parts/inner.txt", root), "inner ${x}\n")
+  inc_write(strings.format(arena, "{}/stacks/lib/parts/env.tpl", root), "NAME=${input.who}\nLIT=$${HOME}\n${file('inner.txt')}")
+  inc_write(strings.format(arena, "{}/outside.txt", root), "top of the project\n")
+  inc_write(
+    strings.format(arena, "{}/stacks/lib/frag.dcf", root),
+    "script = \"${file('parts/run.sh')}\"\nenv = \"${template('parts/env.tpl')}\"\nboth = \"a ${file(\\\"parts/inner.txt\\\")} b $${file('parts/run.sh')}\"\n",
+  )
+  return root
+}
+
+fn inc_load(arena: *mem.Arena, root: str, stack_src: str) StackLoadResult {
+  p := strings.format(arena, "{}/stacks/app/stack.dcf", root)
+  inc_write(p, stack_src)
+  return load_stack_file(arena, p)
+}
+
+fn inc_eval_prop(arena: *mem.Arena, loaded: *const StackLoadResult, key: str) str {
+  in_res := resolve_inputs(arena, &loaded.stack, [], nil)
+  testing.expect(in_res.ok, in_res.error)
+  no_live: []ResourceOutputsEntry
+  ev := eval_value(arena, loaded.stack.resources[0].props, in_res.inputs, no_live, nil, true, false)
+  testing.expect(ev.ok, ev.error)
+  return dcf.get(ev.value, key).text
+}
+
+const IncStack: str = "name = inc\ninputs {\n  who = world\n}\nlocals {\n  use ../lib/frag.dcf\n}\nresources {\n  f {\n    kind = cloud.vm\n    script = $locals.script\n    env = $locals.env\n    both = $locals.both\n    own = \"${file('../lib/parts/inner.txt')}\"\n  }\n}\n"
+
+fn test_file_is_verbatim_and_relative_to_its_dcf_file() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  root := inc_project(arena, "verbatim")
+  loaded := inc_load(arena, root, IncStack)
+  testing.expect(loaded.ok, loaded.error)
+  // Every byte of the script, shell ${...} and all, after evaluation.
+  got := inc_eval_prop(arena, &loaded, "script")
+  testing.expect(bytes.equal(got, IncScript), got)
+  // Not tokens: no reference, no dependency.
+  testing.expect(extract_resource_refs(arena, loaded.stack.resources[0].props).len == 0, "no refs from file text")
+  // Relative to the stack file for the stack's own token.
+  testing.expect(bytes.equal(inc_eval_prop(arena, &loaded, "own"), "inner ${x}\n"), "own")
+  // Inside other text; an escaped token stays text.
+  both := inc_eval_prop(arena, &loaded, "both")
+  testing.expect(bytes.equal(both, "a inner ${x}\n b ${file('parts/run.sh')}"), both)
+}
+
+fn test_template_tokens_are_live() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  root := inc_project(arena, "template")
+  loaded := inc_load(arena, root, IncStack)
+  testing.expect(loaded.ok, loaded.error)
+  env := inc_eval_prop(arena, &loaded, "env")
+  testing.expect(bytes.equal(env, "NAME=world\nLIT=${HOME}\ninner ${x}\n"), env)
+}
+
+fn test_include_paths_stay_in_the_project() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  root := inc_project(arena, "confine")
+  cases: [6]str = [
+    "${file('../../../../etc/passwd')}",
+    "${file('/etc/passwd')}",
+    "${file('~/x')}",
+    "${file('../lib/parts/missing.sh')}",
+    "${file('../lib/parts')}",
+    "${template('../lib/parts/env.tpl', 1)}",
+  ]
+  wants: [6]str = ["is outside the project root", "must be relative", "must be relative", "cannot read", "not a regular file", "malformed"]
+  for i in 0..cases.len {
+    src := strings.format(arena, "name = c\nresources {{\n  f {{\n    kind = cloud.vm\n    x = \"{}\"\n  }}\n}}\n", cases[i])
+    l := inc_load(arena, root, src)
+    testing.expect(!l.ok, strings.format(arena, "{} is refused", cases[i]))
+    testing.expect(bytes.contains(l.error, wants[i]) && bytes.contains(l.error, "resources.f.x"), l.error)
+  }
+  // Up to the project root is fine.
+  ok_src := "name = c\nresources {\n  f {\n    kind = cloud.vm\n    x = \"${file('../../outside.txt')}\"\n  }\n}\n"
+  l := inc_load(arena, root, ok_src)
+  testing.expect(l.ok, l.error)
+  // A symbolic link, even to a file inside the root, is refused.
+  fs.symbolic_link(strings.format(arena, "{}/outside.txt", root), strings.format(arena, "{}/stacks/lib/parts/link.txt", root)) catch {}
+  ln := inc_load(arena, root, "name = c\nresources {\n  f {\n    kind = cloud.vm\n    x = \"${file('../lib/parts/link.txt')}\"\n  }\n}\n")
+  testing.expect(!ln.ok && bytes.contains(ln.error, "symbolic link"), ln.error)
+  // Not UTF-8.
+  inc_write(strings.format(arena, "{}/stacks/lib/parts/bin.dat", root), "\xff\xfe")
+  bn := inc_load(arena, root, "name = c\nresources {\n  f {\n    kind = cloud.vm\n    x = \"${file('../lib/parts/bin.dat')}\"\n  }\n}\n")
+  testing.expect(!bn.ok && bytes.contains(bn.error, "not UTF-8 text"), bn.error)
+}
+
+fn test_included_text_changes_the_stack_hash() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  root := inc_project(arena, "hash")
+  a := inc_load(arena, root, IncStack)
+  testing.expect(a.ok, a.error)
+  inc_write(strings.format(arena, "{}/stacks/lib/parts/run.sh", root), "#!/bin/sh\necho changed\n")
+  b := inc_load(arena, root, IncStack)
+  testing.expect(b.ok, b.error)
+  testing.expect(!bytes.equal(a.stack.stack_hash, b.stack.stack_hash), "a part's change is a stack change")
+}
+
+fn test_locals_in_text() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = l\ninputs {\n  t = \"03:30\"\n}\nlocals {\n  reboot = \"${input.t}\"\n  port = 9100\n  nested { a = \"x-${locals.reboot}\" }\n  pkgs = [a, b]\n}\nresources {\n  f {\n    kind = cloud.vm\n    content = \"Reboot-Time \\\"${locals.reboot}\\\";\\nport=${locals.port} ${locals.nested.a} $${locals.reboot}\\n\"\n    pkgs = \"${locals.pkgs}\"\n  }\n}\n"
+  l := parse_stack_source(arena, src, "l.dcf")
+  testing.expect(l.ok, l.error)
+  in_res := resolve_inputs(arena, &l.stack, [], nil)
+  no_live: []ResourceOutputsEntry
+  ev := eval_value(arena, l.stack.resources[0].props, in_res.inputs, no_live, nil, true, false)
+  testing.expect(ev.ok, ev.error)
+  c := dcf.get(ev.value, "content").text
+  testing.expect(bytes.equal(c, "Reboot-Time \"03:30\";\nport=9100 x-03:30 ${locals.reboot}\n"), c)
+  testing.expect(dcf.kind(dcf.get(ev.value, "pkgs")) == .List, "a whole value keeps its type")
+  bad := parse_stack_source(arena, "name = l\nresources {\n  f {\n    kind = cloud.vm\n    x = \"${locals.nope}\"\n  }\n}\n", "l.dcf")
+  testing.expect(!bad.ok && bytes.contains(bad.error, "resources.f.x: ${locals.nope}: no such local"), bad.error)
+  loop := parse_stack_source(arena, "name = l\nlocals {\n  a = \"${locals.b}\"\n  b = \"${locals.a}\"\n}\nresources {\n  f {\n    kind = cloud.vm\n    x = \"${locals.a}\"\n  }\n}\n", "l.dcf")
+  testing.expect(!loop.ok && bytes.contains(loop.error, "nest more than"), loop.error)
+  tbl := parse_stack_source(arena, "name = l\nlocals {\n  t { a = 1 }\n}\nresources {\n  f {\n    kind = cloud.vm\n    x = \"in ${locals.t}\"\n  }\n}\n", "l.dcf")
+  testing.expect(!tbl.ok && bytes.contains(tbl.error, "only a whole value"), tbl.error)
+}
+
+fn test_load_time_tokens_outside_a_stack() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  no_inputs: []InputValue
+  no_live: []ResourceOutputsEntry
+  ev := eval_value(arena, make_string_val(arena, "${file('x')}"), no_inputs, no_live, nil, true, false)
+  testing.expect(!ev.ok && bytes.contains(ev.error, "replaced when the stack loads"), ev.error)
+  testing.expect(bytes.equal(anchor_include_tokens(arena, "a ${file('x')} $${file('y')} ${template(\"z\")}", 4), "a ${file@4('x')} $${file('y')} ${template@4(\"z\")}"), "anchoring")
+  c := parse_include_call("file@12( 'p/q' )")
+  testing.expect(!c.bad && c.idx == 12 && bytes.equal(c.path, "p/q"), "call")
+  testing.expect(parse_include_call("file@('p')").bad, "no index")
+  testing.expect(parse_include_call("file('p'").bad, "unclosed")
+  testing.expect(parse_include_call("filed('p')").name.len == 0, "another name")
+}

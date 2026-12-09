@@ -13,6 +13,7 @@ Reference inputs, secrets, and upstream resource outputs directly inside string 
 - `${ref.<resource>.<attr> ?? <fallback>}` — the reference, or the fallback while the resource is switched off (see [Fallbacks](#reference-fallbacks))
 - `${<cond> ? <then> : <else>}` — one of two values, picked by a bool (see [Conditionals](#list-values-and-conditionals))
 - `${each.index}`, `${each.key}`, `${each.value}` — dynamic expansion variables inside `count` / `for_each` resources
+- `${locals.<name>}` — a local's value inside a string, `${file('rel/path')}` — a file's text, verbatim, and `${template('rel/path')}` — a file's text with live tokens; all three are replaced when the stack loads (see [Cloud-init User Data](#cloud-init-user-data))
 
 A literal `${` is written `$${`: `"echo $${HOME}"` renders as `echo ${HOME}`, which keeps shell
 variables in `user_data` and templates intact. An escaped `$${ref.x.y}` is text, not a
@@ -413,6 +414,158 @@ Dam validates the dependency graph at plan time, rejects cycles, applies in topo
 ## Stack-Relative Paths
 
 All relative paths in `local.dir`, `local.file`, `local.template_dcf`, `local.exec` (`workdir`), and HTTP provider plugins (via the `base_dir` RPC field) resolve relative to the directory containing the `.dcf` stack file — so `dam apply infra/dev.dcf`, `cd infra && dam apply dev.dcf`, and `desk apply deploy/dev.dcf --with-infra` behave identically.
+
+## Cloud-init User Data
+
+A prop whose value is a table with a `cloud_config` key (and, optionally, `max_bytes` and
+`compress`) is
+rendered as a [cloud-config](https://cloudinit.readthedocs.io/en/latest/reference/examples.html)
+document: `#cloud-config`, a newline, then the table as YAML. Any prop can take one; the
+schemas accept it for `do.droplet` and `aws.ec2_instance` `user_data` and `local.file`
+`content`, and a kind without a schema takes it anywhere.
+
+```dcf
+inputs {
+  door_version = "0.6.0"
+  packages { type = list, default = [curl, "ca-certificates"] }
+}
+locals {
+  use ../lib/cloud/head.dcf        // defines locals.head; paths inside are relative to it
+  admin_key = "ssh-ed25519 AAAA... admin"
+}
+resources {
+  web {
+    kind = do.droplet
+    name = web
+    region = tor1
+    size = s-1vcpu-1gb
+    image = ubuntu-24-04-x64
+    user_data {
+      cloud_config = [
+        $locals.head
+        {
+          packages = "${input.packages}"
+          write_files = [
+            { path = /usr/local/sbin/install-release, permissions = "0755", content = "${file('parts/install.sh')}" }
+            { path = /etc/door/token, permissions = "0600", content = "${ref.conn.token}\n" }
+          ]
+          runcmd = [[/usr/local/sbin/install-release, door, "${input.door_version}"]]
+        }
+      ]
+      max_bytes = 64KiB
+    }
+    sensitive = [user_data]
+  }
+}
+```
+
+**Fragments.** `cloud_config` is a table, or a list of tables merged in order: tables merge
+key by key, lists append (so `users`, `write_files`, `runcmd` and `packages` from a shared head
+and a role-specific fragment end up in one list), and a later scalar replaces an earlier one.
+A key that is a list in one fragment and a table or scalar in another is an error that names
+the key. Shared fragments live in their own DCF files, pulled in with `use` (usually inside
+`locals`) and referenced as `$locals.name`. A `$locals.x` inside a used file is resolved after
+every `use`, so a shared fragment can name values (`$locals.admin_key`) each stack supplies
+differently.
+
+**Tokens and masking.** Tokens inside the table resolve like any prop's (`${input.*}`,
+`${ref.*}` with its DAG edge, `${secret.*}`, `${each.*}`), and a whole-value token keeps its
+type: `packages = "${input.packages}"` is a YAML list. The document is rendered after the
+tokens resolve, so substituted values are quoted correctly. A value marked sensitive or
+ephemeral makes the whole rendered prop sensitive, and plans and state hold the masked
+rendering (`<sensitive>`, `<ephemeral>`), never the value. Still mark the prop
+`sensitive = [user_data]` when it carries a secret: that keeps it out of plan diffs entirely.
+
+**The YAML.** The output is deterministic, in block style, two-space indented, keys in the
+order written. A string is plain when YAML 1.1 (what cloud-init's PyYAML reads) would read it
+back as the same string, single-quoted otherwise (`'0644'`, `'yes'`, `'30s'`, `'-1'`,
+`'a: b'`), and double-quoted with escapes when it holds a control character, or a tab or line break it can't write as a block. A
+multi-line string is a literal block (`|`, with `-`/`+` chomping and an indentation indicator
+when needed), so a script reads as written. A list of one-line scalars inside a list is
+written in flow style (`- [systemctl, enable, --now, door.service]`). DCF bools, integers and
+floats become YAML bools and numbers; durations and sizes become strings. A bare word that
+starts with `-` is a number in DCF, so write `"--now"`.
+
+**`max_bytes`.** With `max_bytes` (a size such as `64KiB`, a byte count, or a token resolving to
+either), plan and apply fail when the rendered document is bigger:
+`cloud_config renders to 70123 bytes, over its max_bytes (65536 bytes)`. The check runs once
+the document is known: a document that waits on an unknown `${ref.*}` is checked at apply.
+Providers may also declare a limit per prop (see `limits` under `GET /info` in
+[providers.md](providers.md#http-provider-protocol)); the DigitalOcean plugin declares 64 KiB
+for `do.droplet` `user_data`, so an oversized one fails at plan time even without `max_bytes`.
+The AWS plugin declares EC2's 16 KB (16384 bytes, counted before base64) for
+`aws.ec2_instance` `user_data`.
+
+**`compress = gzip`.** cloud-init reads gzip-compressed user data, which gets a large
+cloud-config under EC2's 16 KB:
+
+```dcf
+user_data {
+  cloud_config = $locals.connector_cloud_config
+  max_bytes = 16KiB      // counts the gzip bytes
+  compress = gzip
+}
+```
+
+Only the provider gets the gzip bytes. Plans, plan diffs and state keep the readable YAML
+(masked where it holds secrets), so a change still shows as a line diff. The gzip member
+has no file name and a zero mtime, so the same text always gives the same bytes. With
+`compress`, `max_bytes` and the provider's `limits` count the compressed bytes:
+`cloud_config renders to N bytes, M gzip-compressed, over its max_bytes (4096 bytes)`.
+Only a prop the provider takes as bytes may be compressed: it declares them as `binary` in
+`GET /info` ([providers.md](providers.md#http-provider-protocol)), and dam sends their
+base64 and names them in `binary_props`. The AWS plugin takes `aws.ec2_instance`
+`user_data` (EC2's API is base64 anyway), and `local.file` writes `content` as the gzip
+bytes. DigitalOcean's API takes `user_data` as a JSON string, so its plugin declares no binary
+props and dam refuses the plan: `resource 'web' (do.droplet): user_data has compress = gzip,
+but the do provider takes user_data only as text`. `compress` belongs on a whole prop; one
+nested inside another value is an error. A plan made without a refresh starts no provider,
+so it checks neither `limits` nor `binary`; the apply does.
+
+**Plan diffs.** A changed multi-line string that isn't sensitive is shown as a line diff:
+
+```
+  ~ web: update local.file (c70105ce -> ad838b95)
+      ~ content: 2 removed, 2 added (35 -> 35 lines)
+          @@ line 28
+          -       NAME=web
+          +       NAME=api
+```
+
+at most 200 diff lines, after which the rest are counted (`... 12 more diff lines`).
+
+### Including files: `file()` and `template()`
+
+Scripts and config files stay in their own files and are read when the stack loads:
+
+- `"${file('parts/install.sh')}"` is the file's text, **verbatim**: a `${...}` in it is text,
+  never a dam token, so shell `${var}` expansions need no escaping. A whole value that is only
+  the token becomes the file's text; inside a longer string the text is spliced in.
+- `"${template('parts/env.tpl')}"` is the file's text as stack text: its `${input.*}`,
+  `${ref.*}`, `${locals.*}` and other tokens are live, `$${` is a literal `${`, and it may use
+  `file()` and `template()` itself (relative to the template; at most 8 deep).
+
+The path is relative to the DCF file whose text holds the token (the stack, or the file it
+`use`s; a `$locals.*` reference that copies the value elsewhere keeps the original anchor). It
+must be a regular file inside the **project root**: the nearest directory above the stack that
+holds `.git` or `.jj`; outside a repository, the working directory if the stack is under it,
+else the stack's own directory. dam refuses absolute paths, `~`, `\`, paths that climb out of
+the root, symbolic links anywhere on the way, files over 4 MiB, and text that isn't UTF-8 or
+holds a NUL byte, so a stack can't read the runner's files into what it sends to a provider.
+An included file is part of the stack: changing it changes the stack hash (and so invalidates
+a saved plan), and its text is kept in state with the other props unless the prop is sensitive.
+
+### `${locals.NAME}`
+
+`${locals.NAME}` (also dotted: `${locals.door.version}`) puts a local's value into a string,
+which `$locals.NAME` can't do: `"Automatic-Reboot-Time \"${locals.reboot}\";\n"`. A token that
+is the whole value takes the local's value and type, including a list or table; inside longer
+text the local must be a scalar. A local may itself hold `${locals.*}` tokens (at most 8 deep)
+and other tokens, which resolve as usual afterwards, so a shared fragment can say
+`${locals.reboot}` and each stack sets `reboot = "${each.value}"` or `reboot = "04:00"`.
+
+`file()`, `template()` and `${locals.*}` are replaced while the stack loads, so they work in the
+stack and the DCF files it uses, but not in `--var` or `--vars-file` values.
 
 ## Lifecycle Guardrails
 

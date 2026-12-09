@@ -8,7 +8,10 @@
 #   1. apply: the instance gets its security groups, IMDSv2-only metadata, an
 #      encrypted root volume and a public IP; declared egress replaces AWS's
 #      allow-all rule (undeclared egress is left alone); the default group
-#      loses its rules; re-plan is clean
+#      loses its rules; re-plan is clean. Its user_data is a cloud-config
+#      sent `compress = gzip` (UserData is base64 of the gzip); a change diffs
+#      as text, and the same text uncompressed is over EC2's 16 KB, refused at
+#      plan time
 #   2. a rule added out of band is drift, and apply revokes it
 #   3. security_group_ids and metadata_options change in place; root_volume
 #      replaces the instance
@@ -142,6 +145,10 @@ resources {
     associate_public_ip = true
     metadata_options { http_put_response_hop_limit = $HOP }
     root_volume { size_gb = $ROOT_GB, type = gp3 }
+    user_data {
+      cloud_config { runcmd = [[echo, "launched by dam"]], write_files = [{ path = /etc/motd, content = "$MOTD" }] }
+      compress = gzip
+    }
     endpoint = "$API"
   }
 }
@@ -169,6 +176,9 @@ must_apply() {
 }
 
 echo "==> 1. apply: groups, IMDSv2, encrypted root volume, egress replaced, default group stripped"
+# A cloud-config of about 27 KB of repeated lines: over EC2's 16 KB as text, a few
+# hundred bytes as gzip (compress = gzip), which the plugin declares binary.
+MOTD="$(for i in $(seq 1 1000); do printf 'welcome to the dam smoke %s\\n' $((i % 7)); done)"
 write_stack
 must_apply "first apply"
 WEB="$(py '[c["params"]["GroupId"] for c in log if c["action"]=="AuthorizeSecurityGroupEgress"][0]')"
@@ -185,6 +195,11 @@ for want in "'ImageId': 'ami-ssm123'" "'NetworkInterface.1.SecurityGroupId.1': '
   grep -F -- "$want" >/dev/null <<<"$run" || fail "RunInstances lacks $want: $run"
 done
 grep -F "'SubnetId'" >/dev/null <<<"$run" && fail "RunInstances sent SubnetId next to a network interface: $run"
+# UserData is base64 of a gzip member (no name, mtime 0) holding the cloud-config.
+ud="$(py '" ".join(map(str, (lambda z: (lambda t: (z[:4].hex(), z[4:8].hex(), len(z), len(t), t.startswith("#cloud-config\n"), "launched by dam" in t, t.count("welcome to the dam smoke")))(__import__("gzip").decompress(z).decode()))(__import__("base64").b64decode(calls("RunInstances")[0]["UserData"]))))')"
+read -r ud_magic ud_mtime ud_gz ud_text ud_head ud_cmd ud_lines <<<"$ud"
+[[ "$ud_magic" == 1f8b0800 && "$ud_mtime" == 00000000 && "$ud_head" == True && "$ud_cmd" == True && "$ud_lines" == 1000 ]] || fail "UserData is not the gzip of the cloud-config: $ud"
+(( ud_text > 16384 && ud_gz < 16384 )) || fail "expected text over 16 KB and gzip under it: $ud"
 [[ "$(py 'calls("CreateVpc")[0].get("AmazonProvidedIpv6CidrBlock")')" == true ]] || fail "VPC without IPv6"
 [[ "$(py 'calls("ModifyVpcAttribute")[0].get("EnableDnsHostnames.Value")')" == true ]] || fail "DNS hostnames not enabled"
 [[ "$(py 'calls("CreateTags")[0]')" == *"'Tag.1.Value': 'main'"* ]] || fail "VPC Name tag not applied: $(py 'calls("CreateTags")')"
@@ -192,6 +207,19 @@ grep -F "'SubnetId'" >/dev/null <<<"$run" && fail "RunInstances sent SubnetId ne
 [[ "$(py 'sorted(k for c in calls("ModifySubnetAttribute") for k in c if k.endswith(".Value"))')" == "['AssignIpv6AddressOnCreation.Value', 'MapPublicIpOnLaunch.Value']" ]] || fail "subnet attributes"
 "$DAM" output app_private_ip | grep -E '10\.0\.1\.' >/dev/null || fail "private_ip output"
 idempotent "after the first apply"
+
+# A change plans as a readable line diff of the text (state keeps the text,
+# not the gzip), and replaces the instance.
+sed 's/launched by dam/launched again/' stack.dcf >changed.dcf
+out="$("$DAM" plan changed.dcf 2>&1)" || { echo "$out" >&2; fail "plan of a changed user_data"; }
+grep -F -- '-/+ app: replace aws.ec2_instance (user_data forces replacement)' >/dev/null <<<"$out" || { echo "$out" >&2; fail "user_data change is not a replacement"; }
+grep -E -- '^ +- +- \[echo, launched by dam\]$' >/dev/null <<<"$out" && grep -E -- '^ +\+ +- \[echo, launched again\]$' >/dev/null <<<"$out" || { echo "$out" >&2; fail "the user_data diff is not readable text"; }
+grep -F 'H4sI' >/dev/null <<<"$out" && fail "the plan shows gzip"
+# Without compress, the same text is over EC2's 16 KB: refused at plan time
+# (the plugin's GET /info limit), before anything is sent.
+sed 's/      compress = gzip//' stack.dcf >big.dcf
+out="$("$DAM" plan big.dcf 2>&1)" && { echo "$out" >&2; fail "plan accepted 16 KB+ user_data"; }
+grep -F "resource 'app' (aws.ec2_instance): user_data is " >/dev/null <<<"$out" && grep -F "accepts at most 16384 bytes" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the EC2 user_data limit error"; }
 
 echo "==> 2. a rule added out of band is drift; apply revokes it"
 curl -sS -X POST -d '{"dir": "ingress", "rule": "tcp|3389|3389|cidr|0.0.0.0/0"}' "$API/_sg/$WEB" >/dev/null

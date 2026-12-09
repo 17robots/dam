@@ -202,4 +202,144 @@ echo "==> 8. reverse-DAG destroy"
 "$DAM" state list --state "$STATE_DB" | grep 'State is empty.' >/dev/null
 "$DAM" history --state "$STATE_DB" | grep 'action=destroy' >/dev/null
 
+echo "==> 9. cloud-init user data: cloud_config, file(), template(), locals"
+CC="$TMP_DIR/cc"
+CC_DB="$TMP_DIR/cc-state.db"
+mkdir -p "$CC/lib/parts"
+# A part with shell expansions dam must leave alone, quotes, backslashes and a tab.
+cat > "$CC/lib/parts/install.sh" <<'SH'
+#!/bin/sh
+set -eu
+tool="$1"; version="$2"
+asset="${tool}-${version}-linux.tar.gz"   # not a dam token
+printf '%s\n' "${asset}" "$${PPID}" 'a\tb' "\"quoted\""
+	echo "tab-indented: ok"
+SH
+printf 'NAME=${input.name}\nREBOOT=${locals.reboot}\nLITERAL=$${HOME}\n' > "$CC/lib/parts/env.tpl"
+cat > "$CC/lib/head.dcf" <<'DCF'
+// Shared by every host; file() and template() paths are relative to this file.
+head {
+  package_update = true
+  timezone = "${input.tz}"
+  packages = "${input.packages}"
+  users = [
+    { name = admin, groups = [sudo], shell = "/bin/bash", sudo = "ALL=(ALL) NOPASSWD:ALL", ssh_authorized_keys = [$locals.admin_key] }
+  ]
+  write_files = [
+    { path = /usr/local/sbin/install-release, permissions = "0755", content = "${file('parts/install.sh')}" }
+    { path = /etc/host.env, permissions = "0644", content = "${template('parts/env.tpl')}" }
+    { path = /etc/apt/apt.conf.d/52reboot, content = "Unattended-Upgrade::Automatic-Reboot-Time \"${locals.reboot}\";\n" }
+  ]
+}
+DCF
+cat > "$CC/stack.dcf" <<'DCF'
+name = cc-smoke
+inputs {
+  tz = "America/Toronto"
+  name = web
+  version = "0.6.0"
+  packages { type = list, default = [curl, "ca-certificates"] }
+  limit = 64KiB
+}
+locals {
+  use lib/head.dcf
+  admin_key = "ssh-ed25519 AAAAC3Nza admin@example"
+  reboot = "04:00"
+}
+resources {
+  user_data {
+    kind = local.file
+    path = user-data.yaml
+    content {
+      cloud_config = [
+        $locals.head
+        {
+          users = [{ name = door, system = true, no_create_home = true }]
+          write_files = [{ path = /etc/token, permissions = "0600", content = "${secret.deploy_token}\n" }]
+          runcmd = [
+            [/usr/local/sbin/install-release, door, "${input.version}"]
+            [systemctl, enable, "--now", door.service]
+          ]
+        }
+      ]
+      max_bytes = "${input.limit}"
+    }
+    sensitive = [content]
+  }
+  public {
+    kind = local.file
+    path = public.yaml
+    content.cloud_config = [$locals.head, { runcmd = [[echo, "${input.name}"]] }]
+  }
+  // The same document gzip-compressed: plans and state keep the text.
+  packed {
+    kind = local.file
+    path = public.yaml.gz
+    content {
+      cloud_config = [$locals.head, { runcmd = [[echo, "${input.name}"]] }]
+      compress = gzip
+    }
+  }
+}
+DCF
+"$DAM" secret set deploy_token "tok-super-secret" --state "$CC_DB"
+"$DAM" validate "$CC/stack.dcf"
+"$DAM" apply "$CC/stack.dcf" --state "$CC_DB" > "$TMP_DIR/cc-apply.log"
+head -n 1 "$CC/user-data.yaml" | grep -qx '#cloud-config'
+grep -qF 'asset="${tool}-${version}-linux.tar.gz"   # not a dam token' "$CC/user-data.yaml"
+grep -qF 'NAME=web' "$CC/user-data.yaml"
+grep -qF 'LITERAL=${HOME}' "$CC/user-data.yaml"
+grep -qF 'Automatic-Reboot-Time "04:00";' "$CC/user-data.yaml"
+grep -qF 'tok-super-secret' "$CC/user-data.yaml"
+if python3 -c 'import yaml' 2>/dev/null; then
+  python3 - "$CC/user-data.yaml" "$CC/lib/parts/install.sh" <<'PY'
+import sys, yaml
+text, part = open(sys.argv[1]).read(), open(sys.argv[2]).read()
+doc = yaml.safe_load(text)
+assert doc["package_update"] is True and doc["timezone"] == "America/Toronto", doc
+assert doc["packages"] == ["curl", "ca-certificates"], doc["packages"]
+assert [u["name"] for u in doc["users"]] == ["admin", "door"], doc["users"]
+assert doc["users"][0]["ssh_authorized_keys"] == ["ssh-ed25519 AAAAC3Nza admin@example"]
+files = {f["path"]: f for f in doc["write_files"]}
+assert files["/usr/local/sbin/install-release"]["content"] == part, "file() part is not verbatim"
+assert files["/usr/local/sbin/install-release"]["permissions"] == "0755"
+assert files["/etc/host.env"]["content"] == "NAME=web\nREBOOT=04:00\nLITERAL=${HOME}\n"
+assert files["/etc/apt/apt.conf.d/52reboot"]["content"] == 'Unattended-Upgrade::Automatic-Reboot-Time "04:00";\n'
+assert files["/etc/token"]["content"] == "tok-super-secret\n"
+assert doc["runcmd"] == [["/usr/local/sbin/install-release", "door", "0.6.0"],
+                         ["systemctl", "enable", "--now", "door.service"]], doc["runcmd"]
+print("    user-data parses as YAML and matches")
+PY
+else
+  echo "    (python3 has no yaml module: structural checks only)"
+fi
+# The secret never reaches state or plan output; the public copy diffs by line.
+if "$DAM" state show user_data --state "$CC_DB" | grep 'tok-super-secret' >/dev/null; then
+  echo "secret value leaked into state show" >&2; exit 1
+fi
+# compress = gzip: the file is the gzip of the same text, and deterministic.
+[[ "$(od -An -tx1 -N4 "$CC/public.yaml.gz" | tr -d ' ')" == 1f8b0800 ]]
+gzip -dc "$CC/public.yaml.gz" | cmp - "$CC/public.yaml"
+"$DAM" plan "$CC/stack.dcf" --state "$CC_DB" | grep '0 create, 0 update, 0 drift, 0 destroy, 3 unchanged' >/dev/null
+"$DAM" plan "$CC/stack.dcf" --state "$CC_DB" --var name=api > "$TMP_DIR/cc-plan.log"
+grep -q 'content: 2 removed, 2 added (35 -> 35 lines)' "$TMP_DIR/cc-plan.log"
+[[ "$(grep -c 'content: 2 removed, 2 added (35 -> 35 lines)' "$TMP_DIR/cc-plan.log")" == 2 ]]
+grep -Eq '^ *- +NAME=web$' "$TMP_DIR/cc-plan.log"
+grep -Eq '^ *\+ +NAME=api$' "$TMP_DIR/cc-plan.log"
+grep -q 'content: <sensitive> -> <sensitive>' "$TMP_DIR/cc-plan.log"
+if grep 'tok-super-secret' "$TMP_DIR/cc-plan.log" >/dev/null; then
+  echo "secret value leaked into plan output" >&2; exit 1
+fi
+# max_bytes stops an oversized document; file() cannot leave the project root.
+if "$DAM" plan "$CC/stack.dcf" --state "$CC_DB" --var limit=100B > "$TMP_DIR/cc-limit.log" 2>&1; then
+  echo "max_bytes did not stop an oversized cloud-config" >&2; exit 1
+fi
+grep -q 'over its max_bytes (100 bytes)' "$TMP_DIR/cc-limit.log"
+sed 's|parts/install.sh|../../../etc/passwd|' "$CC/lib/head.dcf" > "$CC/lib/head.dcf.new"
+mv "$CC/lib/head.dcf.new" "$CC/lib/head.dcf"
+if "$DAM" validate "$CC/stack.dcf" > "$TMP_DIR/cc-escape.log" 2>&1; then
+  echo "file() read outside the project root" >&2; exit 1
+fi
+grep -q 'outside the project root' "$TMP_DIR/cc-escape.log"
+
 echo "DAM SMOKE TEST PASSED!"

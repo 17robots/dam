@@ -141,18 +141,172 @@ pub fn parse_provider_info(arena: *mem.Arena, body: str) []ReplaceRule {
 // Asks an `http` provider for its replacement rules (`GET /info`). Any failure
 // (unreachable, non-2xx, not JSON) means no rules.
 pub fn fetch_provider_info(arena: *mem.Arena, prov: *const ProviderSpec) []ReplaceRule {
-  none: []ReplaceRule
-  if !bytes.equal(prov.kind, "http") { return none }
+  return parse_provider_info(arena, fetch_provider_info_body(arena, prov))
+}
+
+// The body of an `http` provider's `GET /info`, or "" when it has none.
+pub fn fetch_provider_info_body(arena: *mem.Arena, prov: *const ProviderSpec) str {
+  if !bytes.equal(prov.kind, "http") { return "" }
   ep := parse_http_endpoint(prov.endpoint)
-  if !ep.ok { return none }
+  if !ep.ok { return "" }
   addr_str := strings.format(arena, "{}:{}", ep.host, ep.port)
-  sock_addr := socket.parse_ipv4(addr_str) catch { return none }
-  conn := net.connect_tcp_ipv4(&sock_addr) catch { return none }
+  sock_addr := socket.parse_ipv4(addr_str) catch { return "" }
+  conn := net.connect_tcp_ipv4(&sock_addr) catch { return "" }
   defer net.connection_close(&conn)
   target := strings.format(arena, "{}/info", ep.prefix)
-  resp := http.client_do_connection(arena, &conn, "GET", target, addr_str, "") catch { return none }
-  if resp.status < 200 || resp.status >= 300 { return none }
-  return parse_provider_info(arena, resp.body)
+  resp := http.client_do_connection(arena, &conn, "GET", target, addr_str, "") catch { return "" }
+  if resp.status < 200 || resp.status >= 300 { return "" }
+  return resp.body
+}
+
+// A provider's limit on one prop of one kind (`limits` in `GET /info`):
+//
+//   {"limits": {"do.droplet": {"user_data": {"max_bytes": 65536}}}}
+//
+// A plan (once the value is known) and an apply refuse a string prop longer
+// than `max_bytes`, before the provider is called.
+pub struct PropLimit {
+  kind: str,
+  key: str,
+  max_bytes: u64,
+}
+
+// The `limits` of a provider's `/info` body. Malformed entries are skipped.
+pub fn parse_provider_limits(arena: *mem.Arena, body: str) []PropLimit {
+  out := array.make_borrowing<PropLimit>(arena)
+  if body.len == 0 { return out.items }
+  parsed := json.parse(arena, body) catch { return out.items }
+  if !json.is_object(parsed) { return out.items }
+  lim := json.object_get(parsed, "limits")
+  if !json.is_object(lim) { return out.items }
+  kv := lim.first
+  for kv != nil {
+    if kv.key.len > 0 && json.is_object(kv) {
+      pv := kv.first
+      for pv != nil {
+        if pv.key.len > 0 && json.is_object(pv) {
+          mb := json.object_get(pv, "max_bytes")
+          if mb != nil && mb.kind == .Number {
+            n: u64 = 0
+            ok := mb.text.len > 0 && mb.text.len < 19
+            for c in mb.text {
+              if c < '0' || c > '9' {
+                ok = false
+                break
+              }
+              n = n * 10 + (c - '0')
+            }
+            if ok { array.push(&out, PropLimit{ kind: strings.clone(arena, kv.key), key: strings.clone(arena, pv.key), max_bytes: n }) }
+          }
+        }
+        pv = pv.next
+      }
+    }
+    kv = kv.next
+  }
+  return out.items
+}
+
+// The props a provider takes as arbitrary bytes (`binary` in `GET /info`),
+// per kind: {"binary": {"aws.ec2_instance": ["user_data"]}}. A request then
+// carries such a prop's bytes base64-encoded and lists it in `binary_props`.
+pub fn parse_provider_binary(arena: *mem.Arena, body: str) []PropLimit {
+  out := array.make_borrowing<PropLimit>(arena)
+  if body.len == 0 { return out.items }
+  parsed := json.parse(arena, body) catch { return out.items }
+  if !json.is_object(parsed) { return out.items }
+  bin := json.object_get(parsed, "binary")
+  if !json.is_object(bin) { return out.items }
+  kv := bin.first
+  for kv != nil {
+    if kv.key.len > 0 && kv.kind == .Array {
+      it := kv.first
+      for it != nil {
+        if json.is_string(it) && it.text.len > 0 {
+          array.push(&out, PropLimit{ kind: strings.clone(arena, kv.key), key: strings.clone(arena, it.text) })
+        }
+        it = it.next
+      }
+    }
+    kv = kv.next
+  }
+  return out.items
+}
+
+// Whether `spec`'s provider takes prop `key` of its kind as bytes. The
+// built-in local.file takes `content`; an HTTP provider says so in its
+// `GET /info`. `known` is false when dam has not asked (plans without a
+// refresh start no provider).
+fn provider_takes_binary(stack: *const StackSpec, spec: *const ResourceSpec, key: str, known: *bool) bool {
+  known.* = true
+  if bytes.equal(spec.provider_name, "local") {
+    return bytes.equal(spec.kind, "local.file") && bytes.equal(key, "content")
+  }
+  p := find_provider_spec(stack, spec.provider_name)
+  if p == nil || !p.info_read {
+    known.* = false
+    return false
+  }
+  for b in p.binary_props {
+    if bytes.equal(b.kind, spec.kind) && bytes.equal(b.key, key) { return true }
+  }
+  return false
+}
+
+// "" or why the evaluated `props` of `spec` break its provider's limits: a
+// prop longer than the provider takes, or one sent `compress = gzip` to a
+// provider that takes it only as text. A compressed prop counts its gzip
+// bytes. A value not known yet (unknown, masked) is not measured.
+pub fn check_prop_limits(arena: *mem.Arena, stack: *const StackSpec, spec: *const ResourceSpec, props: *const dcf.Value) str {
+  nested := nested_compress_path(arena, spec.props, "", 1)
+  if nested.len > 0 {
+    return strings.format(arena, "resource '{}' ({}): {}: compress works only on a whole prop's cloud_config (such as user_data), not inside one", spec.address, spec.kind, nested)
+  }
+  compressed := compressed_props(arena, spec.props)
+  for k in compressed {
+    known := false
+    if !provider_takes_binary(stack, spec, k, &known) && known {
+      return strings.format(
+        arena,
+        "resource '{}' ({}): {} has compress = gzip, but the {} provider takes {} only as text; remove compress (only providers that declare the prop binary in GET /info take gzip)",
+        spec.address,
+        spec.kind,
+        k,
+        spec.provider_name,
+        k,
+      )
+    }
+  }
+  p := find_provider_spec(stack, spec.provider_name)
+  if p == nil || p.limits.len == 0 || dcf.kind(props) != .Table { return "" }
+  for l in p.limits {
+    if !bytes.equal(l.kind, spec.kind) { continue }
+    v := dcf.get(props, l.key)
+    if dcf.kind(v) != .String || is_unresolved_text(v.text) { continue }
+    size: usize = v.text.len
+    how := ""
+    for k in compressed {
+      if bytes.equal(k, l.key) {
+        size = gzip_cloud_config(arena, v.text).len
+        how = " gzip-compressed"
+        break
+      }
+    }
+    if size > l.max_bytes {
+      return strings.format(
+        arena,
+        "resource '{}' ({}): {} is {} bytes{}; the {} provider accepts at most {} bytes",
+        spec.address,
+        spec.kind,
+        l.key,
+        size,
+        how,
+        spec.provider_name,
+        l.max_bytes,
+      )
+    }
+  }
+  return ""
 }
 
 fn rule_str_less(a: str, b: str) bool {

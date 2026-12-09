@@ -39,6 +39,8 @@ pub struct ResourceState {
 pub const DeposedStatus := "deposed"
 
 pub struct OutputState {
+  // Stack that wrote the output ("" for outputs written before dam recorded it).
+  stack: str,
   name: str,
   value_dcf: str,
   sensitive: bool,
@@ -153,6 +155,32 @@ fn migrate_schema(arena: *mem.Arena, db: sq.Database) !io.IoErr {
   try add_column_if_missing(arena, db, "resources", "stack", "TEXT NOT NULL DEFAULT ''")
   try add_column_if_missing(arena, db, "snapshot_resources", "depends_on", "TEXT NOT NULL DEFAULT ''")
   try add_column_if_missing(arena, db, "snapshot_resources", "stack", "TEXT NOT NULL DEFAULT ''")
+  try migrate_outputs(arena, db)
+}
+
+// Stack outputs are keyed by (stack, name), so stacks sharing a state file can
+// each declare an output of the same name. The `outputs`/`snapshot_outputs`
+// tables of older releases are keyed by name alone; their rows move into the
+// per-stack tables with an empty stack (adopted by the next stack that writes
+// an output of that name). Older releases keep writing `outputs`, and those
+// rows are adopted again the next time this release opens the file.
+fn migrate_outputs(arena: *mem.Arena, db: sq.Database) !io.IoErr {
+  create := "CREATE TABLE IF NOT EXISTS stack_outputs (stack TEXT NOT NULL, name TEXT NOT NULL, value_dcf TEXT NOT NULL, sensitive INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (stack, name)); CREATE TABLE IF NOT EXISTS snapshot_stack_outputs (snapshot_id INTEGER NOT NULL, stack TEXT NOT NULL, name TEXT NOT NULL, value_dcf TEXT NOT NULL, sensitive INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (snapshot_id, stack, name));"
+  try sq.execute(db, create, mem.push_bytes(arena, create.len + 1))
+  if !has_rows(db, "SELECT 1 FROM outputs LIMIT 1") && !has_rows(db, "SELECT 1 FROM snapshot_outputs LIMIT 1") { return }
+  // One transaction, so concurrent openers move each row exactly once.
+  adopt := "BEGIN IMMEDIATE; INSERT OR IGNORE INTO stack_outputs (stack, name, value_dcf, sensitive, updated_at) SELECT '', name, value_dcf, sensitive, updated_at FROM outputs; DELETE FROM outputs; INSERT OR IGNORE INTO snapshot_stack_outputs (snapshot_id, stack, name, value_dcf, sensitive, updated_at) SELECT snapshot_id, '', name, value_dcf, sensitive, updated_at FROM snapshot_outputs; DELETE FROM snapshot_outputs; COMMIT;"
+  sq.execute(db, adopt, mem.push_bytes(arena, adopt.len + 1)) catch {
+    buf: [32]u8
+    _ = sq.execute(db, "ROLLBACK;", buf[..]) catch {}
+    fail .InvalidInput
+  }
+}
+
+fn has_rows(db: sq.Database, sql: str) bool {
+  prep := sq.prepare(db, sql) catch { return false }
+  defer sq.finalize(&prep.statement)
+  return sq.next(&prep.statement) catch false
 }
 
 pub fn close_store(store: *StateStore) {
@@ -379,37 +407,62 @@ fn scan_resource(arena: *mem.Arena, stmt: *const sq.Statement) ResourceState {
   }
 }
 
-pub fn clear_outputs(store: *const StateStore) !io.IoErr {
-  prep := try sq.prepare(store.db, "DELETE FROM outputs")
+// Deletes `stack`'s outputs, and with `include_legacy` also the outputs
+// written before dam recorded the stack (empty stack).
+pub fn clear_outputs(store: *const StateStore, stack: str, include_legacy: bool) !io.IoErr {
+  sql: str = "DELETE FROM stack_outputs WHERE stack = ?"
+  if include_legacy { sql = "DELETE FROM stack_outputs WHERE stack = ? OR stack = ''" }
+  prep := try sq.prepare(store.db, sql)
   defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, stack)
   _ = try sq.step(&prep.statement)
 }
 
-pub fn put_output(store: *const StateStore, name: str, value_dcf: str, sensitive: bool) !io.IoErr {
+// Writes `stack`'s output `name`; a legacy (empty-stack) output of that name is
+// adopted, i.e. replaced by this one.
+pub fn put_output(store: *const StateStore, stack: str, name: str, value_dcf: str, sensitive: bool) !io.IoErr {
+  if stack.len > 0 {
+    del := try sq.prepare(store.db, "DELETE FROM stack_outputs WHERE stack = '' AND name = ?")
+    defer sq.finalize(&del.statement)
+    try sq.bind_text(&del.statement, 1, name)
+    _ = try sq.step(&del.statement)
+  }
   prep := try sq.prepare(
     store.db,
-    "INSERT INTO outputs (name, value_dcf, sensitive, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET value_dcf=excluded.value_dcf, sensitive=excluded.sensitive, updated_at=excluded.updated_at",
+    "INSERT INTO stack_outputs (stack, name, value_dcf, sensitive, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(stack, name) DO UPDATE SET value_dcf=excluded.value_dcf, sensitive=excluded.sensitive, updated_at=excluded.updated_at",
   )
   defer sq.finalize(&prep.statement)
   sens_i: i64 = 0
   if sensitive { sens_i = 1 }
-  try sq.bind_text(&prep.statement, 1, name)
-  try sq.bind_text(&prep.statement, 2, value_dcf)
-  try sq.bind_i64(&prep.statement, 3, sens_i)
-  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
+  try sq.bind_text(&prep.statement, 1, stack)
+  try sq.bind_text(&prep.statement, 2, name)
+  try sq.bind_text(&prep.statement, 3, value_dcf)
+  try sq.bind_i64(&prep.statement, 4, sens_i)
+  try sq.bind_i64(&prep.statement, 5, now_unix_secs())
   _ = try sq.step(&prep.statement)
 }
 
-pub fn list_outputs(arena: *mem.Arena, store: *const StateStore) []OutputState!io.IoErr {
-  prep := try sq.prepare(store.db, "SELECT name, value_dcf, sensitive, updated_at FROM outputs ORDER BY name")
+// Outputs of `stack` plus legacy (empty-stack) ones, or of every stack when
+// `stack` is empty; ordered by stack, then name.
+pub fn list_outputs(arena: *mem.Arena, store: *const StateStore, stack: str) []OutputState!io.IoErr {
+  sql: str = "SELECT stack, name, value_dcf, sensitive, updated_at FROM stack_outputs ORDER BY stack, name"
+  if stack.len > 0 {
+    sql = "SELECT stack, name, value_dcf, sensitive, updated_at FROM stack_outputs WHERE stack = ? OR (stack = '' AND name NOT IN (SELECT name FROM stack_outputs WHERE stack = ?)) ORDER BY name"
+  }
+  prep := try sq.prepare(store.db, sql)
   defer sq.finalize(&prep.statement)
+  if stack.len > 0 {
+    try sq.bind_text(&prep.statement, 1, stack)
+    try sq.bind_text(&prep.statement, 2, stack)
+  }
   rows := array.make<OutputState>(arena)
   for try sq.next(&prep.statement) {
     array.push(&rows, OutputState{
-      name: sq.text(arena, &prep.statement, 0),
-      value_dcf: sq.text(arena, &prep.statement, 1),
-      sensitive: sq.integer(&prep.statement, 2) != 0,
-      updated_at: sq.integer(&prep.statement, 3),
+      stack: sq.text(arena, &prep.statement, 0),
+      name: sq.text(arena, &prep.statement, 1),
+      value_dcf: sq.text(arena, &prep.statement, 2),
+      sensitive: sq.integer(&prep.statement, 3) != 0,
+      updated_at: sq.integer(&prep.statement, 4),
     })
   }
   return rows.items
@@ -528,7 +581,7 @@ pub fn create_state_snapshot(store: *const StateStore, stack_name: str, reason: 
 
   cp_out := try sq.prepare(
     store.db,
-    "INSERT INTO snapshot_outputs (snapshot_id, name, value_dcf, sensitive, updated_at) SELECT ?, name, value_dcf, sensitive, updated_at FROM outputs",
+    "INSERT INTO snapshot_stack_outputs (snapshot_id, stack, name, value_dcf, sensitive, updated_at) SELECT ?, stack, name, value_dcf, sensitive, updated_at FROM stack_outputs",
   )
   try sq.bind_i64(&cp_out.statement, 1, snap_id)
   _ = try sq.step(&cp_out.statement)
@@ -585,32 +638,52 @@ pub fn restore_state_snapshot(arena: *mem.Arena, store: *const StateStore, targe
     }
   }
 
+  // Only the snapshot's stack is rolled back: its resources and outputs are
+  // replaced, other stacks sharing the file keep theirs. Rows from before dam
+  // recorded the owning stack count as this stack's unless other stacks use the file.
+  legacy := !state_used_by_other_stacks(store, snap.stack_name)
+  mine: str = "stack = ?1"
+  if legacy { mine = "(stack = ?1 OR stack = '')" }
   store_begin(store)
-  d1 := try sq.prepare(store.db, "DELETE FROM resources")
-  _ = try sq.step(&d1.statement)
-  sq.finalize(&d1.statement)
-
-  d2 := try sq.prepare(store.db, "DELETE FROM outputs")
-  _ = try sq.step(&d2.statement)
-  sq.finalize(&d2.statement)
-
-  r1 := try sq.prepare(
-    store.db,
-    "INSERT INTO resources (address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack) SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack FROM snapshot_resources WHERE snapshot_id = ?",
+  ok := false
+  defer {
+    if !ok { store_rollback(store) }
+  }
+  try exec_snapshot_sql(store, strings.format(arena, "DELETE FROM resources WHERE {}", mine), snap.stack_name, 0)
+  try exec_snapshot_sql(store, strings.format(arena, "DELETE FROM stack_outputs WHERE {}", mine), snap.stack_name, 0)
+  // A resource another stack holds now is left to it.
+  try exec_snapshot_sql(
+    store,
+    strings.format(
+      arena,
+      "INSERT INTO resources (address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack) SELECT address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack FROM snapshot_resources WHERE snapshot_id = ?2 AND {} AND address NOT IN (SELECT address FROM resources)",
+      mine,
+    ),
+    snap.stack_name,
+    snap.id,
   )
-  try sq.bind_i64(&r1.statement, 1, snap.id)
-  _ = try sq.step(&r1.statement)
-  sq.finalize(&r1.statement)
-
-  r2 := try sq.prepare(
-    store.db,
-    "INSERT INTO outputs (name, value_dcf, sensitive, updated_at) SELECT name, value_dcf, sensitive, updated_at FROM snapshot_outputs WHERE snapshot_id = ?",
+  try exec_snapshot_sql(
+    store,
+    strings.format(
+      arena,
+      "INSERT OR IGNORE INTO stack_outputs (stack, name, value_dcf, sensitive, updated_at) SELECT stack, name, value_dcf, sensitive, updated_at FROM snapshot_stack_outputs WHERE snapshot_id = ?2 AND {}",
+      mine,
+    ),
+    snap.stack_name,
+    snap.id,
   )
-  try sq.bind_i64(&r2.statement, 1, snap.id)
-  _ = try sq.step(&r2.statement)
-  sq.finalize(&r2.statement)
-
+  ok = true
   store_commit(store)
   _ = record_run(store, snap.stack_name, "rollback", strings.format(arena, "restored snapshot {} ({} resources)", snap.id, snap.resource_count)) catch 0
   return snap
+}
+
+// Runs a snapshot-restore statement with ?1 = stack name and, when `snap_id`
+// is set, ?2 = snapshot id.
+fn exec_snapshot_sql(store: *const StateStore, sql: str, stack: str, snap_id: i64) !io.IoErr {
+  prep := try sq.prepare(store.db, sql)
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, stack)
+  if snap_id > 0 { try sq.bind_i64(&prep.statement, 2, snap_id) }
+  _ = try sq.step(&prep.statement)
 }

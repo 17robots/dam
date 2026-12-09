@@ -13,6 +13,12 @@
 #   8. cloudflare/aws/gcp plugins: API errors fail the plan; only a definite
 #      not-found reads as missing; failed deletes keep the object in state
 #   9. unknown --target / --replace addresses are errors
+#  10. podman: an unreachable podman is an error, never "object is gone"
+#  11. aws.route53_record deletes really delete; unhandled deletes are errors
+#  12. plugins keep tokens and request bodies out of curl's argv
+#  13. S3 lock works for credentials without s3:ListBucket
+#  14. stacks sharing a state file keep their own outputs and rollbacks;
+#      --target on an orphan destroys it
 #
 # Usage: scripts/smoke_engine_fixes.sh [path/to/dam]
 #   Provider plugins (dam-provider-cloudflare/aws/gcp) are taken from the dam
@@ -31,6 +37,7 @@ P_API=19733
 P_CF=19734
 P_AWS=19735
 P_GCP=19736
+P_PODMAN=19737
 
 cleanup() {
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
@@ -291,9 +298,20 @@ echo "==> 8. provider plugins: API errors are errors, only not-found is missing"
 for p in cloudflare aws gcp; do
   [[ -x "$BIN_DIR/dam-provider-$p" ]] || fail "missing $BIN_DIR/dam-provider-$p (build the plugins next to dam)"
 done
-start "$BIN_DIR/dam-provider-cloudflare" --port "$P_CF"
-AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST start "$BIN_DIR/dam-provider-aws" --port "$P_AWS"
-GOOGLE_OAUTH_ACCESS_TOKEN=gcp-token start "$BIN_DIR/dam-provider-gcp" --port "$P_GCP"
+# The plugins run curl through a wrapper that records curl's argv and stdin
+# (section 12 checks that no token or request body is in an argv).
+REAL_CURL="$(command -v curl)"
+mkdir -p "$TMP/fakecurl"
+cat >"$TMP/fakecurl/curl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$TMP/curl-argv.log"
+tee -a "$TMP/curl-stdin.log" | "$REAL_CURL" "\$@"
+EOF
+chmod +x "$TMP/fakecurl/curl"
+PATH="$TMP/fakecurl:$PATH" start "$BIN_DIR/dam-provider-cloudflare" --port "$P_CF"
+PATH="$TMP/fakecurl:$PATH" AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST AWS_SESSION_TOKEN=aws-sess-t0ken \
+  start "$BIN_DIR/dam-provider-aws" --port "$P_AWS"
+PATH="$TMP/fakecurl:$PATH" GOOGLE_OAUTH_ACCESS_TOKEN=gcp-t0ken start "$BIN_DIR/dam-provider-gcp" --port "$P_GCP"
 wait_port "$P_CF"
 wait_port "$P_AWS"
 wait_port "$P_GCP"
@@ -333,7 +351,7 @@ plugin_case cloudflare cloudflare.dns_record rec-1 "    zone_id = z1
     name = www.example.com
     type = A
     content = \"1.2.3.4\"
-    api_token = cf-token
+    api_token = cf-t0ken
     api_base = \"$API\"" 404 '{\"success\":false}' "$P_CF"
 plugin_case aws aws.vpc vpc-1 "    cidr_block = \"10.0.0.0/16\"
     endpoint = \"$API\"" 400 '<Response><Errors><Error><Code>InvalidVpcID.NotFound</Code></Error></Errors></Response>' "$P_AWS"
@@ -344,5 +362,181 @@ plugin_case gcp gcp.network net-1 "    project = p1
 echo "==> 9. unknown --target / --replace addresses are errors"
 expect_fail "unknown --target address 'vmm'" "$DAM" plan "$TMP/s1.dcf" --var tok=r34l-t0ken --target vmm --state "$ST1"
 expect_fail "unknown --replace address 'vmm'" "$DAM" apply "$TMP/s1.dcf" --var tok=r34l-t0ken --replace vmm --state "$ST1"
+
+echo "==> 10. podman: an unreachable podman is an error, never 'object is gone'"
+[[ -x "$BIN_DIR/dam-provider-podman" ]] || fail "missing $BIN_DIR/dam-provider-podman (build the plugins next to dam)"
+mkdir -p "$TMP/fakepodman"
+# Mode "down": the socket error podman prints when its service is unreachable.
+# Mode "missing": podman's own not-found answers for each command.
+cat >"$TMP/fakepodman/podman" <<EOF
+#!/bin/sh
+mode="\$(cat "$TMP/podman-mode")"
+if [ "\$mode" = down ]; then
+  echo 'Cannot connect to Podman. Please verify your connection to the Linux system using \`podman system connection list\`' >&2
+  echo 'Error: unable to connect to Podman socket: failed to connect: dial unix /run/user/1000/podman/podman.sock: connect: no such file or directory' >&2
+  exit 125
+fi
+case "\$1 \$2" in
+  "network exists"|"volume exists"|"image exists") exit 1 ;;
+  "container inspect") echo 'Error: no such container "x"' >&2; exit 125 ;;
+  "network rm") echo 'Error: unable to find network with name or ID x: network not found' >&2; exit 1 ;;
+  "volume rm") echo 'Error: no volume with name "x" found: no such volume' >&2; exit 1 ;;
+  "rmi -f") echo 'Error: x: image not known' >&2; exit 1 ;;
+  "rm -f") echo 'Error: no container with ID or name "x" found: no such container' >&2; exit 1 ;;
+esac
+exit 3
+EOF
+chmod +x "$TMP/fakepodman/podman"
+echo down >"$TMP/podman-mode"
+PATH="$TMP/fakepodman:$PATH" start "$BIN_DIR/dam-provider-podman" --port "$P_PODMAN"
+wait_port "$P_PODMAN"
+# podman_call OP KIND: prints "<http status> <body>"
+podman_call() {
+  curl -sS -o "$TMP/podman-body" -w '%{http_code}' -X POST "http://127.0.0.1:$P_PODMAN/$1" \
+    -d "{\"kind\": \"$2\", \"provider_id\": \"x\", \"props\": {}}"
+  printf ' %s\n' "$(cat "$TMP/podman-body")"
+}
+for kind in podman.container podman.network podman.volume podman.image; do
+  for op in read delete; do
+    out="$(podman_call "$op" "$kind")"
+    [[ "$out" == 502* ]] || fail "podman down: $op $kind must fail, got: $out"
+  done
+done
+echo missing >"$TMP/podman-mode"
+for kind in podman.container podman.network podman.volume podman.image; do
+  out="$(podman_call read "$kind")"
+  [[ "$out" == 200*'"exists":false'* ]] || fail "podman missing: read $kind must report it gone, got: $out"
+  out="$(podman_call delete "$kind")"
+  [[ "$out" == 200* ]] || fail "podman missing: delete $kind must succeed, got: $out"
+done
+
+echo "==> 11. deletes: Route53 records are really deleted; unhandled deletes are errors"
+ST11="$TMP/s11.db"
+cat >"$TMP/s11.dcf" <<EOF
+name = fixes-r53
+providers = [
+  { kind = http, name = aws, endpoint = "http://127.0.0.1:$P_AWS" }
+]
+resources {
+  www {
+    kind = aws.route53_record
+    zone_id = Z1
+    name = www.example.com
+    type = A
+    value = "1.2.3.4"
+    endpoint = "$API"
+  }
+}
+EOF
+r53() { curl -sS "$API/_r53"; }
+ctl "$P_API" '{"status": 0}'
+"$DAM" apply "$TMP/s11.dcf" --state "$ST11" >/dev/null
+r53 | grep '"www.example.com."' >/dev/null || fail "route53 record not created: $(r53)"
+expect_ok 'destroyed 1' "$DAM" destroy "$TMP/s11.dcf" --state "$ST11"
+[[ "$(r53)" == "[]" ]] || fail "route53 destroy left the record behind: $(r53)"
+# Already gone: the delete succeeds.
+"$DAM" apply "$TMP/s11.dcf" --state "$ST11" >/dev/null
+curl -sS -X POST "$API/_r53" >/dev/null
+expect_ok 'destroyed 1' "$DAM" destroy "$TMP/s11.dcf" --state "$ST11"
+# A failed delete keeps the record in state.
+"$DAM" apply "$TMP/s11.dcf" --state "$ST11" >/dev/null
+ctl "$P_API" '{"status": 503, "body": "down"}'
+expect_fail 'failed' "$DAM" destroy "$TMP/s11.dcf" --state "$ST11"
+expect_ok 'www' "$DAM" state list --state "$ST11"
+ctl "$P_API" '{"status": 0}'
+expect_ok 'destroyed 1' "$DAM" destroy "$TMP/s11.dcf" --state "$ST11"
+[[ "$(r53)" == "[]" ]] || fail "route53 record left behind: $(r53)"
+
+# plugin_delete PORT JSON: the HTTP status of a direct /delete call
+plugin_delete() {
+  curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$1/delete" -d "$2"
+}
+for req in \
+  "$P_AWS {\"kind\": \"aws.bogus\", \"provider_id\": \"x\", \"props\": {\"endpoint\": \"$API\"}}" \
+  "$P_AWS {\"kind\": \"aws.vpc\", \"provider_id\": \"\", \"props\": {\"endpoint\": \"$API\"}}" \
+  "$P_AWS {\"kind\": \"aws.iam_role_policy\", \"provider_id\": \"p\", \"props\": {\"endpoint\": \"$API\"}}" \
+  "$P_CF {\"kind\": \"cloudflare.bogus\", \"provider_id\": \"x\", \"props\": {\"api_token\": \"t\", \"zone_id\": \"z\", \"api_base\": \"$API\"}}" \
+  "$P_GCP {\"kind\": \"gcp.bogus\", \"provider_id\": \"x\", \"props\": {\"api_base\": \"$API\"}}" \
+  "$P_GCP {\"kind\": \"gcp.network\", \"provider_id\": \"\", \"props\": {\"api_base\": \"$API\"}}"; do
+  code="$(plugin_delete "${req%% *}" "${req#* }")"
+  [[ "$code" != 200 ]] || fail "delete must fail, got HTTP 200 for: $req"
+done
+
+echo "==> 12. provider plugins keep tokens and request bodies out of curl's argv"
+[[ -s "$TMP/curl-argv.log" ]] || fail "the curl wrapper recorded nothing"
+for secret in cf-t0ken gcp-t0ken aws-sess-t0ken Authorization 'Action=' '<ChangeResourceRecordSetsRequest'; do
+  if grep -F -- "$secret" "$TMP/curl-argv.log" >/dev/null; then fail "'$secret' found in a curl argv"; fi
+done
+for secret in cf-t0ken gcp-t0ken aws-sess-t0ken 'Action=' '<Action>DELETE</Action>'; do
+  grep -F -- "$secret" "$TMP/curl-stdin.log" >/dev/null || fail "'$secret' never reached curl (on stdin)"
+done
+
+echo "==> 13. S3 lock: credentials without s3:ListBucket (403 for a missing lock) still lock"
+mkdir -p "$TMP/s3deny"
+sed 's#key = fixes/state.db#key = fixes/deny.db#' "$TMP/s3work/stack.dcf" >"$TMP/s3deny/stack.dcf"
+export AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST
+ctl "$P_S3" '{"deny_missing": true}'
+# A key's first run cannot tell "no state yet" from "denied" without ListBucket.
+(cd "$TMP/s3deny" && expect_fail 's3:ListBucket' "$DAM" plan stack.dcf)
+ctl "$P_S3" '{"deny_missing": false}'
+(cd "$TMP/s3deny" && expect_ok 'created 2' "$DAM" apply stack.dcf)
+ctl "$P_S3" '{"deny_missing": true}'
+rm -rf "$TMP/s3deny/.dam"
+(cd "$TMP/s3deny" && expect_ok '0 create, 0 update, 0 drift, 0 destroy, 2 unchanged' "$DAM" plan stack.dcf)
+(cd "$TMP/s3deny" && expect_ok 'Apply complete|created 0' "$DAM" apply stack.dcf)
+curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/st/fixes/deny.db.lock" 2>/dev/null && fail "lock object left behind"
+# A real lock still blocks, and names its holder.
+curl -sS -X PUT -d '{"holder":"dam-pid-4242","ts":1}' "http://127.0.0.1:$P_S3/st/fixes/deny.db.lock" >/dev/null
+(cd "$TMP/s3deny" && expect_fail 'locked by dam-pid-4242' "$DAM" plan stack.dcf)
+curl -sS -X DELETE "http://127.0.0.1:$P_S3/st/fixes/deny.db.lock" >/dev/null
+ctl "$P_S3" '{"deny_missing": false}'
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+
+echo "==> 14. stacks sharing a state file: outputs, rollback, --target on an orphan"
+ST14="$TMP/s14.db"
+for st in app infra; do
+  cat >"$TMP/s14-$st.dcf" <<EOF
+name = $st
+resources {
+  ${st}_dir {
+    kind = local.dir
+    path = "$TMP/s14-$st-dir"
+  }
+}
+outputs {
+  where = "\${ref.${st}_dir.path}"
+}
+EOF
+done
+"$DAM" apply "$TMP/s14-app.dcf" --state "$ST14" >/dev/null
+"$DAM" apply "$TMP/s14-infra.dcf" --state "$ST14" >/dev/null
+expect_ok "s14-app-dir" "$DAM" output where --stack app --state "$ST14"
+expect_ok "s14-infra-dir" "$DAM" output where --stack infra --state "$ST14"
+out="$("$DAM" output --state "$ST14")"
+{ grep -F "# stack: app" >/dev/null <<<"$out" && grep -F "s14-infra-dir" >/dev/null <<<"$out"; } || fail "dam output must list both stacks: $out"
+expect_fail "pick one with --stack" "$DAM" output --dcf --state "$ST14"
+expect_ok 'destroyed 1' "$DAM" destroy "$TMP/s14-app.dcf" --state "$ST14"
+expect_ok "s14-infra-dir" "$DAM" output where --stack infra --state "$ST14"
+expect_ok "infra_dir" "$DAM" state list --state "$ST14"
+# Rolling app back (its pre-destroy snapshot) restores app only.
+expect_ok "rolled back" "$DAM" rollback --state "$ST14"
+expect_ok "s14-app-dir" "$DAM" output where --stack app --state "$ST14"
+expect_ok "s14-infra-dir" "$DAM" output where --stack infra --state "$ST14"
+# --target naming an orphan destroys it.
+mkdir -p "$TMP/s14-app-dir"
+cat >"$TMP/s14-app2.dcf" <<EOF
+name = app
+resources {
+  keep_dir {
+    kind = local.dir
+    path = "$TMP/s14-keep"
+  }
+}
+EOF
+expect_ok '- app_dir: destroy' "$DAM" plan "$TMP/s14-app2.dcf" --target app_dir --state "$ST14"
+expect_ok 'destroyed 1' "$DAM" apply "$TMP/s14-app2.dcf" --target app_dir --state "$ST14"
+[[ ! -d "$TMP/s14-app-dir" ]] || fail "--target on an orphan left it in place"
+[[ ! -d "$TMP/s14-keep" ]] || fail "--target created an untargeted resource"
+expect_ok "infra_dir" "$DAM" state list --state "$ST14"
 
 echo "DAM ENGINE FIXES E2E PASSED!"

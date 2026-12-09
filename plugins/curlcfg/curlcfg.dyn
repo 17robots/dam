@@ -1,0 +1,110 @@
+// Runs curl with its secrets (Authorization and token headers, request bodies)
+// in a curl config read from stdin (`--config -`), never in curl's argv, where
+// any local user could read them from the process table. The config travels in
+// a private (0600) temp file that is unlinked before curl starts.
+
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+pub struct Config {
+  b: strings.Builder,
+}
+
+// Quotes `s` as a curl config string: `\` and `"` are escaped, as are the
+// control characters curl knows (\n, \r, \t, \v); everything else is literal.
+pub fn quote(arena: *mem.Arena, s: []const u8) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, "\"")
+  start: usize = 0
+  for i in 0..s.len {
+    c := s[i]
+    esc: str = ""
+    if c == '\\' { esc = "\\\\" }
+    if c == '"' { esc = "\\\"" }
+    if c == '\n' { esc = "\\n" }
+    if c == '\r' { esc = "\\r" }
+    if c == '\t' { esc = "\\t" }
+    if c == 11 { esc = "\\v" }
+    if esc.len > 0 {
+      if i > start { strings.append(arena, &b, s[start..i]) }
+      strings.append(arena, &b, esc)
+      start = i + 1
+    }
+  }
+  if start < s.len { strings.append(arena, &b, s[start..]) }
+  strings.append(arena, &b, "\"")
+  return strings.bytes(&b)
+}
+
+// Adds `name = "value"` (a long curl option without its dashes).
+pub fn option(arena: *mem.Arena, cfg: *Config, name: str, value: []const u8) {
+  strings.append(arena, &cfg.b, name)
+  strings.append(arena, &cfg.b, " = ")
+  strings.append(arena, &cfg.b, quote(arena, value))
+  strings.append(arena, &cfg.b, "\n")
+}
+
+pub fn header(arena: *mem.Arena, cfg: *Config, value: []const u8) {
+  option(arena, cfg, "header", value)
+}
+
+// The request body, sent as is (no `@file` interpretation).
+pub fn data(arena: *mem.Arena, cfg: *Config, body: []const u8) {
+  option(arena, cfg, "data-raw", body)
+}
+
+pub fn text(cfg: *const Config) str {
+  return strings.bytes(&cfg.b)
+}
+
+// A private temp file holding `body`, already unlinked, open for reading.
+fn private_stdin(arena: *mem.Arena, body: str) fs.File!io.IoErr {
+  tmp := process.environment_or(arena, "TMPDIR", "/tmp")
+  if tmp.len == 0 { tmp = "/tmp" }
+  attempt: usize = 0
+  for attempt < 16 {
+    now := time.realtime_now()
+    path := strings.format(arena, "{}/dam-curl-{}-{}{}-{}.cfg", tmp, process.process_id(), now.seconds, now.nanoseconds, attempt)
+    attempt += 1
+    wf := fs.create_private(path) catch { continue }
+    written := true
+    fs.write(&wf, body) catch { written = false }
+    fs.close(&wf)
+    if !written {
+      _ = fs.remove(path) catch {}
+      fail .InvalidInput
+    }
+    rf := fs.open(path) catch {
+      _ = fs.remove(path) catch {}
+      fail .InvalidInput
+    }
+    _ = fs.remove(path) catch {}
+    return rf
+  }
+  fail .AlreadyExists
+}
+
+// Runs `curl_bin` with `args` (curl's argv without the program name; nothing
+// secret) plus `--config -`, feeding it `cfg` on stdin.
+pub fn capture(
+  arena: *mem.Arena,
+  curl_bin: str,
+  args: []const []const u8,
+  cfg: *const Config,
+  environment: [][]const u8,
+  limits: process.CaptureOptions,
+) process.Captured!io.IoErr {
+  argv := array.make<[]const u8>(arena)
+  array.push(&argv, curl_bin)
+  array.push(&argv, "--config")
+  array.push(&argv, "-")
+  for a in args { array.push(&argv, a) }
+  input := try private_stdin(arena, text(cfg))
+  defer fs.close(&input)
+  return try process.capture(arena, curl_bin, argv.items, process.Options{ input: process.redirect(input.descriptor), environment: environment, group: true }, limits)
+}

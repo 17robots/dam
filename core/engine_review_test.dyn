@@ -1,0 +1,393 @@
+// Regression tests for the v0.20.0 review findings: secrets kept by
+// `ignore_changes`, per-stack outputs and snapshots in a shared state file,
+// destroy ordering, and `--target` on an orphan.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use sq "vendor/sqlite"
+use dcf "../deps/dcf"
+
+fn plan_mentions(arena: *mem.Arena, plan: *const StackPlan, needle: str) bool {
+  if bytes.contains(format_plan(arena, plan), needle) { return true }
+  for it in plan.items {
+    for d in it.diffs {
+      if bytes.contains(d, needle) { return true }
+    }
+    if bytes.contains(it.summary, needle) { return true }
+  }
+  return false
+}
+
+// Two local.file resources whose `content` is in ignore_changes: f interpolates
+// the secret into a longer string, g is the bare secret. With `with_secret`
+// false the content lines are gone, as in the reviewer's repro.
+fn ignored_secret_src(arena: *mem.Arena, with_secret: bool, mode: str) str {
+  f_content := ""
+  g_content := ""
+  if with_secret {
+    f_content = "    content = \"postgres://app:${input.pw}@db\"\n"
+    g_content = "    content = \"${input.pw}\"\n"
+  }
+  return strings.format(
+    arena,
+    "name = leak\ninputs {{\n  pw {{ type = string, sensitive = true }}\n}}\nresources {{\n  f {{\n    kind = local.file\n    lifecycle {{ ignore_changes = [content] }}\n    path = \"/tmp/dam-review-ign-f.txt\"\n{}    mode = \"{}\"\n  }}\n  g {{\n    kind = local.file\n    lifecycle {{ ignore_changes = [content] }}\n    path = \"/tmp/dam-review-ign-g.txt\"\n{}    mode = \"{}\"\n  }}\n}}\n",
+    f_content,
+    mode,
+    g_content,
+    mode,
+  )
+}
+
+fn expect_redacted_state(arena: *mem.Arena, store: *const StateStore, what: str) {
+  for addr in ["f", "g"] {
+    st := get_resource(arena, store, addr) catch {
+      testing.expect(false, "resource missing from state")
+      return
+    }
+    testing.expect(!bytes.contains(st.props_dcf, "hunter2"), strings.format(arena, "{}: props_dcf of {} holds the ignored secret: {}", what, addr, st.props_dcf))
+    testing.expect(bytes.contains(get_internal_secret(arena, store, "props", addr), "hunter2"), strings.format(arena, "{}: encrypted full copy of {} kept", what, addr))
+  }
+  empty_b: []u8
+  fb := fs.read_all(arena, "/tmp/dam-review-ign-f.txt", 1024) catch empty_b
+  gb := fs.read_all(arena, "/tmp/dam-review-ign-g.txt", 1024) catch empty_b
+  testing.expect(bytes.equal(fb, "postgres://app:hunter2@db") && bytes.equal(gb, "hunter2"), strings.format(arena, "{}: the provider keeps getting the real values", what))
+}
+
+// A secret kept by ignore_changes stays redacted once the stack stops using the
+// sensitive input (the reviewer's case: the `conn` line is removed and another
+// prop changes), in plans, state and later applies.
+fn test_ignored_secret_stays_redacted_after_input_removed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove("/tmp/dam-review-ign-f.txt") catch {}
+    _ = fs.remove("/tmp/dam-review-ign-g.txt") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  v: [1]KvPair = [KvPair{ key: "pw", value: "hunter2" }]
+  l1 := parse_stack_source(arena, ignored_secret_src(arena, true, "0644"), "leak.dcf")
+  testing.expect(l1.ok, l1.error)
+  ap := apply_stack(arena, &store, &l1.stack, v[..], nil)
+  testing.expect(ap.ok && ap.created == 2, ap.error)
+  expect_redacted_state(arena, &store, "first apply")
+
+  l2 := parse_stack_source(arena, ignored_secret_src(arena, false, "0600"), "leak.dcf")
+  testing.expect(l2.ok, l2.error)
+  p := plan_stack(arena, &store, &l2.stack, v[..], nil)
+  testing.expect(p.ok && p.updates == 2, p.error)
+  testing.expect(!plan_mentions(arena, &p, "hunter2"), "plan output must not show the ignored secret")
+  ap2 := apply_stack(arena, &store, &l2.stack, v[..], nil)
+  testing.expect(ap2.ok && ap2.updated == 2, ap2.error)
+  testing.expect(!plan_mentions(arena, &ap2.plan, "hunter2"), "apply's plan must not show the ignored secret")
+  expect_redacted_state(arena, &store, "secret line removed")
+
+  // A further change keeps it that way, and the plan settles.
+  l3 := parse_stack_source(arena, ignored_secret_src(arena, false, "0640"), "leak.dcf")
+  p3 := plan_stack(arena, &store, &l3.stack, v[..], nil)
+  testing.expect(p3.ok && p3.updates == 2 && !plan_mentions(arena, &p3, "hunter2"), "later plans stay redacted")
+  ap3 := apply_stack(arena, &store, &l3.stack, v[..], nil)
+  testing.expect(ap3.ok && ap3.updated == 2, ap3.error)
+  expect_redacted_state(arena, &store, "later apply")
+  p4 := plan_stack(arena, &store, &l3.stack, v[..], nil)
+  testing.expect(p4.ok && !p4.has_changes, "plan settles")
+  ds := destroy_stack(arena, &store, &l3.stack)
+  testing.expect(ds.ok, ds.error)
+}
+
+fn has_resource(arena: *mem.Arena, store: *const StateStore, addr: str) bool {
+  empty_rs := ResourceState{}
+  found := true
+  _ = get_resource(arena, store, addr) catch {
+    found = false
+    break empty_rs
+  }
+  return found
+}
+
+fn output_value(arena: *mem.Arena, store: *const StateStore, stack: str, name: str) str {
+  for o in list_outputs(arena, store, stack) catch [] {
+    if bytes.equal(o.name, name) { return o.value_dcf }
+  }
+  return ""
+}
+
+// The output's value, without the `name = ` and any quotes.
+fn output_is(arena: *mem.Arena, store: *const StateStore, stack: str, name: str, want: str) bool {
+  v := output_value(arena, store, stack, name)
+  eq := bytes.find(v, " = ") catch { return false }
+  val := v[eq + 3..]
+  if val.len >= 2 && val[0] == '"' && val[val.len - 1] == '"' { val = val[1..val.len - 1] }
+  return bytes.equal(val, want)
+}
+
+fn shared_src(arena: *mem.Arena, name: str, dir: str, tag: str) str {
+  return strings.format(
+    arena,
+    "name = {}\nresources {{\n  {}_dir {{\n    kind = local.dir\n    path = \"/tmp/dam-review-{}\"\n  }}\n}}\noutputs {{\n  where = \"${{ref.{}_dir.path}}\"\n  tag = \"{}\"\n}}\n",
+    name,
+    dir,
+    dir,
+    dir,
+    tag,
+  )
+}
+
+// Stacks sharing one state file each keep their own outputs (also outputs of
+// the same name), a destroy clears only its own stack's outputs, and a rollback
+// restores only the rolled-back stack's resources and outputs.
+fn test_stacks_sharing_state_keep_outputs_and_snapshots() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := "/tmp/dam-review-shared"
+  db_path := "/tmp/dam-review-shared/state.db"
+  _ = fs.make_directory_all(dir) catch {}
+  defer {
+    _ = fs.remove(db_path) catch {}
+    _ = fs.remove("/tmp/dam-review-shared/master.key") catch {}
+    _ = fs.remove("/tmp/dam-review-shared/.master.key") catch {}
+    _ = fs.remove_directory("/tmp/dam-review-a") catch {}
+    _ = fs.remove_directory("/tmp/dam-review-b") catch {}
+  }
+  _ = fs.remove(db_path) catch {}
+
+  // A file from an older release: one output in the name-keyed `outputs` table.
+  s0 := open_sqlite_store(arena, db_path) catch {
+    testing.expect(false, "open state file failed")
+    return
+  }
+  buf := mem.push_bytes(arena, 256)
+  sq.execute(s0.db, "INSERT INTO outputs (name, value_dcf, sensitive, updated_at) VALUES ('tag', 'tag = \"old\"', 0, 1);", buf) catch { testing.expect(false, "legacy output insert") }
+  close_store(&s0)
+  store := open_sqlite_store(arena, db_path) catch {
+    testing.expect(false, "re-open state file failed")
+    return
+  }
+  defer close_store(&store)
+  legacy := list_outputs(arena, &store, "") catch []
+  testing.expect(legacy.len == 1 && legacy[0].stack.len == 0 && bytes.contains(legacy[0].value_dcf, "old"), "legacy outputs migrate with an empty stack")
+
+  la := parse_stack_source(arena, shared_src(arena, "app", "a", "from-a"), "app.dcf")
+  lb := parse_stack_source(arena, shared_src(arena, "infra", "b", "from-b"), "infra.dcf")
+  testing.expect(la.ok && lb.ok, "stacks parse")
+  apa := apply_stack(arena, &store, &la.stack, [], nil)
+  testing.expect(apa.ok, apa.error)
+  // The legacy `tag` is adopted by the first stack that writes a `tag`.
+  testing.expect(output_is(arena, &store, "app", "tag", "from-a"), "app's tag")
+  apb := apply_stack(arena, &store, &lb.stack, [], nil)
+  testing.expect(apb.ok, apb.error)
+  testing.expect(output_is(arena, &store, "app", "tag", "from-a"), "infra's apply leaves app's outputs alone")
+  testing.expect(output_is(arena, &store, "infra", "tag", "from-b"), "infra's tag")
+  everything := list_outputs(arena, &store, "") catch []
+  testing.expect(everything.len == 4, strings.format(arena, "both stacks' outputs listed, got {}", everything.len))
+
+  dsa := destroy_stack(arena, &store, &la.stack)
+  testing.expect(dsa.ok && dsa.destroyed == 1, dsa.error)
+  testing.expect(output_value(arena, &store, "app", "tag").len == 0, "app's outputs cleared by its destroy")
+  testing.expect(output_is(arena, &store, "infra", "where", "/tmp/dam-review-b"), "infra's outputs survive app's destroy")
+  testing.expect(has_resource(arena, &store, "b_dir"), "infra's resource survives app's destroy")
+
+  // infra changes after app's destroy; rolling app back must not undo that.
+  lb2 := parse_stack_source(arena, shared_src(arena, "infra", "b", "from-b2"), "infra.dcf")
+  apb2 := apply_stack(arena, &store, &lb2.stack, [], nil)
+  testing.expect(apb2.ok, apb2.error)
+  snap_id: i64 = 0
+  for sn in list_state_snapshots(arena, &store, 30) catch [] {
+    if snap_id == 0 && bytes.equal(sn.stack_name, "app") && bytes.equal(sn.reason, "pre-destroy") { snap_id = sn.id }
+  }
+  testing.expect(snap_id > 0, "app's pre-destroy snapshot")
+  restored := restore_state_snapshot(arena, &store, snap_id) catch {
+    testing.expect(false, "rollback failed")
+    return
+  }
+  testing.expect(restored.id == snap_id, "restored the snapshot asked for")
+  testing.expect(has_resource(arena, &store, "a_dir"), "rollback restores app's resource")
+  testing.expect(output_is(arena, &store, "app", "tag", "from-a"), "rollback restores app's outputs")
+  testing.expect(output_is(arena, &store, "infra", "tag", "from-b2"), "rollback of app leaves infra's outputs as they are now")
+  testing.expect(has_resource(arena, &store, "b_dir"), "rollback of app keeps infra's resource")
+
+  _ = fs.make_directory_all("/tmp/dam-review-a") catch {}
+  dsb := destroy_stack(arena, &store, &lb2.stack)
+  testing.expect(dsb.ok, dsb.error)
+  dsa2 := destroy_stack(arena, &store, &la.stack)
+  testing.expect(dsa2.ok, dsa2.error)
+}
+
+// `--target` naming an orphan (in state, no longer declared) destroys it and
+// the orphans recorded as depending on it, and nothing else.
+fn test_target_on_an_orphan_destroys_it() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove("/tmp/dam-review-g1/f.txt") catch {}
+    for d in ["/tmp/dam-review-keep", "/tmp/dam-review-g1", "/tmp/dam-review-g3"] { _ = fs.remove_directory(d) catch {} }
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  v1 := "name = orph\nresources {\n  keep {\n    kind = local.dir\n    path = \"/tmp/dam-review-keep\"\n  }\n  g1 {\n    kind = local.dir\n    path = \"/tmp/dam-review-g1\"\n  }\n  g2 {\n    kind = local.file\n    path = \"${ref.g1.path}/f.txt\"\n    content = \"x\"\n  }\n  g3 {\n    kind = local.dir\n    path = \"/tmp/dam-review-g3\"\n  }\n}\n"
+  v2 := "name = orph\nresources {\n  keep {\n    kind = local.dir\n    path = \"/tmp/dam-review-keep\"\n  }\n}\n"
+  l1 := parse_stack_source(arena, v1, "orph.dcf")
+  l2 := parse_stack_source(arena, v2, "orph.dcf")
+  testing.expect(l1.ok && l2.ok, "stacks parse")
+  ap := apply_stack(arena, &store, &l1.stack, [], nil)
+  testing.expect(ap.ok && ap.created == 4, ap.error)
+
+  t3: [1]str = ["g3"]
+  o3 := EngineOptions{ targets: t3[..] }
+  p3 := plan_stack_opts(arena, &store, &l2.stack, [], nil, &o3)
+  testing.expect(p3.ok && p3.destroys == 1 && p3.has_changes, strings.format(arena, "--target on an orphan plans its destroy: {}", p3.error))
+  testing.expect(bytes.contains(format_plan(arena, &p3), "- g3: destroy"), "shown as a destroy in the plan")
+
+  // g2 depends on g1: targeting g1 destroys g2 first, then g1; g3 stays.
+  t1: [1]str = ["g1"]
+  o1 := EngineOptions{ targets: t1[..] }
+  p1 := plan_stack_opts(arena, &store, &l2.stack, [], nil, &o1)
+  testing.expect(p1.ok && p1.destroys == 2, "the orphan's dependents are destroyed with it")
+  testing.expect(p1.items.len == 2 && bytes.equal(p1.items[0].address, "g2") && bytes.equal(p1.items[1].address, "g1"), "dependents first")
+  a1 := apply_stack_opts(arena, &store, &l2.stack, [], nil, &o1)
+  testing.expect(a1.ok && a1.destroyed == 2, a1.error)
+  testing.expect(!fs.exists("/tmp/dam-review-g1") && fs.exists("/tmp/dam-review-g3") && fs.exists("/tmp/dam-review-keep"), "only the targeted orphan and its dependents are gone")
+  testing.expect(has_resource(arena, &store, "g3"), "untargeted orphan stays in state")
+
+  a3 := apply_stack_opts(arena, &store, &l2.stack, [], nil, &o3)
+  testing.expect(a3.ok && a3.destroyed == 1 && !fs.exists("/tmp/dam-review-g3"), a3.error)
+  rest := plan_stack(arena, &store, &l2.stack, [], nil)
+  testing.expect(rest.ok && !rest.has_changes, "nothing left to do")
+  ds := destroy_stack(arena, &store, &l2.stack)
+  testing.expect(ds.ok, ds.error)
+}
+
+// The destroy ordering before it was indexed (O(n^2*E)), kept as the reference
+// the indexed version must match exactly.
+fn destroy_layers_reference(arena: *mem.Arena, states: []const ResourceState, extra_edges: []const GraphEdge) [][]usize {
+  n := states.len
+  out := array.make<[]usize>(arena)
+  if n == 0 { return out.items }
+  must_wait := mem.push_array<bool>(arena, n * n)
+  waits := mem.push_array<usize>(arena, n)
+  for j in 0..n {
+    for i in 0..n {
+      if i == j || must_wait[i * n + j] { continue }
+      dep := stored_dep_contains(states[j].depends_on, states[i].address)
+      if !dep {
+        for e in extra_edges {
+          if address_matches(e.from, states[i].address) && address_matches(e.to, states[j].address) {
+            dep = true
+            break
+          }
+        }
+      }
+      if dep {
+        must_wait[i * n + j] = true
+        waits[i] += 1
+      }
+    }
+  }
+  done := mem.push_array<bool>(arena, n)
+  remaining := n
+  for remaining > 0 {
+    layer := array.make<usize>(arena)
+    k := n
+    for k > 0 {
+      k -= 1
+      if !done[k] && waits[k] == 0 { array.push(&layer, k) }
+    }
+    if layer.items.len == 0 {
+      k2 := n
+      for k2 > 0 {
+        k2 -= 1
+        if !done[k2] { array.push(&layer, k2) }
+      }
+    }
+    for idx in layer.items {
+      done[idx] = true
+      remaining -= 1
+    }
+    for idx in layer.items {
+      for i in 0..n {
+        if must_wait[i * n + idx] {
+          must_wait[i * n + idx] = false
+          waits[i] -= 1
+        }
+      }
+    }
+    array.push(&out, layer.items)
+  }
+  return out.items
+}
+
+fn same_layers(a: [][]usize, b: [][]usize) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if a[i].len != b[i].len { return false }
+    for j in 0..a[i].len {
+      if a[i][j] != b[i][j] { return false }
+    }
+  }
+  return true
+}
+
+// A state with module resources (`net/...`), count instances (`web[i]`,
+// nested `net/subnet[i]`), stored edges, graph edges on base addresses and
+// duplicate edges, plus a cycle as corrupt state can hold.
+fn review_graph(arena: *mem.Arena, k: usize, with_cycle: bool) DestroyGraphCase {
+  states := array.make<ResourceState>(arena)
+  edges := array.make<GraphEdge>(arena)
+  array.push(&states, ResourceState{ address: "net/vpc" })
+  array.push(&states, ResourceState{ address: "db", depends_on: "net/vpc" })
+  for i in 0..k {
+    array.push(&states, ResourceState{ address: strings.format(arena, "net/subnet[{}]", i) })
+    array.push(&states, ResourceState{ address: strings.format(arena, "web[{}]", i), depends_on: strings.format(arena, "db\nnet/subnet[{}]", i) })
+    array.push(&states, ResourceState{ address: strings.format(arena, "app/svc[\"s{}\"]", i) })
+  }
+  array.push(&states, ResourceState{ address: "lb", depends_on: "web[0]\nmissing" })
+  array.push(&states, ResourceState{ address: "dns" })
+  if with_cycle {
+    array.push(&states, ResourceState{ address: "c1", depends_on: "c2" })
+    array.push(&states, ResourceState{ address: "c2", depends_on: "c1" })
+  }
+  array.push(&edges, GraphEdge{ from: "net/vpc", to: "net/subnet" })
+  array.push(&edges, GraphEdge{ from: "web", to: "app/svc" })
+  array.push(&edges, GraphEdge{ from: "web", to: "lb" })
+  array.push(&edges, GraphEdge{ from: "lb", to: "dns" })
+  array.push(&edges, GraphEdge{ from: "db", to: "web" })
+  array.push(&edges, GraphEdge{ from: "db", to: "web" })
+  array.push(&edges, GraphEdge{ from: "web[1]", to: "lb" })
+  array.push(&edges, GraphEdge{ from: "nothing", to: "web" })
+  return DestroyGraphCase{ states: states.items, edges: edges.items }
+}
+
+struct DestroyGraphCase {
+  states: []ResourceState,
+  edges: []GraphEdge,
+}
+
+fn test_indexed_destroy_ordering_matches_reference() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  for kk in [0, 1, 3, 25] {
+    k := #cast(usize, kk)
+    for cyc in [false, true] {
+      g := review_graph(arena, k, cyc)
+      want := destroy_layers_reference(arena, g.states, g.edges)
+      got := destroy_layers_for(arena, g.states, g.edges)
+      testing.expect(same_layers(want, got), strings.format(arena, "same destroy layers for k={} cycle={}", k, cyc))
+      no_edges: []GraphEdge
+      testing.expect(same_layers(destroy_layers_reference(arena, g.states, no_edges), destroy_layers_for(arena, g.states, no_edges)), "same layers from stored edges alone")
+    }
+  }
+  empty_states: []ResourceState
+  no_edges2: []GraphEdge
+  testing.expect(destroy_layers_for(arena, empty_states, no_edges2).len == 0, "no states, no layers")
+}

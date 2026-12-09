@@ -109,3 +109,5 @@ dam destroy infra.dcf --target dns_staging
 ```
 
 A base address also names all of its `count`/`for_each` instances (`--target web` covers `web[0]`, `web["eu"]`). An address that names nothing in the stack or state is an error rather than a silent no-op.
+
+`--target` on `plan`/`apply` can also name an orphan, a resource still in state that the stack no longer declares. The plan then shows it as a destroy and apply deletes it, together with any other orphans recorded as depending on it (dependents first). Other orphans are left for a later untargeted apply.

@@ -7,6 +7,7 @@
 use "core/bytes"
 use "core/io"
 use "heap/container/array"
+use "core/sort"
 use "heap/mem"
 use "heap/strings"
 use "std/process"
@@ -212,31 +213,96 @@ fn stored_dep_contains(depends_on: str, addr: str) bool {
 // expanded instances `a[...]` / `b[...]`). Within a layer, addresses are in
 // reverse order. Cycles (only possible with corrupt state) fall back to one
 // final layer instead of looping.
+//
+// Each address is indexed once under every pattern that names it (itself and,
+// for an instance, each base before a `[`), in sorted tables searched by
+// binary search, so the cost is O((n + E*k) log n) for E edges of at most k
+// instances each, not O(n^2*E).
 fn destroy_layers_for(arena: *mem.Arena, states: []const ResourceState, extra_edges: []const GraphEdge) [][]usize {
   n := states.len
   out := array.make<[]usize>(arena)
   if n == 0 { return out.items }
-  // must_wait[i * n + j]: i may be deleted only after j (j depends on i).
-  must_wait := mem.push_array<bool>(arena, n * n)
-  waits := mem.push_array<usize>(arena, n)
-  for j in 0..n {
-    for i in 0..n {
-      if i == j || must_wait[i * n + j] { continue }
-      dep := stored_dep_contains(states[j].depends_on, states[i].address)
-      if !dep {
-        for e in extra_edges {
-          if address_matches(e.from, states[i].address) && address_matches(e.to, states[j].address) {
-            dep = true
-            break
-          }
-        }
-      }
-      if dep {
-        must_wait[i * n + j] = true
-        waits[i] += 1
+  exact_arr := array.make<KeyIndex>(arena)
+  pattern_arr := array.make<KeyIndex>(arena)
+  for i in 0..n {
+    a := states[i].address
+    array.push(&exact_arr, KeyIndex{ key: a, idx: i })
+    array.push(&pattern_arr, KeyIndex{ key: a, idx: i })
+    // `address_matches(p, a)`: `a` is `p[...]`, i.e. `p` ends just before a `[`.
+    if a.len > 1 && a[a.len - 1] == ']' {
+      for k in 0..(a.len - 1) {
+        if a[k] == '[' { array.push(&pattern_arr, KeyIndex{ key: a[..k], idx: i }) }
       }
     }
   }
+  exact := exact_arr.items
+  pattern := pattern_arr.items
+  sort.sort_by(exact, key_index_less)
+  sort.sort_by(pattern, key_index_less)
+
+  // (i, j) pairs, duplicates included: i may be deleted only after j (j depends on i).
+  pair_i := array.make<usize>(arena)
+  pair_j := array.make<usize>(arena)
+  for j in 0..n {
+    deps := states[j].depends_on
+    start: usize = 0
+    for start < deps.len {
+      end := start
+      for end < deps.len && deps[end] != '\n' { end += 1 }
+      if end > start {
+        lo := key_lower_bound(exact, deps[start..end])
+        for x in lo..key_upper_bound(exact, deps[start..end], lo) {
+          array.push(&pair_i, exact[x].idx)
+          array.push(&pair_j, j)
+        }
+      }
+      start = end + 1
+    }
+  }
+  for e in extra_edges {
+    f_lo := key_lower_bound(pattern, e.from)
+    f_hi := key_upper_bound(pattern, e.from, f_lo)
+    t_lo := key_lower_bound(pattern, e.to)
+    t_hi := key_upper_bound(pattern, e.to, t_lo)
+    for t in t_lo..t_hi {
+      for f in f_lo..f_hi {
+        array.push(&pair_i, pattern[f].idx)
+        array.push(&pair_j, pattern[t].idx)
+      }
+    }
+  }
+
+  // Bucket the pairs by j, then drop duplicates and self-edges within each
+  // bucket: waiting[first[j]..first[j + 1]] are the i that wait for j.
+  bucket := mem.push_array<usize>(arena, n + 1)
+  for j in pair_j.items { bucket[j + 1] += 1 }
+  for j in 0..n { bucket[j + 1] += bucket[j] }
+  fill := mem.push_array<usize>(arena, n)
+  raw := mem.push_array<usize>(arena, pair_i.items.len)
+  for p in 0..pair_i.items.len {
+    j := pair_j.items[p]
+    raw[bucket[j] + fill[j]] = pair_i.items[p]
+    fill[j] += 1
+  }
+  waits := mem.push_array<usize>(arena, n)
+  // seen_for[i] == j + 1 once the pair (i, j) is counted.
+  seen_for := mem.push_array<usize>(arena, n)
+  first := mem.push_array<usize>(arena, n + 1)
+  waiting := mem.push_array<usize>(arena, pair_i.items.len)
+  kept: usize = 0
+  for j in 0..n {
+    first[j] = kept
+    for p in bucket[j]..bucket[j + 1] {
+      i := raw[p]
+      if i == j || seen_for[i] == j + 1 { continue }
+      seen_for[i] = j + 1
+      waiting[kept] = i
+      kept += 1
+      waits[i] += 1
+    }
+  }
+  first[n] = kept
+
   done := mem.push_array<bool>(arena, n)
   remaining := n
   for remaining > 0 {
@@ -258,16 +324,111 @@ fn destroy_layers_for(arena: *mem.Arena, states: []const ResourceState, extra_ed
       remaining -= 1
     }
     for idx in layer.items {
-      for i in 0..n {
-        if must_wait[i * n + idx] {
-          must_wait[i * n + idx] = false
-          waits[i] -= 1
-        }
+      for p in first[idx]..first[idx + 1] {
+        waits[waiting[p]] -= 1
       }
     }
     array.push(&out, layer.items)
   }
   return out.items
+}
+
+struct KeyIndex {
+  key: str,
+  idx: usize,
+}
+
+fn key_index_less(a: KeyIndex, b: KeyIndex) bool {
+  c := bytes.compare(a.key, b.key)
+  return c < 0 || (c == 0 && a.idx < b.idx)
+}
+
+// First position in sorted `t` whose key is >= `key`.
+fn key_lower_bound(t: []const KeyIndex, key: str) usize {
+  lo: usize = 0
+  hi := t.len
+  for lo < hi {
+    mid := lo + (hi - lo) / 2
+    if bytes.compare(t[mid].key, key) < 0 {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  return lo
+}
+
+// End of the run of entries equal to `key` starting at `from`.
+fn key_upper_bound(t: []const KeyIndex, key: str, from: usize) usize {
+  e := from
+  for e < t.len && bytes.equal(t[e].key, key) { e += 1 }
+  return e
+}
+// Orphans (tracked, no longer declared) a run destroys: all of them, or with
+// --target, the targeted ones plus every orphan recorded as depending on one of
+// them (so nothing is left pointing at a deleted object). Rows written before
+// dam recorded the owning stack, in a state file other stacks use, are kept.
+struct OrphanSelection {
+  items: []ResourceState,
+  kept_legacy: usize,
+  error: str,
+}
+
+fn select_orphans(arena: *mem.Arena, stack: *const StackSpec, tracked: []const ResourceState, ambiguous: bool, opts: *const EngineOptions) OrphanSelection {
+  cands := array.make<ResourceState>(arena)
+  kept: usize = 0
+  for st in tracked {
+    if find_resource_spec(stack, st.address) != nil { continue }
+    if legacy_unclaimed(&st, ambiguous) {
+      if opts.targets.len == 0 || targeted(opts.targets, st.address) { kept += 1 }
+      continue
+    }
+    array.push(&cands, st)
+  }
+  if opts.targets.len == 0 { return OrphanSelection{ items: cands.items, kept_legacy: kept } }
+
+  picked := mem.push_array<bool>(arena, cands.items.len)
+  for i in 0..cands.items.len {
+    if targeted(opts.targets, cands.items[i].address) { picked[i] = true }
+  }
+  grew := true
+  for grew {
+    grew = false
+    for i in 0..cands.items.len {
+      if picked[i] { continue }
+      for j in 0..cands.items.len {
+        if picked[j] && stored_dep_contains(cands.items[i].depends_on, cands.items[j].address) {
+          picked[i] = true
+          grew = true
+          break
+        }
+      }
+    }
+  }
+  sel := array.make<ResourceState>(arena)
+  for i in 0..cands.items.len {
+    if picked[i] { array.push(&sel, cands.items[i]) }
+  }
+  // A --target that names only rows dam will not touch must not silently do nothing.
+  for t in opts.targets {
+    acted := false
+    for r in stack.resources {
+      if address_matches(t, r.address) { acted = true }
+    }
+    for st in sel.items {
+      if address_matches(t, st.address) { acted = true }
+    }
+    if !acted {
+      return OrphanSelection{
+        error: strings.format(
+          arena,
+          "--target '{}' names only resources recorded before dam tracked their stack, in a state file other stacks share; pass --allow-other-stacks to destroy them as this stack's",
+          t,
+        ),
+      }
+    }
+  }
+  return OrphanSelection{ items: sel.items, kept_legacy: kept }
 }
 
 fn deposed_address(arena: *mem.Arena, address: str, provider_id: str) str {
@@ -354,6 +515,17 @@ fn apply_ignore_changes(
     pc = pc.next
   }
   return merged
+}
+
+// The redacted view of what is applied: `base` (desired props, already masked
+// when they use sensitive values) with every ignored key taken from the
+// REDACTED previous snapshot. The real previous values (`prev_full_props`) only
+// go to the provider; an ignored key that once held a secret must never reach
+// state, a plan diff or a log in plaintext, even after the stack stops
+// mentioning the secret.
+fn redacted_view(arena: *mem.Arena, base: *const dcf.Value, prev: *const ResourceState, ignore_keys: []const str) *const dcf.Value {
+  if prev == nil || ignore_keys.len == 0 { return base }
+  return apply_ignore_changes(arena, base, prev.props_dcf, ignore_keys)
 }
 
 pub struct DestroyResult {
@@ -748,20 +920,18 @@ pub fn plan_stack_opts(
     spec := row.spec
     eval_real := row.eval_real
     prev := row.prev
-    effective_val := row.effective_val
     desired_hash := row.desired_hash
 
     // Redacted view of the desired props for diffs (ignored keys keep the redacted previous snapshot).
-    props_for_diff := effective_val
+    diff_base := eval_real.value
     if eval_real.has_sensitive {
       masked := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, true, true)
-      if masked.ok {
-        props_for_diff = masked.value
-        if prev != nil && spec.lifecycle.ignore_changes.len > 0 {
-          props_for_diff = apply_ignore_changes(arena, masked.value, prev.props_dcf, spec.lifecycle.ignore_changes)
-        }
+      if !masked.ok {
+        return StackPlan{ stack_name: stack.name, ok: false, error: strings.format(arena, "resource '{}': {}", addr, masked.error) }
       }
+      diff_base = masked.value
     }
+    props_for_diff := redacted_view(arena, diff_base, prev, spec.lifecycle.ignore_changes)
 
     if prev == nil {
       creates += 1
@@ -869,43 +1039,34 @@ pub fn plan_stack_opts(
     }
   }
 
-  kept_legacy: usize = 0
-  // 2. Find orphaned resources in state that are no longer declared in stack (skipped when --target is active),
+  // 2. Find orphaned resources in state that are no longer declared in stack
+  // (with --target, only targeted ones and the orphans that depend on them),
   // listed in the order apply will delete them (dependents first).
-  if opts.targets.len == 0 {
-    orphans := array.make<ResourceState>(arena)
-    ambiguous := ambiguous_legacy_rows(store, stack_in.name, opts)
-    for st in tracked {
-      if find_resource_spec(stack, st.address) != nil { continue }
-      if legacy_unclaimed(&st, ambiguous) {
-        kept_legacy += 1
-        continue
+  osel := select_orphans(arena, stack, tracked, ambiguous_legacy_rows(store, stack_in.name, opts), opts)
+  if osel.error.len > 0 { return StackPlan{ stack_name: stack.name, ok: false, error: osel.error } }
+  kept_legacy := osel.kept_legacy
+  no_edges: []GraphEdge
+  for layer in destroy_layers_for(arena, osel.items, no_edges) {
+    for oi in layer {
+      st := &osel.items[oi]
+      destroys += 1
+      d_diffs := array.make<str>(arena)
+      old_v := parse_stored_dcf(arena, st.props_dcf)
+      if dcf.kind(old_v) == .Table {
+        diff_dcf_values(arena, old_v, make_table_val(arena), "", [], &d_diffs)
       }
-      array.push(&orphans, st)
-    }
-    no_edges: []GraphEdge
-    for layer in destroy_layers_for(arena, orphans.items, no_edges) {
-      for oi in layer {
-        st := &orphans.items[oi]
-        destroys += 1
-        d_diffs := array.make<str>(arena)
-        old_v := parse_stored_dcf(arena, st.props_dcf)
-        if dcf.kind(old_v) == .Table {
-          diff_dcf_values(arena, old_v, make_table_val(arena), "", [], &d_diffs)
-        }
-        summary := strings.format(arena, "destroy {} (removed from stack)", st.kind)
-        if bytes.equal(st.status, DeposedStatus) {
-          summary = strings.format(arena, "destroy deposed {} '{}' (left behind by a create_before_destroy replace)", st.kind, st.provider_id)
-        }
-        array.push(&items, ResourcePlanItem{
-          kind: .Destroy,
-          address: st.address,
-          resource_kind: st.kind,
-          summary: summary,
-          diffs: d_diffs.items,
-          old_hash: st.props_hash,
-        })
+      summary := strings.format(arena, "destroy {} (removed from stack)", st.kind)
+      if bytes.equal(st.status, DeposedStatus) {
+        summary = strings.format(arena, "destroy deposed {} '{}' (left behind by a create_before_destroy replace)", st.kind, st.provider_id)
       }
+      array.push(&items, ResourcePlanItem{
+        kind: .Destroy,
+        address: st.address,
+        resource_kind: st.kind,
+        summary: summary,
+        diffs: d_diffs.items,
+        old_hash: st.props_hash,
+      })
     }
   }
 
@@ -1256,19 +1417,21 @@ pub fn apply_stack_opts(
 
       // Redacted snapshot stored in SQLite when sensitive values were used so plaintext secrets stay out of state.
       // It is the redacted form of exactly what is applied (`effective_val`), so later plans compare like with like.
-      props_for_state := effective_val
-      full_props_dcf: str = ""
+      // Ignored keys always come from the redacted previous snapshot, also when
+      // this run uses no sensitive value (the kept value may still hold one).
+      state_base := eval_res.value
       if eval_res.has_sensitive {
         masked := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, false, true)
         if !masked.ok {
           return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: strings.format(arena, "resource '{}': {}", addr, masked.error) }
         }
-        props_for_state = masked.value
-        if prev != nil && ignore.len > 0 {
-          props_for_state = apply_ignore_changes(arena, masked.value, prev.props_dcf, ignore)
-        }
-        full_props_dcf = dcf.format_value(arena, effective_val)
+        state_base = masked.value
       }
+      props_for_state_dcf := dcf.format_value(arena, redacted_view(arena, state_base, prev, ignore))
+      full_dcf := dcf.format_value(arena, effective_val)
+      // The encrypted full copy is kept whenever the snapshot differs from what is applied.
+      full_props_dcf: str = ""
+      if !bytes.equal(props_for_state_dcf, full_dcf) { full_props_dcf = full_dcf }
       desired_hash := compute_props_hash(arena, spec, effective_val)
 
       need_create := prev == nil
@@ -1312,7 +1475,7 @@ pub fn apply_stack_opts(
           prev_raw: prev,
           prev_provider_id: prev_pid,
           desired_props: effective_val,
-          props_for_state_dcf: dcf.format_value(arena, props_for_state),
+          props_for_state_dcf: props_for_state_dcf,
           full_props_dcf: full_props_dcf,
           desired_hash: desired_hash,
           depends_on: deps_for_state(arena, &graph, addr),
@@ -1453,36 +1616,33 @@ pub fn apply_stack_opts(
   }
   store_commit(store)
 
-  // 2. Destroy orphaned resources no longer declared in stack (skipped when --target is active),
-  // dependents before what they depend on (edges recorded in state).
-  if opts.targets.len == 0 {
-    orphans := array.make<ResourceState>(arena)
-    for st in tracked {
-      if find_resource_spec(stack, st.address) == nil && !legacy_unclaimed(&st, ambiguous) { array.push(&orphans, st) }
-    }
-    no_edges: []GraphEdge
-    for layer in destroy_layers_for(arena, orphans.items, no_edges) {
-      for oi in layer {
-        st := &orphans.items[oi]
-        del := provider_delete(arena, stack, state_for_delete(arena, store, st))
-        if !del.ok {
-          return ApplyResult{
-            plan: plan,
-            created: created,
-            updated: updated,
-            destroyed: destroyed,
-            ok: false,
-            error: strings.format(arena, "destroy orphan '{}': {}", st.address, del.error),
-          }
+  // 2. Destroy orphaned resources no longer declared in stack (with --target,
+  // only targeted ones and the orphans that depend on them), dependents before
+  // what they depend on (edges recorded in state).
+  osel := select_orphans(arena, stack, tracked, ambiguous, opts)
+  if osel.error.len > 0 { return ApplyResult{ plan: plan, created: created, updated: updated, ok: false, error: osel.error } }
+  no_edges: []GraphEdge
+  for layer in destroy_layers_for(arena, osel.items, no_edges) {
+    for oi in layer {
+      st := &osel.items[oi]
+      del := provider_delete(arena, stack, state_for_delete(arena, store, st))
+      if !del.ok {
+        return ApplyResult{
+          plan: plan,
+          created: created,
+          updated: updated,
+          destroyed: destroyed,
+          ok: false,
+          error: strings.format(arena, "destroy orphan '{}': {}", st.address, del.error),
         }
-        _ = delete_resource(store, st.address) catch {}
-        destroyed += 1
       }
+      _ = delete_resource(store, st.address) catch {}
+      destroyed += 1
     }
   }
 
-  // 3. Evaluate & persist stack outputs
-  _ = clear_outputs(store) catch {}
+  // 3. Evaluate & persist this stack's outputs (other stacks sharing the file keep theirs).
+  _ = clear_outputs(store, stack_in.name, !ambiguous) catch {}
   for out in stack.outputs {
     ev := eval_value(arena, out.value, in_res.inputs, live_outs.items, store, false, false)
     if !ev.ok {
@@ -1496,7 +1656,7 @@ pub fn apply_stack_opts(
     tmp := make_table_val(arena)
     table_add(tmp, out.name, clone_dcf_node(arena, val_for_store))
     formatted := trim_ascii(dcf.format_value(arena, tmp))
-    _ = put_output(store, out.name, formatted, ev.has_sensitive) catch {}
+    _ = put_output(store, stack_in.name, out.name, formatted, ev.has_sensitive) catch {}
   }
 
   summary := strings.format(arena, "created={}, updated={}, destroyed={}", created, updated, destroyed)
@@ -1722,7 +1882,7 @@ pub fn destroy_stack_full(
   }
 
   if opts.targets.len == 0 {
-    _ = clear_outputs(store) catch {}
+    _ = clear_outputs(store, stack.name, !ambiguous) catch {}
   }
   run_id := record_run(store, stack.name, "destroy", strings.format(arena, "destroyed={}", destroyed)) catch 0
   return DestroyResult{ destroyed: destroyed, run_id: run_id, ok: true }

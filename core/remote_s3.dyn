@@ -233,6 +233,28 @@ fn s3_signed_request_opts(arena: *mem.Arena, c: *const S3StateConn, method: str,
 
 // Acquires lock object `<key>.lock` and downloads remote S3 state snapshot into `local_db_path`.
 pub fn s3_remote_begin(arena: *mem.Arena, cfg: *const StateS3Config, workspace: str, local_db_path: str) S3StateConn!io.IoErr {
+  why: str = ""
+  return try s3_remote_begin_report(arena, cfg, workspace, local_db_path, &why)
+}
+
+// The holder named in a lock object dam wrote (`{"holder":"...","ts":...}`), or its trimmed text.
+fn s3_lock_holder(body: []const u8) str {
+  b := trim_ascii(body)
+  tag := "\"holder\":\""
+  at := bytes.find(b, tag) catch b.len
+  if at < b.len {
+    rest := b[at + tag.len..]
+    end := bytes.find(rest, "\"") catch rest.len
+    return rest[..end]
+  }
+  if b.len > 120 { return b[..120] }
+  return b
+}
+
+// Like `s3_remote_begin`, and on failure sets `why` to a message for the user
+// (empty when there is nothing more specific than the error).
+pub fn s3_remote_begin_report(arena: *mem.Arena, cfg: *const StateS3Config, workspace: str, local_db_path: str, why: *str) S3StateConn!io.IoErr {
+  why.* = ""
   if cfg.bucket.len == 0 { return S3StateConn{ enabled: false } }
   empty_e: []u8
   ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
@@ -268,15 +290,29 @@ pub fn s3_remote_begin(arena: *mem.Arena, cfg: *const StateS3Config, workspace: 
     secret_key: sk,
   }
 
-  // Check if lock object already exists, then atomically acquire via conditional PUT (`If-None-Match: *`).
+  // The lock is the conditional PUT (`If-None-Match: *`). The GET before it only
+  // names the holder of an existing lock. Without s3:ListBucket, S3 answers 403
+  // for a missing object, so a 403 here says nothing and the PUT decides.
+  lock_uri := strings.format(arena, "s3://{}/{}", conn.bucket, conn.lock_key)
   chk := s3_signed_request(arena, &conn, "GET", conn.lock_key, "")
-  if chk.status == 200 && trim_ascii(chk.body).len > 0 { fail .WouldBlock }
-  // Only "no lock object" (404) may proceed; 403/5xx/network errors say nothing about the lock.
-  if chk.status != 200 && chk.status != 404 { fail .PermissionDenied }
+  if chk.status == 200 && trim_ascii(chk.body).len > 0 {
+    why.* = strings.format(arena, "S3 remote state is locked by {} (lock object {}); if no dam run is active, delete that object", s3_lock_holder(chk.body), lock_uri)
+    fail .WouldBlock
+  }
+  if chk.status != 200 && chk.status != 404 && chk.status != 403 {
+    why.* = strings.format(arena, "cannot check the S3 state lock {}: HTTP {}", lock_uri, chk.status)
+    fail .PermissionDenied
+  }
   lock_body := strings.format(arena, "{{\"holder\":\"dam-pid-{}\",\"ts\":{}}}", process.process_id(), now_unix_secs())
   lk := s3_signed_request_opts(arena, &conn, "PUT", conn.lock_key, lock_body, true)
-  if lk.status == 412 { fail .WouldBlock }
-  if !lk.ok { fail .InvalidInput }
+  if lk.status == 412 {
+    why.* = strings.format(arena, "S3 remote state is locked by another dam run (lock object {} exists)", lock_uri)
+    fail .WouldBlock
+  }
+  if !lk.ok {
+    why.* = strings.format(arena, "cannot create the S3 state lock {}: HTTP {} (needs s3:PutObject)", lock_uri, lk.status)
+    fail .InvalidInput
+  }
   conn.locked = true
 
   // Pull remote state snapshot (AEAD-encrypted or legacy base64 SQLite bytes) if it exists; start
@@ -285,6 +321,10 @@ pub fn s3_remote_begin(arena: *mem.Arena, cfg: *const StateS3Config, workspace: 
   got := s3_signed_request(arena, &conn, "GET", conn.key, "")
   if got.status != 200 && got.status != 404 {
     _ = s3_signed_request(arena, &conn, "DELETE", conn.lock_key, "")
+    why.* = strings.format(arena, "cannot read S3 remote state s3://{}/{}: HTTP {}", conn.bucket, conn.key, got.status)
+    if got.status == 403 {
+      why.* = strings.format(arena, "{} (access denied, or the object does not exist yet and the credentials lack s3:ListBucket; see docs/state.md)", why.*)
+    }
     fail .InvalidInput
   }
   if got.status == 200 && trim_ascii(got.body).len > 0 {

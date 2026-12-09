@@ -121,17 +121,60 @@ fn podman_failure_detail(arena: *mem.Arena, cap: *const process.Captured) str {
 // another code (125) when podman itself failed. Only the former means "gone";
 // anything else is a read error, so dam stops instead of creating a duplicate.
 fn send_exists_failure(res: *http.Response, arena: *mem.Arena, cap: *const process.Captured, kind: str, pid: str) !io.IoErr {
-  if cap.exit.finished && cap.exit.code == 1 && !cap.timed_out {
+  if cap.exit.finished && cap.exit.code == 1 && !cap.timed_out && !podman_unreachable(cap.errors) && !podman_unreachable(cap.output) {
     try send_not_found(res, arena, pid)
     return
   }
   try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: {}", kind, pid, podman_failure_detail(arena, cap))))
 }
 
-// Podman's wording for a missing network/volume/image/container.
-fn podman_says_missing(cap: *const process.Captured) bool {
+fn lower_contains(hay: []const u8, needle: []const u8) bool {
+  if needle.len == 0 || hay.len < needle.len { return false }
+  for i in 0..(hay.len - needle.len + 1) {
+    matched := true
+    for j in 0..needle.len {
+      c := hay[i + j]
+      if c >= 'A' && c <= 'Z' { c += 32 }
+      if c != needle[j] {
+        matched = false
+        break
+      }
+    }
+    if matched { return true }
+  }
+  return false
+}
+
+// Podman could not reach its service (socket, machine or remote connection).
+// Such errors can contain "no such file or directory", so they are checked
+// first and never mean the object is gone.
+fn podman_unreachable(text: []const u8) bool {
+  return lower_contains(text, "dial unix") || lower_contains(text, "connect:") || lower_contains(text, "cannot connect to podman") || lower_contains(text, "unable to connect to podman")
+}
+
+// True only when podman failed with its object-specific "not found" message
+// for `kind` (lower-case needles), never for a connection error.
+// `want_code` is podman's documented exit code for "did not exist" on that
+// command (1 for rm/rmi/network rm/volume rm), or -1 when the command has none
+// (`container inspect` exits 125 for every failure).
+pub fn podman_says_missing(cap: *const process.Captured, kind: str, want_code: i64) bool {
+  if cap.timed_out || !cap.exit.finished || cap.exit.code == 0 { return false }
+  if want_code >= 0 && cap.exit.code != want_code { return false }
   e := cap.errors
-  return bytes.contains(e, "no such") || bytes.contains(e, "No such") || bytes.contains(e, "not found") || bytes.contains(e, "not known") || bytes.contains(e, "unable to find")
+  if podman_unreachable(e) || podman_unreachable(cap.output) { return false }
+  if bytes.equal(kind, "podman.container") {
+    return lower_contains(e, "no such container") || lower_contains(e, "no container with name or id") || lower_contains(e, "no container with id or name")
+  }
+  if bytes.equal(kind, "podman.network") {
+    return lower_contains(e, "no such network") || lower_contains(e, "network not found")
+  }
+  if bytes.equal(kind, "podman.volume") {
+    return lower_contains(e, "no such volume") || lower_contains(e, "no volume with name")
+  }
+  if bytes.equal(kind, "podman.image") {
+    return lower_contains(e, "image not known") || lower_contains(e, "no such image")
+  }
+  return false
 }
 
 fn send_podman_unavailable(res: *http.Response, arena: *mem.Arena, kind: str, pid: str) !io.IoErr {
@@ -237,7 +280,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
   }
 
   if bytes.equal(kind, "podman.container") {
-    a: [4][]const u8 = ["inspect", "--format", "{{.State.Running}}", pid]
+    a: [5][]const u8 = ["container", "inspect", "--format", "{{.State.Running}}", pid]
     cap := run_podman(arena, app.podman_bin, a[..]) catch {
       try send_podman_unavailable(res, arena, kind, pid)
       return
@@ -260,7 +303,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
       try send_not_found(res, arena, pid)
       return
     }
-    if podman_says_missing(&cap) {
+    if podman_says_missing(&cap, kind, -1) {
       try send_not_found(res, arena, pid)
       return
     }
@@ -304,8 +347,8 @@ fn hex_short(arena: *mem.Arena, digest: []const u8) str {
   buf := mem.push_array<u8>(arena, n * 2)
   for i in 0..n {
     b := digest[i]
-    buf[i * 2] = HexChars[#cast(usize, (b >> 4) & 0x0F)]
-    buf[i * 2 + 1] = HexChars[#cast(usize, b & 0x0F)]
+    buf[i * 2] = HexChars[(b >> 4) & 0x0F]
+    buf[i * 2 + 1] = HexChars[b & 0x0F]
   }
   return buf
 }
@@ -724,7 +767,11 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *PluginApp)
     try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: cannot run podman", kind, pid)))
     return
   }
-  if called && !(cap.exit.finished && cap.exit.code == 0) && !podman_says_missing(&cap) {
+  if !called {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "deleting {} '{}' failed: unsupported kind or empty provider_id", kind, pid)))
+    return
+  }
+  if !(cap.exit.finished && cap.exit.code == 0) && !podman_says_missing(&cap, kind, 1) {
     try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: {}", kind, pid, podman_failure_detail(arena, &cap))))
     return
   }

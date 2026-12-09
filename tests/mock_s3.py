@@ -7,6 +7,8 @@ GET/PUT/DELETE /<bucket>/<key>; PUT with `If-None-Match: *` answers 412 when the
 object exists (dam's lock). Signatures are not checked.
 Test control:
   POST /_ctl {"fail_get": N}  GETs of non-lock objects answer HTTP N (0 = off)
+  POST /_ctl {"deny_missing": true}  GETs of missing objects answer 403, as S3 does
+                              for credentials without s3:ListBucket
   GET  /_has/<bucket>/<key>   200 if the object exists, else 404
 """
 import http.server
@@ -15,7 +17,7 @@ import sys
 
 port = int(sys.argv[1])
 store = {}
-ctl = {"fail_get": 0}
+ctl = {"fail_get": 0, "deny_missing": False}
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -29,6 +31,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         if self.path in store:
             self._reply(200, store[self.path])
+        elif ctl["deny_missing"]:
+            self._reply(403, b"<Error><Code>AccessDenied</Code></Error>")
         else:
             self._reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
 

@@ -24,6 +24,7 @@ use "std/net/socket"
 use "std/process"
 use "std/thread/posix"
 use "std/time"
+use curlcfg "../curlcfg"
 use schemas "../../schemas"
 
 struct AwsApp {
@@ -263,42 +264,23 @@ fn aws_signed_request_target(
     sig_hex,
   )
 
-  args := array.make<[]const u8>(arena)
-  array.push(&args, curl_bin)
-  array.push(&args, "-sS")
-  array.push(&args, "-w")
-  array.push(&args, "\n__HTTP_STATUS__:%{http_code}")
-  array.push(&args, "-X")
-  array.push(&args, method)
-  array.push(&args, "-H")
-  array.push(&args, auth_hdr)
-  array.push(&args, "-H")
-  array.push(&args, strings.format(arena, "x-amz-date: {}", amz_date))
-  array.push(&args, "-H")
-  array.push(&args, strings.format(arena, "x-amz-content-sha256: {}", payload_hash))
-  if amz_target.len > 0 {
-    array.push(&args, "-H")
-    array.push(&args, strings.format(arena, "x-amz-target: {}", amz_target))
-  }
-  if creds.session_token.len > 0 {
-    array.push(&args, "-H")
-    array.push(&args, strings.format(arena, "x-amz-security-token: {}", creds.session_token))
-  }
-  if content_type.len > 0 {
-    array.push(&args, "-H")
-    array.push(&args, strings.format(arena, "Content-Type: {}", content_type))
-  }
-  if body.len > 0 {
-    array.push(&args, "--data-raw")
-    array.push(&args, body)
-  }
-  array.push(&args, url)
-
-  cap := process.capture(
+  // Headers (the signature, the session token) and the body go to curl on
+  // stdin, never in its argv.
+  cfg := curlcfg.Config{}
+  curlcfg.header(arena, &cfg, auth_hdr)
+  curlcfg.header(arena, &cfg, strings.format(arena, "x-amz-date: {}", amz_date))
+  curlcfg.header(arena, &cfg, strings.format(arena, "x-amz-content-sha256: {}", payload_hash))
+  if amz_target.len > 0 { curlcfg.header(arena, &cfg, strings.format(arena, "x-amz-target: {}", amz_target)) }
+  if creds.session_token.len > 0 { curlcfg.header(arena, &cfg, strings.format(arena, "x-amz-security-token: {}", creds.session_token)) }
+  if content_type.len > 0 { curlcfg.header(arena, &cfg, strings.format(arena, "Content-Type: {}", content_type)) }
+  if body.len > 0 { curlcfg.data(arena, &cfg, body) }
+  args: [6][]const u8 = ["-sS", "-w", "\n__HTTP_STATUS__:%{http_code}", "-X", method, url]
+  cap := curlcfg.capture(
     arena,
     curl_bin,
-    args.items,
-    process.Options{ environment: inherit_env(arena), group: true },
+    args[..],
+    &cfg,
+    inherit_env(arena),
     process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 512 * 1024, error_limit: 64 * 1024 },
   ) catch {
     return AwsHttpResp{ ok: false, status: 0, body: "curl invocation failed" }
@@ -1277,6 +1259,72 @@ fn apply_aws(res: *http.Response, req: *const http.Request, app: *AwsApp, is_upd
   try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
 }
 
+// Route53 names compare without the trailing dot and case-insensitively.
+fn same_dns_name(a: []const u8, b: []const u8) bool {
+  x := a
+  y := b
+  if x.len > 0 && x[x.len - 1] == '.' { x = x[..x.len - 1] }
+  if y.len > 0 && y[y.len - 1] == '.' { y = y[..y.len - 1] }
+  if x.len != y.len { return false }
+  for i in 0..x.len {
+    c := x[i]
+    d := y[i]
+    if c >= 'A' && c <= 'Z' { c += 32 }
+    if d >= 'A' && d <= 'Z' { d += 32 }
+    if c != d { return false }
+  }
+  return true
+}
+
+// The record set `name`/`rtype` as Route53 holds it (the raw
+// `<ResourceRecordSet>...</ResourceRecordSet>` element), "" when it does not
+// exist, or the failed response in `failed`.
+fn route53_find_rrset(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, base: str, zone: str, name: str, rtype: str, failed: *AwsHttpResp) str {
+  // Query keys in sorted order: the URL query is also the SigV4 canonical query.
+  url := strings.format(arena, "{}/2013-04-01/hostedzone/{}/rrset?maxitems=1&name={}&type={}", base, zone, url_encode(arena, name), url_encode(arena, rtype))
+  r := aws_signed_request(arena, curl_bin, creds, "route53", "GET", url, "", "")
+  if !r.ok {
+    failed.* = r
+    return ""
+  }
+  open_tag := "<ResourceRecordSet>"
+  close_tag := "</ResourceRecordSet>"
+  start := bytes.find(r.body, open_tag) catch { return "" }
+  rest := r.body[start..]
+  end := bytes.find(rest, close_tag) catch { return "" }
+  block := rest[..end + close_tag.len]
+  // The listing starts at name/type and may return the next record instead.
+  if !same_dns_name(extract_xml_tag(block, "<Name>", "</Name>"), name) { return "" }
+  if !bytes.equal(extract_xml_tag(block, "<Type>", "</Type>"), rtype) { return "" }
+  return block
+}
+
+// Deletes a Route53 record set. A DELETE change must repeat the record exactly
+// (type, TTL, values), so the current record is read first; one that is
+// already gone counts as deleted.
+fn route53_delete(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, ep: str, zone: str, name: str, rtype: str) AwsHttpResp {
+  base := "https://route53.amazonaws.com"
+  if ep.len > 0 { base = ep }
+  failed := AwsHttpResp{}
+  block := route53_find_rrset(arena, curl_bin, creds, base, zone, name, rtype, &failed)
+  if block.len == 0 {
+    if failed.status != 0 || failed.body.len > 0 { return failed }
+    return AwsHttpResp{ ok: true, status: 200 }
+  }
+  url := strings.format(arena, "{}/2013-04-01/hostedzone/{}/rrset/", base, zone)
+  xml := strings.format(
+    arena,
+    "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>DELETE</Action>{}</Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>",
+    block,
+  )
+  r := aws_signed_request(arena, curl_bin, creds, "route53", "POST", url, "application/xml", xml)
+  // Deleted by someone else between the read and the change.
+  if !r.ok && r.status == 400 && bytes.contains(r.body, "InvalidChangeBatch") && bytes.contains(r.body, "but it was not found") {
+    return AwsHttpResp{ ok: true, status: 200 }
+  }
+  return r
+}
+
 fn handle_delete(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
@@ -1290,6 +1338,11 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *AwsApp) !i
   ep := json.get<str>(props, "endpoint") catch ""
   // Result of the deleting call; a failure other than "already gone" keeps the object in dam's state.
   del := AwsHttpResp{ ok: true, status: 200 }
+  // A delete dam cannot carry out is an error, never a silent success that drops the object from state.
+  if pid.len == 0 && !bytes.equal(kind, "aws.iam_role_policy") {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete {}: empty provider_id", kind)))
+    return
+  }
 
   if bytes.equal(kind, "aws.s3_bucket") && pid.len > 0 {
     url := strings.format(arena, "https://{}.s3.{}.amazonaws.com/", pid, creds.region)
@@ -1343,12 +1396,37 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *AwsApp) !i
   } else if bytes.equal(kind, "aws.iam_role_policy") {
     rname := json.get<str>(props, "role_name") catch ""
     pname := json.get<str>(props, "policy_name") catch ""
-    if rname.len > 0 && pname.len > 0 {
-      url: str = "https://iam.amazonaws.com/"
-      if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteRolePolicy&RoleName={}&PolicyName={}&Version=2010-05-08", url_encode(arena, rname), url_encode(arena, pname))
-      del = aws_signed_request(arena, app.curl_bin, &creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
+    if rname.len == 0 || pname.len == 0 {
+      try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete {} '{}': role_name and policy_name are required", kind, pid)))
+      return
     }
+    url: str = "https://iam.amazonaws.com/"
+    if ep.len > 0 { url = ep }
+    form := strings.format(arena, "Action=DeleteRolePolicy&RoleName={}&PolicyName={}&Version=2010-05-08", url_encode(arena, rname), url_encode(arena, pname))
+    del = aws_signed_request(arena, app.curl_bin, &creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
+  } else if bytes.equal(kind, "aws.route53_record") {
+    // provider_id is `<zone_id>:<name>:<type>`; props fill in what it lacks.
+    zone := json.get<str>(props, "zone_id") catch ""
+    rname := json.get<str>(props, "name") catch ""
+    rtype := json.get<str>(props, "type") catch "A"
+    c1 := bytes.find(pid, ":") catch pid.len
+    if c1 < pid.len {
+      rest := pid[c1 + 1..]
+      c2 := rest.len
+      for k in 0..rest.len {
+        if rest[k] == ':' { c2 = k }
+      }
+      if c2 < rest.len {
+        zone = pid[..c1]
+        rname = rest[..c2]
+        rtype = rest[c2 + 1..]
+      }
+    }
+    if zone.len == 0 || rname.len == 0 || rtype.len == 0 {
+      try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete {} '{}': zone_id, name and type are required", kind, pid)))
+      return
+    }
+    del = route53_delete(arena, app.curl_bin, &creds, ep, zone, rname, rtype)
   } else if bytes.equal(kind, "aws.nat_gateway") && pid.len > 0 {
     url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
     if ep.len > 0 { url = ep }
@@ -1364,6 +1442,9 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *AwsApp) !i
     if ep.len > 0 { url = ep }
     form := strings.format(arena, "Action=DeleteLoadBalancer&LoadBalancerArn={}&Version=2015-12-01", url_encode(arena, pid))
     del = aws_signed_request(arena, app.curl_bin, &creds, "elasticloadbalancing", "POST", url, "application/x-www-form-urlencoded", form)
+  } else {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete unsupported resource kind '{}'", kind)))
+    return
   }
   if !del.ok && !aws_says_not_found(&del) {
     try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: {}", kind, pid, aws_failure_detail(arena, &del))))

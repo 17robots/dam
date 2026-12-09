@@ -7,6 +7,11 @@
 # and key, the project's resource assignment and an SSH key lookup.
 #
 #   1. plan, apply, a re-plan with 0 changes
+#  1b. `dam state pull --redact` records the SSH key lookup (data source), so
+#      `dam plan --state-file` of the unchanged stack is clean (the droplets'
+#      ssh_keys come from the recorded fingerprint) and a real change still
+#      diffs; without the recorded data (--no-data, or other lookup props) the
+#      values read from it are not compared instead of showing as changes
 #   2. a changed firewall rule is an in-place update (same firewall id)
 #   3. changed user_data is planned as a replacement (`-/+`): prevent_destroy
 #      and a `changes { forbid = ["replace"] }` policy refuse it,
@@ -298,6 +303,50 @@ py 's["buckets"]["cah-smoke-state"]["lifecycle"]' | grep -F '<NoncurrentDays>90<
 grep -F 'secret=mock-spaces-s3cret-' key-note.txt >/dev/null || fail "the ephemeral secret_key did not reach a dependent resource"
 "$DAM" output edge_ip | grep -F "$EDGE_IP" >/dev/null || fail "edge_ip output"
 idempotent "after the first apply"
+
+echo "==> 1b. snapshot plans use the data sources the pull recorded"
+"$DAM" state pull stack.dcf --redact --out "$TMP/snap.json" "${VARS[@]}" >"$TMP/pull.out" 2>&1 || { cat "$TMP/pull.out" >&2; fail "state pull --redact"; }
+grep -F 'warning' "$TMP/pull.out" >/dev/null && { cat "$TMP/pull.out" >&2; fail "the pull warned"; }
+FP="aa:bb:cc:dd:04"  # tests/mock_digitalocean.py: the fifth key, admin
+python3 - "$TMP/snap.json" "$FP" <<'PY' || fail "the snapshot does not record the SSH key lookup"
+import json, sys
+snap = json.load(open(sys.argv[1]))
+assert snap["format"] == "dam-state-snapshot/v2", snap["format"]
+data = {d["name"]: d for d in snap["body"]["data"]}
+d = data["admin_key"]
+assert d["kind"] == "do.ssh_key" and d["props_hash"], d
+# Only the attribute the stack reads is kept.
+assert d["outputs_dcf"].strip() == 'fingerprint = "%s"' % sys.argv[2] or d["outputs_dcf"].strip() == "fingerprint = %s" % sys.argv[2], d["outputs_dcf"]
+PY
+for secret in "$TOKEN" "$SPACES_SK" ud-web-one ud-worker mock-spaces-s3cret; do
+  if grep -F -- "$secret" "$TMP/snap.json" >/dev/null; then fail "'$secret' found in the snapshot"; fi
+done
+reqs_before="$("$REAL_CURL" -sS "$API/_log" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+snap_plan() { env -u DIGITALOCEAN_TOKEN "$DAM" plan "$1" --state-file "$2" "${VARS[@]}" 2>&1; }
+out="$(snap_plan stack.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapshot plan failed"; }
+echo "$out" >>"$TMP/all-output.log"
+expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "snapshot plan of the unchanged stack"
+if grep -F 'known after data read' <<<"$out" >/dev/null; then echo "$out" >&2; fail "the snapshot plan did not use the recorded fingerprint"; fi
+[[ "$("$REAL_CURL" -sS "$API/_log" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" == "$reqs_before" ]] || fail "the snapshot plan called the API"
+# A real change still diffs (the rule change of section 2).
+SSH_PORT=2222
+write_stack
+out="$(snap_plan stack.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapshot plan of a rule change failed"; }
+expect_summary "$out" "0 create, 1 update, 0 drift, 0 destroy" "snapshot plan of a rule change"
+grep -E '~ workload_fw: update do\.firewall' >/dev/null <<<"$out" || { echo "$out" >&2; fail "the snapshot plan does not show the rule change"; }
+SSH_PORT=22
+write_stack
+# Without recorded data the values read from it are unknown: not compared, never a change.
+"$DAM" state pull stack.dcf --redact --no-data --out "$TMP/snap-nodata.json" "${VARS[@]}" >/dev/null 2>&1 || fail "state pull --redact --no-data"
+out="$(snap_plan stack.dcf "$TMP/snap-nodata.json")" || { echo "$out" >&2; fail "snapshot plan without data failed"; }
+expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "snapshot plan without recorded data"
+grep -E 'web: unchanged \(.*not compared' >/dev/null <<<"$out" || { echo "$out" >&2; fail "web is not marked as not compared"; }
+# A lookup with other props than were recorded is not used either.
+sed 's/admin_key { kind = do.ssh_key, name = admin }/admin_key { kind = do.ssh_key, name = other }/' stack.dcf >stack-other.dcf
+out="$(snap_plan stack-other.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapshot plan with other lookup props failed"; }
+expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "snapshot plan with other lookup props"
+grep -F 'known after data read' >/dev/null <<<"$out" && { echo "$out" >&2; fail "an unknown data value shows as a change"; }
+rm -f stack-other.dcf
 
 echo "==> 2. a changed firewall rule is an in-place update"
 SSH_PORT=2222

@@ -83,11 +83,11 @@ fn test_redacted_snapshot_holds_no_secret() {
   _ = record_run(&store, "snap", "apply", "created=6") catch 0
   _ = record_run(&store, "snap", "apply", "updated=1") catch 0
 
-  snap := build_redacted_snapshot(arena, &store, &stack, "default", "s3://b/k")
+  snap := build_redacted_snapshot(arena, &store, &stack, "default", "s3://b/k", [])
   testing.expect(snap.ok, snap.error)
   text := format_redacted_snapshot(arena, &snap)
   snap_expect_clean(arena, text)
-  testing.expect(bytes.starts_with(text, "{\"format\":\"dam-state-snapshot/v1\",\"redacted\":true"), text)
+  testing.expect(bytes.starts_with(text, "{\"format\":\"dam-state-snapshot/v2\",\"redacted\":true"), text)
   testing.expect(snap.header.serial == 2 && snap.header.lineage.len == 16 && snap.header.unreadable_secrets == 0, strings.format(arena, "header: serial {} lineage '{}'", snap.header.serial, snap.header.lineage))
   testing.expect(bytes.starts_with(snap.header.digest, "sha256:"), snap.header.digest)
   // Masks dam already wrote stay; plain values stay; short values are not matched as copies.
@@ -185,7 +185,7 @@ fn test_plan_against_a_snapshot() {
   ap := apply_stack(arena, &store, &l1.stack, [], nil)
   testing.expect(ap.ok && ap.created == 3, ap.error)
 
-  snap := build_redacted_snapshot(arena, &store, &l1.stack, "default", "test")
+  snap := build_redacted_snapshot(arena, &store, &l1.stack, "default", "test", [])
   testing.expect(snap.ok, snap.error)
   text := format_redacted_snapshot(arena, &snap)
   testing.expect(!bytes.contains(text, "app-key-s3cret-value") && !bytes.contains(text, "pw-s3cret-input"), text)
@@ -303,4 +303,133 @@ fn fuzz_redacted_snapshot_parser(data: []const u8) {
     _ = format_redacted_snapshot(arena, &snap)
   }
   _ = snapshot_diff_view(arena, data, parse_stored_dcf(arena, data))
+}
+
+const SnapDataDir: str = "/tmp/dam-snapdata-test"
+
+// A droplet-like resource whose prop comes from a data lookup (web, like
+// ssh_keys from a do.ssh_key lookup), and one whose sensitive prop reads a
+// data attribute (pw).
+fn snap_data_src(arena: *mem.Arena, web_content: str, key_file: str) str {
+  return strings.format(
+    arena,
+    "name = snapdata\ndata {{\n  k {{\n    kind = local.file\n    path = \"{}/{}\"\n  }}\n  off {{\n    kind = local.file\n    when = false\n    path = \"{}/missing.txt\"\n  }}\n}}\nresources {{\n  web {{\n    kind = local.file\n    path = \"{}/web.txt\"\n    content = \"{}\"\n  }}\n  pw {{\n    kind = local.file\n    path = \"{}/pw.txt\"\n    sensitive = [content]\n    content = \"h=${{data.k.sha256}}\"\n  }}\n}}\n",
+    SnapDataDir,
+    key_file,
+    SnapDataDir,
+    SnapDataDir,
+    web_content,
+    SnapDataDir,
+  )
+}
+
+fn snap_data_cleanup() {
+  for f in ["/tmp/dam-snapdata-test/key.txt", "/tmp/dam-snapdata-test/key2.txt", "/tmp/dam-snapdata-test/web.txt", "/tmp/dam-snapdata-test/web2.txt", "/tmp/dam-snapdata-test/pw.txt"] {
+    _ = fs.remove(f) catch {}
+  }
+  _ = fs.remove_directory(SnapDataDir) catch {}
+}
+
+fn snap_item(p: *const StackPlan, addr: str) *const ResourcePlanItem {
+  for i in 0..p.items.len {
+    if bytes.equal(p.items[i].address, addr) { return &p.items[i] }
+  }
+  return nil
+}
+
+fn test_snapshot_records_data_sources() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  snap_data_cleanup()
+  defer snap_data_cleanup()
+  _ = fs.make_directory_all(SnapDataDir) catch {}
+  fs.write_all(strings.format(arena, "{}/key.txt", SnapDataDir), "ssh-ed25519 AAAAkey admin") catch { testing.expect(false, "write key") }
+  fs.write_all(strings.format(arena, "{}/key2.txt", SnapDataDir), "ssh-ed25519 AAAAother admin") catch { testing.expect(false, "write key2") }
+  l1 := parse_stack_source(arena, snap_data_src(arena, "${data.k.content}", "key.txt"), "snapdata.dcf")
+  testing.expect(l1.ok, l1.error)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  ap := apply_stack(arena, &store, &l1.stack, [], nil)
+  testing.expect(ap.ok && ap.created == 2, ap.error)
+  key_sha := short_hash(arena, "ssh-ed25519 AAAAkey admin")
+
+  // The pull: read the data sources (switched-off ones are not), record them.
+  in_res := resolve_inputs(arena, &l1.stack, [], nil)
+  ropts := DataReadOptions{ tolerant: true }
+  reads := evaluate_data_sources_opts(arena, &l1.stack, in_res.inputs, &store, &ropts)
+  testing.expect(reads.ok && reads.entries.len == 1 && reads.warnings.len == 0, "one data source read")
+  snap := build_redacted_snapshot(arena, &store, &l1.stack, "default", "test", snapshot_data_from_reads(arena, &l1.stack, &reads))
+  testing.expect(snap.ok && snap.data.len == 1, snap.error)
+  d := snap.data[0]
+  testing.expect(bytes.equal(d.name, "k") && bytes.equal(d.kind, "local.file") && d.props_hash.len > 0, d.name)
+  // Only the attributes the stack reads; the one a sensitive prop reads is redacted.
+  dv := parse_stored_dcf(arena, d.outputs_dcf)
+  testing.expect(bytes.equal(dcf.get(dv, "content").text, "ssh-ed25519 AAAAkey admin"), d.outputs_dcf)
+  testing.expect(bytes.equal(dcf.get(dv, "sha256").text, RedactedMarker), d.outputs_dcf)
+  testing.expect(dcf.is_missing(dcf.get(dv, "path")) && dcf.is_missing(dcf.get(dv, "exists")), d.outputs_dcf)
+  text := format_redacted_snapshot(arena, &snap)
+  testing.expect(!bytes.contains(text, key_sha), "the sensitive attribute's value is nowhere in the snapshot")
+  testing.expect(bytes.contains(text, "\"data\":["), text)
+
+  back := parse_redacted_snapshot(arena, text)
+  testing.expect(back.ok && back.data.len == 1 && bytes.equal(back.header.format, StateSnapshotFormat), back.error)
+  // The digest covers the data section.
+  tampered := bytes_replace(arena, text, "AAAAkey", "AAAAkez")
+  tb := parse_redacted_snapshot(arena, tampered)
+  testing.expect(!tb.ok && bytes.contains(tb.error, "digest mismatch"), "tampered data")
+
+  sstore := open_snapshot_store(arena, &back) catch {
+    testing.expect(false, "open_snapshot_store failed")
+    return
+  }
+  defer close_store(&sstore)
+  opts := EngineOptions{ no_refresh: true, from_snapshot: true, snapshot: back.header, snapshot_data: back.data }
+  // Unchanged config: the recorded value stands in for the read, so web is
+  // unchanged by its hash, and pw's redacted attribute is not compared.
+  p0 := plan_stack_opts(arena, &sstore, &l1.stack, [], nil, &opts)
+  testing.expect(p0.ok, p0.error)
+  out0 := format_plan(arena, &p0)
+  testing.expect(!p0.has_changes && p0.unchanged == 2, out0)
+  testing.expect(!bytes.contains(out0, "known after data read"), out0)
+  web0 := snap_item(&p0, "web")
+  testing.expect(web0 != nil && !bytes.contains(web0.summary, "not compared"), web0.summary)
+
+  // A real change still shows.
+  l2 := parse_stack_source(arena, snap_data_src(arena, "x-${data.k.content}", "key.txt"), "snapdata.dcf")
+  p1 := plan_stack_opts(arena, &sstore, &l2.stack, [], nil, &opts)
+  testing.expect(p1.ok && p1.updates == 1, format_plan(arena, &p1))
+  testing.expect(bytes.contains(format_plan(arena, &p1), "~ content: \"ssh-ed25519 AAAAkey admin\" -> \"x-ssh-ed25519 AAAAkey admin\""), format_plan(arena, &p1))
+
+  // A lookup with other props than were recorded: unknown, not compared.
+  l3 := parse_stack_source(arena, snap_data_src(arena, "${data.k.content}", "key2.txt"), "snapdata.dcf")
+  p2 := plan_stack_opts(arena, &sstore, &l3.stack, [], nil, &opts)
+  testing.expect(p2.ok && !p2.has_changes, format_plan(arena, &p2))
+  web2 := snap_item(&p2, "web")
+  testing.expect(web2 != nil && bytes.contains(web2.summary, "not compared"), web2.summary)
+
+  // An older snapshot (v1, no data section) still loads; values read from
+  // data sources are not compared rather than shown as changes.
+  old := parse_redacted_snapshot(arena, text)
+  old.header.format = StateSnapshotFormatV1
+  old.data = []
+  old_text := format_redacted_snapshot(arena, &old)
+  testing.expect(bytes.starts_with(old_text, "{\"format\":\"dam-state-snapshot/v1\"") && !bytes.contains(old_text, "\"data\""), old_text)
+  ob := parse_redacted_snapshot(arena, old_text)
+  testing.expect(ob.ok && ob.data.len == 0 && bytes.equal(ob.header.format, StateSnapshotFormatV1), ob.error)
+  oopts := EngineOptions{ no_refresh: true, from_snapshot: true, snapshot: ob.header, snapshot_data: ob.data }
+  p3 := plan_stack_opts(arena, &sstore, &l1.stack, [], nil, &oopts)
+  testing.expect(p3.ok && !p3.has_changes, format_plan(arena, &p3))
+  web3 := snap_item(&p3, "web")
+  testing.expect(web3 != nil && bytes.contains(web3.summary, "not compared"), web3.summary)
+  // ...while a change to a value that reads no data source still shows. (A
+  // change to one that does can't be told from the unknown read.)
+  l4 := parse_stack_source(arena, bytes_replace(arena, snap_data_src(arena, "${data.k.content}", "key.txt"), "/web.txt", "/web2.txt"), "snapdata.dcf")
+  p4 := plan_stack_opts(arena, &sstore, &l4.stack, [], nil, &oopts)
+  testing.expect(p4.ok && p4.updates == 1, format_plan(arena, &p4))
+  testing.expect(bytes.contains(format_plan(arena, &p4), "web2.txt"), format_plan(arena, &p4))
+  p5 := plan_stack_opts(arena, &sstore, &l2.stack, [], nil, &oopts)
+  testing.expect(p5.ok && !p5.has_changes, format_plan(arena, &p5))
 }

@@ -1,0 +1,383 @@
+// List-valued tokens and conditionals: `${COND ? THEN : ELSE}` (cond.dyn),
+// list literals in `??` fallbacks and branches (fallback.dyn), and schema
+// checks of whole-value tokens deferred until they resolve
+// (deferred_schema.dyn).
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+fn cd_load(arena: *mem.Arena, src: str) StackSpec {
+  l := parse_stack_source(arena, src, "cd.dcf")
+  testing.expect(l.ok, l.error)
+  return l.stack
+}
+
+fn cd_expand(arena: *mem.Arena, stack: *const StackSpec, cli: []const KvPair) ExpandStackResult {
+  in_res := resolve_inputs(arena, stack, cli, nil)
+  testing.expect(in_res.ok, in_res.error)
+  no_live: []ResourceOutputsEntry
+  return expand_stack_dynamic(arena, stack, in_res.inputs, no_live, nil)
+}
+
+// The prop as DCF text ("" when missing).
+fn cd_prop_text(arena: *mem.Arena, stack: *const StackSpec, addr: str, key: str) str {
+  for r in stack.resources {
+    if bytes.equal(r.address, addr) {
+      v := dcf.get(r.props, key)
+      if dcf.is_missing(v) { return "" }
+      return trim_ascii(dcf.format_value(arena, v))
+    }
+  }
+  return ""
+}
+
+fn cd_kind(stack: *const StackSpec, addr: str, key: str) dcf.Kind {
+  for r in stack.resources {
+    if bytes.equal(r.address, addr) { return dcf.kind(dcf.get(r.props, key)) }
+  }
+  return dcf.kind(nil)
+}
+
+fn cd_has_edge(g: *const ResourceGraph, from: str, to: str) bool {
+  for e in g.edges {
+    if bytes.equal(e.from, from) && bytes.equal(e.to, to) { return true }
+  }
+  return false
+}
+
+fn test_token_expression_parsing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := split_conditional("input.on ? ['a', ref.x[k:1].y] : ref.b.c ?? []")
+  testing.expect(p.found && p.has_else, "conditional found")
+  testing.expect(bytes.equal(p.cond, "input.on"), p.cond)
+  testing.expect(bytes.equal(p.then_part, "['a', ref.x[k:1].y]"), p.then_part)
+  testing.expect(bytes.equal(p.else_part, "ref.b.c ?? []"), p.else_part)
+  testing.expect(!split_conditional("ref.a.b ?? 'x?y:z'").found, "a quoted ? is not a conditional")
+  testing.expect(!split_conditional("ref.conn[${input.a ? 'x' : 'y'}].t").found, "a nested token is not")
+  testing.expect(is_conditional("ref.a.b ?? false ? 1 : 2"), "a chain as the condition")
+
+  testing.expect(is_extended_expr("[]") && is_extended_expr("'a'") && is_extended_expr("3") && is_extended_expr("true"), "literals")
+  testing.expect(!is_extended_expr("ref.a.b") && !is_extended_expr("input.x") && !is_extended_expr("ref.conn[${each.key}].t"), "plain references")
+
+  testing.expect(operand_kind("[]") == FallbackList && operand_kind("['a', 3, true, input.x, ref.a.b]") == FallbackList, "lists")
+  testing.expect(operand_kind("['a]b', \"c,d\"]") == FallbackList, "quoted items hold ] and ,")
+  testing.expect(operand_kind("[a]") == FallbackInvalid, "a bare word is not an item")
+  testing.expect(operand_kind("[['a']]") == FallbackInvalid && operand_kind("['a',,'b']") == FallbackInvalid && operand_kind("[,]") == FallbackInvalid, "malformed lists")
+  testing.expect(operand_kind("['a',]") == FallbackList, "a trailing comma")
+  testing.expect(operand_kind("ref.a.b c") == FallbackInvalid, "two words are not one operand")
+
+  ok := ["input.on ? ['log-shipper'] : []", "ref.a.b ? 1 : 2", "data.n.v ?? false ? 'x' : ''", "true ? ref.a.b ?? [] : []", "ref.a.b ?? []", "[input.x, 'y']", "each.value.on ? [each.key] : []"]
+  for e in ok {
+    testing.expect(token_expr_error(arena, e, true).len == 0, strings.format(arena, "'{}': {}", e, token_expr_error(arena, e, true)))
+  }
+  bad := [
+    "input.on ? 'a'",
+    "? 'a' : 'b'",
+    "input.on ? : 'b'",
+    "input.on ? 'a' :",
+    "input.on ? 'a' : 'b' : 'c'",
+    "input.on ? input.x ? 'a' : 'b' : 'c'",
+    "secret.s ? 'a' : 'b'",
+    "'yes' ? 'a' : 'b'",
+    "input.on ? [a] : []",
+    "input.on ? [['a']] : []",
+    "ref.a.b : 'x'",
+    "ref.a.b ?? [",
+  ]
+  for e in bad {
+    testing.expect(token_expr_error(arena, e, true).len > 0, strings.format(arena, "'{}' should be refused", e))
+  }
+  testing.expect(bytes.contains(token_expr_error(arena, "input.on ? 'a'", true), "invalid conditional '${input.on ? 'a'}': `?` needs `:`"), token_expr_error(arena, "input.on ? 'a'", true))
+  // A list only as a prop's whole value.
+  testing.expect(token_expr_error(arena, "input.on ? ['a'] : []", false).len > 0, "a list inside text")
+  testing.expect(bytes.contains(token_expr_error(arena, "ref.a.b ?? []", false), "must be a prop's whole value"), "a list fallback inside text")
+  // `??` keeps its own messages.
+  testing.expect(bytes.contains(token_expr_error(arena, "ref.a.b ?? nope", true), "invalid `??` in '${ref.a.b ?? nope}': invalid fallback 'nope'"), "?? message")
+}
+
+fn test_list_fallback_resolves_typed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  off: [1]str = ["tok"]
+  err: str = ""
+  v := resolve_defaults(arena, make_string_val(arena, "${ref.tok.roles ?? []}"), off[..], &err)
+  testing.expect(err.len == 0 && dcf.kind(v) == .List && v.count == 0, "an empty list fallback")
+  v2 := resolve_defaults(arena, make_string_val(arena, "${ref.tok.roles ?? ['a', input.r, 2]}"), off[..], &err)
+  testing.expect(dcf.kind(v2) == .List && v2.count == 3, "a list fallback")
+  testing.expect(bytes.equal(trim_ascii(dcf.format_value(arena, v2)), "[a, \"${input.r}\", 2]"), dcf.format_value(arena, v2))
+  on := resolve_defaults(arena, make_string_val(arena, "${ref.keep.roles ?? []}"), off[..], &err)
+  testing.expect(dcf.kind(on) == .String && bytes.equal(on.text, "${ref.keep.roles}"), on.text)
+  // Inside text a list is an error.
+  terr: str = ""
+  _ = resolve_defaults(arena, make_string_val(arena, "x-${ref.tok.roles ?? []}"), off[..], &terr)
+  testing.expect(bytes.contains(terr, "must be a prop's whole value"), terr)
+  // A conditional's parts each resolve their chain.
+  c := resolve_defaults(arena, make_string_val(arena, "${ref.tok.on ?? false ? ref.tok.r ?? ['x'] : []}"), off[..], &err)
+  testing.expect(dcf.kind(c) == .String && bytes.equal(c.text, "${false ? ['x'] : []}"), c.text)
+}
+
+// The acceptance case: connectors hold [log_role] with log_shipping on and
+// [] with it off, from one bool and one string input.
+const CdConnSrc: str = "name = cdconn\ninputs {\n  log_shipping = false\n  log_role = log-shipper\n}\nresources {\n  shipper_role {\n    kind = door.token\n    when = \"${input.log_shipping}\"\n    roles = \"${input.log_role}\"\n  }\n  conn {\n    kind = door.connector\n    for_each = [a, b]\n    name = \"conn-${each.key}\"\n    roles = \"${input.log_shipping ? [input.log_role] : []}\"\n  }\n  via_ref {\n    kind = door.connector\n    name = via-ref\n    roles = \"${input.log_shipping ? [ref.shipper_role.roles] : []}\"\n  }\n}\n"
+
+fn test_conditional_list_roles() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  stack := cd_load(arena, CdConnSrc)
+  // Typed door.connector roles take the tokens; the check waits for them.
+  for r in stack.resources {
+    if bytes.equal(r.address, "conn") || bytes.equal(r.address, "via_ref") {
+      testing.expect(r.schema_deferred, r.address)
+    }
+  }
+
+  off := cd_expand(arena, &stack, [])
+  testing.expect(off.ok, off.error)
+  testing.expect(bytes.equal(cd_prop_text(arena, &off.stack, "conn[a]", "roles"), "[]") && cd_kind(&off.stack, "conn[b]", "roles") == .List, cd_prop_text(arena, &off.stack, "conn[a]", "roles"))
+  testing.expect(bytes.equal(cd_prop_text(arena, &off.stack, "via_ref", "roles"), "[]"), "the off branch, with no reference")
+  g := build_graph(arena, &off.stack)
+  testing.expect(g.ok && g.edges.len == 0, g.error)
+
+  on_vars: [1]KvPair = [KvPair{ key: "log_shipping", value: "true" }]
+  on := cd_expand(arena, &stack, on_vars[..])
+  testing.expect(on.ok, on.error)
+  testing.expect(bytes.equal(cd_prop_text(arena, &on.stack, "conn[a]", "roles"), "[\"${input.log_role}\"]"), cd_prop_text(arena, &on.stack, "conn[a]", "roles"))
+  g2 := build_graph(arena, &on.stack)
+  testing.expect(g2.ok && cd_has_edge(&g2, "shipper_role", "via_ref") && g2.edges.len == 1, g2.error)
+  in_res := resolve_inputs(arena, &stack, on_vars[..], nil)
+  no_live: []ResourceOutputsEntry
+  for r in on.stack.resources {
+    if !bytes.equal(r.address, "conn[a]") { continue }
+    ev := eval_value(arena, r.props, in_res.inputs, no_live, nil, true, false)
+    testing.expect(ev.ok, ev.error)
+    testing.expect(bytes.equal(trim_ascii(dcf.format_value(arena, dcf.get(ev.value, "roles"))), "[log-shipper]"), dcf.format_value(arena, ev.value))
+    testing.expect(check_resolved_props(arena, &on.stack, &r, ev.value).len == 0, "a list fits door.connector roles")
+  }
+
+  // As written (dam validate, dam graph) both branches count.
+  g3 := build_graph(arena, &stack)
+  testing.expect(g3.ok && cd_has_edge(&g3, "shipper_role", "via_ref"), g3.error)
+  vg := build_validation_graph(arena, &stack, in_res.inputs)
+  testing.expect(vg.ok, vg.error)
+
+  // Plans: [] while off, [log-shipper] while on.
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  opts := EngineOptions{ no_refresh: true }
+  p0 := plan_stack_opts(arena, &store, &stack, [], nil, &opts)
+  testing.expect(p0.ok && p0.creates == 3, p0.error)
+  out0 := format_plan(arena, &p0)
+  testing.expect(bytes.contains(out0, "+ roles = []"), out0)
+  p1 := plan_stack_opts(arena, &store, &stack, on_vars[..], nil, &opts)
+  testing.expect(p1.ok && p1.creates == 4, p1.error)
+  out1 := format_plan(arena, &p1)
+  testing.expect(bytes.contains(out1, "+ roles = [log-shipper]"), out1)
+  // via_ref's list holds a value known only after shipper_role is applied.
+  testing.expect(bytes.contains(out1, "+ roles = [\"<known after apply"), out1)
+}
+
+fn test_conditional_condition_kinds() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = cdc\ninputs {\n  on = true\n  hush { type = bool, default = true, sensitive = true }\n  word = yes\n}\nresources {\n  flag {\n    kind = cloud.flag\n  }\n  vm {\n    kind = cloud.vm\n    by_ref = \"${ref.flag.enabled ? ['a'] : ref.flag.list}\"\n    by_secret = \"${input.hush ? 'x' : 'y'}\"\n    port = \"${input.on ? 8080 : 9090}\"\n    text = \"n-${input.on ? 'on' : 'off'}-${input.on ? 1 : 0}\"\n    lit = \"${true ? 'a' : 'b'}\"\n  }\n}\n"
+  stack := cd_load(arena, src)
+  exp := cd_expand(arena, &stack, [])
+  testing.expect(exp.ok, exp.error)
+  // Decided from the inputs: typed values and plain text.
+  testing.expect(cd_kind(&exp.stack, "vm", "port") == .Integer, "a number branch stays a number")
+  testing.expect(bytes.equal(cd_prop_text(arena, &exp.stack, "vm", "text"), "n-on-1"), cd_prop_text(arena, &exp.stack, "vm", "text"))
+  testing.expect(bytes.equal(cd_prop_text(arena, &exp.stack, "vm", "lit"), "a"), "a literal condition")
+  // Not decided: a reference (both branches are edges) and a sensitive input.
+  testing.expect(bytes.contains(cd_prop_text(arena, &exp.stack, "vm", "by_ref"), "${ref.flag.enabled ?"), cd_prop_text(arena, &exp.stack, "vm", "by_ref"))
+  testing.expect(bytes.contains(cd_prop_text(arena, &exp.stack, "vm", "by_secret"), "${input.hush ?"), "a sensitive condition waits for evaluation")
+  g := build_graph(arena, &exp.stack)
+  testing.expect(g.ok && cd_has_edge(&g, "flag", "vm"), g.error)
+
+  in_res := resolve_inputs(arena, &stack, [], nil)
+  vm := find_resource_spec(&exp.stack, "vm")
+  // Before flag exists: unknown.
+  no_live: []ResourceOutputsEntry
+  ev := eval_value(arena, vm.props, in_res.inputs, no_live, nil, true, false)
+  testing.expect(ev.ok && ev.has_unknown, ev.error)
+  testing.expect(bytes.contains(trim_ascii(dcf.format_value(arena, dcf.get(ev.value, "by_ref"))), "<known after apply>"), dcf.format_value(arena, ev.value))
+  // A sensitive condition makes the value sensitive (masked in plans).
+  masked := eval_value(arena, vm.props, in_res.inputs, no_live, nil, true, true)
+  testing.expect(masked.ok && masked.has_sensitive && bytes.equal(dcf.get(masked.value, "by_secret").text, "<sensitive>"), "masked")
+  // Once flag has outputs: the branch it picks, or an error for a non-bool.
+  live_on: [1]ResourceOutputsEntry = [ResourceOutputsEntry{ address: "flag", outputs: parse_stored_dcf(arena, "enabled = false\nlist = [x, y]\n") }]
+  ev2 := eval_value(arena, vm.props, in_res.inputs, live_on[..], nil, false, false)
+  testing.expect(ev2.ok, ev2.error)
+  testing.expect(bytes.equal(trim_ascii(dcf.format_value(arena, dcf.get(ev2.value, "by_ref"))), "[x, y]"), dcf.format_value(arena, ev2.value))
+  live_bad: [1]ResourceOutputsEntry = [ResourceOutputsEntry{ address: "flag", outputs: parse_stored_dcf(arena, "enabled = maybe\nlist = []\n") }]
+  ev3 := eval_value(arena, vm.props, in_res.inputs, live_bad[..], nil, false, false)
+  testing.expect(!ev3.ok && bytes.contains(ev3.error, "the condition 'ref.flag.enabled' of '${ref.flag.enabled ? ['a'] : ref.flag.list}' must be a bool (true or false), got 'maybe'"), ev3.error)
+
+  // A non-bool input condition fails expansion, naming it.
+  bad := cd_load(arena, "name = b\ninputs {\n  word = yes\n}\nresources {\n  vm {\n    kind = cloud.vm\n    x = \"${input.word ? 'a' : 'b'}\"\n  }\n}\n")
+  eb := cd_expand(arena, &bad, [])
+  testing.expect(!eb.ok && bytes.contains(eb.error, "the condition 'input.word'") && bytes.contains(eb.error, "got 'yes'"), eb.error)
+  // An unknown input too.
+  bad2 := cd_load(arena, "name = b\nresources {\n  vm {\n    kind = cloud.vm\n    x = \"${input.nope ? 'a' : 'b'}\"\n  }\n}\n")
+  eb2 := cd_expand(arena, &bad2, [])
+  testing.expect(!eb2.ok && bytes.contains(eb2.error, "unknown input 'nope'"), eb2.error)
+  // Malformed expressions fail the graph, naming the resource.
+  bad3 := cd_load(arena, "name = b\ninputs {\n  on = true\n}\nresources {\n  vm {\n    kind = cloud.vm\n    x = \"${input.on ? [a] : []}\"\n  }\n}\n")
+  gb := build_graph(arena, &bad3)
+  testing.expect(!gb.ok && bytes.contains(gb.error, "resource 'vm': invalid conditional") && bytes.contains(gb.error, "invalid list item 'a'"), gb.error)
+}
+
+fn test_conditional_with_for_each_and_modules() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = cdfe\ninputs {\n  on = true\n}\nresources {\n  conn {\n    kind = cloud.vm\n    for_each { a = { ship = true, role = \"r-a\" }, b = { ship = false, role = \"r-b\" } }\n    roles = \"${each.value.ship ? [each.value.role, each.key] : []}\"\n    idx = \"${input.on ? each.index : -1}\"\n  }\n}\n"
+  stack := cd_load(arena, src)
+  exp := cd_expand(arena, &stack, [])
+  testing.expect(exp.ok, exp.error)
+  testing.expect(bytes.equal(cd_prop_text(arena, &exp.stack, "conn[a]", "roles"), "[r-a, a]"), cd_prop_text(arena, &exp.stack, "conn[a]", "roles"))
+  testing.expect(bytes.equal(cd_prop_text(arena, &exp.stack, "conn[b]", "roles"), "[]"), cd_prop_text(arena, &exp.stack, "conn[b]", "roles"))
+  testing.expect(bytes.equal(cd_prop_text(arena, &exp.stack, "conn[b]", "idx"), "1"), cd_prop_text(arena, &exp.stack, "conn[b]", "idx"))
+
+  kv: [2]KvPair = [KvPair{ key: "on", value: "${input.outer}" }, KvPair{ key: "n", value: "3" }]
+  r := rewrite_module_str(arena, "${input.on ? [ref.tok.id, input.n] : []}", "m", kv[..])
+  testing.expect(bytes.equal(r, "${input.outer ? [ref.m/tok.id, 3] : []}"), r)
+}
+
+fn test_deferred_schema_checks() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // A list-typed prop takes a list input, a ?? chain, or a ref's output.
+  src := "name = cds\ninputs {\n  roles { type = list, default = [a, b] }\n  word = x\n}\nresources {\n  tok {\n    kind = door.token\n    roles = [r]\n  }\n  c1 {\n    kind = door.connector\n    name = c1\n    roles = \"${input.roles}\"\n  }\n  c2 {\n    kind = door.connector\n    name = c2\n    roles = \"${ref.tok.roles}\"\n  }\n  c3 {\n    kind = door.connector\n    name = c3\n    roles = \"${input.word}\"\n  }\n}\n"
+  stack := cd_load(arena, src)
+  in_res := resolve_inputs(arena, &stack, [], nil)
+  testing.expect(in_res.ok, in_res.error)
+  // c3 resolves to a string: refused once it resolves, in dam validate.
+  vg := build_validation_graph(arena, &stack, in_res.inputs)
+  testing.expect(!vg.ok && bytes.contains(vg.error, "resource 'c3' (door.connector): roles: expected list") && bytes.contains(vg.error, "once its tokens resolve"), vg.error)
+  // ...and in a plan. c2's list is unknown until tok exists: not refused.
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  opts := EngineOptions{ no_refresh: true }
+  p := plan_stack_opts(arena, &store, &stack, [], nil, &opts)
+  testing.expect(!p.ok && bytes.contains(p.error, "resource 'c3'"), p.error)
+  ok_src := bytes_replace(arena, src, "roles = \"${input.word}\"", "roles = \"${input.roles}\"")
+  ok_stack := cd_load(arena, ok_src)
+  p2 := plan_stack_opts(arena, &store, &ok_stack, [], nil, &opts)
+  testing.expect(p2.ok && p2.creates == 4, p2.error)
+  testing.expect(bytes.contains(format_plan(arena, &p2), "+ roles = \"<known after apply"), format_plan(arena, &p2))
+  // Once the reference resolves to a string, apply-time props are refused too.
+  c2 := find_resource_spec(&ok_stack, "c2")
+  live: [1]ResourceOutputsEntry = [ResourceOutputsEntry{ address: "tok", outputs: parse_stored_dcf(arena, "roles = \"r\"\n") }]
+  ev := eval_value(arena, c2.props, in_res.inputs, live[..], nil, false, false)
+  testing.expect(ev.ok, ev.error)
+  testing.expect(bytes.contains(check_resolved_props(arena, &ok_stack, c2, ev.value), "roles: expected list"), "a string where a list belongs")
+
+  // A token only defers the check of its own prop: other problems stand, and
+  // meta keys and other parts of the stack are checked as before.
+  bad := parse_stack_source(arena, "name = b\nresources {\n  c {\n    kind = door.connector\n    roles = \"${input.r}\"\n    max_client_sessions = [1]\n  }\n}\n", "b.dcf")
+  testing.expect(!bad.ok && bytes.contains(bad.error, "max_client_sessions") && !bytes.contains(bad.error, "roles"), bad.error)
+  bad2 := parse_stack_source(arena, "name = b\nresources {\n  c {\n    kind = door.connector\n    name = c\n    lifecycle = \"${input.l}\"\n  }\n}\n", "b.dcf")
+  testing.expect(!bad2.ok && bytes.contains(bad2.error, "lifecycle"), bad2.error)
+  // Defaults are still filled in for a deferred resource, and its kind kept.
+  dl := cd_load(arena, "name = d\ninputs {\n  r { type = list, default = [] }\n}\nresources {\n  c {\n    kind = door.connector\n    name = c\n    roles = \"${input.r}\"\n    lifecycle { ignore_changes = [roles] }\n  }\n}\n")
+  testing.expect(bytes.equal(dl.resources[0].kind, "door.connector") && dl.resources[0].schema_deferred, dl.resources[0].kind)
+  testing.expect(!bytes.contains(dl.canonical_dcf, "deferred-schema"), dl.canonical_dcf)
+
+  // value_at_path follows keys and indexes.
+  doc := parse_stored_dcf(arena, "resources {\n  c {\n    roles = [a, \"${input.x}\"]\n  }\n}\n")
+  v := value_at_path(doc, "resources.c.roles[1]")
+  testing.expect(v != nil && bytes.equal(v.text, "${input.x}"), "path with an index")
+  testing.expect(value_at_path(doc, "resources.c.roles[7]") == nil && value_at_path(doc, "resources.x") == nil, "missing paths")
+}
+
+fn test_conditional_plan_and_apply_local() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove("/tmp/dam-cond/a.txt") catch {}
+    _ = fs.remove_directory("/tmp/dam-cond") catch {}
+  }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  src := "name = cdapply\ninputs {\n  log_shipping = false\n}\nresources {\n  a {\n    kind = local.file\n    path = \"/tmp/dam-cond/a.txt\"\n    content = \"shipping=${input.log_shipping ? 'on' : 'off'}\"\n  }\n}\n"
+  stack := cd_load(arena, src)
+  ap := apply_stack(arena, &store, &stack, [], nil)
+  testing.expect(ap.ok && ap.created == 1, ap.error)
+  empty: []u8
+  got := fs.read_all(arena, "/tmp/dam-cond/a.txt", 4096) catch empty
+  testing.expect(bytes.equal(got, "shipping=off"), got)
+  on: [1]KvPair = [KvPair{ key: "log_shipping", value: "true" }]
+  p := plan_stack(arena, &store, &stack, on[..], nil)
+  testing.expect(p.ok && p.updates == 1, p.error)
+  testing.expect(bytes.contains(format_plan(arena, &p), "~ content: \"shipping=off\" -> \"shipping=on\""), format_plan(arena, &p))
+}
+
+// `zones = [a, b]` under inputs is shorthand for a list input with that
+// default, like `log_shipping = false` for a bool. A table under inputs is
+// always a declaration, so a map input needs `type = map`.
+fn test_list_input_shorthand() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = cdlist\ninputs {\n  roles = [log-shipper, metrics]\n  none = []\n}\nresources {\n  conn {\n    kind = door.connector\n    name = conn-a\n    roles = \"${input.roles}\"\n  }\n  quiet {\n    kind = door.connector\n    name = conn-b\n    roles = \"${input.none}\"\n  }\n  per_role {\n    kind = door.connector\n    for_each = \"${input.roles}\"\n    name = \"conn-${each.key}\"\n  }\n}\n"
+  stack := cd_load(arena, src)
+  testing.expect(stack.inputs.len == 2, "two inputs")
+  for i in stack.inputs {
+    testing.expect(bytes.equal(i.type_name, "list") && i.has_default && dcf.kind(i.default_val) == .List, i.name)
+  }
+
+  // The default flows into typed list props and for_each.
+  ex := cd_expand(arena, &stack, [])
+  testing.expect(ex.ok, ex.error)
+  in_res := resolve_inputs(arena, &stack, [], nil)
+  no_live: []ResourceOutputsEntry
+  n_per_role: usize = 0
+  for r in ex.stack.resources {
+    if bytes.starts_with(r.address, "per_role[") { n_per_role += 1 }
+    if !bytes.equal(r.address, "conn") && !bytes.equal(r.address, "quiet") { continue }
+    ev := eval_value(arena, r.props, in_res.inputs, no_live, nil, true, false)
+    testing.expect(ev.ok, ev.error)
+    want := "[log-shipper, metrics]"
+    if bytes.equal(r.address, "quiet") { want = "[]" }
+    testing.expect(bytes.equal(trim_ascii(dcf.format_value(arena, dcf.get(ev.value, "roles"))), want), dcf.format_value(arena, ev.value))
+    testing.expect(check_resolved_props(arena, &ex.stack, &r, ev.value).len == 0, "a list input fits door.connector roles")
+  }
+  testing.expect(n_per_role == 2, "for_each over the list default")
+  vg := build_validation_graph(arena, &stack, in_res.inputs)
+  testing.expect(vg.ok, vg.error)
+
+  // --var overrides it with another list; a non-list is refused.
+  one: [1]KvPair = [KvPair{ key: "roles", value: "[admin-ro]" }]
+  ex2 := cd_expand(arena, &stack, one[..])
+  n2: usize = 0
+  for r in ex2.stack.resources {
+    if bytes.starts_with(r.address, "per_role[") { n2 += 1 }
+  }
+  testing.expect(ex2.ok && n2 == 1, ex2.error)
+  scalar: [1]KvPair = [KvPair{ key: "roles", value: "admin-ro" }]
+  r3 := resolve_inputs(arena, &stack, scalar[..], nil)
+  testing.expect(!r3.ok && bytes.contains(r3.error, "input 'roles' expects type 'list'"), r3.error)
+
+  // List items keep their own types; a list of tables is a list too.
+  l2 := parse_stack_source(arena, "name = cdlist2\ninputs {\n  ports = [80, 443]\n  hosts = [{ name = a, ip = \"10.0.0.1\" }]\n}\n", "cd.dcf")
+  testing.expect(l2.ok, l2.error)
+  testing.expect(l2.ok && bytes.equal(l2.stack.inputs[0].type_name, "list") && bytes.equal(l2.stack.inputs[1].type_name, "list"), "lists of numbers and tables")
+
+  // A table is a declaration, never a map shorthand.
+  bad := parse_stack_source(arena, "name = cdmap\ninputs {\n  tags { team = web }\n}\n", "cd.dcf")
+  testing.expect(!bad.ok && bytes.contains(bad.error, "team"), bad.error)
+  good := parse_stack_source(arena, "name = cdmap\ninputs {\n  tags { type = map, default = { team = web } }\n}\n", "cd.dcf")
+  testing.expect(good.ok && bytes.equal(good.stack.inputs[0].type_name, "map"), good.error)
+}

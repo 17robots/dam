@@ -556,6 +556,11 @@ A non-admin client token (`door token create`), such as a log shipper's or a CI 
 
 ```dcf
 resources {
+  door {
+    kind = door.server             // the gateway, as above
+    host = "gw.example.com"
+    admin_token = "${input.door_admin_token}"
+  }
   ship {
     kind = door.token
     server = "${ref.door.addr}"

@@ -311,11 +311,14 @@ fn collect_attr_refs_walk(arena: *mem.Arena, val: *const dcf.Value, out: *array.
         if text[i] == '$' && text[i + 1] == '{' {
           close := find_close_brace(text, i + 2)
           if close < text.len {
-            // Each operand of a `??` chain (`ref.a.x ?? ref.b.x ?? ""`) is a reference.
+            // Each operand of a `??` chain (`ref.a.x ?? ref.b.x ?? ""`), a
+            // conditional and a list literal may be a reference.
             body := trim_ascii(text[i + 2..close])
             pos: usize = 0
-            for pos <= body.len {
-              expr := next_default_operand(body, &pos)
+            at: usize = 0
+            for pos < body.len {
+              expr := next_leaf_atom(body, &pos, &at)
+              if expr.len == 0 { break }
               if bytes.starts_with(expr, "ref.") {
                 rest := expr[4..]
                 dot := find_dot(rest)
@@ -413,11 +416,14 @@ fn scan_string_refs(text: []const u8, data: bool, out: *array.Array<str>) {
     if text[i] == '$' && text[i + 1] == '{' {
       close := find_close_brace(text, i + 2)
       if close < text.len {
-        // Each operand of a `??` chain (`ref.a.x ?? ref.b.x ?? ""`) is a reference.
+        // Each operand of a `??` chain (`ref.a.x ?? ref.b.x ?? ""`), a
+        // conditional and a list literal may be a reference.
         body := trim_ascii(text[i + 2..close])
         pos: usize = 0
-        for pos <= body.len {
-          expr := next_default_operand(body, &pos)
+        at: usize = 0
+        for pos < body.len {
+          expr := next_leaf_atom(body, &pos, &at)
+          if expr.len == 0 { break }
           if !data && bytes.starts_with(expr, "ref.") {
             rest := expr[4..]
             dot := find_dot(rest)
@@ -652,6 +658,11 @@ fn eval_single_token(
   mask_sensitive: bool,
   secrets: u8,
 ) EvalResult {
+  // A conditional (cond.dyn) that expansion could not decide: its condition
+  // is decided now, or the value is unknown.
+  if is_conditional(expr) {
+    return eval_conditional(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+  }
   // Expansion resolves each `??` chain once it knows what is switched off
   // (resolve_defaults). A chain still here belongs to a stack evaluated as
   // written, before expansion, where every target counts as on.
@@ -663,6 +674,18 @@ fn eval_single_token(
     pos: usize = 0
     first := next_default_operand(expr, &pos)
     return eval_single_token(arena, first, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+  }
+  // A literal operand: a quoted string (plain text), a number, true/false, or
+  // a list literal of operands.
+  lk := operand_kind(expr)
+  if lk == FallbackString {
+    return EvalResult{ value: make_string_val(arena, expr[1..expr.len - 1]), ok: true }
+  }
+  if lk == FallbackNumber || lk == FallbackBool {
+    return EvalResult{ value: literal_node(arena, expr), ok: true }
+  }
+  if lk == FallbackList {
+    return eval_list_literal(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
   }
   // A nested token in a reference (`ref.conn[${input.which}].token`): its
   // value becomes part of the address. Expansion has already replaced
@@ -804,6 +827,77 @@ fn eval_single_token(
   }
 
   return EvalResult{ ok: false, error: strings.format(arena, "unknown expression '${{{}}}'", expr) }
+}
+
+// A list literal (`[input.role, 'x', 3]`) as a list of its evaluated items.
+fn eval_list_literal(
+  arena: *mem.Arena,
+  expr: str,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  allow_unknown: bool,
+  mask_sensitive: bool,
+  secrets: u8,
+) EvalResult {
+  list := make_list_val(arena)
+  has_unk := false
+  has_sens := false
+  pos: usize = 1
+  bad: []const u8 = ""
+  for {
+    item := next_list_item(expr, &pos, &bad)
+    if bad.len > 0 {
+      return EvalResult{ ok: false, error: strings.format(arena, "invalid list '${{{}}}': unexpected '{}'", expr, bad) }
+    }
+    if item.len == 0 { break }
+    sub := eval_single_token(arena, item, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    if !sub.ok { return sub }
+    if sub.has_unknown { has_unk = true }
+    if sub.has_sensitive { has_sens = true }
+    list_add(list, clone_dcf_node(arena, sub.value))
+  }
+  return EvalResult{ value: list, has_unknown: has_unk, has_sensitive: has_sens, ok: true }
+}
+
+// `${COND ? THEN : ELSE}`: the condition (as written, a `??` chain's first
+// operand) decides the branch. An unknown condition makes the value unknown;
+// a sensitive one makes it sensitive.
+fn eval_conditional(
+  arena: *mem.Arena,
+  expr: str,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  allow_unknown: bool,
+  mask_sensitive: bool,
+  secrets: u8,
+) EvalResult {
+  why := token_expr_error(arena, expr, true)
+  if why.len > 0 { return EvalResult{ ok: false, error: why } }
+  parts := split_conditional(expr)
+  cpos: usize = 0
+  cop := next_default_operand(parts.cond, &cpos)
+  cv := eval_single_token(arena, cop, inputs, live_outputs, store, allow_unknown, false, secrets)
+  if !cv.ok { return cv }
+  if cv.has_unknown {
+    return EvalResult{ value: cv.value, has_unknown: true, has_sensitive: cv.has_sensitive, ok: true }
+  }
+  b := false
+  if !cond_bool(cv.value, &b) {
+    return EvalResult{ ok: false, error: cond_not_bool_error(arena, expr, cop, cv.value, cv.has_sensitive) }
+  }
+  branch := parts.else_part
+  if b { branch = parts.then_part }
+  bpos: usize = 0
+  bop := next_default_operand(branch, &bpos)
+  r := eval_single_token(arena, bop, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+  if !r.ok { return r }
+  if cv.has_sensitive {
+    r.has_sensitive = true
+    if mask_sensitive { r.value = make_string_val(arena, "<sensitive>") }
+  }
+  return r
 }
 
 fn eval_string(

@@ -44,6 +44,10 @@
 #      malformed chains are still errors
 #  24. input validation `distance { from, min, wrap = day }` between HH:MM times and
 #      numbers, naming both inputs and the distance
+#  25. list-valued tokens: a prop that is one `${...}` token takes a list input, a list
+#      fallback (`?? []`) or a conditional (`${input.on ? [input.role] : []}`) as a typed
+#      list; the conditional draws only the taken branch's edges; typed provider props
+#      (door.connector roles) are schema-checked once the token resolves
 #
 # Usage: scripts/smoke_engine_fixes.sh [path/to/dam]
 #   Provider plugins (dam-provider-cloudflare/aws/gcp) are taken from the dam
@@ -1239,5 +1243,89 @@ expect_fail "input 'port_a' and input 'port_b' are 3 apart; needs at least 10" "
 expect_fail "input 'reboot_time_a': .*the value is not a number or an HH:MM time" "$DAM" validate "$TMP/s24.dcf" --var reboot_time_a=25:00
 sed 's/min = 30, wrap = day/min = 30, wrap = week/' "$TMP/s24.dcf" >"$TMP/s24-bad.dcf"
 expect_fail "input 'reboot_time_a'.*\`wrap\` takes day" "$DAM" validate "$TMP/s24-bad.dcf"
+
+echo "==> 25. list-valued tokens and conditionals"
+ST25="$TMP/s25.db"
+cat >"$TMP/s25.dcf" <<EOF
+name = fixes-cond
+$PROVIDERS
+inputs {
+  log_shipping = false
+  log_role = log-shipper
+  extra = [base]
+}
+resources {
+  shipper {
+    kind = cloud.vm
+    when = "\${input.log_shipping}"
+    name = shipper
+  }
+  conn {
+    kind = cloud.vm
+    for_each = [a, b]
+    roles = "\${input.log_shipping ? [input.log_role] : []}"
+    shipper_ids = "\${input.log_shipping ? [ref.shipper.id] : []}"
+    fallback_ids = "\${ref.shipper.id ?? []}"
+    tags = "\${input.extra}"
+    mode = "\${input.log_shipping ? 'ship' : 'quiet'}-\${each.key}"
+  }
+}
+EOF
+# As written both branches count (one edge); expanded, only the taken one.
+expect_ok 'valid: .* 1 edge' "$DAM" validate "$TMP/s25.dcf"
+expect_ok 'shipper -> conn' "$DAM" graph "$TMP/s25.dcf"
+expect_ok '\+ roles = \[\]' "$DAM" plan "$TMP/s25.dcf" --state "$ST25"
+expect_ok 'created 2' "$DAM" apply "$TMP/s25.dcf" --state "$ST25"
+curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log25.json"
+python3 - "$TMP/log25.json" <<'PY'
+import json, sys
+creates = {e["address"]: e["props"] for e in json.load(open(sys.argv[1])) if e["op"] == "create" and e["address"].startswith("conn[")}
+p = creates["conn[a]"]
+assert p["roles"] == [] and p["shipper_ids"] == [] and p["fallback_ids"] == [] and p["tags"] == ["base"], p
+assert p["mode"] == "quiet-a", p
+PY
+"$DAM" plan "$TMP/s25.dcf" --state "$ST25" --var log_shipping=true --refresh=false >"$TMP/s25-plan.txt" 2>&1 || { cat "$TMP/s25-plan.txt" >&2; fail "s25 plan"; }
+for pat in '~ roles: [] -> [log-shipper]' '~ shipper_ids: [] -> ["<known after apply' '~ mode: quiet-a -> ship-a'; do
+  grep -F -- "$pat" "$TMP/s25-plan.txt" >/dev/null || { cat "$TMP/s25-plan.txt" >&2; fail "s25 plan lacks $pat"; }
+done
+expect_ok 'created 1, updated 2' "$DAM" apply "$TMP/s25.dcf" --state "$ST25" --var log_shipping=true
+curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log25b.json"
+python3 - "$TMP/log25b.json" <<'PY'
+import json, sys
+log = json.load(open(sys.argv[1]))
+ups = {e["address"]: e["props"] for e in log if e["op"] == "update" and e["address"].startswith("conn[")}
+p = ups["conn[b]"]
+assert p["roles"] == ["log-shipper"] and p["mode"] == "ship-b", p
+assert len(p["shipper_ids"]) == 1 and p["shipper_ids"][0].startswith("cloud-vm-") and p["fallback_ids"] == p["shipper_ids"][0], p
+PY
+expect_ok '3 unchanged' "$DAM" plan "$TMP/s25.dcf" --state "$ST25" --var log_shipping=true
+# door.connector roles is a typed list: the token is checked once it resolves.
+cat >"$TMP/s25-door.dcf" <<'EOF'
+name = fixes-cond-door
+inputs {
+  log_shipping = false
+  log_role = log-shipper
+}
+resources {
+  connector {
+    kind = door.connector
+    name = conn-a
+    roles = "${input.log_shipping ? [input.log_role] : []}"
+  }
+}
+EOF
+expect_ok 'valid' "$DAM" validate "$TMP/s25-door.dcf"
+expect_ok 'valid' "$DAM" validate "$TMP/s25-door.dcf" --var log_shipping=true
+expect_ok '\+ roles = \[\]' "$DAM" plan "$TMP/s25-door.dcf" --state "$TMP/s25-door.db" --refresh=false
+expect_ok '\+ roles = \[log-shipper\]' "$DAM" plan "$TMP/s25-door.dcf" --state "$TMP/s25-door.db" --refresh=false --var log_shipping=true
+sed 's/\[input.log_role\] : \[\]/input.log_role : []/' "$TMP/s25-door.dcf" >"$TMP/s25-door-bad.dcf"
+expect_ok 'valid' "$DAM" validate "$TMP/s25-door-bad.dcf"
+expect_fail "resource 'connector' \(door.connector\): roles: expected list.*once its tokens resolve" "$DAM" validate "$TMP/s25-door-bad.dcf" --var log_shipping=true
+expect_fail "resource 'connector' \(door.connector\): roles: expected list" "$DAM" plan "$TMP/s25-door-bad.dcf" --state "$TMP/s25-door.db" --refresh=false --var log_shipping=true
+# A list literal only as a prop's whole value; a condition must be a bool.
+sed "s/name = conn-a/name = \"c-\${input.log_shipping ? ['x'] : []}\"/" "$TMP/s25-door.dcf" >"$TMP/s25-door-text.dcf"
+expect_fail "must be a prop's whole value" "$DAM" validate "$TMP/s25-door-text.dcf"
+sed 's/input.log_shipping ? \[input.log_role\]/input.log_role ? [input.log_role]/' "$TMP/s25-door.dcf" >"$TMP/s25-door-cond.dcf"
+expect_fail "the condition 'input.log_role' of .* must be a bool \(true or false\), got 'log-shipper'" "$DAM" plan "$TMP/s25-door-cond.dcf" --state "$TMP/s25-door.db" --refresh=false
 
 echo "DAM ENGINE FIXES E2E PASSED!"

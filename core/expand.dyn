@@ -46,8 +46,60 @@ fn resolve_each_expr_node(tok: str, each_val_node: *const dcf.Value) *const dcf.
   return nil
 }
 
+// `v` (an `each.*` value) as an operand of a token expression: a quoted
+// string, a number or a bool. "" when it can't be one (a list, a table, or a
+// string holding both quote characters).
+fn each_operand_literal(arena: *mem.Arena, v: *const dcf.Value) str {
+  if v == nil { return "" }
+  k := dcf.kind(v)
+  if k == .Integer || k == .Float || k == .Bool { return value_to_interp_text(arena, v) }
+  if k == .List || k == .Table { return "" }
+  return quote_operand(arena, value_to_interp_text(arena, v))
+}
+
+// `t` as a quoted operand (`'t'`, or `"t"` when it holds a `'`), or "" when
+// it holds both quote characters.
+fn quote_operand(arena: *mem.Arena, t: str) str {
+  if !bytes.contains(t, "'") { return strings.format(arena, "'{}'", t) }
+  if !bytes.contains(t, "\"") { return strings.format(arena, "\"{}\"", t) }
+  return ""
+}
+
+// Token body `body` (a conditional, `??` chain or list literal) with each
+// `each.*` operand replaced by its value as a literal (`[each.key]` ->
+// `['a']`) and each nested `${each.*}` substituted.
+fn subst_each_atoms(arena: *mem.Arena, body: str, each_key: str, each_val_node: *const dcf.Value, each_val: str, each_idx: str) str {
+  out := strings.Builder{ arena: arena }
+  pos: usize = 0
+  at: usize = 0
+  last: usize = 0
+  for pos < body.len {
+    atom := next_leaf_atom(body, &pos, &at)
+    if atom.len == 0 { break }
+    strings.push(&out, body[last..at])
+    lit: str = ""
+    if bytes.equal(atom, "each.key") {
+      lit = quote_operand(arena, each_key)
+    } else if bytes.equal(atom, "each.index") {
+      lit = each_idx
+    } else if bytes.equal(atom, "each.value") && each_val_node == nil {
+      lit = quote_operand(arena, each_val)
+    } else if bytes.starts_with(atom, "each.") {
+      lit = each_operand_literal(arena, resolve_each_expr_node(atom, each_val_node))
+    }
+    if lit.len > 0 {
+      strings.push(&out, lit)
+    } else {
+      strings.push(&out, subst_each_str(arena, atom, each_key, each_val_node, each_val, each_idx))
+    }
+    last = pos
+  }
+  strings.push(&out, body[last..])
+  return strings.bytes(&out)
+}
+
 fn subst_each_str(arena: *mem.Arena, text: str, each_key: str, each_val_node: *const dcf.Value, each_val: str, each_idx: str) str {
-  if !bytes.contains(text, "${each.") { return text }
+  if !bytes.contains(text, "each.") { return text }
   out := strings.Builder{ arena: arena }
   i: usize = 0
   for i < text.len {
@@ -55,6 +107,20 @@ fn subst_each_str(arena: *mem.Arena, text: str, each_key: str, each_val_node: *c
       strings.push(&out, "$${")
       i += 3
       continue
+    }
+    // A token expression (`${input.on ? [each.key] : []}`): its `each.*` operands.
+    if text[i] == '$' && i + 1 < text.len && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close < text.len {
+        body := trim_ascii(text[i + 2..close])
+        if bytes.contains(body, "each.") && is_extended_expr(body) {
+          strings.push(&out, "${")
+          strings.push(&out, subst_each_atoms(arena, body, each_key, each_val_node, each_val, each_idx))
+          strings.push(&out, "}")
+          i = close + 1
+          continue
+        }
+      }
     }
     if i + 7 < text.len && bytes.starts_with(text[i..], "${each.") {
       close := i + 7
@@ -149,7 +215,7 @@ fn subst_ref_inputs_str(arena: *mem.Arena, text: str, inputs: []const InputValue
       if close < text.len {
         body := text[i + 2..close]
         tb := trim_ascii(body)
-        if (bytes.starts_with(tb, "ref.") || bytes.starts_with(tb, "data.")) && bytes.contains(tb, "${input.") {
+        if (bytes.starts_with(tb, "ref.") || bytes.starts_with(tb, "data.") || is_extended_expr(tb)) && bytes.contains(tb, "${input.") {
           nb := subst_known_inputs(arena, tb, inputs)
           if !bytes.equal(nb, tb) { changed = true }
           strings.push(&out, "${")
@@ -502,10 +568,15 @@ pub fn expand_stack_dynamic(
     inst := &expanded.items[k]
     derr: str = ""
     inst.props = resolve_defaults(arena, inst.props, switched_off.items, &derr)
+    // Conditionals whose condition the inputs (or data read) decide become
+    // their taken branch, so only that branch's references are edges.
+    if derr.len == 0 { inst.props = resolve_conditionals(arena, inst.props, inputs, live_data, &derr) }
     if inst.triggers.len > 0 {
       tr := array.make_borrowing<KvPair>(arena)
       for kv in inst.triggers {
-        array.push(&tr, KvPair{ key: kv.key, value: resolve_defaults_text(arena, kv.value, switched_off.items, &derr) })
+        tv := resolve_defaults_text(arena, kv.value, switched_off.items, &derr)
+        if derr.len == 0 { tv = resolve_conditionals_text(arena, tv, inputs, live_data, &derr) }
+        array.push(&tr, KvPair{ key: kv.key, value: tv })
       }
       inst.triggers = tr.items
     }
@@ -523,6 +594,7 @@ pub fn expand_stack_dynamic(
       if inputs.len > 0 { v = subst_ref_inputs_dcf(arena, v, inputs) }
       oerr: str = ""
       v = resolve_defaults(arena, v, switched_off.items, &oerr)
+      if oerr.len == 0 { v = resolve_conditionals(arena, v, inputs, live_data, &oerr) }
       if oerr.len > 0 {
         return ExpandStackResult{ ok: false, error: strings.format(arena, "output '{}': {}", o.name, oerr) }
       }
@@ -535,10 +607,33 @@ pub fn expand_stack_dynamic(
 
 pub struct DataEvalResult {
   entries: []ResourceOutputsEntry,
+  // Per entry: the hash of the props it was read with, or "" when they held
+  // a sensitive value (a snapshot records it to tell whether a plan's props
+  // match).
+  props_hashes: []str,
   // The data sources switched off by `when` (not read), as `data.NAME`.
   switched_off: []str,
+  // With DataReadOptions.tolerant: why a data source was not read.
+  warnings: []str,
   ok: bool,
   error: str,
+}
+
+pub struct DataReadOptions {
+  // A data source that can't be read is skipped (its values stay unknown)
+  // with a warning, instead of failing (`dam state pull --redact`).
+  tolerant: bool,
+  // Take the values a redacted snapshot recorded instead of reading providers
+  // (`dam plan --state-file`): a data source's recorded values count only when
+  // its props, as this plan evaluates them, hash the same as when they were
+  // read. Others stay unknown.
+  use_recorded: bool,
+  recorded: []SnapshotData,
+}
+
+// Hash of a data source's evaluated props.
+pub fn data_props_hash(arena: *mem.Arena, props: *const dcf.Value) str {
+  return short_hash(arena, dcf.format_value(arena, props))
 }
 
 // Evaluates all read-only `data` sources without creating, modifying, or storing managed state.
@@ -549,33 +644,86 @@ pub fn evaluate_data_sources(
   inputs: []const InputValue,
   store: *const StateStore,
 ) DataEvalResult {
+  opts := DataReadOptions{}
+  return evaluate_data_sources_opts(arena, stack, inputs, store, &opts)
+}
+
+fn find_recorded_data(recorded: []const SnapshotData, name: str, kind: str, hash: str) *const SnapshotData {
+  for i in 0..recorded.len {
+    r := &recorded[i]
+    if bytes.equal(r.name, name) && bytes.equal(r.kind, kind) && bytes.equal(r.props_hash, hash) { return r }
+  }
+  return nil
+}
+
+// `evaluate_data_sources` with DataReadOptions.
+pub fn evaluate_data_sources_opts(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  inputs: []const InputValue,
+  store: *const StateStore,
+  opts: *const DataReadOptions,
+) DataEvalResult {
   outs := array.make_borrowing<ResourceOutputsEntry>(arena)
+  hashes := array.make_in<str>(arena)
   off := array.make_in<str>(arena)
+  warnings := array.make_in<str>(arena)
   for ds_in in stack.data_sources {
     why: str = ""
     ds := ds_in
     if defaults_syntax_error(arena, ds_in.props).len == 0 && (ds_in.when_val == nil || defaults_syntax_error(arena, ds_in.when_val).len == 0) {
       ds = resolve_data_defaults(arena, &ds_in, off.items)
     }
-    if !data_source_on(arena, &ds, off.items, inputs, outs.items, store, false, &why) {
-      if why.len > 0 { return DataEvalResult{ ok: false, error: why } }
+    if !data_source_on(arena, &ds, off.items, inputs, outs.items, store, opts.use_recorded, &why) {
+      if why.len > 0 {
+        if opts.tolerant {
+          array.push(&warnings, why)
+          continue
+        }
+        if !opts.use_recorded { return DataEvalResult{ ok: false, error: why } }
+        continue
+      }
       array.push(&off, strings.format(arena, "data.{}", ds.name))
+      continue
+    }
+    if opts.use_recorded {
+      // Only props this plan knows exactly can match what was read.
+      ev := eval_value_mode(arena, ds.props, inputs, outs.items, store, true, false, SecretsUnknown)
+      if !ev.ok || ev.has_unknown || ev.has_sensitive { continue }
+      h := data_props_hash(arena, ev.value)
+      rec := find_recorded_data(opts.recorded, ds.name, ds.kind, h)
+      if rec == nil { continue }
+      array.push(&outs, ResourceOutputsEntry{ address: strings.format(arena, "data.{}", ds.name), outputs: parse_stored_dcf(arena, rec.outputs_dcf) })
+      array.push(&hashes, h)
       continue
     }
     ev := eval_value(arena, ds.props, inputs, outs.items, store, false, false)
     if !ev.ok {
-      return DataEvalResult{ ok: false, error: strings.format(arena, "data '{}': {}", ds.name, ev.error) }
+      msg := strings.format(arena, "data '{}': {}", ds.name, ev.error)
+      if opts.tolerant {
+        array.push(&warnings, msg)
+        continue
+      }
+      return DataEvalResult{ ok: false, error: msg }
     }
     res := provider_read_data(arena, stack, &ds, ev.value)
     if !res.ok {
-      return DataEvalResult{ ok: false, error: strings.format(arena, "data '{}' ({}): {}", ds.name, ds.kind, res.error) }
+      msg := strings.format(arena, "data '{}' ({}): {}", ds.name, ds.kind, res.error)
+      if opts.tolerant {
+        array.push(&warnings, msg)
+        continue
+      }
+      return DataEvalResult{ ok: false, error: msg }
     }
     array.push(&outs, ResourceOutputsEntry{
       address: strings.format(arena, "data.{}", ds.name),
       outputs: res.outputs,
     })
+    h: str = ""
+    if !ev.has_sensitive { h = data_props_hash(arena, ev.value) }
+    array.push(&hashes, h)
   }
-  return DataEvalResult{ entries: outs.items, switched_off: off.items, ok: true }
+  return DataEvalResult{ entries: outs.items, props_hashes: hashes.items, switched_off: off.items, warnings: warnings.items, ok: true }
 }
 
 // Built-in local + HTTP provider read-only data source dispatcher.

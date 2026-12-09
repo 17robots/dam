@@ -11,6 +11,7 @@ Reference inputs, secrets, and upstream resource outputs directly inside string 
 - `${data.<name>.<attr>}` — attribute from a read-only `data` source (queried live, never owned or destroyed)
 - `${ref.<resource>.<attr>}` — output attribute from another resource (automatically adds a DAG edge!)
 - `${ref.<resource>.<attr> ?? <fallback>}` — the reference, or the fallback while the resource is switched off (see [Fallbacks](#reference-fallbacks))
+- `${<cond> ? <then> : <else>}` — one of two values, picked by a bool (see [Conditionals](#list-values-and-conditionals))
 - `${each.index}`, `${each.key}`, `${each.value}` — dynamic expansion variables inside `count` / `for_each` resources
 
 A literal `${` is written `$${`: `"echo $${HOME}"` renders as `echo ${HOME}`, which keeps shell
@@ -53,8 +54,9 @@ resources {
 ```
 
 - The fallback is a quoted string (`''` or `""`; inside a `"..."` DCF string write `''`, or
-  `\"\"`), a number, `true`, `false`, or another reference (`ref.`, `data.`, `input.`,
-  `secret.`). Chains take the first target that is on:
+  `\"\"`), a number, `true`, `false`, a list (`[]`, `['a', input.role]`; only as a prop's whole
+  value, see [below](#list-values-and-conditionals)), or another reference (`ref.`, `data.`,
+  `input.`, `secret.`). Chains take the first target that is on:
   `${ref.primary.ip ?? ref.standby.ip ?? ''}`. A fallback string is plain text: `${` in it is
   not a token.
 - The fallback is used **only** while the target is switched off. A name that is not declared
@@ -69,6 +71,65 @@ resources {
 - `??` follows a `ref.` or `data.` reference. `dam validate` checks the stack as written, where
   every target counts as on (so the edge is drawn), then the expanded stack.
 - In an output, `${ref.opt.path ?? 'none'}` is `none` while `opt` is off instead of absent.
+
+### List values and conditionals
+
+A prop whose whole value is one token keeps the type of what the token resolves to. A list or
+map input, a list fallback or a list branch of a conditional gives a real list, so a typed list
+prop needs no second input to keep in sync:
+
+```dcf
+inputs {
+  log_shipping = false
+  log_role = log-shipper
+  web_tags { type = list, default = [web, prod] }
+}
+
+resources {
+  connector {
+    kind = door.connector
+    name = conn-a
+    roles = "${input.log_shipping ? [input.log_role] : []}"   // [log-shipper] or []
+  }
+  web {
+    kind = do.droplet
+    name = web
+    region = tor1
+    size = s-1vcpu-1gb
+    image = ubuntu-24-04-x64
+    tags = "${input.web_tags}"                                // a list, not "[web, prod]"
+  }
+}
+```
+
+A list fallback works the same way: `ids = "${ref.shipper.id ?? []}"` is `[]` while `shipper` is
+off.
+
+**Conditionals.** `${COND ? THEN : ELSE}`:
+
+- `COND` is `true`, `false` or a reference (`input.`, `data.`, `ref.`, `each.`) whose value is a
+  bool (`true`/`false`, or the strings `"true"`/`"false"`). Anything else is an error:
+  `the condition 'input.log_role' of '${...}' must be a bool (true or false), got 'log-shipper'`.
+  A `${secret.*}` condition is refused (`invalid condition 'secret.k'`).
+- Each branch is a quoted string, a number, `true`/`false`, a reference, a list literal, or a
+  `??` chain of those (`${input.on ? ref.a.ip ?? '' : ''}`). One `?` per token: a branch can't
+  hold another conditional.
+- A list literal is flat: `[]`, `[a-role, 'b c', 3, input.role, ref.shipper.id]` (bare words and
+  quoted strings are strings). A list is allowed only as a prop's whole value; inside text
+  (`"c-${on ? ['x'] : []}"`) it is an error, since a list has no text form.
+- When the condition is known while planning (inputs, `each.*`, data sources that were read,
+  literals), only the taken branch is used: only its references add dependency edges, and the
+  other branch may name a switched-off resource. When it is not known yet (a `ref.` attribute
+  that is `<known after apply>`), the value is unknown too, and the plan shows it as such.
+  `dam validate` checks the stack as written, where both branches count, then the expanded one.
+- Inside text a conditional gives text: `mode = "${input.log_shipping ? 'ship' : 'quiet'}-${each.key}"`.
+
+**Schema checks of token values.** A provider's schema types its props (`door.connector`'s
+`roles` is a list). A prop whose whole value is a token is checked against that type once the
+token resolves, in `dam validate` (with the inputs known then) and again in `dam plan` and
+`dam apply`. A value that is still unknown (`<known after apply>`, a secret) is checked when it
+is known. A branch of the wrong type fails as
+`resource 'connector' (door.connector): roles: expected list, found a string (once its tokens resolve)`.
 
 ### Nested references
 
@@ -85,6 +146,10 @@ resources {
   connector {
     kind = do.droplet
     for_each = [a, b]
+    name = "connector-${each.key}"
+    region = tor1
+    size = s-1vcpu-1gb
+    image = ubuntu-24-04-x64
     user_data = "TOKEN=${ref.conn[${each.key}].token}"
   }
   gateway_route {
@@ -197,8 +262,8 @@ Inputs are `string`, `int`, `float`, `bool`, `duration`, `size`, `list` or `map`
 
 ```dcf
 inputs {
-  zones = [a, b]                                  // shorthand: a list
-  tags { type = map, default = { team = infra } }
+  zones = [a, b]                                  // shorthand: a list input, default [a, b]
+  tags { type = map, default = { team = infra } } // a table declares; a map needs type = map
   region {
     type = string
     default = tor1
@@ -364,6 +429,10 @@ resources {
       prevent_destroy = true
       ignore_changes = [instance_class]
     }
+  }
+  worker_ami {
+    kind = draw.image
+    recipe = "./images/worker.dcf"
   }
   worker_a {
     kind = aws.ec2_instance

@@ -1,0 +1,249 @@
+// Schema checks of whole-value tokens, deferred until the tokens resolve.
+//
+// A provider prop whose whole value is one token (`roles = "${input.roles}"`,
+// `roles = "${input.log_shipping ? [input.log_role] : []}"`,
+// `ids = "${ref.x.ids ?? []}"`) stands for whatever the token resolves to: a
+// list, a map, a number. When the stack loads, the schema sees a string, so a
+// schema problem at such a token is set aside and the resource is marked
+// `schema_deferred`. Its props are checked against the same schema once they
+// are evaluated: by `dam validate` when the inputs decide them, by plan, and
+// by apply. A value still unknown at plan time (`<known after apply>`) is
+// checked at apply.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub struct DeferredSchema {
+  // The provider whose published schema this is; "" for the embedded stack
+  // schema (the providers that ship with dam, and every other kind's meta).
+  provider: str,
+  schema: *const dcf.Schema,
+}
+
+pub struct DeferredSplit {
+  // The problems that stand.
+  problems: []dcf.Problem,
+  // The resources (by name) with a problem at a whole-value token.
+  deferred: []str,
+}
+
+// A resource kind the stack schema types openly (GenericResource): the
+// stand-in that lets `dcf.resolve` fill defaults of a deferred resource.
+const DeferredStandInKind: str = "dam.deferred-schema-check"
+
+fn deferred_meta_key(k: []const u8) bool {
+  return bytes.equal(k, "kind") || bytes.equal(k, "depends_on") || bytes.equal(k, "props") ||
+    bytes.equal(k, "triggers") || bytes.equal(k, "lifecycle") || bytes.equal(k, "sensitive") ||
+    bytes.equal(k, "count") || bytes.equal(k, "for_each") || bytes.equal(k, "when")
+}
+
+fn nth_item(list: *const dcf.Value, n: usize) *const dcf.Value {
+  if list == nil || dcf.kind(list) != .List { return nil }
+  it := list.first
+  i: usize = 0
+  for it != nil {
+    if i == n { return it }
+    i += 1
+    it = it.next
+  }
+  return nil
+}
+
+/// The value at schema problem path `path` (`resources.web.roles[0]`) under
+/// `root`, or nil when the path does not lead to one (a key holding a `.`).
+pub fn value_at_path(root: *const dcf.Value, path: []const u8) *const dcf.Value {
+  cur := root
+  i: usize = 0
+  for i < path.len {
+    if cur == nil { return nil }
+    if path[i] == '.' {
+      i += 1
+      continue
+    }
+    if path[i] == '[' {
+      j := i + 1
+      n: usize = 0
+      for j < path.len && path[j] >= '0' && path[j] <= '9' {
+        n = n * 10 + (path[j] - '0')
+        j += 1
+      }
+      if j >= path.len || path[j] != ']' || j == i + 1 { return nil }
+      cur = nth_item(cur, n)
+      i = j + 1
+      continue
+    }
+    j := i
+    for j < path.len && path[j] != '.' && path[j] != '[' { j += 1 }
+    if dcf.kind(cur) != .Table { return nil }
+    next := dcf.get(cur, path[i..j])
+    if dcf.is_missing(next) { return nil }
+    cur = next
+    i = j
+  }
+  return cur
+}
+
+// Segment `index` of problem path `path`, splitting at `.` and `[`
+// (`resources.NAME.prop[0]`: 0 resources, 1 NAME, 2 prop, 3 `0]`), or "".
+fn path_segment(path: []const u8, index: usize) []const u8 {
+  seg: usize = 0
+  start: usize = 0
+  for i in 0..path.len + 1 {
+    if i == path.len || path[i] == '.' || path[i] == '[' {
+      if seg == index { return path[start..i] }
+      seg += 1
+      start = i + 1
+    }
+  }
+  return ""
+}
+
+/// The resource whose prop `p` is about when that prop's value (`p.path`) is
+/// one whole-value token, so the check must wait for it to resolve; else "".
+pub fn deferred_problem_resource(raw: *const dcf.Value, p: *const dcf.Problem) str {
+  if !bytes.starts_with(p.path, "resources.") { return "" }
+  name := path_segment(p.path, 1)
+  prop := path_segment(p.path, 2)
+  if name.len == 0 || prop.len == 0 || (deferred_meta_key(prop) && !bytes.equal(prop, "props")) { return "" }
+  if bytes.equal(prop, "props") && path_segment(p.path, 3).len == 0 { return "" }
+  v := value_at_path(raw, p.path)
+  if v == nil || dcf.kind(v) != .String { return "" }
+  if whole_token_body(trim_ascii(v.text)).len == 0 { return "" }
+  return name
+}
+
+fn push_unique_deferred(list: *array.Array<str>, s: str) {
+  for e in list.items {
+    if bytes.equal(e, s) { return }
+  }
+  array.push(list, s)
+}
+
+/// Sets aside the problems of `problems` that are about whole-value tokens in
+/// resource props, naming their resources.
+pub fn split_deferred_problems(arena: *mem.Arena, raw: *const dcf.Value, problems: []const dcf.Problem) DeferredSplit {
+  kept := array.make_borrowing<dcf.Problem>(arena)
+  names := array.make_in<str>(arena)
+  for i in 0..problems.len {
+    name := deferred_problem_resource(raw, &problems[i])
+    if name.len > 0 {
+      push_unique_deferred(&names, name)
+    } else {
+      array.push(&kept, problems[i])
+    }
+  }
+  return DeferredSplit{ problems: kept.items, deferred: names.items }
+}
+
+fn in_list(list: []const str, s: []const u8) bool {
+  for e in list {
+    if bytes.equal(e, s) { return true }
+  }
+  return false
+}
+
+/// A copy of `raw` in which each resource named in `deferred` has the open
+/// stand-in kind, so `dcf.resolve` (which checks first) fills the defaults of
+/// the rest of it. `restore_deferred_kinds` puts the kinds back.
+pub fn deferred_stand_in(arena: *mem.Arena, raw: *const dcf.Value, deferred: []const str) *dcf.Value {
+  out := clone_dcf_node(arena, raw)
+  res := out.first
+  for res != nil {
+    if bytes.equal(res.key, "resources") && res.kind == .Table {
+      r := res.first
+      for r != nil {
+        if in_list(deferred, r.key) && r.kind == .Table {
+          f := r.first
+          for f != nil {
+            if bytes.equal(f.key, "kind") && f.kind == .String { f.text = DeferredStandInKind }
+            f = f.next
+          }
+        }
+        r = r.next
+      }
+    }
+    res = res.next
+  }
+  return out
+}
+
+/// Gives the resources of `resolved` that have the stand-in kind their kind
+/// from `raw` again.
+pub fn restore_deferred_kinds(resolved: *const dcf.Value, raw: *const dcf.Value) {
+  raw_res := dcf.get(raw, "resources")
+  res := resolved.first
+  for res != nil {
+    if bytes.equal(res.key, "resources") && res.kind == .Table {
+      r := res.first
+      for r != nil {
+        if r.kind == .Table {
+          f := r.first
+          for f != nil {
+            if bytes.equal(f.key, "kind") && f.kind == .String && bytes.equal(f.text, DeferredStandInKind) {
+              orig := dcf.get(dcf.get(raw_res, r.key), "kind")
+              if dcf.kind(orig) == .String { f.text = orig.text }
+            }
+            f = f.next
+          }
+        }
+        r = r.next
+      }
+    }
+    res = res.next
+  }
+}
+
+fn deferred_schema_for(stack: *const StackSpec, provider: str) *const dcf.Schema {
+  for d in stack.deferred_schemas {
+    if bytes.equal(d.provider, provider) { return d.schema }
+  }
+  for d in stack.deferred_schemas {
+    if d.provider.len == 0 { return d.schema }
+  }
+  return nil
+}
+
+// A value a plan can't know yet: unknown, masked or redacted.
+fn is_unresolved_text(s: []const u8) bool {
+  return bytes.contains(s, "<known after") || bytes.contains(s, UnknownMarker) || bytes.contains(s, "<sensitive>") ||
+    bytes.contains(s, "<ephemeral>") || bytes.contains(s, RedactedMarker)
+}
+
+/// Checks the evaluated props `props` of resource `spec` (marked
+/// `schema_deferred`) against the schema its kind has. "" when they fit, or
+/// when every problem is at a value not known yet; else the problems.
+pub fn check_resolved_props(arena: *mem.Arena, stack: *const StackSpec, spec: *const ResourceSpec, props: *const dcf.Value) str {
+  if !spec.schema_deferred || props == nil || dcf.kind(props) != .Table { return "" }
+  sch := deferred_schema_for(stack, spec.provider_name)
+  if sch == nil { return "" }
+  r := make_table_val(arena)
+  table_add(r, "kind", make_string_val(arena, spec.kind))
+  c := props.first
+  for c != nil {
+    if !bytes.equal(c.key, "kind") { table_add(r, c.key, clone_dcf_node(arena, c)) }
+    c = c.next
+  }
+  resources := make_table_val(arena)
+  table_add(resources, "r", r)
+  doc := make_table_val(arena)
+  table_add(doc, "name", make_string_val(arena, "deferred-check"))
+  table_add(doc, "resources", resources)
+  problems := dcf.check_all(arena, doc, sch)
+  b := strings.Builder{ arena: arena }
+  count: usize = 0
+  for i in 0..problems.len {
+    p := &problems[i]
+    v := value_at_path(doc, p.path)
+    if v != nil && dcf.kind(v) == .String && is_unresolved_text(v.text) { continue }
+    where := p.path
+    if bytes.starts_with(where, "resources.r.") { where = where[12..] }
+    if count > 0 { strings.push(&b, "; ") }
+    strings.push(&b, strings.format(arena, "{}: {}", where, p.message))
+    count += 1
+  }
+  if count == 0 { return "" }
+  return strings.format(arena, "resource '{}' ({}): {} (once its tokens resolve)", spec.address, spec.kind, strings.bytes(&b))
+}

@@ -59,6 +59,9 @@ pub struct ResourceSpec {
   triggers: []KvPair,
   lifecycle: LifecycleSpec,
   sensitive: []str,
+  // A prop's whole value is a token the schema could only check once it
+  // resolves (deferred_schema.dyn): plan and apply check the evaluated props.
+  schema_deferred: bool,
 }
 
 pub struct DataSourceSpec {
@@ -131,6 +134,9 @@ pub struct StackSpec {
   switched_off: []str,
   canonical_dcf: str,
   stack_hash: str,
+  // The schemas that check `schema_deferred` resources once their props are
+  // evaluated: the embedded stack schema ("") and providers' published ones.
+  deferred_schemas: []DeferredSchema,
 }
 
 pub struct StackLoadResult {
@@ -250,7 +256,10 @@ pub fn parse_stack_source(arena: *mem.Arena, source: []const u8, base_path: str)
   stack_schema := load_embedded_stack_schema(arena, &problem) catch {
     return StackLoadResult{ ok: false, error: strings.format(arena, "internal schema error: {}", dcf.describe(arena, &problem)) }
   }
-  problems := dcf.check_all(arena, raw_val, stack_schema)
+  // A problem at a prop whose whole value is a token waits until the token
+  // resolves (deferred_schema.dyn).
+  split := split_deferred_problems(arena, raw_val, dcf.check_all(arena, raw_val, stack_schema))
+  problems := split.problems
   if problems.len > 0 {
     b := strings.Builder{ arena: arena }
     for i in 0..problems.len {
@@ -259,16 +268,35 @@ pub fn parse_stack_source(arena: *mem.Arena, source: []const u8, base_path: str)
     }
     return StackLoadResult{ ok: false, error: strings.bytes(&b) }
   }
-  resolved := dcf.resolve(arena, raw_val, stack_schema, &problem) catch {
+  to_resolve: *const dcf.Value = raw_val
+  if split.deferred.len > 0 { to_resolve = deferred_stand_in(arena, raw_val, split.deferred) }
+  resolved := dcf.resolve(arena, to_resolve, stack_schema, &problem) catch {
     return StackLoadResult{ ok: false, error: dcf.describe(arena, &problem) }
   }
+  if split.deferred.len > 0 { restore_deferred_kinds(resolved, raw_val) }
   base_dir := dir_of(base_path)
   res := decode_stack_value(arena, resolved, base_dir)
   res.stack.base_dir = base_dir
   if res.ok {
     // Third-party providers: their resources against the schema their plugin publishes.
-    perr := check_plugin_resource_schemas(arena, raw_val, &res.stack)
-    if perr.len > 0 { return StackLoadResult{ ok: false, error: perr } }
+    pc := check_plugin_resource_schemas(arena, raw_val, &res.stack)
+    if pc.error.len > 0 { return StackLoadResult{ ok: false, error: pc.error } }
+    ds := array.make_borrowing<DeferredSchema>(arena)
+    array.push(&ds, DeferredSchema{ provider: "", schema: stack_schema })
+    for d in pc.schemas { array.push(&ds, d) }
+    for d in res.stack.deferred_schemas {
+      if d.provider.len > 0 { array.push(&ds, d) }
+    }
+    res.stack.deferred_schemas = ds.items
+    for i in 0..res.stack.resources.len {
+      r := &res.stack.resources[i]
+      for name in split.deferred {
+        if bytes.equal(name, r.address) { r.schema_deferred = true }
+      }
+      for name in pc.deferred {
+        if bytes.equal(name, r.address) { r.schema_deferred = true }
+      }
+    }
   }
   return res
 }
@@ -417,31 +445,43 @@ fn mod_find_node(nodes: []const *const dcf.Value, keys: []const str, key: str) *
   return nil
 }
 
-// A `??` chain inside a module with each operand rewritten as a lone token
-// would be: `ref.<r>.<attr>` -> `ref.<mod>/<r>.<attr>`, and a bound
-// `input.<k>` -> the binding's token (`${input.x}` -> `input.x`) or, for a
-// literal binding, a quoted string.
+// A token expression inside a module (a `??` chain, a conditional, a list
+// literal) with each operand rewritten as a lone token would be:
+// `ref.<r>.<attr>` -> `ref.<mod>/<r>.<attr>`, and a bound `input.<k>` -> the
+// binding's token (`${input.x}` -> `input.x`) or, for a literal binding, a
+// number, true/false or a quoted string.
 fn rewrite_module_chain(arena: *mem.Arena, expr: str, mod_name: str, input_kvs: []const KvPair) str {
   b := strings.Builder{ arena: arena }
   pos: usize = 0
-  for pos <= expr.len {
-    op := next_default_operand(expr, &pos)
+  at: usize = 0
+  last: usize = 0
+  for pos < expr.len {
+    op := next_leaf_atom(expr, &pos, &at)
+    if op.len == 0 { break }
+    strings.push(&b, expr[last..at])
+    last = pos
     if bytes.starts_with(op, "ref.") && !bytes.contains(op, "/") {
       strings.push(&b, strings.format(arena, "ref.{}/{}", mod_name, op[4..]))
     } else if bytes.starts_with(op, "input.") && mod_has_kv(input_kvs, trim_ascii(op[6..])) {
       bound := trim_ascii(mod_find_kv(input_kvs, trim_ascii(op[6..])))
-      if bound.len >= 4 && bound[0] == '$' && bound[1] == '{' && find_close_brace(bound, 2) == bound.len - 1 {
-        strings.push(&b, trim_ascii(bound[2..bound.len - 1]))
+      body := whole_token_body(bound)
+      lk := operand_kind(bound)
+      if body.len > 0 && !is_extended_expr(body) {
+        strings.push(&b, body)
+      } else if lk == FallbackNumber || lk == FallbackBool {
+        strings.push(&b, bound)
       } else if !bytes.contains(bound, "\"") {
         strings.push(&b, strings.format(arena, "\"{}\"", bound))
-      } else {
+      } else if !bytes.contains(bound, "'") {
         strings.push(&b, strings.format(arena, "'{}'", bound))
+      } else {
+        strings.push(&b, op)
       }
     } else {
       strings.push(&b, op)
     }
-    if pos <= expr.len { strings.push(&b, " ?? ") }
   }
+  strings.push(&b, expr[last..])
   return strings.bytes(&b)
 }
 
@@ -457,17 +497,22 @@ fn rewrite_module_str(arena: *mem.Arena, text: str, mod_name: str, input_kvs: []
       continue
     }
     if i + 2 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      // A token expression (`??`, a conditional, a literal): every operand.
+      full_close := find_close_brace(text, i + 2)
+      if full_close < text.len {
+        fexpr := trim_ascii(text[i + 2..full_close])
+        if is_extended_expr(fexpr) {
+          strings.push(&out, "${")
+          strings.push(&out, rewrite_module_chain(arena, fexpr, mod_name, input_kvs))
+          strings.push(&out, "}")
+          i = full_close + 1
+          continue
+        }
+      }
       close := i + 2
       for close < text.len && text[close] != '}' { close += 1 }
       if close < text.len {
         expr := trim_ascii(text[i + 2..close])
-        if has_default_op(expr) {
-          strings.push(&out, "${")
-          strings.push(&out, rewrite_module_chain(arena, expr, mod_name, input_kvs))
-          strings.push(&out, "}")
-          i = close + 1
-          continue
-        }
         if bytes.starts_with(expr, "input.") {
           k := trim_ascii(expr[6..])
           if mod_has_kv(input_kvs, k) {
@@ -846,6 +891,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) 
   // Expand parameterized reusable sub-stack modules (`modules { <name> { source = "...", ... } }`)
   mod_outs := array.make_borrowing<ModOutputBinding>(arena)
   mod_resources := array.make_borrowing<ResourceSpec>(arena)
+  mod_schemas := array.make_borrowing<DeferredSchema>(arena)
   mods_node := dcf.get(root, "modules")
   if dcf.kind(mods_node) == .Table {
     mchild := mods_node.first
@@ -860,6 +906,10 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) 
         mloaded := load_stack_file(arena, mod_path)
         if !mloaded.ok {
           return StackLoadResult{ ok: false, error: strings.format(arena, "module '{}' ({}): {}", mname, mod_path, mloaded.error) }
+        }
+        // Its third-party providers' schemas check its deferred resources.
+        for d in mloaded.stack.deferred_schemas {
+          if d.provider.len > 0 { array.push(&mod_schemas, d) }
         }
         // Collect module input bindings: flat keys + nested `inputs { ... }` + module defaults
         ik := array.make_in<str>(arena)
@@ -927,6 +977,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) 
             triggers: mr.triggers,
             lifecycle: mr.lifecycle,
             sensitive: mr.sensitive,
+            schema_deferred: mr.schema_deferred,
           })
         }
         // Capture rewritten module outputs for `${module.<mname>.<out_name>}` substitution in parent stack
@@ -989,6 +1040,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str) 
     }
   }
   stack.resources = res_list.items
+  stack.deferred_schemas = mod_schemas.items
 
   // Outputs
   out_list := array.make_borrowing<OutputSpec>(arena)

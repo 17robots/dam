@@ -1,9 +1,14 @@
 // `??` fallbacks on references: `${ref.R.ATTR ?? FALLBACK}` (and
 // `${data.N.ATTR ?? FALLBACK}`) stands for the reference while resource R (or
 // data source N) is on, and for FALLBACK while `when`, `count` or `for_each`
-// switch it off. FALLBACK is a quoted string, a number, true, false, or another
+// switch it off. FALLBACK is a quoted string, a number, true, false, a list
+// literal (`[]`, `['a', input.b]`, only as a prop's whole value) or another
 // reference (`ref.`, `data.`, `input.`, `secret.`), so chains such as
 // `${ref.a.ip ?? ref.b.ip ?? ""}` take the first target that is on.
+//
+// The same operands make up the conditional `${COND ? THEN : ELSE}` (cond.dyn):
+// this file tokenizes token bodies, checks their syntax, and resolves the `??`
+// chains in each part of a conditional.
 //
 // Expansion resolves every chain once it knows what is switched off, so the
 // graph, evaluation and plans only see the chosen operand: the dependency edge
@@ -17,46 +22,114 @@ use "heap/mem"
 use "heap/strings"
 use dcf "../deps/dcf"
 
-// What the last operand of a chain is.
-const FallbackInvalid: u8 = 0
-const FallbackRef: u8 = 1
-const FallbackString: u8 = 2
-const FallbackNumber: u8 = 3
-const FallbackBool: u8 = 4
+// What an operand is (operand_kind).
+pub const FallbackInvalid: u8 = 0
+// `ref.`, `data.`, `input.`, `secret.` or `each.`
+pub const FallbackRef: u8 = 1
+pub const FallbackString: u8 = 2
+pub const FallbackNumber: u8 = 3
+pub const FallbackBool: u8 = 4
+// `[a, 'b', 3, ref.x.y]`
+pub const FallbackList: u8 = 5
 
 fn is_space(c: u8) bool {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
+// Tokens of a `${...}` body (next_expr_tok).
+pub const TokEnd: u8 = 0
+// An operand: a reference, a quoted string, a number, a word or a list literal.
+pub const TokAtom: u8 = 1
+// `??`
+pub const TokDefault: u8 = 2
+// `?` (a conditional, cond.dyn)
+pub const TokCond: u8 = 3
+// `:` (the else of a conditional)
+pub const TokElse: u8 = 4
+// A `,` or `]` outside a list literal.
+pub const TokStray: u8 = 5
+
+pub struct ExprTok {
+  kind: u8,
+  start: usize,
+  end: usize,
+}
+
+// The end of the operand that starts at `i`: a quoted literal ends after its
+// closing quote, a list literal `[...]` after its `]`, anything else (a
+// reference, number or word) at a space, `,`, `?` or `:` outside `[...]`, or
+// at an unmatched `]`. An instance key or list (`[...]`), a nested `${...}`
+// and a quoted item inside brackets are skipped whole.
+pub fn atom_end(expr: []const u8, i: usize) usize {
+  if i >= expr.len { return expr.len }
+  c0 := expr[i]
+  if c0 == '"' || c0 == '\'' {
+    j := i + 1
+    for j < expr.len && expr[j] != c0 { j += 1 }
+    if j < expr.len { return j + 1 }
+    return expr.len
+  }
+  depth: usize = 0
+  // The last character that is not a space: a quote opens a quoted item only
+  // right after `[` or `,` inside brackets.
+  prev: u8 = 0
+  j := i
+  for j < expr.len {
+    c := expr[j]
+    if c == '$' && j + 1 < expr.len && expr[j + 1] == '{' {
+      close := find_close_brace(expr, j + 2)
+      if close >= expr.len { return expr.len }
+      j = close + 1
+      prev = '}'
+      continue
+    }
+    if depth > 0 && (c == '"' || c == '\'') && (prev == '[' || prev == ',') {
+      k := j + 1
+      for k < expr.len && expr[k] != c { k += 1 }
+      if k >= expr.len { return expr.len }
+      j = k + 1
+      prev = c
+      continue
+    }
+    if c == '[' {
+      depth += 1
+    } else if c == ']' {
+      if depth == 0 { return j }
+      depth -= 1
+      if depth == 0 && c0 == '[' { return j + 1 }
+    } else if depth == 0 && (is_space(c) || c == ',' || c == '?' || c == ':') { return j }
+    if !is_space(c) { prev = c }
+    j += 1
+  }
+  return j
+}
+
+// The token of body `expr` at or after `pos` (spaces skipped): TokEnd at the end.
+pub fn next_expr_tok(expr: []const u8, pos: usize) ExprTok {
+  i := pos
+  for i < expr.len && is_space(expr[i]) { i += 1 }
+  if i >= expr.len { return ExprTok{ kind: TokEnd, start: expr.len, end: expr.len } }
+  c := expr[i]
+  if c == '?' {
+    if i + 1 < expr.len && expr[i + 1] == '?' { return ExprTok{ kind: TokDefault, start: i, end: i + 2 } }
+    return ExprTok{ kind: TokCond, start: i, end: i + 1 }
+  }
+  if c == ':' { return ExprTok{ kind: TokElse, start: i, end: i + 1 } }
+  if c == ',' || c == ']' { return ExprTok{ kind: TokStray, start: i, end: i + 1 } }
+  e := atom_end(expr, i)
+  if e <= i { e = i + 1 }
+  return ExprTok{ kind: TokAtom, start: i, end: e }
+}
+
 // The index of the first `??` of `expr` at or after `start` outside `[...]`,
 // nested `${...}` and a quoted literal operand, or `expr.len`.
 pub fn find_default_op(expr: []const u8, start: usize) usize {
-  quote: u8 = 0
-  depth: usize = 0
-  // A quote opens a literal only at the start of an operand.
-  at_operand_start := true
-  i := start
-  for i < expr.len {
-    c := expr[i]
-    if quote != 0 {
-      if c == quote { quote = 0 }
-      i += 1
-      continue
-    }
-    if (c == '"' || c == '\'') && at_operand_start {
-      quote = c
-      at_operand_start = false
-    } else if c == '[' || c == '{' {
-      depth += 1
-      at_operand_start = false
-    } else if (c == ']' || c == '}') && depth > 0 {
-      depth -= 1
-    } else if c == '?' && depth == 0 && i + 1 < expr.len && expr[i + 1] == '?' {
-      return i
-    } else if !is_space(c) {
-      at_operand_start = false
-    }
-    i += 1
+  pos := start
+  for pos < expr.len {
+    t := next_expr_tok(expr, pos)
+    if t.kind == TokEnd { return expr.len }
+    if t.kind == TokDefault { return t.start }
+    pos = t.end
   }
   return expr.len
 }
@@ -132,49 +205,221 @@ fn is_number_literal(op: []const u8) bool {
   return i == op.len
 }
 
-fn fallback_kind(op: []const u8) u8 {
-  if op.len == 0 { return FallbackInvalid }
+// What operand `op` (one trimmed atom) is: a reference, a quoted string, a
+// number, true/false, a list literal, or invalid.
+pub fn operand_kind(op: []const u8) u8 {
+  if op.len == 0 || atom_end(op, 0) != op.len { return FallbackInvalid }
   if bytes.starts_with(op, "ref.") || bytes.starts_with(op, "data.") {
     if operand_target(op).len == 0 { return FallbackInvalid }
     return FallbackRef
   }
-  if bytes.starts_with(op, "input.") || bytes.starts_with(op, "secret.") {
-    if op.len == 6 || bytes.equal(op, "secret.") { return FallbackInvalid }
+  if bytes.starts_with(op, "input.") || bytes.starts_with(op, "secret.") || bytes.starts_with(op, "each.") {
+    if bytes.equal(op, "input.") || bytes.equal(op, "secret.") || bytes.equal(op, "each.") { return FallbackInvalid }
     return FallbackRef
   }
   if op[0] == '"' || op[0] == '\'' {
     if op.len < 2 || op[op.len - 1] != op[0] { return FallbackInvalid }
-    for c in op[1..op.len - 1] {
-      if c == op[0] { return FallbackInvalid }
-    }
     return FallbackString
+  }
+  if op[0] == '[' {
+    if op[op.len - 1] != ']' || !list_literal_ok(op) { return FallbackInvalid }
+    return FallbackList
   }
   if bytes.equal(op, "true") || bytes.equal(op, "false") { return FallbackBool }
   if is_number_literal(op) { return FallbackNumber }
   return FallbackInvalid
 }
 
-// "" when `??` chain `expr` is well formed, else why it is not: every operand
-// but the last is a `ref.`/`data.` reference, and the last is a reference, a
-// quoted string, a number, true or false.
-pub fn default_chain_error(arena: *mem.Arena, expr: []const u8) str {
+fn fallback_kind(op: []const u8) u8 {
+  return operand_kind(op)
+}
+
+// The next item of list literal `op` (`[a, 'b']`) from `pos.*` (start at 1),
+// or "" after the last one, moving `pos.*` past the item and its `,`. Sets
+// `bad.*` to the offending text when the list is not items separated by `,`.
+pub fn next_list_item(op: []const u8, pos: *usize, bad: *[]const u8) []const u8 {
+  if op.len < 2 { return "" }
+  inner := op[..op.len - 1]
+  if pos.* >= inner.len { return "" }
+  t := next_expr_tok(inner, pos.*)
+  if t.kind == TokEnd {
+    pos.* = inner.len
+    return ""
+  }
+  if t.kind != TokAtom {
+    bad.* = inner[t.start..t.end]
+    pos.* = inner.len
+    return ""
+  }
+  item := inner[t.start..t.end]
+  n := next_expr_tok(inner, t.end)
+  if n.kind == TokEnd {
+    pos.* = inner.len
+  } else if n.kind == TokStray && inner[n.start] == ',' {
+    pos.* = n.end
+  } else {
+    bad.* = inner[n.start..n.end]
+    pos.* = inner.len
+  }
+  return item
+}
+
+fn list_literal_ok(op: []const u8) bool {
+  pos: usize = 1
+  bad: []const u8 = ""
+  for {
+    item := next_list_item(op, &pos, &bad)
+    if bad.len > 0 { return false }
+    if item.len == 0 { return true }
+    if item[0] == '[' { return false }
+    if operand_kind(item) == FallbackInvalid { return false }
+  }
+  return true
+}
+
+// Why list literal `op` is malformed ("" when it is not).
+fn list_literal_error(arena: *mem.Arena, op: []const u8) str {
+  if op.len < 2 || op[op.len - 1] != ']' { return strings.format(arena, "the list '{}' has no closing `]`", op) }
+  pos: usize = 1
+  bad: []const u8 = ""
+  for {
+    item := next_list_item(op, &pos, &bad)
+    if bad.len > 0 {
+      return strings.format(arena, "unexpected '{}' in the list '{}' (items are separated by `,`)", bad, op)
+    }
+    if item.len == 0 { return "" }
+    if item[0] == '[' { return strings.format(arena, "the list '{}' holds another list; list literals are flat", op) }
+    if operand_kind(item) == FallbackInvalid {
+      return strings.format(arena, "invalid list item '{}' (expected a quoted string such as 'a', a number, true, false, or a ref., data., input., secret. or each. reference)", item)
+    }
+  }
+  return ""
+}
+
+// Why `op`, the value of a chain, a conditional's branch or (`cond`) its
+// condition, is not one; "" when it is. `whole`: the token is a prop's whole
+// value, so a list literal is allowed. `fallback`: `op` follows a `??`.
+fn value_operand_error(arena: *mem.Arena, op: []const u8, whole: bool, cond: bool, fallback: bool) str {
+  k := operand_kind(op)
+  if cond {
+    if k == FallbackBool || (k == FallbackRef && !bytes.starts_with(op, "secret.")) { return "" }
+    return strings.format(arena, "invalid condition '{}' (expected true, false, or an input., ref., data. or each. reference that holds a bool)", op)
+  }
+  if k == FallbackList {
+    if !whole {
+      return strings.format(arena, "the list '{}' must be a prop's whole value (roles = \"${{... ? [a] : []}}\"), not text inside a string", op)
+    }
+    return ""
+  }
+  if k != FallbackInvalid { return "" }
+  if op.len > 0 && op[0] == '[' {
+    why := list_literal_error(arena, op)
+    if why.len > 0 { return why }
+  }
+  if fallback {
+    return strings.format(arena, "invalid fallback '{}' (expected a quoted string such as '', a number, true, false, a list such as [], or a ref., data., input. or secret. reference)", op)
+  }
+  return strings.format(arena, "invalid value '{}' (expected a quoted string such as 'a', a number, true, false, a list such as ['a'], or a ref., data., input., secret. or each. reference)", op)
+}
+
+// "" when `??` chain (or single operand) `expr` is well formed, else why it is
+// not: every operand but the last is a `ref.`/`data.` reference, and the last
+// is a value (see value_operand_error).
+pub fn chain_error(arena: *mem.Arena, expr: []const u8, whole: bool, cond: bool) str {
   pos: usize = 0
+  n: usize = 0
   for pos <= expr.len {
     op := next_default_operand(expr, &pos)
     last := pos > expr.len
+    n += 1
     if !last {
       if op.len == 0 { return "`??` needs a reference before it" }
-      if operand_target(op).len == 0 {
+      if operand_target(op).len == 0 || operand_kind(op) != FallbackRef {
         return strings.format(arena, "`??` follows a reference (ref.RESOURCE.ATTR or data.NAME.ATTR), not '{}'", op)
       }
       continue
     }
-    if op.len == 0 { return "`??` needs a fallback after it" }
-    if fallback_kind(op) == FallbackInvalid {
-      return strings.format(arena, "invalid fallback '{}' (expected a quoted string such as '', a number, true, false, or a ref., data., input. or secret. reference)", op)
+    if op.len == 0 {
+      if n > 1 { return "`??` needs a fallback after it" }
+      return "an empty value"
     }
+    return value_operand_error(arena, op, whole, cond, n > 1)
   }
   return ""
+}
+
+// "" when `??` chain `expr` is well formed, else why it is not: every operand
+// but the last is a `ref.`/`data.` reference, and the last is a reference, a
+// quoted string, a number, true, false or a list.
+pub fn default_chain_error(arena: *mem.Arena, expr: []const u8) str {
+  return chain_error(arena, expr, true, false)
+}
+
+// Whether token body `expr` is more than a plain reference: it holds `??`,
+// `?` or `:`, or starts with a literal (a quoted string, a number, true,
+// false or a list).
+pub fn is_extended_expr(expr: []const u8) bool {
+  t := next_expr_tok(expr, 0)
+  if t.kind == TokEnd { return false }
+  if t.kind != TokAtom { return true }
+  c := expr[t.start]
+  if c == '"' || c == '\'' || c == '[' || c == '-' || (c >= '0' && c <= '9') { return true }
+  first := expr[t.start..t.end]
+  if bytes.equal(first, "true") || bytes.equal(first, "false") { return true }
+  pos := t.end
+  for pos < expr.len {
+    n := next_expr_tok(expr, pos)
+    if n.kind == TokEnd { return false }
+    if n.kind == TokDefault || n.kind == TokCond || n.kind == TokElse { return true }
+    pos = n.end
+  }
+  return false
+}
+
+// Whether `expr` holds a top-level token of kind `a` or `b`.
+fn has_top_tok(expr: []const u8, a: u8, b: u8) bool {
+  pos: usize = 0
+  for pos < expr.len {
+    t := next_expr_tok(expr, pos)
+    if t.kind == TokEnd { return false }
+    if t.kind == a || t.kind == b { return true }
+    pos = t.end
+  }
+  return false
+}
+
+fn expr_error_reason(arena: *mem.Arena, expr: []const u8, whole: bool) str {
+  parts := split_conditional(expr)
+  if !parts.found {
+    if has_top_tok(expr, TokElse, TokElse) { return "`:` without `?` (a conditional is COND ? THEN : ELSE)" }
+    return chain_error(arena, expr, whole, false)
+  }
+  if parts.cond.len == 0 { return "`?` needs a condition before it (COND ? THEN : ELSE)" }
+  if !parts.has_else { return "`?` needs `:` and a value for when the condition is false (COND ? THEN : ELSE)" }
+  if parts.then_part.len == 0 { return "`?` needs a value after it (COND ? THEN : ELSE)" }
+  if parts.else_part.len == 0 { return "`:` needs a value after it (COND ? THEN : ELSE)" }
+  if has_top_tok(parts.then_part, TokCond, TokElse) || has_top_tok(parts.else_part, TokCond, TokElse) {
+    return "one `?` per token: a branch can't hold another `?` or `:`"
+  }
+  ce := chain_error(arena, parts.cond, whole, true)
+  if ce.len > 0 { return ce }
+  te := chain_error(arena, parts.then_part, whole, false)
+  if te.len > 0 { return te }
+  return chain_error(arena, parts.else_part, whole, false)
+}
+
+// "" when token body `expr` is well formed, else the error naming it. `whole`:
+// the token is a prop's whole value (a list literal is allowed).
+pub fn token_expr_error(arena: *mem.Arena, expr: []const u8, whole: bool) str {
+  why := expr_error_reason(arena, expr, whole)
+  if why.len == 0 { return "" }
+  if split_conditional(expr).found {
+    return strings.format(arena, "invalid conditional '${{{}}}': {}", expr, why)
+  }
+  if has_default_op(expr) {
+    return strings.format(arena, "invalid `??` in '${{{}}}': {}", expr, why)
+  }
+  return strings.format(arena, "invalid expression '${{{}}}': {}", expr, why)
 }
 
 // The operand of well-formed chain `expr` that applies while the addresses in
@@ -192,7 +437,7 @@ pub fn chosen_operand(expr: []const u8, off: []const str) []const u8 {
 
 // `s` with each `${` written as the escape `$${`, so literal fallback text is
 // never read as a token.
-fn escape_tokens(arena: *mem.Arena, s: []const u8) str {
+pub fn escape_tokens(arena: *mem.Arena, s: []const u8) str {
   if !bytes.contains(s, "${") { return s }
   out := strings.Builder{ arena: arena }
   i: usize = 0
@@ -211,7 +456,7 @@ fn escape_tokens(arena: *mem.Arena, s: []const u8) str {
 
 // The text that replaces a resolved `${chain}` inside a string.
 fn operand_text(arena: *mem.Arena, op: []const u8) str {
-  k := fallback_kind(op)
+  k := operand_kind(op)
   if k == FallbackRef { return strings.format(arena, "${{{}}}", op) }
   if k == FallbackString { return escape_tokens(arena, op[1..op.len - 1]) }
   return op
@@ -233,10 +478,44 @@ fn literal_node(arena: *mem.Arena, op: []const u8) *dcf.Value {
   return clone_dcf_node(arena, dcf.get(tree, "v"))
 }
 
-// `text` with each `??` chain replaced by its chosen operand. Sets `err` (and
-// returns `text`) when a chain is malformed.
+// Operand `op` as a prop's whole value: a reference becomes the token
+// `"${op}"` (evaluated later, keeping its type), a quoted string its text, a
+// number or bool that typed value, and a list literal a list of its items.
+pub fn operand_node(arena: *mem.Arena, op: []const u8) *dcf.Value {
+  k := operand_kind(op)
+  if k == FallbackString { return make_string_val(arena, escape_tokens(arena, op[1..op.len - 1])) }
+  if k == FallbackNumber || k == FallbackBool { return literal_node(arena, op) }
+  if k == FallbackList {
+    list := make_list_val(arena)
+    pos: usize = 1
+    bad: []const u8 = ""
+    for {
+      item := next_list_item(op, &pos, &bad)
+      if item.len == 0 || bad.len > 0 { break }
+      list_add(list, operand_node(arena, item))
+    }
+    return list
+  }
+  return make_string_val(arena, strings.format(arena, "${{{}}}", op))
+}
+
+// Conditional `parts` with the `??` chain of each part replaced by its chosen
+// operand, as a token body.
+fn resolve_conditional_chains(arena: *mem.Arena, parts: *const CondParts, off: []const str) str {
+  return strings.format(
+    arena,
+    "{} ? {} : {}",
+    chosen_operand(parts.cond, off),
+    chosen_operand(parts.then_part, off),
+    chosen_operand(parts.else_part, off),
+  )
+}
+
+// `text` with each `??` chain replaced by its chosen operand (in a
+// conditional, each part's). Sets `err` (and returns `text`) when a token
+// expression is malformed.
 pub fn resolve_defaults_text(arena: *mem.Arena, text: str, off: []const str, err: *str) str {
-  if !bytes.contains(text, "??") { return text }
+  if !bytes.contains(text, "${") { return text }
   out := strings.Builder{ arena: arena }
   changed := false
   i: usize = 0
@@ -250,13 +529,20 @@ pub fn resolve_defaults_text(arena: *mem.Arena, text: str, off: []const str, err
       close := find_close_brace(text, i + 2)
       if close < text.len {
         expr := trim_ascii(text[i + 2..close])
-        if has_default_op(expr) {
-          why := default_chain_error(arena, expr)
+        if is_extended_expr(expr) {
+          why := token_expr_error(arena, expr, false)
           if why.len > 0 {
-            err.* = strings.format(arena, "invalid `??` in '${{{}}}': {}", expr, why)
+            err.* = why
             return text
           }
-          strings.push(&out, operand_text(arena, chosen_operand(expr, off)))
+          parts := split_conditional(expr)
+          if parts.found {
+            strings.push(&out, "${")
+            strings.push(&out, resolve_conditional_chains(arena, &parts, off))
+            strings.push(&out, "}")
+          } else {
+            strings.push(&out, operand_text(arena, chosen_operand(expr, off)))
+          }
           changed = true
         } else {
           strings.push(&out, text[i..close + 1])
@@ -273,10 +559,31 @@ pub fn resolve_defaults_text(arena: *mem.Arena, text: str, off: []const str, err
   return strings.bytes(&out)
 }
 
+// Whether `text` holds a token whose body is more than a plain reference.
+pub fn text_has_extended_token(text: []const u8) bool {
+  if !bytes.contains(text, "${") { return false }
+  i: usize = 0
+  for i + 1 < text.len {
+    if is_escaped_token(text, i) {
+      i += 3
+      continue
+    }
+    if text[i] == '$' && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close >= text.len { return false }
+      if is_extended_expr(trim_ascii(text[i + 2..close])) { return true }
+      i = close + 1
+      continue
+    }
+    i += 1
+  }
+  return false
+}
+
 fn value_mentions_default(v: *const dcf.Value) bool {
   if v == nil { return false }
   case dcf.kind(v) {
-    .String => return bytes.contains(v.text, "??")
+    .String => return text_has_extended_token(v.text)
     .List, .Table => {
       c := v.first
       for c != nil {
@@ -289,26 +596,41 @@ fn value_mentions_default(v: *const dcf.Value) bool {
   }
 }
 
+// The body of `t` when the whole string is one `${...}` token, else "".
+pub fn whole_token_body(t: []const u8) []const u8 {
+  if t.len >= 4 && t[0] == '$' && t[1] == '{' && t[t.len - 1] == '}' && find_close_brace(t, 2) == t.len - 1 {
+    return trim_ascii(t[2..t.len - 1])
+  }
+  return ""
+}
+
 // `val` with every `??` chain resolved against the switched-off addresses
-// `off` (see the file comment). A string that is one whole chain whose chosen
-// operand is a number or bool becomes that typed value. Sets `err` when a
-// chain is malformed. Returns `val` itself when it has no chain.
+// `off` (see the file comment). A string that is one whole token whose chosen
+// operand is a number, bool or list becomes that typed value. Sets `err` when
+// a token expression is malformed. Returns `val` itself when it has none.
 pub fn resolve_defaults(arena: *mem.Arena, val: *const dcf.Value, off: []const str, err: *str) *const dcf.Value {
   if !value_mentions_default(val) { return val }
   case dcf.kind(val) {
     .String => {
       t := val.text
-      if t.len >= 4 && t[0] == '$' && t[1] == '{' && t[t.len - 1] == '}' && find_close_brace(t, 2) == t.len - 1 {
-        expr := trim_ascii(t[2..t.len - 1])
-        if has_default_op(expr) && default_chain_error(arena, expr).len == 0 {
-          op := chosen_operand(expr, off)
-          k := fallback_kind(op)
-          if k == FallbackNumber || k == FallbackBool {
-            n := literal_node(arena, op)
-            n.key = val.key
-            return n
-          }
+      expr := whole_token_body(t)
+      if expr.len > 0 && is_extended_expr(expr) {
+        why := token_expr_error(arena, expr, true)
+        if why.len > 0 {
+          err.* = why
+          return val
         }
+        parts := split_conditional(expr)
+        if parts.found {
+          nt := strings.format(arena, "${{{}}}", resolve_conditional_chains(arena, &parts, off))
+          if bytes.equal(nt, t) { return val }
+          v := make_string_val(arena, nt)
+          v.key = val.key
+          return v
+        }
+        n := operand_node(arena, chosen_operand(expr, off))
+        n.key = val.key
+        return n
       }
       nt := resolve_defaults_text(arena, t, off, err)
       if bytes.equal(nt, t) { return val }
@@ -340,7 +662,7 @@ pub fn resolve_defaults(arena: *mem.Arena, val: *const dcf.Value, off: []const s
   }
 }
 
-// "" when every `??` chain in `val` is well formed, else the first problem.
+// "" when every token expression in `val` is well formed, else the first problem.
 pub fn defaults_syntax_error(arena: *mem.Arena, val: *const dcf.Value) str {
   if !value_mentions_default(val) { return "" }
   err: str = ""

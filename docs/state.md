@@ -156,8 +156,9 @@ request from anyone) should have neither. Split the work in two:
 stack being planned (its `name`); the current workspace plays no part, since the snapshot is the
 state (its header names the workspace it came from).
 
-**What the snapshot holds.** A JSON document (`dam-state-snapshot/v1`) with the stack's resource
-rows, stack outputs, run history and the providers' `GET /info` rules, and a header recording the
+**What the snapshot holds.** A JSON document (`dam-state-snapshot/v2`) with the stack's resource
+rows, stack outputs, run history, the providers' `GET /info` rules and the values its data sources
+returned (see **Data sources** below), and a header recording the
 stack, workspace, source (`s3://bucket/key`), **serial** (the newest run id, as `dam history`
 numbers runs), **lineage** (a hash of the oldest run: snapshots with the same lineage share a
 history), the time it was taken and a `sha256` **digest** over all of it. A snapshot that was
@@ -191,12 +192,41 @@ like any other CI log. A value a stack received from another stack's outputs thr
 that is not `sensitive = true` looks like any other value to this state; declare such inputs
 sensitive.
 
+**Data sources.** A snapshot plan reads no provider, so the
+pull reads the stack's data sources for it (with the credentials the trusted job has) and records
+what they returned. Pass the stack's inputs as a plan would (`--var k=v`, `--vars-file f.dcf`), since
+a data source's props and `when` may read them:
+
+```bash
+dam state pull infra/prod.dcf --redact --out prod.snapshot.json --vars-file prod.vars.dcf
+```
+
+- Only the attributes the stack reads (`${data.N.ATTR}` anywhere in it) are recorded, each data
+  source with the hash of the props it was read with. An attribute is `<redacted>` when its name
+  is a sensitive key, when a sensitive prop, a `sensitive = [...]` entry or a provider credential
+  reads it, or when it holds a known secret; its value is then also redacted wherever else it
+  appears in the snapshot.
+- A data source whose `when` is false is not read, as in a plan. One that can't be read (an input
+  missing, a provider not started with `--no-provider-info`, a failed lookup) is left out with a
+  warning (`warning: data source not recorded: ...`); the pull still succeeds.
+- `--no-data` reads none.
+
+The snapshot plan uses a recorded value only when the data source's props evaluate to the same
+hash as when it was read (the same name, kind and props). Otherwise (not recorded, redacted, read
+with other props, or a v1 snapshot that has no data) the value is unknown, and a prop that reads
+it is **not compared**: the plan neither shows it as a change nor lets it hide one in another prop.
+A resource whose only differences are such values reads `web: unchanged (HASH; values redacted in
+the snapshot or unknown without credentials not compared)`. So an unchanged stack plans clean from the snapshot, while a
+change to a prop that doesn't read a data source still diffs. Snapshots from earlier releases
+(`dam-state-snapshot/v1`) still load; the format is in the digest, so a v2 snapshot relabelled v1
+is refused.
+
 **What the snapshot plan does.** It loads the snapshot into an in-memory state and plans as
 `--refresh=false` does, with these differences:
 
 - nothing outside the process is contacted: no backend (the `state` block's `${secret.*}`
   credentials and encryption key are never resolved), no provider (none is started, no `/info`,
-  `/read` or data source), and **no secret source**: every `${secret.*}` is unknown, without
+  `/read` or data source; data source values come from the snapshot), and **no secret source**: every `${secret.*}` is unknown, without
   looking at dial, `--secrets-file`, mounted files or the environment. Nothing is written to
   `.dam/`. A `when`, `count` or `for_each` that reads a secret is an error here;
 - the providers' credential and replacement rules come from the snapshot, so a credential stays

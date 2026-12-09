@@ -23,6 +23,16 @@
 //
 // The props hash of every row is kept (every plan already prints it): a plan
 // whose desired values are all known can still tell "unchanged" exactly.
+//
+// Data sources (format v2): the pull reads the stack's data sources (with the
+// providers' credentials the trusted job has) and records the attributes the
+// stack reads, redacted like the rest: an attribute is `<redacted>` when its
+// name is a sensitive key, when a sensitive prop reads it, or when it holds a
+// known secret. Each record keeps the hash of the props it was read with, so
+// a snapshot plan uses the values only when its own props for that data
+// source are the same; a value it can't use (not recorded, redacted, or read
+// with other props) is unknown and not compared. Data sources with `when =
+// false` are not read. v1 snapshots (no data) still load.
 
 use "core/bytes"
 use "core/io"
@@ -34,7 +44,9 @@ use "std/fs"
 use dcf "../deps/dcf"
 use sq "vendor/sqlite"
 
-pub const StateSnapshotFormat := "dam-state-snapshot/v1"
+pub const StateSnapshotFormat := "dam-state-snapshot/v2"
+/// The format before data sources were recorded; still read.
+pub const StateSnapshotFormatV1 := "dam-state-snapshot/v1"
 /// What a redacted value reads as in a snapshot (and in plans made from one).
 pub const RedactedMarker := "<redacted>"
 
@@ -45,6 +57,8 @@ const TaintExactMin: usize = 6
 const TaintSubstringMin: usize = 8
 
 pub struct SnapshotHeader {
+  // The document's format (StateSnapshotFormat, or V1 for an older snapshot).
+  format: str,
   stack: str,
   workspace: str,
   // Where the state came from (`s3://bucket/key`, `postgres state of stack 'x'`, a path).
@@ -63,6 +77,16 @@ pub struct SnapshotHeader {
   digest: str,
 }
 
+/// A data source as `dam state pull --redact` read it.
+pub struct SnapshotData {
+  name: str,
+  kind: str,
+  // Hash of the props it was read with (data_props_hash).
+  props_hash: str,
+  // The attributes the stack reads, redacted.
+  outputs_dcf: str,
+}
+
 pub struct SnapshotProvider {
   name: str,
   rules: []ReplaceRule,
@@ -75,6 +99,8 @@ pub struct RedactedSnapshot {
   resources: []ResourceState,
   outputs: []OutputState,
   runs: []RunRecord,
+  // Data sources read at pull time (v2); none in a v1 snapshot.
+  data: []SnapshotData,
   ok: bool,
   error: str,
 }
@@ -285,11 +311,149 @@ fn redact_dcf_text(ctx: *RedactCtx, text: str, extra: []const str, under: bool, 
   return v
 }
 
+/// The data sources `res` read for `stack` as snapshot records (full outputs;
+/// build_redacted_snapshot keeps and redacts what the stack reads).
+pub fn snapshot_data_from_reads(arena: *mem.Arena, stack: *const StackSpec, res: *const DataEvalResult) []SnapshotData {
+  out := array.make_borrowing<SnapshotData>(arena)
+  for i in 0..res.entries.len {
+    e := &res.entries[i]
+    name := e.address
+    if bytes.starts_with(name, "data.") { name = name[5..] }
+    kind: str = ""
+    for ds in stack.data_sources {
+      if bytes.equal(ds.name, name) { kind = ds.kind }
+    }
+    h: str = ""
+    if i < res.props_hashes.len { h = res.props_hashes[i] }
+    array.push(&out, SnapshotData{ name: name, kind: kind, props_hash: h, outputs_dcf: dcf.format_value(arena, e.outputs) })
+  }
+  return out.items
+}
+
+// A data source attribute the stack reads (`${data.NAME.ATTR}`), and whether
+// any reader is sensitive (a prop under a sensitive key, `sensitive = [...]`
+// or a provider credential).
+struct DataAttrUse {
+  name: str,
+  attr: str,
+  sensitive: bool,
+}
+
+fn note_data_use(uses: *array.Array<DataAttrUse>, name: str, attr: str, sensitive: bool) {
+  for i in 0..uses.items.len {
+    u := &uses.items[i]
+    if bytes.equal(u.name, name) && bytes.equal(u.attr, attr) {
+      if sensitive { u.sensitive = true }
+      return
+    }
+  }
+  array.push(uses, DataAttrUse{ name: name, attr: attr, sensitive: sensitive })
+}
+
+// The `${data.NAME.ATTR}` operands in `text` (top-level ATTR keys).
+fn note_data_uses_text(text: []const u8, sensitive: bool, uses: *array.Array<DataAttrUse>) {
+  if !bytes.contains(text, "data.") { return }
+  i: usize = 0
+  for i + 1 < text.len {
+    if is_escaped_token(text, i) {
+      i += 3
+      continue
+    }
+    if text[i] == '$' && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close >= text.len { return }
+      body := trim_ascii(text[i + 2..close])
+      pos: usize = 0
+      at: usize = 0
+      for pos < body.len {
+        atom := next_leaf_atom(body, &pos, &at)
+        if atom.len == 0 { break }
+        if bytes.starts_with(atom, "data.") {
+          rest := atom[5..]
+          dot := find_dot(rest)
+          if dot > 0 && dot + 1 < rest.len {
+            attr := rest[dot + 1..]
+            e := 0
+            for e < attr.len && attr[e] != '.' && attr[e] != '[' { e += 1 }
+            if e > 0 { note_data_use(uses, rest[..dot], attr[..e], sensitive) }
+          }
+        }
+      }
+      i = close + 1
+      continue
+    }
+    i += 1
+  }
+}
+
+fn note_data_uses_value(arena: *mem.Arena, v: *const dcf.Value, prefix: str, extra: []const str, under: bool, uses: *array.Array<DataAttrUse>) {
+  if v == nil { return }
+  k := dcf.kind(v)
+  if k == .Table {
+    c := v.first
+    for c != nil {
+      path := snap_key_path(arena, prefix, c.key)
+      note_data_uses_value(arena, c, path, extra, under || is_sensitive_key(c.key, extra) || is_sensitive_key(path, extra), uses)
+      c = c.next
+    }
+    return
+  }
+  if k == .List {
+    c := v.first
+    for c != nil {
+      note_data_uses_value(arena, c, prefix, extra, under, uses)
+      c = c.next
+    }
+    return
+  }
+  if k == .String { note_data_uses_text(v.text, under, uses) }
+}
+
+// Every data source attribute the stack reads, in resources (props,
+// triggers, when, count, for_each) and data sources (props, when).
+fn stack_data_uses(arena: *mem.Arena, stack: *const StackSpec) []DataAttrUse {
+  uses := array.make_borrowing<DataAttrUse>(arena)
+  for r in stack.resources {
+    extra := array.make_in<str>(arena)
+    for s2 in r.sensitive { array.push(&extra, s2) }
+    for rule in provider_replace_rules(stack, r.provider_name) {
+      if rule.credential && (bytes.equal(rule.kind, r.kind) || bytes.equal(rule.kind, "*")) { array.push(&extra, rule.key) }
+    }
+    note_data_uses_value(arena, r.props, "", extra.items, false, &uses)
+    for kv in r.triggers { note_data_uses_text(kv.value, is_sensitive_key(kv.key, extra.items), &uses) }
+    note_data_uses_value(arena, r.when_val, "", [], false, &uses)
+    note_data_uses_value(arena, r.count_val, "", [], false, &uses)
+    note_data_uses_value(arena, r.for_each_val, "", [], false, &uses)
+  }
+  for ds in stack.data_sources {
+    note_data_uses_value(arena, ds.props, "", [], false, &uses)
+    note_data_uses_value(arena, ds.when_val, "", [], false, &uses)
+  }
+  return uses.items
+}
+
+fn data_use(uses: []const DataAttrUse, name: str, attr: str) *const DataAttrUse {
+  for i in 0..uses.len {
+    if bytes.equal(uses[i].name, name) && bytes.equal(uses[i].attr, attr) { return &uses[i] }
+  }
+  return nil
+}
+
+// Whether data attribute `attr` of `name` is a secret: a sensitive key name,
+// or read by a sensitive prop.
+fn data_attr_sensitive(uses: []const DataAttrUse, name: str, attr: str) bool {
+  if is_sensitive_key(attr, []) { return true }
+  u := data_use(uses, name, attr)
+  return u != nil && u.sensitive
+}
+
 /// Builds the redacted snapshot of `store` (opened with its own master key,
 /// so the real values behind masked props can be read where possible).
 /// `stack` gives the resources' `sensitive` lists and, once its providers are
 /// started, their credential props.
-pub fn build_redacted_snapshot(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec, workspace: str, source: str) RedactedSnapshot {
+/// `data` holds the data sources the pull read, with their full outputs:
+/// only the attributes the stack reads are kept, redacted.
+pub fn build_redacted_snapshot(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec, workspace: str, source: str, data: []const SnapshotData) RedactedSnapshot {
   rows := list_resources(arena, store) catch {
     return RedactedSnapshot{ ok: false, error: "cannot read the state's resources" }
   }
@@ -346,6 +510,17 @@ pub fn build_redacted_snapshot(arena: *mem.Arena, store: *const StateStore, stac
   for o in outs {
     collect_sensitive_leaves(&ctx, parse_stored_dcf(arena, o.value_dcf), "", [], o.sensitive)
   }
+  // Data attributes a sensitive prop reads are secrets too, wherever a copy is.
+  uses := stack_data_uses(arena, stack)
+  for d in data {
+    dv := parse_stored_dcf(arena, d.outputs_dcf)
+    if dcf.kind(dv) != .Table { continue }
+    c := dv.first
+    for c != nil {
+      if data_use(uses, d.name, c.key) != nil && data_attr_sensitive(uses, d.name, c.key) { taint_all_leaves(&ctx, c) }
+      c = c.next
+    }
+  }
 
   out_rows := array.make_borrowing<ResourceState>(arena)
   for r in rows {
@@ -378,6 +553,28 @@ pub fn build_redacted_snapshot(arena: *mem.Arena, store: *const StateStore, stac
     array.push(&out_outs, no)
   }
 
+  out_data := array.make_borrowing<SnapshotData>(arena)
+  for d in data {
+    if d.props_hash.len == 0 { continue }
+    dv := parse_stored_dcf(arena, d.outputs_dcf)
+    kept := make_table_val(arena)
+    if dcf.kind(dv) == .Table {
+      c := dv.first
+      for c != nil {
+        if data_use(uses, d.name, c.key) != nil {
+          if data_attr_sensitive(uses, d.name, c.key) {
+            ctx.count += 1
+            table_add(kept, c.key, make_string_val(arena, RedactedMarker))
+          } else {
+            table_add(kept, c.key, redact_tree(&ctx, c, c.key, [], false))
+          }
+        }
+        c = c.next
+      }
+    }
+    array.push(&out_data, SnapshotData{ name: d.name, kind: d.kind, props_hash: d.props_hash, outputs_dcf: dcf.format_value(arena, kept) })
+  }
+
   provs := array.make_borrowing<SnapshotProvider>(arena)
   for p in stack.providers {
     if p.replace_rules.len > 0 { array.push(&provs, SnapshotProvider{ name: p.name, rules: p.replace_rules }) }
@@ -398,6 +595,7 @@ pub fn build_redacted_snapshot(arena: *mem.Arena, store: *const StateStore, stac
   }
   return RedactedSnapshot{
     header: SnapshotHeader{
+      format: StateSnapshotFormat,
       stack: stack.name,
       workspace: workspace,
       source: source,
@@ -412,6 +610,7 @@ pub fn build_redacted_snapshot(arena: *mem.Arena, store: *const StateStore, stac
     resources: out_rows.items,
     outputs: out_outs.items,
     runs: asc.items,
+    data: out_data.items,
     ok: true,
   }
 }
@@ -512,6 +711,24 @@ fn snapshot_body_json(arena: *mem.Arena, snap: *const RedactedSnapshot) str {
       ),
     )
   }
+  if !bytes.equal(snap.header.format, StateSnapshotFormatV1) {
+    strings.push(&b, "],\n\"data\":[")
+    for i in 0..snap.data.len {
+      d := &snap.data[i]
+      if i > 0 { strings.push(&b, ",") }
+      strings.push(
+        &b,
+        strings.format(
+          arena,
+          "\n{{\"name\":{},\"kind\":{},\"props_hash\":{},\"outputs_dcf\":{}}}",
+          json.write_string(arena, d.name),
+          json.write_string(arena, d.kind),
+          json.write_string(arena, d.props_hash),
+          json.write_string(arena, d.outputs_dcf),
+        ),
+      )
+    }
+  }
   strings.push(&b, "]\n}")
   return strings.bytes(&b)
 }
@@ -521,7 +738,7 @@ fn snapshot_digest(arena: *mem.Arena, h: *const SnapshotHeader, body: str) str {
   input := strings.format(
     arena,
     "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-    StateSnapshotFormat,
+    h.format,
     h.stack,
     h.workspace,
     h.source,
@@ -538,13 +755,14 @@ fn snapshot_digest(arena: *mem.Arena, h: *const SnapshotHeader, body: str) str {
 /// The snapshot as the JSON document `dam state pull --redact` writes; sets
 /// `snap.header.digest`.
 pub fn format_redacted_snapshot(arena: *mem.Arena, snap: *RedactedSnapshot) str {
+  if snap.header.format.len == 0 { snap.header.format = StateSnapshotFormat }
   body := snapshot_body_json(arena, snap)
   snap.header.digest = snapshot_digest(arena, &snap.header, body)
   h := &snap.header
   return strings.format(
     arena,
     "{{\"format\":{},\"redacted\":true,\"note\":{},\n\"stack\":{},\"workspace\":{},\"source\":{},\"serial\":{},\"lineage\":{},\"taken_at\":{},\"dam_version\":{},\"redactions\":{},\"unreadable_secrets\":{},\n\"digest\":{},\n\"body\":{}}}\n",
-    json.write_string(arena, StateSnapshotFormat),
+    json.write_string(arena, h.format),
     json.write_string(arena, "redacted dam state snapshot for `dam plan --state-file`: sensitive values read <redacted>; it is not a state file and nothing made from it can be applied"),
     json.write_string(arena, h.stack),
     json.write_string(arena, h.workspace),
@@ -583,12 +801,13 @@ pub fn parse_redacted_snapshot(arena: *mem.Arena, text: []const u8) RedactedSnap
   }
   if !json.is_object(parsed) { return snap_fail(arena, "not a dam state snapshot") }
   fmt := jstr(parsed, "format")
-  if !bytes.equal(fmt, StateSnapshotFormat) {
-    return snap_fail(arena, strings.format(arena, "not a dam state snapshot (format '{}', expected {})", fmt, StateSnapshotFormat))
+  if !bytes.equal(fmt, StateSnapshotFormat) && !bytes.equal(fmt, StateSnapshotFormatV1) {
+    return snap_fail(arena, strings.format(arena, "not a dam state snapshot this dam reads (format '{}', expected {} or {})", fmt, StateSnapshotFormat, StateSnapshotFormatV1))
   }
   if !jbool(parsed, "redacted") { return snap_fail(arena, "the snapshot is not marked redacted") }
   snap := RedactedSnapshot{
     header: SnapshotHeader{
+      format: fmt,
       stack: jstr(parsed, "stack"),
       workspace: jstr(parsed, "workspace"),
       source: jstr(parsed, "source"),
@@ -687,6 +906,21 @@ pub fn parse_redacted_snapshot(arena: *mem.Arena, text: []const u8) RedactedSnap
       it = it.next
     }
   }
+  data := array.make_borrowing<SnapshotData>(arena)
+  da := json.object_get(body, "data")
+  if json.is_array(da) {
+    it := da.first
+    for it != nil {
+      array.push(&data, SnapshotData{
+        name: jstr(it, "name"),
+        kind: jstr(it, "kind"),
+        props_hash: jstr(it, "props_hash"),
+        outputs_dcf: jstr(it, "outputs_dcf"),
+      })
+      it = it.next
+    }
+  }
+  snap.data = data.items
   snap.providers = provs.items
   snap.resources = rows.items
   snap.outputs = outs.items
@@ -840,6 +1074,9 @@ fn align_for_diff(arena: *mem.Arena, old: *const dcf.Value, new: *const dcf.Valu
   if bytes.contains(old_s, RedactedMarker) || bytes.contains(new_s, RedactedMarker) { return clone_dcf_node(arena, old) }
   // A masked value against one dam can't know without credentials.
   if has_mask_marker(old_s) && is_unknownish_text(new_s) { return clone_dcf_node(arena, old) }
+  // A value read from a data source the snapshot did not record (or read
+  // with other props): unknown here, not a change.
+  if bytes.contains(new_s, "<known after data read") { return clone_dcf_node(arena, old) }
   return clone_dcf_node(arena, new)
 }
 

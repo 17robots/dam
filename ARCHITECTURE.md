@@ -8,14 +8,14 @@
 2. **Expression & Input Engine (`core/expr.dyn`)**
    - Resolves typed inputs (`CLI --var` > `--vars-file` > stack default) with strict type validation (`string | int | float | bool | duration | size`).
    - Evaluates `${input.*}`, `${ref.<resource>.<attr>}`, and `${secret.*}` across arbitrary nested DCF trees, preserving exact DCF scalar types on single-token expressions and redacting sensitive values in plan/state snapshots.
-   - `core/fallback.dyn` resolves `${ref.<resource>.<attr> ?? <fallback>}` chains during expansion, once `when`/`count`/`for_each` have decided what is switched off, so the graph and evaluation only see the chosen operand.
+   - `core/fallback.dyn` resolves `${ref.<resource>.<attr> ?? <fallback>}` chains during expansion, once `when`/`count`/`for_each` have decided what is switched off, so the graph and evaluation only see the chosen operand. `core/cond.dyn` does the same for `${COND ? THEN : ELSE}` once the condition is known, and a whole-value token that resolves to a list (a list input, a `?? []` fallback, a list branch) becomes a typed list. `core/deferred_schema.dyn` holds back schema problems on props whose whole value is a token and checks them against the resolved values (validate, plan, apply).
    - `core/validate.dyn` checks input `validation` predicates (regex, `in`, ranges, CIDR, `distance` between numbers or HH:MM times).
 3. **Dependency Graph (`core/graph.dyn`)**
    - Extracts implicit `${ref.<resource>.<attr>}` edges + explicit `depends_on` edges.
    - Validates every reference target statically and runs deterministic Kahn's topological sort (`apply_order` + reverse `destroy_order`) with cycle reporting.
 4. **State Store & Secrets (`core/store.dyn`, `core/crypto.dyn`)**
    - Embedded SQLite (`vendor/sqlite`, WAL mode) with exclusive state locking (`state_lock`), tracked resource props/hashes/outputs, stack outputs, run audit history, and ChaCha20-Poly1305 AEAD-encrypted secrets (`0600` `master.key`).
-   - Redacted state snapshots (`core/snapshot.dyn`): `dam state pull --redact` writes the state as a digest-checked JSON document with every sensitive value `<redacted>`; `dam plan --state-file` loads it into an in-memory store and plans with no backend, provider or secret access (never applied).
+   - Redacted state snapshots (`core/snapshot.dyn`): `dam state pull --redact` writes the state as a digest-checked JSON document with every sensitive value `<redacted>`; `dam plan --state-file` loads it into an in-memory store and plans with no backend, provider or secret access (never applied). Format v2 also records the data sources' values (redacted, keyed by a hash of their props), which the snapshot plan uses in place of reads; a value it can't use is not compared.
 5. **Provider Engine (`core/provider.dyn`)**
    - Built-in `local` provider (`local.dir`, `local.file`, `local.template_dcf`, `local.exec`) with SHA-256 content drift detection.
    - Out-of-process HTTP provider plugin protocol (`kind = http`, `POST /read`, `/create`, `/update`, `/delete`) exchanging JSON `{ address, kind, provider_id, props }` ↔ `{ exists, drifted, provider_id, outputs }`.

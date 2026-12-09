@@ -1,0 +1,125 @@
+// Input validation `distance { from, min, max, wrap }`: how far a number or an
+// HH:MM time lies from another input (validate.dyn).
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+fn dt_resolve(arena: *mem.Arena, src: str, cli: []const KvPair) InputResolveResult {
+  l := parse_stack_source(arena, src, "dt.dcf")
+  testing.expect(l.ok, l.error)
+  return resolve_inputs(arena, &l.stack, cli, nil)
+}
+
+// Two connectors reboot at HH:MM times that must be 30 minutes apart, also
+// across midnight; three gateway ports must be 10 apart; a maintenance window
+// must start within 2 hours of a backup.
+const DtSrc: str = "name = dt\ninputs {\n  reboot_time_b = \"00:10\"\n  reboot_time_a {\n    type = string\n    default = \"03:00\"\n    validation {\n      condition { regex = \"[0-9]{2}:[0-9]{2}\", distance { from = \"${input.reboot_time_b}\", min = 30, wrap = day } }\n      message = \"the connectors must reboot at least 30 minutes apart\"\n    }\n  }\n  port_b = 9010\n  port_c = 9020\n  port_a {\n    type = int\n    default = 9000\n    validation {\n      condition { distance { from = [\"${input.port_b}\", \"${input.port_c}\"], min = 10 } }\n      message = \"gateway ports must be 10 apart\"\n    }\n  }\n  backup_at = \"02:00\"\n  window_at {\n    type = string\n    default = \"03:30\"\n    validation {\n      condition { distance { from = \"${input.backup_at}\", min = 30m, max = 2h } }\n      message = \"the window must start 30m to 2h from the backup\"\n    }\n  }\n  angle {\n    type = int\n    default = 10\n    validation {\n      condition { not { distance { from = 350, max = 5, wrap = 360 } } }\n      message = \"angle must not be within 5 degrees of 350\"\n    }\n  }\n}\n"
+
+fn test_distance_passes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := dt_resolve(arena, DtSrc, [])
+  testing.expect(r.ok, r.error)
+  // 23:50 and 00:40 are 50 minutes apart across midnight; without `wrap` 00:10
+  // and 23:50 are 1420 minutes apart.
+  ok1: [2]KvPair = [KvPair{ key: "reboot_time_a", value: "23:50" }, KvPair{ key: "reboot_time_b", value: "00:40" }]
+  r1 := dt_resolve(arena, DtSrc, ok1[..])
+  testing.expect(r1.ok, r1.error)
+  edge: [2]KvPair = [KvPair{ key: "reboot_time_a", value: "00:00" }, KvPair{ key: "reboot_time_b", value: "23:30" }]
+  r2 := dt_resolve(arena, DtSrc, edge[..])
+  testing.expect(r2.ok, strings.format(arena, "exactly 30 minutes is enough: {}", r2.error))
+}
+
+fn test_distance_across_midnight_names_both_inputs() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  bad: [2]KvPair = [KvPair{ key: "reboot_time_a", value: "23:50" }, KvPair{ key: "reboot_time_b", value: "00:10" }]
+  r := dt_resolve(arena, DtSrc, bad[..])
+  want := "input 'reboot_time_a': the connectors must reboot at least 30 minutes apart (input 'reboot_time_a' and input 'reboot_time_b' are 20 minutes apart across midnight; needs at least 30)"
+  testing.expect(!r.ok && bytes.equal(r.error, want), r.error)
+
+  same_day: [1]KvPair = [KvPair{ key: "reboot_time_a", value: "00:25" }]
+  r2 := dt_resolve(arena, DtSrc, same_day[..])
+  testing.expect(!r2.ok && bytes.contains(r2.error, "input 'reboot_time_a' and input 'reboot_time_b' are 15 minutes apart; needs at least 30)"), r2.error)
+
+  // Not a time at all: the regex and the distance fail; the reason is given.
+  junk: [1]KvPair = [KvPair{ key: "reboot_time_a", value: "25:00" }]
+  r3 := dt_resolve(arena, DtSrc, junk[..])
+  testing.expect(!r3.ok && bytes.contains(r3.error, "the value is not a number or an HH:MM time"), r3.error)
+  other: [1]KvPair = [KvPair{ key: "reboot_time_b", value: "noon" }]
+  r4 := dt_resolve(arena, DtSrc, other[..])
+  testing.expect(!r4.ok && bytes.contains(r4.error, "input 'reboot_time_a' and input 'reboot_time_b': the other value is not an HH:MM time"), r4.error)
+}
+
+fn test_distance_between_numbers_lists_and_durations() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  close_c: [1]KvPair = [KvPair{ key: "port_c", value: "9004" }]
+  r := dt_resolve(arena, DtSrc, close_c[..])
+  testing.expect(!r.ok && bytes.contains(r.error, "input 'port_a': gateway ports must be 10 apart (input 'port_a' and input 'port_c' are 4 apart; needs at least 10)"), r.error)
+
+  late: [1]KvPair = [KvPair{ key: "window_at", value: "04:30" }]
+  r2 := dt_resolve(arena, DtSrc, late[..])
+  testing.expect(!r2.ok && bytes.contains(r2.error, "input 'window_at' and input 'backup_at' are 150 minutes apart; needs at most 120"), r2.error)
+  early: [1]KvPair = [KvPair{ key: "window_at", value: "02:10" }]
+  r3 := dt_resolve(arena, DtSrc, early[..])
+  testing.expect(!r3.ok && bytes.contains(r3.error, "are 10 minutes apart; needs at least 30"), r3.error)
+
+  // `not` with a numeric wrap: 358 is 8 from 350, 353 only 3.
+  ok_angle: [1]KvPair = [KvPair{ key: "angle", value: "358" }]
+  testing.expect(dt_resolve(arena, DtSrc, ok_angle[..]).ok, "358 is 8 degrees from 350")
+  wrap_ok: [1]KvPair = [KvPair{ key: "angle", value: "0" }]
+  testing.expect(dt_resolve(arena, DtSrc, wrap_ok[..]).ok, "0 is 10 degrees from 350 around the wrap")
+  near: [1]KvPair = [KvPair{ key: "angle", value: "353" }]
+  r4 := dt_resolve(arena, DtSrc, near[..])
+  testing.expect(!r4.ok && bytes.contains(r4.error, "input 'angle': angle must not be within 5 degrees of 350"), r4.error)
+
+  // A duration bound on numbers does not hold.
+  src := "name = d\ninputs {\n  b = 5\n  a {\n    type = int\n    default = 100\n    validation {\n      condition { distance { from = \"${input.b}\", min = 30m } }\n      message = \"a must be far from b\"\n    }\n  }\n}\n"
+  r5 := dt_resolve(arena, src, [])
+  testing.expect(!r5.ok && bytes.contains(r5.error, "a duration bound needs HH:MM times"), r5.error)
+}
+
+fn test_distance_hides_sensitive_values() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = d\ninputs {\n  b {\n    type = int\n    default = 1000\n    sensitive = true\n  }\n  a {\n    type = int\n    default = 1003\n    validation {\n      condition { distance { from = \"${input.b}\", min = 10 } }\n      message = \"a must be 10 from b\"\n    }\n  }\n}\n"
+  r := dt_resolve(arena, src, [])
+  testing.expect(!r.ok && bytes.contains(r.error, "input 'a': a must be 10 from b (input 'a' is too close to or too far from input 'b'; the distance is not shown for a sensitive input)"), r.error)
+  testing.expect(!bytes.contains(r.error, " 3 "), r.error)
+}
+
+fn test_hhmm_and_distance_helpers() {
+  m: f64 = 0.0
+  testing.expect(parse_hhmm("23:59", &m) && m == 1439.0, "23:59")
+  testing.expect(parse_hhmm("7:05", &m) && m == 425.0, "7:05")
+  testing.expect(!parse_hhmm("24:00", &m) && !parse_hhmm("12:60", &m) && !parse_hhmm("1200", &m) && !parse_hhmm(":30", &m) && !parse_hhmm("12:3", &m), "invalid times")
+  w := false
+  testing.expect(distance_between(1430.0, 10.0, 1440.0, &w) == 20.0 && w, "across midnight")
+  testing.expect(distance_between(10.0, 1430.0, 0.0, &w) == 1420.0 && !w, "no wrap")
+  testing.expect(distance_between(3000.0, 10.0, 1440.0, &w) == 110.0, "more than one wrap")
+}
+
+fn test_distance_shape_is_checked_at_load() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cases: [7]str = [
+    "condition { distance = 5 }",
+    "condition { distance { min = 30 } }",
+    "condition { distance { from = \"${input.y}\" } }",
+    "condition { distance { from = \"${input.y}\", min = 30, wrap = week } }",
+    "condition { distance { from = noon, min = 30 } }",
+    "condition { distance { from = \"${input.y}\", min = 30, max = 10 } }",
+    "condition { distance { from = \"${input.y}\", min = -1 } }",
+  ]
+  wants: [7]str = ["distance", "from", "needs `min`, `max` or both", "`wrap` takes day", "'noon' is not a number or an HH:MM time", "`min` is greater than `max`", "`min` takes a non-negative number"]
+  for i in 0..cases.len {
+    src := strings.format(arena, "name = s\ninputs {{\n  y = \"01:00\"\n  x {{\n    type = string\n    default = \"02:00\"\n    validation {{\n      {}\n      message = m\n    }}\n  }}\n}}\n", cases[i])
+    loaded := parse_stack_source(arena, src, "s.dcf")
+    testing.expect(!loaded.ok && bytes.contains(loaded.error, wants[i]), strings.format(arena, "case {}: {}", i, loaded.error))
+    // The stack schema catches some shapes first; dam's own check names the input.
+    if i >= 2 { testing.expect(bytes.contains(loaded.error, "input 'x'"), loaded.error) }
+  }
+}

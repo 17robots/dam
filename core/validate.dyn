@@ -1,5 +1,6 @@
 // Input `validation { condition, message }` blocks: a small, fixed set of
-// predicates (regex, `in`, numeric range, length, CIDR checks) checked when
+// predicates (regex, `in`, numeric range, length, CIDR checks, the distance
+// between two numbers or HH:MM times) checked when
 // inputs resolve, in validate, plan, apply, cost and policy. There is no
 // expression language: a condition is a table of predicates that must all
 // hold, and its operands may only reference `${input.*}`.
@@ -202,7 +203,7 @@ fn is_known_predicate(key: str) bool {
   for k in ScalarPredicates {
     if bytes.equal(k, key) { return true }
   }
-  return bytes.equal(key, "prefix_max") || bytes.equal(key, "min_length") || bytes.equal(key, "max_length") || bytes.equal(key, "not")
+  return bytes.equal(key, "prefix_max") || bytes.equal(key, "min_length") || bytes.equal(key, "max_length") || bytes.equal(key, "not") || bytes.equal(key, "distance")
 }
 
 fn is_length_predicate(key: str) bool {
@@ -316,6 +317,234 @@ fn is_number(v: *const dcf.Value) bool {
   return k == .Integer || k == .Float
 }
 
+const MinutesPerDay: f64 = 1440.0
+
+// Parses "HH:MM" (00:00 to 23:59, the hour may be one digit) into minutes
+// since midnight.
+pub fn parse_hhmm(text: []const u8, out: *f64) bool {
+  t := trim_ascii(text)
+  colon := t.len
+  for i in 0..t.len {
+    if t[i] == ':' {
+      colon = i
+      break
+    }
+  }
+  if colon == 0 || colon > 2 || t.len != colon + 3 { return false }
+  h: u32 = 0
+  for c in t[..colon] {
+    if c < '0' || c > '9' { return false }
+    h = h * 10 + (c - '0')
+  }
+  m: u32 = 0
+  for c in t[colon + 1..] {
+    if c < '0' || c > '9' { return false }
+    m = m * 10 + (c - '0')
+  }
+  if h > 23 || m > 59 { return false }
+  out.* = h * 60 + m
+  return true
+}
+
+// A distance operand: an HH:MM time (as minutes, `is_time`) or a number.
+fn distance_point(v: *const dcf.Value, out: *f64, is_time: *bool) bool {
+  if dcf.kind(v) == .String && parse_hhmm(v.text, out) {
+    is_time.* = true
+    return true
+  }
+  is_time.* = false
+  return number_of(v, out)
+}
+
+// The `wrap` of a distance: 0 for none, 1440 for `day`, else the modulus.
+fn distance_wrap(v: *const dcf.Value) f64 {
+  if v == nil || dcf.is_missing(v) { return 0.0 }
+  if dcf.kind(v) == .String && bytes.equal(trim_ascii(v.text), "day") { return MinutesPerDay }
+  w: f64 = 0.0
+  if !number_of(v, &w) || w <= 0.0 { return -1.0 }
+  return w
+}
+
+// A `min`/`max` bound of a distance; a duration counts in minutes (`30m`).
+fn distance_bound(v: *const dcf.Value, out: *f64, is_duration: *bool) bool {
+  is_duration.* = dcf.kind(v) == .Duration
+  if is_duration.* {
+    out.* = #cast(f64, dcf.duration_ns(v)) / 60000000000.0
+    return true
+  }
+  return number_of(v, out) && out.* >= 0.0
+}
+
+// |a - b|, or with a wrap `w` the shorter way around (23:50 to 00:10 is 20
+// minutes with `wrap = day`). `wrapped` says whether the shorter way crossed
+// the wrap.
+fn distance_between(a: f64, b: f64, w: f64, wrapped: *bool) f64 {
+  d := a - b
+  if d < 0.0 { d = 0.0 - d }
+  wrapped.* = false
+  if w > 0.0 {
+    turns := #cast(f64, #cast(i64, d / w))
+    d = d - turns * w
+    if w - d < d {
+      d = w - d
+      wrapped.* = true
+    }
+  }
+  return d
+}
+
+fn format_amount(arena: *mem.Arena, x: f64) str {
+  whole := #cast(i64, x)
+  if #cast(f64, whole) == x { return strings.format(arena, "{}", whole) }
+  return strings.format(arena, "{}", x)
+}
+
+// Whether `v` lies within the bounds of distance `op` (an evaluated
+// `distance { from, min, max, wrap }`) of every value of `from`. On a failure
+// `why` (when not nil) explains it with the distance found, for messages, and
+// `at` holds the index of the `from` value that failed.
+fn distance_holds(arena: *mem.Arena, op: *const dcf.Value, v: *const dcf.Value, why: *str, at: *usize) bool {
+  if dcf.kind(op) != .Table { return false }
+  a: f64 = 0.0
+  a_time := false
+  if !distance_point(v, &a, &a_time) {
+    if why != nil { why.* = "the value is not a number or an HH:MM time" }
+    return false
+  }
+  w := distance_wrap(dcf.get(op, "wrap"))
+  if w < 0.0 { return false }
+  lo: f64 = 0.0
+  hi: f64 = 0.0
+  has_lo := false
+  has_hi := false
+  dur := false
+  mn := dcf.get(op, "min")
+  if !dcf.is_missing(mn) {
+    if !distance_bound(mn, &lo, &dur) { return false }
+    if dur && !a_time {
+      if why != nil { why.* = "a duration bound needs HH:MM times" }
+      return false
+    }
+    has_lo = true
+  }
+  mx := dcf.get(op, "max")
+  if !dcf.is_missing(mx) {
+    if !distance_bound(mx, &hi, &dur) { return false }
+    if dur && !a_time {
+      if why != nil { why.* = "a duration bound needs HH:MM times" }
+      return false
+    }
+    has_hi = true
+  }
+  from := dcf.get(op, "from")
+  if dcf.is_missing(from) { return false }
+  single: [1]*const dcf.Value = [from]
+  points: []*const dcf.Value = single[..]
+  if dcf.kind(from) == .List {
+    list := mem.push_array<*const dcf.Value>(arena, from.count)
+    k: usize = 0
+    it := from.first
+    for it != nil {
+      list[k] = it
+      k += 1
+      it = it.next
+    }
+    points = list
+  }
+  for pi in 0..points.len {
+    p := points[pi]
+    if at != nil { at.* = pi }
+    b: f64 = 0.0
+    b_time := false
+    if !distance_point(p, &b, &b_time) || b_time != a_time {
+      if why != nil {
+        if a_time {
+          why.* = "the other value is not an HH:MM time"
+        } else {
+          why.* = "the other value is not a number"
+        }
+      }
+      return false
+    }
+    wrapped := false
+    d := distance_between(a, b, w, &wrapped)
+    if (has_lo && d < lo) || (has_hi && d > hi) {
+      if why != nil {
+        unit: str = ""
+        if a_time { unit = " minutes" }
+        across: str = ""
+        if wrapped && w == MinutesPerDay && a_time {
+          across = " across midnight"
+        } else if wrapped {
+          across = strings.format(arena, " wrapping at {}", format_amount(arena, w))
+        }
+        need: str = ""
+        if has_lo && d < lo {
+          need = strings.format(arena, "at least {}", format_amount(arena, lo))
+        } else {
+          need = strings.format(arena, "at most {}", format_amount(arena, hi))
+        }
+        why.* = strings.format(arena, "{}{} apart{}; needs {}", format_amount(arena, d), unit, across, need)
+      }
+      return false
+    }
+  }
+  return true
+}
+
+// Checks the shape of `distance { from, min, max, wrap }`.
+fn check_distance(arena: *mem.Arena, c: *const dcf.Value) str {
+  if dcf.kind(c) != .Table { return "`distance` takes a block: distance { from = \"${input.OTHER}\", min = N, max = N, wrap = day }" }
+  ch := c.first
+  for ch != nil {
+    if !bytes.equal(ch.key, "from") && !bytes.equal(ch.key, "min") && !bytes.equal(ch.key, "max") && !bytes.equal(ch.key, "wrap") {
+      return strings.format(arena, "`distance`: unknown key '{}' (expected from, min, max and wrap)", ch.key)
+    }
+    ch = ch.next
+  }
+  from := dcf.get(c, "from")
+  if dcf.is_missing(from) { return "`distance` needs `from`, the value to measure from (such as \"${input.OTHER}\")" }
+  if !has_token(from) {
+    items := array.make_borrowing<*const dcf.Value>(arena)
+    if dcf.kind(from) == .List {
+      it := from.first
+      for it != nil {
+        array.push(&items, it)
+        it = it.next
+      }
+    } else {
+      array.push(&items, from)
+    }
+    for it in items.items {
+      x: f64 = 0.0
+      t := false
+      if !distance_point(it, &x, &t) {
+        return strings.format(arena, "`distance`: `from` '{}' is not a number or an HH:MM time", value_to_interp_text(arena, it))
+      }
+    }
+  }
+  mn := dcf.get(c, "min")
+  mx := dcf.get(c, "max")
+  if dcf.is_missing(mn) && dcf.is_missing(mx) { return "`distance` needs `min`, `max` or both" }
+  lo: f64 = 0.0
+  hi: f64 = 0.0
+  dur := false
+  if !dcf.is_missing(mn) && !has_token(mn) && !distance_bound(mn, &lo, &dur) {
+    return "`distance`: `min` takes a non-negative number (minutes for HH:MM times) or a duration such as 30m"
+  }
+  if !dcf.is_missing(mx) && !has_token(mx) && !distance_bound(mx, &hi, &dur) {
+    return "`distance`: `max` takes a non-negative number (minutes for HH:MM times) or a duration such as 30m"
+  }
+  if !dcf.is_missing(mn) && !dcf.is_missing(mx) && !has_token(mn) && !has_token(mx) && lo > hi {
+    return "`distance`: `min` is greater than `max`"
+  }
+  wv := dcf.get(c, "wrap")
+  if !dcf.is_missing(wv) && !has_token(wv) && distance_wrap(wv) < 0.0 {
+    return "`distance`: `wrap` takes day (HH:MM times, 1440 minutes) or a positive number"
+  }
+  return ""
+}
+
 fn check_condition(arena: *mem.Arena, cond: *const dcf.Value, nested: bool) str {
   if dcf.kind(cond) != .Table || cond.count == 0 {
     return "`condition` must be a table of one or more predicates"
@@ -324,7 +553,7 @@ fn check_condition(arena: *mem.Arena, cond: *const dcf.Value, nested: bool) str 
   for c != nil {
     key := c.key
     if !is_known_predicate(key) {
-      return strings.format(arena, "unknown predicate '{}' (known: regex, in, min, max, min_length, max_length, cidr, cidr_network, cidr_within, cidr_contains, cidr_overlaps, prefix_min, prefix_max, not)", key)
+      return strings.format(arena, "unknown predicate '{}' (known: regex, in, min, max, min_length, max_length, cidr, cidr_network, cidr_within, cidr_contains, cidr_overlaps, prefix_min, prefix_max, distance, not)", key)
     }
     why: str = ""
     if !operand_tokens_ok(arena, c, &why) { return strings.format(arena, "`{}`: {}", key, why) }
@@ -344,6 +573,9 @@ fn check_condition(arena: *mem.Arena, cond: *const dcf.Value, nested: bool) str 
         prog := regex.Program{}
         if !compile_full(arena, c.text, &prog) { return strings.format(arena, "`regex`: cannot compile '{}'", c.text) }
       }
+    } else if bytes.equal(key, "distance") {
+      err := check_distance(arena, c)
+      if err.len > 0 { return err }
     } else if bytes.equal(key, "in") {
       if lit && dcf.kind(c) != .List { return "`in` takes a list" }
     } else if bytes.equal(key, "min") || bytes.equal(key, "max") {
@@ -474,6 +706,7 @@ fn scalar_holds(arena: *mem.Arena, key: str, op: *const dcf.Value, v: *const dcf
     }
     return false
   }
+  if bytes.equal(key, "distance") { return distance_holds(arena, op, v, nil, nil) }
   if bytes.equal(key, "min") || bytes.equal(key, "max") {
     x: f64 = 0.0
     lim: f64 = 0.0
@@ -559,9 +792,59 @@ fn condition_holds(arena: *mem.Arena, cond: *const dcf.Value, value: *const dcf.
   return true
 }
 
+// Why a top-level `distance` of `cond` (as written: `raw`) failed for scalar
+// `value`, naming both sides and the distance found: "input 'a' and input
+// 'b' are 20 minutes apart across midnight; needs at least 30". "" when
+// it held (another predicate failed) or the value is not a scalar. The
+// distance is left out when either input is sensitive.
+fn distance_detail(
+  arena: *mem.Arena,
+  decl: *const InputSpec,
+  raw: *const dcf.Value,
+  cond: *const dcf.Value,
+  value: *const dcf.Value,
+  inputs: []const InputValue,
+) str {
+  op := dcf.get(cond, "distance")
+  if dcf.is_missing(op) || dcf.kind(value) == .List || dcf.kind(value) == .Table { return "" }
+  why: str = ""
+  at: usize = 0
+  if distance_holds(arena, op, value, &why, &at) || why.len == 0 { return "" }
+  other := "the `from` value"
+  sensitive := decl.sensitive
+  rf := dcf.get(dcf.get(raw, "distance"), "from")
+  if dcf.kind(rf) == .List {
+    // The `from` value that failed, as written.
+    it := rf.first
+    k: usize = 0
+    for it != nil && k < at {
+      it = it.next
+      k += 1
+    }
+    rf = it
+  }
+  if rf != nil && dcf.kind(rf) == .String && has_token(rf) {
+    t := trim_ascii(rf.text)
+    if bytes.starts_with(t, "${input.") && find_close_brace(t, 2) == t.len - 1 {
+      name := trim_ascii(t[8..t.len - 1])
+      other = strings.format(arena, "input '{}'", name)
+      for inp in inputs {
+        if bytes.equal(inp.name, name) && inp.sensitive { sensitive = true }
+      }
+    }
+  } else if rf != nil && (dcf.kind(rf) == .String || is_number(rf)) {
+    other = strings.format(arena, "'{}'", value_to_interp_text(arena, rf))
+  }
+  if sensitive { return strings.format(arena, "input '{}' is too close to or too far from {}; the distance is not shown for a sensitive input", decl.name, other) }
+  // why: "20 minutes apart across midnight; needs at least 30"
+  if bytes.contains(why, " apart") { return strings.format(arena, "input '{}' and {} are {}", decl.name, other, why) }
+  return strings.format(arena, "input '{}' and {}: {}", decl.name, other, why)
+}
+
 // Checks every input's validations against the resolved `inputs`. Returns ""
 // or one line per failure: "input 'NAME': MESSAGE". Values are never shown,
-// so a sensitive input's value does not leak into the error.
+// so a sensitive input's value does not leak into the error; a failed
+// `distance` adds the distance found unless either input is sensitive.
 pub fn validate_inputs(arena: *mem.Arena, decls: []const InputSpec, inputs: []const InputValue) str {
   b := strings.Builder{ arena: arena }
   no_live: []ResourceOutputsEntry
@@ -580,6 +863,8 @@ pub fn validate_inputs(arena: *mem.Arena, decls: []const InputSpec, inputs: []co
         if strings.bytes(&b).len > 0 { strings.push(&b, "\n") }
         if ev.ok {
           strings.push(&b, strings.format(arena, "input '{}': {}", decl.name, v.message))
+          detail := distance_detail(arena, &decl, v.condition, ev.value, val, inputs)
+          if detail.len > 0 { strings.push(&b, strings.format(arena, " ({})", detail)) }
         } else {
           strings.push(&b, strings.format(arena, "input '{}': {} (validation could not be evaluated: {})", decl.name, v.message, ev.error))
         }

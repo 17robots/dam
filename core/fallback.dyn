@@ -1,0 +1,358 @@
+// `??` fallbacks on references: `${ref.R.ATTR ?? FALLBACK}` (and
+// `${data.N.ATTR ?? FALLBACK}`) stands for the reference while resource R (or
+// data source N) is on, and for FALLBACK while `when`, `count` or `for_each`
+// switch it off. FALLBACK is a quoted string, a number, true, false, or another
+// reference (`ref.`, `data.`, `input.`, `secret.`), so chains such as
+// `${ref.a.ip ?? ref.b.ip ?? ""}` take the first target that is on.
+//
+// Expansion resolves every chain once it knows what is switched off, so the
+// graph, evaluation and plans only see the chosen operand: the dependency edge
+// exists only while the target is on, and a reference that stays keeps its
+// unknown-until-apply and sensitive markers. A name that is neither declared
+// nor switched off is never replaced, so a typo still fails as an unknown
+// resource.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+// What the last operand of a chain is.
+const FallbackInvalid: u8 = 0
+const FallbackRef: u8 = 1
+const FallbackString: u8 = 2
+const FallbackNumber: u8 = 3
+const FallbackBool: u8 = 4
+
+fn is_space(c: u8) bool {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// The index of the first `??` of `expr` at or after `start` outside `[...]`,
+// nested `${...}` and a quoted literal operand, or `expr.len`.
+pub fn find_default_op(expr: []const u8, start: usize) usize {
+  quote: u8 = 0
+  depth: usize = 0
+  // A quote opens a literal only at the start of an operand.
+  at_operand_start := true
+  i := start
+  for i < expr.len {
+    c := expr[i]
+    if quote != 0 {
+      if c == quote { quote = 0 }
+      i += 1
+      continue
+    }
+    if (c == '"' || c == '\'') && at_operand_start {
+      quote = c
+      at_operand_start = false
+    } else if c == '[' || c == '{' {
+      depth += 1
+      at_operand_start = false
+    } else if (c == ']' || c == '}') && depth > 0 {
+      depth -= 1
+    } else if c == '?' && depth == 0 && i + 1 < expr.len && expr[i + 1] == '?' {
+      return i
+    } else if !is_space(c) {
+      at_operand_start = false
+    }
+    i += 1
+  }
+  return expr.len
+}
+
+// Whether token body `expr` holds a top-level `??`.
+pub fn has_default_op(expr: []const u8) bool {
+  return bytes.contains(expr, "??") && find_default_op(expr, 0) < expr.len
+}
+
+// The next `??` operand of `expr` from `pos.*`, trimmed, moving `pos.*` past
+// it and its `??`. Once the last operand is read, `pos.* > expr.len`.
+pub fn next_default_operand(expr: []const u8, pos: *usize) []const u8 {
+  start := pos.*
+  if start > expr.len { return "" }
+  end := find_default_op(expr, start)
+  if end >= expr.len {
+    pos.* = expr.len + 1
+  } else {
+    pos.* = end + 2
+  }
+  return trim_ascii(expr[start..end])
+}
+
+// The address a `ref.`/`data.` operand names (`R`, `R[k]`, `R[*]` or
+// `data.N`), or "" for any other operand.
+pub fn operand_target(op: []const u8) []const u8 {
+  if bytes.starts_with(op, "ref.") {
+    rest := op[4..]
+    dot := find_dot(rest)
+    if dot == 0 || dot + 1 >= rest.len { return "" }
+    return rest[..dot]
+  }
+  if bytes.starts_with(op, "data.") {
+    rest := op[5..]
+    dot := find_dot(rest)
+    if dot == 0 || dot + 1 >= rest.len { return "" }
+    return op[..5 + dot]
+  }
+  return ""
+}
+
+// Whether `addr` (`opt`, `opt[a]`, `opt[*]`, `data.N`) is in the switched-off
+// list `off` (resources by base address, data sources as `data.N`).
+pub fn addr_switched_off(off: []const str, addr: []const u8) bool {
+  if off.len == 0 || addr.len == 0 { return false }
+  base := addr
+  ib := instance_base(addr)
+  if ib.len > 0 { base = ib }
+  for o in off {
+    if bytes.equal(o, base) { return true }
+  }
+  return false
+}
+
+fn is_number_literal(op: []const u8) bool {
+  i: usize = 0
+  if i < op.len && op[i] == '-' { i += 1 }
+  digits: usize = 0
+  for i < op.len && op[i] >= '0' && op[i] <= '9' {
+    i += 1
+    digits += 1
+  }
+  if digits == 0 { return false }
+  if i < op.len && op[i] == '.' {
+    i += 1
+    frac: usize = 0
+    for i < op.len && op[i] >= '0' && op[i] <= '9' {
+      i += 1
+      frac += 1
+    }
+    if frac == 0 { return false }
+  }
+  return i == op.len
+}
+
+fn fallback_kind(op: []const u8) u8 {
+  if op.len == 0 { return FallbackInvalid }
+  if bytes.starts_with(op, "ref.") || bytes.starts_with(op, "data.") {
+    if operand_target(op).len == 0 { return FallbackInvalid }
+    return FallbackRef
+  }
+  if bytes.starts_with(op, "input.") || bytes.starts_with(op, "secret.") {
+    if op.len == 6 || bytes.equal(op, "secret.") { return FallbackInvalid }
+    return FallbackRef
+  }
+  if op[0] == '"' || op[0] == '\'' {
+    if op.len < 2 || op[op.len - 1] != op[0] { return FallbackInvalid }
+    for c in op[1..op.len - 1] {
+      if c == op[0] { return FallbackInvalid }
+    }
+    return FallbackString
+  }
+  if bytes.equal(op, "true") || bytes.equal(op, "false") { return FallbackBool }
+  if is_number_literal(op) { return FallbackNumber }
+  return FallbackInvalid
+}
+
+// "" when `??` chain `expr` is well formed, else why it is not: every operand
+// but the last is a `ref.`/`data.` reference, and the last is a reference, a
+// quoted string, a number, true or false.
+pub fn default_chain_error(arena: *mem.Arena, expr: []const u8) str {
+  pos: usize = 0
+  for pos <= expr.len {
+    op := next_default_operand(expr, &pos)
+    last := pos > expr.len
+    if !last {
+      if op.len == 0 { return "`??` needs a reference before it" }
+      if operand_target(op).len == 0 {
+        return strings.format(arena, "`??` follows a reference (ref.RESOURCE.ATTR or data.NAME.ATTR), not '{}'", op)
+      }
+      continue
+    }
+    if op.len == 0 { return "`??` needs a fallback after it" }
+    if fallback_kind(op) == FallbackInvalid {
+      return strings.format(arena, "invalid fallback '{}' (expected a quoted string such as '', a number, true, false, or a ref., data., input. or secret. reference)", op)
+    }
+  }
+  return ""
+}
+
+// The operand of well-formed chain `expr` that applies while the addresses in
+// `off` are switched off: the first reference whose target is on, else the
+// last operand.
+pub fn chosen_operand(expr: []const u8, off: []const str) []const u8 {
+  pos: usize = 0
+  for pos <= expr.len {
+    op := next_default_operand(expr, &pos)
+    if pos > expr.len { return op }
+    if !addr_switched_off(off, operand_target(op)) { return op }
+  }
+  return ""
+}
+
+// `s` with each `${` written as the escape `$${`, so literal fallback text is
+// never read as a token.
+fn escape_tokens(arena: *mem.Arena, s: []const u8) str {
+  if !bytes.contains(s, "${") { return s }
+  out := strings.Builder{ arena: arena }
+  i: usize = 0
+  for i < s.len {
+    if s[i] == '$' && i + 1 < s.len && s[i + 1] == '{' {
+      strings.push(&out, "$${")
+      i += 2
+      continue
+    }
+    single: [1]u8 = [s[i]]
+    strings.push(&out, single[..])
+    i += 1
+  }
+  return strings.bytes(&out)
+}
+
+// The text that replaces a resolved `${chain}` inside a string.
+fn operand_text(arena: *mem.Arena, op: []const u8) str {
+  k := fallback_kind(op)
+  if k == FallbackRef { return strings.format(arena, "${{{}}}", op) }
+  if k == FallbackString { return escape_tokens(arena, op[1..op.len - 1]) }
+  return op
+}
+
+// A number or bool literal as a typed value (`${ref.x.port ?? 8080}` stays an
+// integer).
+fn literal_node(arena: *mem.Arena, op: []const u8) *dcf.Value {
+  if bytes.equal(op, "true") || bytes.equal(op, "false") {
+    v := mem.push<dcf.Value>(arena)
+    v.* = dcf.Value{ kind: .Bool, boolean: bytes.equal(op, "true") }
+    return v
+  }
+  problem: dcf.Problem
+  _ = problem
+  tree := dcf.parse_tree(arena, strings.format(arena, "v = {}\n", op), &problem) catch {
+    return make_string_val(arena, op)
+  }
+  return clone_dcf_node(arena, dcf.get(tree, "v"))
+}
+
+// `text` with each `??` chain replaced by its chosen operand. Sets `err` (and
+// returns `text`) when a chain is malformed.
+pub fn resolve_defaults_text(arena: *mem.Arena, text: str, off: []const str, err: *str) str {
+  if !bytes.contains(text, "??") { return text }
+  out := strings.Builder{ arena: arena }
+  changed := false
+  i: usize = 0
+  for i < text.len {
+    if is_escaped_token(text, i) {
+      strings.push(&out, "$${")
+      i += 3
+      continue
+    }
+    if text[i] == '$' && i + 1 < text.len && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close < text.len {
+        expr := trim_ascii(text[i + 2..close])
+        if has_default_op(expr) {
+          why := default_chain_error(arena, expr)
+          if why.len > 0 {
+            err.* = strings.format(arena, "invalid `??` in '${{{}}}': {}", expr, why)
+            return text
+          }
+          strings.push(&out, operand_text(arena, chosen_operand(expr, off)))
+          changed = true
+        } else {
+          strings.push(&out, text[i..close + 1])
+        }
+        i = close + 1
+        continue
+      }
+    }
+    single: [1]u8 = [text[i]]
+    strings.push(&out, single[..])
+    i += 1
+  }
+  if !changed { return text }
+  return strings.bytes(&out)
+}
+
+fn value_mentions_default(v: *const dcf.Value) bool {
+  if v == nil { return false }
+  case dcf.kind(v) {
+    .String => return bytes.contains(v.text, "??")
+    .List, .Table => {
+      c := v.first
+      for c != nil {
+        if value_mentions_default(c) { return true }
+        c = c.next
+      }
+      return false
+    }
+    _ => return false
+  }
+}
+
+// `val` with every `??` chain resolved against the switched-off addresses
+// `off` (see the file comment). A string that is one whole chain whose chosen
+// operand is a number or bool becomes that typed value. Sets `err` when a
+// chain is malformed. Returns `val` itself when it has no chain.
+pub fn resolve_defaults(arena: *mem.Arena, val: *const dcf.Value, off: []const str, err: *str) *const dcf.Value {
+  if !value_mentions_default(val) { return val }
+  case dcf.kind(val) {
+    .String => {
+      t := val.text
+      if t.len >= 4 && t[0] == '$' && t[1] == '{' && t[t.len - 1] == '}' && find_close_brace(t, 2) == t.len - 1 {
+        expr := trim_ascii(t[2..t.len - 1])
+        if has_default_op(expr) && default_chain_error(arena, expr).len == 0 {
+          op := chosen_operand(expr, off)
+          k := fallback_kind(op)
+          if k == FallbackNumber || k == FallbackBool {
+            n := literal_node(arena, op)
+            n.key = val.key
+            return n
+          }
+        }
+      }
+      nt := resolve_defaults_text(arena, t, off, err)
+      if bytes.equal(nt, t) { return val }
+      v := make_string_val(arena, nt)
+      v.key = val.key
+      return v
+    }
+    .List => {
+      out := make_list_val(arena)
+      out.key = val.key
+      it := val.first
+      for it != nil {
+        list_add(out, clone_dcf_node(arena, resolve_defaults(arena, it, off, err)))
+        it = it.next
+      }
+      return out
+    }
+    .Table => {
+      out := make_table_val(arena)
+      out.key = val.key
+      ch := val.first
+      for ch != nil {
+        table_add(out, ch.key, clone_dcf_node(arena, resolve_defaults(arena, ch, off, err)))
+        ch = ch.next
+      }
+      return out
+    }
+    _ => return val
+  }
+}
+
+// "" when every `??` chain in `val` is well formed, else the first problem.
+pub fn defaults_syntax_error(arena: *mem.Arena, val: *const dcf.Value) str {
+  if !value_mentions_default(val) { return "" }
+  err: str = ""
+  no_off: []str
+  _ = resolve_defaults(arena, val, no_off, &err)
+  return err
+}
+
+// `defaults_syntax_error` of one string.
+pub fn defaults_syntax_error_text(arena: *mem.Arena, text: str) str {
+  err: str = ""
+  no_off: []str
+  _ = resolve_defaults_text(arena, text, no_off, &err)
+  return err
+}

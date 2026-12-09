@@ -99,6 +99,43 @@ The whole output is absent when any reference in it names a switched-off resourc
 *resource* that references a switched-off resource is still an error, and the message says the
 target is switched off.
 
+### Conditional data sources
+
+A data source takes `when` too, with the same values as a resource's (`true`/`false`, or a
+string such as `"${input.aws_twin}"` that evaluates to `false`, `0`, `no` or nothing). A data source
+whose `when` is false is **switched off**: it is not read, so its provider is never called and
+needs no credentials. References to it follow the rules for switched-off resources:
+
+```dcf
+data {
+  ami {
+    kind = aws.ssm_parameter
+    when = "${input.aws_twin}"
+    name = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+  }
+}
+
+resources {
+  twin_vm {
+    kind = aws.ec2_instance
+    when = "${input.aws_twin}"     // switched off together with the lookup
+    ami = "${data.ami.value}"
+  }
+}
+
+outputs {
+  twin_ami = "${data.ami.value}"  // absent while the twin is off
+}
+```
+
+- an output that names it is absent (see above);
+- a resource, or another data source, that is on and names it (in its props, `triggers`,
+  `when`, `count` or `for_each`) is an error: `resource 'vm' references 'data.ami', which is
+  switched off`. Give the resource the same `when` instead;
+- a data source's `when` may read inputs and data sources declared before it
+  (`when = "${data.flag.value}"`). `dam validate` and `dam plan --refresh=false`, which read no
+  data sources, decide from the inputs alone, and treat a `when` that needs a read as on.
+
 ## Typed Inputs and Validation
 
 Inputs are `string`, `int`, `float`, `bool`, `duration`, `size`, `list` or `map`:

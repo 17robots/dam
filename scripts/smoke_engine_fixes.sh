@@ -31,7 +31,10 @@
 #  18. list/map inputs and `validation` blocks in validate, plan, apply and cost
 #  19. `dam plan --refresh=false` reads no provider and its saved plan can't be applied
 #  20. S3 backend: --backend-config and DAM_STATE_S3_* overrides, `${secret.*}`
-#      credentials and encryption key, none of them written to state or plans
+#      credentials and encryption key, none of them written to state or plans;
+#      `dam state lock-test` resolves the backend the same way
+#  21. a data source with `when = false` is not read; an output naming it is absent and
+#      a resource that is on and names it is an error
 #
 # Usage: scripts/smoke_engine_fixes.sh [path/to/dam]
 #   Provider plugins (dam-provider-cloudflare/aws/gcp) are taken from the dam
@@ -550,7 +553,7 @@ ctl "$P_S3" '{"ignore_if_none_match": false, "if_none_match_status": 501}'
 (cd "$TMP/s3deny" && expect_fail 'HTTP 501.*not 412' "$DAM" state lock-test stack.dcf)
 ctl "$P_S3" '{"if_none_match_status": 412}'
 [[ "$(curl -sS "http://127.0.0.1:$P_S3/_keys")" == "$keys_before" ]] || fail "a failed lock-test left its temporary key behind"
-(cd "$TMP/s3deny" && unset AWS_ACCESS_KEY_ID && expect_fail 'AWS_ACCESS_KEY_ID' "$DAM" state lock-test stack.dcf)
+(cd "$TMP/s3deny" && unset AWS_ACCESS_KEY_ID && expect_fail 'no S3 state credentials: .*AWS_ACCESS_KEY_ID' "$DAM" state lock-test stack.dcf)
 expect_fail 'no S3 state backend' "$DAM" state lock-test "$TMP/s1.dcf"
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 
@@ -875,6 +878,7 @@ EOF
 last_key() { curl -sS "http://127.0.0.1:$P_S3/_last_key"; }
 S3EP="http://127.0.0.1:$P_S3"
 (cd "$TMP/s20" && expect_fail "cannot resolve secret 'state_ak' for state.access_key" env DAM_STATE_S3_ENDPOINT="$S3EP" "$DAM" plan stack.dcf --backend-config bucket=st)
+(cd "$TMP/s20" && expect_fail "cannot resolve secret 'state_ak' for state.access_key" env DAM_STATE_S3_ENDPOINT="$S3EP" "$DAM" state lock-test stack.dcf --backend-config bucket=st)
 export DAM_SECRET_STATE_AK=AK-FROM-STACK-SECRET DAM_SECRET_STATE_SK=sk-from-stack-s3cret DAM_SECRET_STATE_ENC=enc-passphrase-s3cret
 # The stack's secrets win over the generic AWS_* variables (the AWS provider may use those).
 (cd "$TMP/s20" && expect_ok 'created 1' env DAM_STATE_S3_ENDPOINT="$S3EP" DAM_STATE_S3_BUCKET=wrong-env-bucket AWS_ACCESS_KEY_ID=AK-AWS AWS_SECRET_ACCESS_KEY=x "$DAM" apply stack.dcf --backend-config bucket=st)
@@ -884,6 +888,17 @@ curl -sS "$S3EP/st/cfg/state.db" | grep '^dam-s3-v1:' >/dev/null || fail "encryp
 (cd "$TMP/s20" && expect_ok '0 create, 0 update, 0 drift, 0 destroy, 1 unchanged' env DAM_STATE_S3_ENDPOINT="$S3EP" DAM_STATE_S3_BUCKET=st DAM_STATE_S3_ACCESS_KEY_ID=AK-DEDICATED DAM_STATE_S3_SECRET_ACCESS_KEY=y "$DAM" plan stack.dcf --out plan.json)
 [[ "$(last_key)" == "AK-DEDICATED" ]] || fail "DAM_STATE_S3_ACCESS_KEY_ID did not win: $(last_key)"
 (cd "$TMP/s20" && expect_ok 'force-unlocked remote S3 state s3://st/moved.db' env DAM_STATE_S3_ENDPOINT="$S3EP" "$DAM" state force-unlock stack.dcf --backend-config bucket=st --backend-config key=moved.db)
+# lock-test resolves the backend as plan/apply do: the stack's endpoint (port 9) and
+# bucket are overridden by DAM_STATE_S3_* and --backend-config, and its secrets are the credentials.
+s3keys_before="$(curl -sS "$S3EP/_keys")"
+(cd "$TMP/s20" && expect_ok "lock test on $S3EP \(s3://st/cfg/state\.db\.locktest-" env DAM_STATE_S3_ENDPOINT="$S3EP" DAM_STATE_S3_BUCKET=wrong-env-bucket AWS_ACCESS_KEY_ID=AK-AWS AWS_SECRET_ACCESS_KEY=x "$DAM" state lock-test stack.dcf --backend-config bucket=st)
+[[ "$(last_key)" == "AK-FROM-STACK-SECRET" ]] || fail "lock-test credentials: used $(last_key), want the stack's secret"
+(cd "$TMP/s20" && expect_ok "lock test PASSED" env DAM_STATE_S3_ENDPOINT="$S3EP" DAM_STATE_S3_BUCKET=st DAM_STATE_S3_KEY=env/key.db DAM_STATE_S3_ACCESS_KEY_ID=AK-DEDICATED DAM_STATE_S3_SECRET_ACCESS_KEY=y "$DAM" state lock-test stack.dcf)
+[[ "$(last_key)" == "AK-DEDICATED" ]] || fail "lock-test: DAM_STATE_S3_ACCESS_KEY_ID did not win: $(last_key)"
+(cd "$TMP/s20" && expect_ok "s3://st/flag/key\.db\.locktest-" env DAM_STATE_S3_ENDPOINT="$S3EP" DAM_STATE_S3_BUCKET=st DAM_STATE_S3_KEY=env/key.db "$DAM" state lock-test stack.dcf --backend-config key=flag/key.db)
+[[ "$(curl -sS "$S3EP/_keys")" == "$s3keys_before" ]] || fail "lock-test left a temporary key behind"
+(cd "$TMP/s20" && expect_fail "unknown --backend-config key 'bukket'" "$DAM" state lock-test stack.dcf --backend-config bukket=st)
+expect_fail '--backend-config applies to the S3 state backend' "$DAM" state lock-test "$TMP/s19.dcf" --backend-config bucket=st
 (cd "$TMP/s20" && expect_fail "can't set access_key" "$DAM" plan stack.dcf --backend-config access_key=AKIA)
 (cd "$TMP/s20" && expect_fail "unknown --backend-config key 'bukket'" "$DAM" plan stack.dcf --backend-config bukket=st)
 expect_fail '--backend-config applies to the S3 state backend' "$DAM" plan "$TMP/s19.dcf" --state "$ST19" --backend-config bucket=st
@@ -895,5 +910,56 @@ curl -sS "$S3EP/st/cfg/state.db" | grep -a -E 'sk-from-stack-s3cret|enc-passphra
 unset DAM_SECRET_STATE_AK DAM_SECRET_STATE_SK DAM_SECRET_STATE_ENC
 printf 'name = lit\nstate {\n  driver = s3\n  bucket = b\n  access_key = AKIALITERAL\n  secret_key = x\n}\n' >"$TMP/s20/literal.dcf"
 expect_fail 'state.access_key must be a \$\{secret.NAME\} reference' "$DAM" validate "$TMP/s20/literal.dcf"
+
+echo "==> 21. a data source whose when is false is not read; references to it act like those to a switched-off resource"
+ST21="$TMP/s21.db"
+s21_stack() {
+  # $1: the `when` line of twin_vm (empty: none)
+  cat <<EOF
+name = fixes-data-when
+$PROVIDERS
+inputs {
+  twin = false
+}
+data {
+  ami {
+    kind = cloud.ssm_parameter
+    when = "\${input.twin}"
+    name = /aws/service/ami
+  }
+}
+resources {
+  f {
+    kind = local.file
+    path = "$TMP/s21-f.txt"
+    content = x
+  }
+  twin_vm {
+    kind = cloud.vm
+    $1
+    image = "\${data.ami.id}"
+  }
+}
+outputs {
+  ami = "\${data.ami.id}"
+}
+EOF
+}
+s21_stack 'when = "${input.twin}"' >"$TMP/s21.dcf"
+s21_stack '' >"$TMP/s21-bad.dcf"
+data_reads() { curl -sS "http://127.0.0.1:$P_PROV/_log" | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["op"] == "read" and e["address"] == "data.ami"))'; }
+ctl "$P_PROV" '{"fail_read": false}'
+reads21="$(data_reads)"
+expect_ok 'valid' "$DAM" validate "$TMP/s21.dcf"
+expect_ok '1 create' "$DAM" plan "$TMP/s21.dcf" --state "$ST21"
+expect_ok 'created 1' "$DAM" apply "$TMP/s21.dcf" --state "$ST21"
+[[ "$(data_reads)" == "$reads21" ]] || fail "a data source with when = false was read"
+expect_ok '# ami: absent \(it names a resource or data source switched off' "$DAM" output ami --state "$ST21"
+# With the twin on it is read (the mock answers "not found", so the plan itself may fail).
+"$DAM" plan "$TMP/s21.dcf" --state "$ST21" --var twin=true >/dev/null 2>&1 || true
+[[ "$(data_reads)" != "$reads21" ]] || fail "a data source with when = true was not read"
+# A resource that is on may not read it while it is off.
+expect_fail "resource 'twin_vm' references 'data.ami', which is switched off" "$DAM" validate "$TMP/s21-bad.dcf"
+expect_fail "resource 'twin_vm' references 'data.ami', which is switched off" "$DAM" plan "$TMP/s21-bad.dcf" --state "$ST21"
 
 echo "DAM ENGINE FIXES E2E PASSED!"

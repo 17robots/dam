@@ -242,7 +242,57 @@ fn eval_bool_cond(v: *const dcf.Value) bool {
   }
 }
 
+// The first data source in `off` (each `data.NAME`) that `v` references, or "".
+fn first_off_data_ref(arena: *mem.Arena, off: []const str, v: *const dcf.Value) str {
+  if off.len == 0 || v == nil { return "" }
+  for dep in extract_data_refs(arena, v) {
+    for o in off {
+      if bytes.equal(o, dep) { return dep }
+    }
+  }
+  return ""
+}
+
+// Whether data source `ds` is on (read): false when its `when` is false.
+// `off` holds the data sources already switched off (`data.NAME`): naming one
+// in `when`, or in the props of a data source that is on, is an error, as for
+// a resource that references a switched-off resource. With `allow_unknown`, a
+// `when` that is not known yet (it reads a data source not read here) counts as
+// on. Sets `err` (and returns false) on an error.
+fn data_source_on(
+  arena: *mem.Arena,
+  ds: *const DataSourceSpec,
+  off: []const str,
+  inputs: []const InputValue,
+  live: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  allow_unknown: bool,
+  err: *str,
+) bool {
+  who := strings.format(arena, "data '{}'", ds.name)
+  if ds.when_val != nil {
+    dep := first_off_data_ref(arena, off, ds.when_val)
+    if dep.len > 0 {
+      err.* = switched_off_ref_error(arena, who, dep)
+      return false
+    }
+    ev := eval_value(arena, ds.when_val, inputs, live, store, allow_unknown, false)
+    if !ev.ok {
+      err.* = strings.format(arena, "data '{}' `when` error: {}", ds.name, ev.error)
+      return false
+    }
+    if !ev.has_unknown && !eval_bool_cond(ev.value) { return false }
+  }
+  dep := first_off_data_ref(arena, off, ds.props)
+  if dep.len > 0 {
+    err.* = switched_off_ref_error(arena, who, dep)
+    return false
+  }
+  return true
+}
+
 // Expands `when`, `count`, and `for_each` across `stack.resources`, returning a concrete flat `StackSpec`.
+// Data sources whose `when` is false are listed in `switched_off` as `data.NAME`.
 pub fn expand_stack_dynamic(
   arena: *mem.Arena,
   stack: *const StackSpec,
@@ -254,10 +304,28 @@ pub fn expand_stack_dynamic(
   expanded := array.make_borrowing<ResourceSpec>(arena)
   switched_off := array.make_in<str>(arena)
 
+  // 0. Data sources switched off by `when` (`live_data` holds the ones read).
+  for ds in stack.data_sources {
+    why: str = ""
+    if !data_source_on(arena, &ds, switched_off.items, inputs, live_data, store, true, &why) {
+      if why.len > 0 { return ExpandStackResult{ ok: false, error: why } }
+      array.push(&switched_off, strings.format(arena, "data.{}", ds.name))
+    }
+  }
+  data_off := switched_off.items.len
+
   for r_in in stack.resources {
     r := r_in
     r.props = subst_ref_inputs_dcf(arena, r_in.props, inputs)
     before := expanded.items.len
+    if data_off > 0 {
+      for meta in [r.when_val, r.count_val, r.for_each_val] {
+        dep := first_off_data_ref(arena, switched_off.items[..data_off], meta)
+        if dep.len > 0 {
+          return ExpandStackResult{ ok: false, error: switched_off_ref_error(arena, strings.format(arena, "resource '{}'", r.address), dep) }
+        }
+      }
+    }
     // 1. Evaluate conditional `when`
     if r.when_val != nil {
       ev_w := eval_value(arena, r.when_val, inputs, live_data, store, false, false)
@@ -413,11 +481,14 @@ pub fn expand_stack_dynamic(
 
 pub struct DataEvalResult {
   entries: []ResourceOutputsEntry,
+  // The data sources switched off by `when` (not read), as `data.NAME`.
+  switched_off: []str,
   ok: bool,
   error: str,
 }
 
 // Evaluates all read-only `data` sources without creating, modifying, or storing managed state.
+// A data source whose `when` is false is not read (its provider is not called).
 pub fn evaluate_data_sources(
   arena: *mem.Arena,
   stack: *const StackSpec,
@@ -425,7 +496,14 @@ pub fn evaluate_data_sources(
   store: *const StateStore,
 ) DataEvalResult {
   outs := array.make_borrowing<ResourceOutputsEntry>(arena)
+  off := array.make_in<str>(arena)
   for ds in stack.data_sources {
+    why: str = ""
+    if !data_source_on(arena, &ds, off.items, inputs, outs.items, store, false, &why) {
+      if why.len > 0 { return DataEvalResult{ ok: false, error: why } }
+      array.push(&off, strings.format(arena, "data.{}", ds.name))
+      continue
+    }
     ev := eval_value(arena, ds.props, inputs, outs.items, store, false, false)
     if !ev.ok {
       return DataEvalResult{ ok: false, error: strings.format(arena, "data '{}': {}", ds.name, ev.error) }
@@ -439,7 +517,7 @@ pub fn evaluate_data_sources(
       outputs: res.outputs,
     })
   }
-  return DataEvalResult{ entries: outs.items, ok: true }
+  return DataEvalResult{ entries: outs.items, switched_off: off.items, ok: true }
 }
 
 // Built-in local + HTTP provider read-only data source dispatcher.

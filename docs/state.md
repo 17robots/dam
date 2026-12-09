@@ -73,7 +73,7 @@ DAM_STATE_S3_ENDPOINT=https://tor1.digitaloceanspaces.com \
 ```
 
 `--backend-config` works on every command that opens the backend (`plan`, `apply`, `destroy`,
-`cost`, `state pull|push|force-unlock`), and is an error on a stack whose state is not on S3;
+`cost`, `state pull|push|force-unlock|lock-test`), and is an error on a stack whose state is not on S3;
 the `DAM_STATE_S3_*` variables are ignored there. Credentials can't be passed with
 `--backend-config`: on a command line they would show in `ps` and shell history.
 
@@ -118,6 +118,8 @@ lock test on https://s3.us-east-1.amazonaws.com (prod/state.db.locktest-4242-176
   deleted the temporary object: HTTP 204
 lock test PASSED: the endpoint honours If-None-Match: *, so dam's S3 state lock works
 ```
+
+The backend is resolved exactly as for `plan` and `apply`: `--backend-config` and the `DAM_STATE_S3_*` variables override the stack's `endpoint`, `bucket`, `region` and `key`, and the credentials come from `DAM_STATE_S3_ACCESS_KEY_ID`/`_SECRET_ACCESS_KEY`, the `state` block's `${secret.NAME}` references (with `--secrets-file` and the other secret sources) or `AWS_*`, in that order. So `dam state lock-test infra/prod.dcf --backend-config bucket=acme-dam-state-staging` tests the endpoint and bucket a staging run would use.
 
 It writes a temporary key next to the state key (`<key>.locktest-<pid>-<time>`, so it needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` there, like the lock itself), never touches the state or `.lock` objects, and deletes the key whatever the result (a warning names it if the delete fails). It exits 0 when the second write gets `412`, 1 when the endpoint overwrites (`2xx`) or answers anything else, and 2 when the stack has no S3 `state` block. `scripts/smoke_engine_fixes.sh` runs it against `tests/mock_s3.py` in both modes.
 

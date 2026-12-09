@@ -348,7 +348,7 @@ With `associate_public_ip` or `ipv6_address_count`, the subnet and groups go on 
 
 **VPCs and subnets.** `aws.vpc` takes `amazon_provided_ipv6` (output `ipv6_cidr_block`, filled in by the next read), `enable_dns_hostnames`, `enable_dns_support`, `name` and `tags`. `aws.subnet` takes `availability_zone` (or `az`), `map_public_ip_on_launch`, `ipv6_cidr_block`, `assign_ipv6_address_on_creation` (needs `ipv6_cidr_block`), `name` and `tags`. A setting that cannot be applied removes the new VPC or subnet again. Any change to either kind replaces it.
 
-**Data lookups.** `aws.ami` (`name_filter`, `owner`) finds an image by name. `aws.ssm_parameter` (`name`) reads a Systems Manager parameter, such as AWS's public `/aws/service/...` AMI ids: outputs `value` (also `id`), `version`, `type`, `data_type`, `arn`. A `SecureString` parameter is refused, since data outputs are stored in plain state.
+**Data lookups.** `aws.ami` (`name_filter`, `owner`) finds an image by name. `aws.ssm_parameter` (`name`) reads a Systems Manager parameter, such as AWS's public `/aws/service/...` AMI ids: outputs `value` (also `id`), `version`, `type`, `data_type`, `arn`. A `SecureString` parameter is refused, since data outputs are stored in plain state. A lookup that only some runs need takes `when` (`when = "${input.aws_twin}"`), and is then not read, nor needs AWS credentials, while it is false (see [Stacks](stacks.md#conditional-data-sources)).
 
 `scripts/smoke_aws.sh` runs these kinds through dam against a stateful mock, `tests/mock_ec2.py`.
 

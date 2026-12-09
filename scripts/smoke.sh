@@ -93,7 +93,13 @@ PY
 
 python3 "$TMP_DIR/mock_provider.py" 18921 &
 PROV_PID=$!
-sleep 0.3
+# Wait until the mock accepts connections (a fixed sleep raced on slow macOS runners).
+i=0
+until curl -s -o /dev/null http://127.0.0.1:18921/; do
+  i=$((i + 1))
+  if [ "$i" -ge 100 ]; then echo "mock provider did not start" >&2; exit 1; fi
+  sleep 0.1
+done
 
 cat > "$TMP_DIR/vars.dcf" <<DCF
 env = staging

@@ -76,7 +76,13 @@ class H(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", 19822), H).serve_forever()
 PY
 MOCK_PID=$!
-sleep 0.4
+# Wait until the mock accepts connections (a fixed sleep raced on slow macOS runners).
+i=0
+until curl -s -o /dev/null http://127.0.0.1:19822/; do
+  i=$((i + 1))
+  if [ "$i" -ge 100 ]; then echo "mock S3 did not start" >&2; exit 1; fi
+  sleep 0.1
+done
 
 echo "==> [2/5] Testing saved plan (--out plan.json -> apply plan.json) + stale plan rejection + workspaces"
 cd "$TMP"

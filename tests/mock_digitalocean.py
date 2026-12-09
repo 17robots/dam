@@ -21,8 +21,9 @@ Control (no auth):
                fail_*: answer N for the next K matching requests (K = -1: until
                reset; fail_status 0 resets). rate_limit: answer 429 with
                Retry-After: S to the next K API requests.
-  POST /_oob   {"kind": "firewall"|"droplet"|"vpc"|"project"|"key"|"bucket",
+  POST /_oob   {"kind": "firewall"|"droplet"|"vpc"|"project"|"key"|"bucket"|"ssh_key",
                 "id": ..., "set": {...}}   change an object behind dam's back
+                ("key" is a Spaces key, "ssh_key" an account SSH key by id)
                {"kind": "project_resources", "id": ..., "remove": "urn"}
   GET  /_state everything held, as JSON
   GET  /_log   requests seen ("METHOD /path?query"); POST /_log clears it
@@ -278,6 +279,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if kind == "project_resources":
                 project_res[ident].remove(data["remove"])
                 return self.reply(200, {})
+            if kind == "ssh_key":
+                for k in ssh_keys:
+                    if str(k["id"]) == ident:
+                        k.update(data.get("set", {}))
+                        return self.reply(200, k)
+                return self.reply(404, {"message": "no such object"})
             if store is None or ident not in store:
                 return self.reply(404, {"message": "no such object"})
             store[ident].update(data.get("set", {}))

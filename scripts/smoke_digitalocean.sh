@@ -7,10 +7,14 @@
 # and key, the project's resource assignment and an SSH key lookup.
 #
 #   1. plan, apply, a re-plan with 0 changes
-#  1b. `dam state pull --redact` records the SSH key lookup (data source), so
-#      `dam plan --state-file` of the unchanged stack is clean (the droplets'
-#      ssh_keys come from the recorded fingerprint) and a real change still
-#      diffs; without the recorded data (--no-data, or other lookup props) the
+#  1b. `dam state pull --redact` records the SSH key lookup (data source), whose
+#      `token` is a `${secret.*}` as in real stacks, so `dam plan --state-file`
+#      (no secrets, no credentials) of the unchanged stack is clean (the
+#      droplets' ssh_keys come from the recorded fingerprint) and a real change
+#      still diffs: a rule change, the looked-up key's fingerprint changed in
+#      the account, or the lookup's name changed (each pulled again); pointing
+#      the credential at another secret still uses the recording; without the
+#      recorded data (--no-data, or other lookup props than were pulled) the
 #      values read from it are not compared instead of showing as changes
 #   2. a changed firewall rule is an in-place update (same firewall id)
 #   3. changed user_data is planned as a replacement (`-/+`): prevent_destroy
@@ -97,6 +101,9 @@ EOF
 chmod +x "$TMP/fakecurl/curl"
 
 export PATH="$TMP/fakecurl:$BIN_DIR:$PATH" NO_COLOR=1
+# The SSH key lookup's token, as a `${secret.*}` from outside the state (as CI
+# passes it); a snapshot plan runs without them.
+export DAM_SECRET_do_token="$TOKEN" DAM_SECRET_do_token_b="$TOKEN"
 
 # start_plugin PORT [VAR=value...]: dam-provider-do with the credentials in
 # its environment (plus overrides).
@@ -130,6 +137,8 @@ WEB_SIZE=s-1vcpu-1gb
 ALLOW_RESIZE=false
 UD_WEB="$UD_WEB_1"
 WEB_LIFECYCLE=""
+KEY_NAME=admin
+KEY_SECRET=do_token
 
 write_stack() {
   cat >stack.dcf <<EOF
@@ -142,7 +151,7 @@ inputs {
   ud_worker { type = string, sensitive = true }
 }
 data {
-  admin_key { kind = do.ssh_key, name = admin }
+  admin_key { kind = do.ssh_key, name = $KEY_NAME, token = "\${secret.$KEY_SECRET}" }
 }
 resources {
   project {
@@ -322,7 +331,26 @@ for secret in "$TOKEN" "$SPACES_SK" ud-web-one ud-worker mock-spaces-s3cret; do
   if grep -F -- "$secret" "$TMP/snap.json" >/dev/null; then fail "'$secret' found in the snapshot"; fi
 done
 reqs_before="$("$REAL_CURL" -sS "$API/_log" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
-snap_plan() { env -u DIGITALOCEAN_TOKEN "$DAM" plan "$1" --state-file "$2" "${VARS[@]}" 2>&1; }
+snap_plan() { env -u DIGITALOCEAN_TOKEN -u DAM_SECRET_do_token -u DAM_SECRET_do_token_b "$DAM" plan "$1" --state-file "$2" "${VARS[@]}" 2>&1; }
+# pull OUT: a redacted snapshot of the current stack.dcf, which must record
+# every data source (no warning).
+pull() {
+  "$DAM" state pull stack.dcf --redact --out "$1" "${VARS[@]}" >"$TMP/pull.out" 2>&1 || { cat "$TMP/pull.out" >&2; fail "state pull --redact ($1)"; }
+  grep -F 'warning' "$TMP/pull.out" >/dev/null && { cat "$TMP/pull.out" >&2; fail "the pull warned ($1)"; }
+  grep -F '"name":"admin_key"' "$1" >/dev/null || fail "the pull did not record the SSH key lookup ($1)"
+  for secret in "$TOKEN" "$SPACES_SK" ud-web-one ud-worker mock-spaces-s3cret; do
+    if grep -F -- "$secret" "$1" >/dev/null; then fail "'$secret' found in the snapshot $1"; fi
+  done
+}
+# expect_ssh_keys_change OUT FROM TO: the droplets' ssh_keys change shows.
+expect_ssh_keys_change() {
+  local out="$1"
+  grep -F -- '-/+ web: replace do.droplet (ssh_keys forces replacement)' >/dev/null <<<"$out" || { echo "$out" >&2; fail "the snapshot plan does not replace web for its new ssh_keys"; }
+  grep -F -- '-/+ worker: replace do.droplet (ssh_keys forces replacement)' >/dev/null <<<"$out" || { echo "$out" >&2; fail "the snapshot plan does not replace worker for its new ssh_keys"; }
+  grep -F -- "$2" >/dev/null <<<"$out" && grep -F -- "$3" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the snapshot plan does not show ssh_keys $2 -> $3"; }
+  grep -F 'known after data read' >/dev/null <<<"$out" && { echo "$out" >&2; fail "the snapshot plan did not use the recorded lookup"; }
+  return 0
+}
 out="$(snap_plan stack.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapshot plan failed"; }
 echo "$out" >>"$TMP/all-output.log"
 expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "snapshot plan of the unchanged stack"
@@ -342,11 +370,42 @@ out="$(snap_plan stack.dcf "$TMP/snap-nodata.json")" || { echo "$out" >&2; fail 
 expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "snapshot plan without recorded data"
 grep -E 'web: unchanged \(.*not compared' >/dev/null <<<"$out" || { echo "$out" >&2; fail "web is not marked as not compared"; }
 # A lookup with other props than were recorded is not used either.
-sed 's/admin_key { kind = do.ssh_key, name = admin }/admin_key { kind = do.ssh_key, name = other }/' stack.dcf >stack-other.dcf
-out="$(snap_plan stack-other.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapshot plan with other lookup props failed"; }
+KEY_NAME=other
+write_stack
+out="$(snap_plan stack.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapshot plan with other lookup props failed"; }
 expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "snapshot plan with other lookup props"
 grep -F 'known after data read' >/dev/null <<<"$out" && { echo "$out" >&2; fail "an unknown data value shows as a change"; }
-rm -f stack-other.dcf
+grep -E 'web: unchanged \(.*not compared' >/dev/null <<<"$out" || { echo "$out" >&2; fail "web is not marked as not compared (other lookup props)"; }
+KEY_NAME=admin
+# The credential is left out of what the snapshot matches: pointing it at
+# another secret still uses the recorded lookup.
+KEY_SECRET=do_token_b
+write_stack
+out="$(snap_plan stack.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapshot plan with another credential secret failed"; }
+expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "snapshot plan with another credential secret"
+grep -E 'known after data read|(web|worker): unchanged \(.*not compared' >/dev/null <<<"$out" && { echo "$out" >&2; fail "another credential secret dropped the recorded lookup"; }
+KEY_SECRET=do_token
+write_stack
+# The looked-up key changed in the account (a new fingerprint): the next
+# pull records it, and the snapshot plan shows the droplets' new ssh_keys.
+oob '{"kind": "ssh_key", "id": "4004", "set": {"fingerprint": "aa:bb:cc:dd:99"}}'
+pull "$TMP/snap-fp.json"
+grep -F 'aa:bb:cc:dd:99' "$TMP/snap-fp.json" >/dev/null || fail "the pull did not record the new fingerprint"
+out="$(snap_plan stack.dcf "$TMP/snap-fp.json")" || { echo "$out" >&2; fail "snapshot plan after a fingerprint change failed"; }
+expect_ssh_keys_change "$out" "$FP" "aa:bb:cc:dd:99"
+oob '{"kind": "ssh_key", "id": "4004", "set": {"fingerprint": "aa:bb:cc:dd:04"}}'
+# The lookup's own (non-secret) props changed: another key name, pulled with
+# that stack, shows as the droplets' new ssh_keys too.
+KEY_NAME=deploy
+write_stack
+pull "$TMP/snap-deploy.json"
+out="$(snap_plan stack.dcf "$TMP/snap-deploy.json")" || { echo "$out" >&2; fail "snapshot plan of another lookup name failed"; }
+expect_ssh_keys_change "$out" "$FP" "aa:bb:cc:dd:03"
+KEY_NAME=admin
+write_stack
+# Back to the unchanged stack: clean against the first snapshot again.
+out="$(snap_plan stack.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapshot plan of the restored stack failed"; }
+expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "snapshot plan of the restored stack"
 
 echo "==> 2. a changed firewall rule is an in-place update"
 SSH_PORT=2222

@@ -204,15 +204,25 @@ dam state pull infra/prod.dcf --redact --out prod.snapshot.json --vars-file prod
 - Only the attributes the stack reads (`${data.N.ATTR}` anywhere in it) are recorded, each data
   source with the hash of the props it was read with. An attribute is `<redacted>` when its name
   is a sensitive key, when a sensitive prop, a `sensitive = [...]` entry or a provider credential
-  reads it, or when it holds a known secret; its value is then also redacted wherever else it
-  appears in the snapshot.
+  reads it, or when it holds a known secret (the secrets and credential props the lookup itself
+  was read with included); its value is then also redacted wherever else it appears in the
+  snapshot.
+- The props hash leaves out the credential props the provider declares (`token` for `do.*`, the
+  access keys for `aws.*`; recorded per provider in the snapshot), and counts any other
+  `${secret.NAME}` by that reference text, not its value. So a lookup that carries its provider
+  credential (`do.ssh_key { name = admin, token = "${secret.do_token}" }`) is recorded, and the
+  snapshot plan, which has no secrets, computes the same hash: rotating a secret, or pointing the
+  credential at another one, still matches, while another non-secret prop, or another secret in a
+  non-credential prop, does not.
 - A data source whose `when` is false is not read, as in a plan. One that can't be read (an input
-  missing, a provider not started with `--no-provider-info`, a failed lookup) is left out with a
-  warning (`warning: data source not recorded: ...`); the pull still succeeds.
+  missing, a provider not started with `--no-provider-info`, a failed lookup), or that was read but
+  can't be recorded (a sensitive input or ephemeral output in a non-credential prop, which has no
+  hash without its value), is left out with a warning naming it and why
+  (`warning: data source not recorded: data 'NAME' (KIND): ...`); the pull still succeeds.
 - `--no-data` reads none.
 
 The snapshot plan uses a recorded value only when the data source's props evaluate to the same
-hash as when it was read (the same name, kind and props). Otherwise (not recorded, redacted, read
+hash as when it was read (the same name, kind and props, credentials aside and secrets by name). Otherwise (not recorded, redacted, read
 with other props, or a v1 snapshot that has no data) the value is unknown, and a prop that reads
 it is **not compared**: the plan neither shows it as a change nor lets it hide one in another prop.
 A resource whose only differences are such values reads `web: unchanged (HASH; values redacted in

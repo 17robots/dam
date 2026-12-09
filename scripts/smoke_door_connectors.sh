@@ -17,9 +17,11 @@
 #      old token stops working), a token revoked on the gateway is minted again, and
 #      destroying it revokes it.
 #   (4d, door 0.6.0+) door.connector client-tunnel props: adding and changing `roles` is an
-#      in-place update that keeps the token and the link, roles changed on the gateway read
-#      as drift and the apply restores them, and a `max_client_sessions` the gateway does not
-#      have (door sets it only from door.dcf) fails the apply, naming door.dcf.
+#      in-place update that keeps the token and the link, and a refreshing plan shows it as
+#      one (`~ roles: ... -> ...`), never as drift; roles changed on the gateway read as drift
+#      and the apply restores them; an unchanged stack plans clean; a `max_client_sessions`
+#      the gateway does not have (door sets it only from door.dcf) fails the apply, naming
+#      door.dcf.
 #   (5b) against a mock door 0.5 gateway (connectors, no client tunnels), a door.connector
 #      with `roles` or `max_client_sessions` fails before anything is created, and one
 #      without them still works.
@@ -343,6 +345,19 @@ case "$DOOR_VER" in
   0.[45].*|0.[45]) echo "skipped: door $DOOR_VER has no client tunnels" ;;
   *)
     conn_field() { api /v1/connectors | python3 -c "import json,sys; c=[x for x in json.load(sys.stdin)['connectors'] if x['name']=='vpc-a'][0]; print(c[sys.argv[1]])" "$1"; }
+    # expect_roles_update PLAN FROM TO: the plan updates vpc in place, shows the roles diff, and
+    # reports no drift (nothing changed on the gateway).
+    expect_roles_update() {
+      printf '%s\n' "$1" | grep -F "~ vpc: update door.connector" >/dev/null || { echo "$1" >&2; fail "a roles change in the stack is not an in-place update of vpc"; }
+      printf '%s\n' "$1" | grep -F -- "~ roles: $2 -> $3" >/dev/null || { echo "$1" >&2; fail "the plan does not show roles $2 -> $3"; }
+      if printf '%s\n' "$1" | grep -E "drift on door|modified externally" >/dev/null; then echo "$1" >&2; fail "a roles change in the stack plans as drift"; fi
+      printf '%s\n' "$1" | tail -1 | grep -F "0 create, 1 update, 0 drift, 0 destroy" >/dev/null || { echo "$1" >&2; fail "a roles change is not exactly one update"; }
+    }
+    expect_clean() {
+      local out
+      out="$(dam plan ./infra.dcf 2>&1)" || { echo "$out" >&2; fail "$1: plan failed"; }
+      printf '%s\n' "$out" | tail -1 | grep -F "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || { echo "$out" >&2; fail "$1: the plan is not clean"; }
+    }
     CONN_EXTRA='    roles = ["siem-shipper"]'
     write_stack 2 "\${ref.door.tls_pin}"
     PLAN_R="$(dam plan ./infra.dcf)"
@@ -357,22 +372,29 @@ case "$DOOR_VER" in
 
     CONN_EXTRA='    roles = ["metrics", "siem-shipper"]'
     write_stack 2 "\${ref.door.tls_pin}"
+    # Changed in the stack (the gateway still holds what dam applied): an update, not drift.
+    expect_roles_update "$(dam plan ./infra.dcf 2>&1)" '[siem-shipper]' '[metrics, siem-shipper]'
     dam apply ./infra.dcf > apply_roles2.log 2>&1 || { cat apply_roles2.log >&2; fail "changing roles"; }
     grep -F "updated 1" apply_roles2.log >/dev/null || { cat apply_roles2.log >&2; fail "changing roles was not one in-place update"; }
     [ "$(conn_field roles)" = "metrics,siem-shipper" ] || fail "changed roles (got '$(conn_field roles)')"
+    expect_clean "after changing roles"
 
     # Changed on the gateway: drift, and the apply puts the declared roles back.
     curl -fsS --cacert tls/cert.pem -H "Authorization: Bearer $ADMIN" -X POST -d '{"roles":["other"]}' "https://127.0.0.1:$P_API/v1/connectors/vpc-a/roles" >/dev/null || fail "changing roles by hand"
-    dam plan ./infra.dcf 2>&1 | grep -E "vpc: .*drift|drift.*vpc" >/dev/null || { dam plan ./infra.dcf >&2; fail "roles changed on the gateway are not drift"; }
+    PLAN_D="$(dam plan ./infra.dcf 2>&1)" || true
+    printf '%s\n' "$PLAN_D" | grep -F "! vpc: repair drift on door.connector (modified externally)" >/dev/null || { echo "$PLAN_D" >&2; fail "roles changed on the gateway are not drift"; }
+    printf '%s\n' "$PLAN_D" | tail -1 | grep -F "0 create, 0 update, 1 drift, 0 destroy" >/dev/null || { echo "$PLAN_D" >&2; fail "roles changed on the gateway are not exactly one drift"; }
     dam apply ./infra.dcf > apply_roles3.log 2>&1 || { cat apply_roles3.log >&2; fail "restoring roles"; }
     [ "$(conn_field roles)" = "metrics,siem-shipper" ] || fail "the apply did not restore the roles (got '$(conn_field roles)')"
     [ "$(cat secrets/vpc-a.token)" = "$TOK2" ] || fail "restoring roles changed the connector token"
+    expect_clean "after restoring roles"
 
     # door's default limit matches; any other value can only come from door.dcf.
     CONN_EXTRA='    roles = ["metrics", "siem-shipper"]
     max_client_sessions = 16'
     write_stack 2 "\${ref.door.tls_pin}"
     dam apply ./infra.dcf > apply_max1.log 2>&1 || { cat apply_max1.log >&2; fail "max_client_sessions = 16 (door's default)"; }
+    expect_clean "after max_client_sessions = 16"
     CONN_EXTRA='    roles = []
     max_client_sessions = 8'
     write_stack 2 "\${ref.door.tls_pin}"
@@ -381,8 +403,11 @@ case "$DOOR_VER" in
     [ "$(conn_field roles)" = "metrics,siem-shipper" ] || fail "a failed max_client_sessions check still changed the roles"
     CONN_EXTRA='    roles = []'
     write_stack 2 "\${ref.door.tls_pin}"
+    # Dropping every role (and the limit) in the stack: an update showing the roles diff.
+    expect_roles_update "$(dam plan ./infra.dcf 2>&1)" '[metrics, siem-shipper]' '[]'
     dam apply ./infra.dcf > apply_roles4.log 2>&1 || { cat apply_roles4.log >&2; fail "roles = []"; }
     [ -z "$(conn_field roles)" ] || fail "roles = [] did not remove the roles (got '$(conn_field roles)')"
+    expect_clean "after roles = []"
     CONN_EXTRA=""
     write_stack 2 "\${ref.door.tls_pin}"
     dam apply ./infra.dcf > apply_roles5.log 2>&1 || { cat apply_roles5.log >&2; fail "dropping the client props"; }

@@ -433,3 +433,164 @@ fn test_snapshot_records_data_sources() {
   p5 := plan_stack_opts(arena, &sstore, &l2.stack, [], nil, &oopts)
   testing.expect(p5.ok && !p5.has_changes, format_plan(arena, &p5))
 }
+
+// The snapshot hash of snaphash's `key` lookup with these props (with the
+// credential rules `rs` records, when not nil).
+fn snap_hash_of(arena: *mem.Arena, src: str, rs: *const RedactedSnapshot, name: str, token: str, label: str, st: *const StateStore, vars: []const KvPair, why: *str) str {
+  s1 := bytes_replace(arena, src, "NAME", name)
+  s2 := bytes_replace(arena, s1, "TOKEN", token)
+  l := parse_stack_source(arena, bytes_replace(arena, s2, "LABEL", label), "h.dcf")
+  testing.expect(l.ok, l.error)
+  stack := l.stack
+  if rs != nil { use_snapshot_provider_rules(&stack, rs) }
+  in_res := resolve_inputs(arena, &stack, vars, nil)
+  testing.expect(in_res.ok, in_res.error)
+  return data_snapshot_hash(arena, &stack, &stack.data_sources[0], in_res.inputs, [], st, why)
+}
+
+// A lookup carries its provider's credential (`token = "${secret...}"`, like
+// do.ssh_key or aws.ssm_parameter in real stacks): its snapshot hash leaves the
+// credential out and names other secrets by reference, so the pull and a plan
+// with no secrets hash it the same, and the secret values never matter.
+fn test_data_snapshot_hash_without_secret_values() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = snaphash\nproviders = [\n  { kind = http, name = cloud, endpoint = \"http://127.0.0.1:9\" }\n]\ninputs {\n  pw { type = string, sensitive = true }\n}\ndata {\n  key {\n    kind = cloud.ssh_key\n    name = NAME\n    token = \"TOKEN\"\n    label = \"LABEL\"\n  }\n}\n"
+  rules: [1]ReplaceRule = [ReplaceRule{ kind: "*", key: "token", credential: true }]
+  provs: [1]SnapshotProvider = [SnapshotProvider{ name: "cloud", rules: rules[..] }]
+  rsnap := RedactedSnapshot{ providers: provs[..], ok: true }
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  put_secret(arena, &store, "cloud_token", "cl0ud-t0ken-one") catch { testing.expect(false, "put_secret") }
+  put_secret(arena, &store, "label_a", "l4bel-a-value") catch { testing.expect(false, "put_secret") }
+  nostore := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&nostore)
+  vars: [1]KvPair = [KvPair{ key: "pw", value: "s3nsitive-input" }]
+
+  why: str = ""
+  pulled := snap_hash_of(arena, src, &rsnap, "admin", "${secret.cloud_token}", "${secret.label_a}", &store, vars[..], &why)
+  testing.expect(pulled.len > 0, why)
+  // A plan with no secrets at all computes the same hash.
+  testing.expect(bytes.equal(snap_hash_of(arena, src, &rsnap, "admin", "${secret.cloud_token}", "${secret.label_a}", &nostore, vars[..], &why), pulled), "same props, no secrets")
+  // The credential is left out entirely: another secret, or a literal.
+  testing.expect(bytes.equal(snap_hash_of(arena, src, &rsnap, "admin", "${secret.other_token}", "${secret.label_a}", &nostore, vars[..], &why), pulled), "another credential")
+  testing.expect(bytes.equal(snap_hash_of(arena, src, &rsnap, "admin", "${input.pw}", "${secret.label_a}", &nostore, vars[..], &why), pulled), "a sensitive input as the credential")
+  // Other props count, a secret by its reference.
+  testing.expect(!bytes.equal(snap_hash_of(arena, src, &rsnap, "other", "${secret.cloud_token}", "${secret.label_a}", &nostore, vars[..], &why), pulled), "another name")
+  testing.expect(!bytes.equal(snap_hash_of(arena, src, &rsnap, "admin", "${secret.cloud_token}", "${secret.label_b}", &nostore, vars[..], &why), pulled), "another secret in a non-credential prop")
+  testing.expect(!bytes.equal(snap_hash_of(arena, src, &rsnap, "admin", "${secret.cloud_token}", "x-${secret.label_a}", &nostore, vars[..], &why), pulled), "the text around a secret")
+  // Without credential rules (--no-provider-info), the token counts by reference.
+  bare := snap_hash_of(arena, src, nil, "admin", "${secret.cloud_token}", "${secret.label_a}", &store, vars[..], &why)
+  testing.expect(bare.len > 0 && !bytes.equal(bare, pulled), "no rules: the token is hashed by reference")
+  testing.expect(bytes.equal(snap_hash_of(arena, src, nil, "admin", "${secret.cloud_token}", "${secret.label_a}", &nostore, vars[..], &why), bare), "no rules, no secrets: same hash")
+  testing.expect(!bytes.equal(snap_hash_of(arena, src, nil, "admin", "${secret.other_token}", "${secret.label_a}", &nostore, vars[..], &why), bare), "no rules: another token secret")
+  // A sensitive input outside the credentials has no hash, and says why.
+  why = ""
+  testing.expect(snap_hash_of(arena, src, &rsnap, "admin", "${secret.cloud_token}", "${input.pw}", &store, vars[..], &why).len == 0, "a sensitive input outside the credentials")
+  testing.expect(bytes.contains(why, "sensitive value"), why)
+}
+
+const SnapSecDir: str = "/tmp/dam-snapsec-test"
+
+fn snap_sec_src(arena: *mem.Arena, token_ref: str, label: str) str {
+  return strings.format(
+    arena,
+    "name = snapsec\ninputs {{\n  pw {{ type = string, sensitive = true }}\n}}\ndata {{\n  k {{\n    kind = local.file\n    path = \"{}/key.txt\"\n    token = \"{}\"\n    label = \"{}\"\n  }}\n  t {{\n    kind = local.file\n    path = \"{}/echo.txt\"\n    token = \"${{secret.lookup_tok}}\"\n  }}\n}}\nresources {{\n  web {{\n    kind = local.file\n    path = \"{}/web.txt\"\n    content = \"${{data.k.content}}\"\n  }}\n  echo {{\n    kind = local.file\n    path = \"{}/echo-out.txt\"\n    content = \"${{data.t.content}}\"\n  }}\n}}\n",
+    SnapSecDir,
+    token_ref,
+    label,
+    SnapSecDir,
+    SnapSecDir,
+    SnapSecDir,
+  )
+}
+
+fn snap_sec_cleanup() {
+  for f in ["/tmp/dam-snapsec-test/key.txt", "/tmp/dam-snapsec-test/echo.txt", "/tmp/dam-snapsec-test/web.txt", "/tmp/dam-snapsec-test/echo-out.txt"] {
+    _ = fs.remove(f) catch {}
+  }
+  _ = fs.remove_directory(SnapSecDir) catch {}
+}
+
+// A pull records data sources whose props hold `${secret.*}` values, and a
+// plan with no secrets uses them; a value a lookup echoes back from its
+// secret stays redacted; one that can't be recorded is a warning.
+fn test_snapshot_records_data_sources_read_with_secrets() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  snap_sec_cleanup()
+  defer snap_sec_cleanup()
+  _ = fs.make_directory_all(SnapSecDir) catch {}
+  fs.write_all(strings.format(arena, "{}/key.txt", SnapSecDir), "ssh-ed25519 AAAAsec admin") catch { testing.expect(false, "write key") }
+  // A lookup that echoes its secret back.
+  fs.write_all(strings.format(arena, "{}/echo.txt", SnapSecDir), "Bearer l00kup-t0ken-v4lue") catch { testing.expect(false, "write echo") }
+  l1 := parse_stack_source(arena, snap_sec_src(arena, "${secret.lookup_tok}", "plain"), "snapsec.dcf")
+  testing.expect(l1.ok, l1.error)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  put_secret(arena, &store, "lookup_tok", "l00kup-t0ken-v4lue") catch { testing.expect(false, "put_secret") }
+  vars: [1]KvPair = [KvPair{ key: "pw", value: "s3nsitive-input" }]
+  ap := apply_stack(arena, &store, &l1.stack, vars[..], nil)
+  testing.expect(ap.ok && ap.created == 2, ap.error)
+
+  in_res := resolve_inputs(arena, &l1.stack, vars[..], nil)
+  ropts := DataReadOptions{ tolerant: true }
+  reads := evaluate_data_sources_opts(arena, &l1.stack, in_res.inputs, &store, &ropts)
+  testing.expect(reads.ok && reads.entries.len == 2 && reads.warnings.len == 0, "both lookups read, no warning")
+  snap := build_redacted_snapshot(arena, &store, &l1.stack, "default", "test", snapshot_data_from_reads(arena, &l1.stack, &reads))
+  testing.expect(snap.ok && snap.data.len == 2, "both lookups recorded")
+  text := format_redacted_snapshot(arena, &snap)
+  testing.expect(!bytes.contains(text, "l00kup-t0ken-v4lue"), text)
+  back := parse_redacted_snapshot(arena, text)
+  testing.expect(back.ok && back.data.len == 2, back.error)
+  for d in back.data {
+    if bytes.equal(d.name, "t") { testing.expect(bytes.contains(d.outputs_dcf, RedactedMarker), d.outputs_dcf) }
+    if bytes.equal(d.name, "k") { testing.expect(bytes.contains(d.outputs_dcf, "AAAAsec"), d.outputs_dcf) }
+  }
+
+  sstore := open_snapshot_store(arena, &back) catch {
+    testing.expect(false, "open_snapshot_store failed")
+    return
+  }
+  defer close_store(&sstore)
+  opts := EngineOptions{ no_refresh: true, from_snapshot: true, snapshot: back.header, snapshot_data: back.data }
+  // Unchanged: the recorded lookup stands in for the read.
+  p0 := plan_stack_opts(arena, &sstore, &l1.stack, vars[..], nil, &opts)
+  testing.expect(p0.ok && !p0.has_changes, format_plan(arena, &p0))
+  web0 := snap_item(&p0, "web")
+  testing.expect(web0 != nil && !bytes.contains(web0.summary, "not compared"), web0.summary)
+  // A change to a value read from the recorded lookup diffs against it.
+  l1x := parse_stack_source(arena, bytes_replace(arena, snap_sec_src(arena, "${secret.lookup_tok}", "plain"), "content = \"${data.k.content}\"", "content = \"x-${data.k.content}\""), "snapsec.dcf")
+  p1 := plan_stack_opts(arena, &sstore, &l1x.stack, vars[..], nil, &opts)
+  testing.expect(p1.ok && p1.updates == 1, format_plan(arena, &p1))
+  testing.expect(bytes.contains(format_plan(arena, &p1), "~ content: \"ssh-ed25519 AAAAsec admin\" -> \"x-ssh-ed25519 AAAAsec admin\""), format_plan(arena, &p1))
+  // Other non-secret props, or another secret: not the recorded lookup.
+  l2 := parse_stack_source(arena, snap_sec_src(arena, "${secret.lookup_tok}", "other"), "snapsec.dcf")
+  p2 := plan_stack_opts(arena, &sstore, &l2.stack, vars[..], nil, &opts)
+  web2 := snap_item(&p2, "web")
+  testing.expect(p2.ok && !p2.has_changes && web2 != nil && bytes.contains(web2.summary, "not compared"), format_plan(arena, &p2))
+  l3 := parse_stack_source(arena, snap_sec_src(arena, "${secret.other_tok}", "plain"), "snapsec.dcf")
+  p3 := plan_stack_opts(arena, &sstore, &l3.stack, vars[..], nil, &opts)
+  web3 := snap_item(&p3, "web")
+  testing.expect(p3.ok && !p3.has_changes && web3 != nil && bytes.contains(web3.summary, "not compared"), format_plan(arena, &p3))
+
+  // A sensitive input in a non-credential prop can't be hashed without its
+  // value: read, not recorded, with a warning naming it and why.
+  l4 := parse_stack_source(arena, snap_sec_src(arena, "${secret.lookup_tok}", "${input.pw}"), "snapsec.dcf")
+  in4 := resolve_inputs(arena, &l4.stack, vars[..], nil)
+  reads4 := evaluate_data_sources_opts(arena, &l4.stack, in4.inputs, &store, &ropts)
+  testing.expect(reads4.ok && reads4.entries.len == 2 && reads4.warnings.len == 1, "read, with one warning")
+  testing.expect(reads4.warnings.len == 1 && bytes.starts_with(reads4.warnings[0], "data 'k' (local.file): ") && bytes.contains(reads4.warnings[0], "sensitive value"), "the warning names the data source and why")
+  snap4 := build_redacted_snapshot(arena, &store, &l4.stack, "default", "test", snapshot_data_from_reads(arena, &l4.stack, &reads4))
+  testing.expect(snap4.ok && snap4.data.len == 1 && bytes.equal(snap4.data[0].name, "t"), "only the hashable lookup is recorded")
+  testing.expect(!bytes.contains(format_redacted_snapshot(arena, &snap4), "s3nsitive-input"), "the sensitive input is not in the snapshot")
+}

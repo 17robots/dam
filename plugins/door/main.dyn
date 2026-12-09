@@ -959,6 +959,29 @@ fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DoorProv
   try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"door\",\"resources\":[\"door.server\",\"door.target\",\"door.connector\",\"door.token\"]}")
 }
 
+/// The props a read compares the gateway with for drift: `applied_props`, the props dam last
+/// applied (dam 0.24.1+ sends them), else the desired `props`. Comparing with the desired props
+/// would report a change made in the stack (roles, via) as drift on the gateway; the engine
+/// diffs desired against applied itself and plans that as an update.
+pub fn read_baseline(parsed: *const json.Value) *const json.Value {
+  applied := json.object_get(parsed, "applied_props")
+  if json.is_object(applied) { return applied }
+  return json.object_get(parsed, "props")
+}
+
+/// "" when a door.connector on the gateway (`c`) still holds the client props in `baseline`
+/// (read_baseline), else what differs. Props `baseline` does not set are not checked.
+pub fn connector_read_drift(arena: *mem.Arena, baseline: *const json.Value, c: *const json.Value) str {
+  csp := connector_client_spec(arena, baseline)
+  if csp.error.len > 0 { return "" }
+  return connector_client_drift(arena, &csp, c)
+}
+
+/// Whether a door.target's `via` on the gateway (`have_via`) differs from `baseline`'s.
+pub fn target_via_drifted(arena: *mem.Arena, baseline: *const json.Value, have_via: str) bool {
+  return !bytes.equal(via_csv(arena, baseline), have_via)
+}
+
 fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
@@ -969,10 +992,18 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProvide
   pid := json.get<str>(parsed, "provider_id") catch ""
   base_dir := json.get<str>(parsed, "base_dir") catch ""
   props := json.object_get(parsed, "props")
+  baseline := read_baseline(parsed)
 
   if bytes.equal(kind, "door.server") {
     spec := build_door_server_spec(arena, base_dir, props)
-    rr := svc.read_service(arena, &spec, pid)
+    aspec := spec
+    ap: *const svc.ServiceSpec = nil
+    applied := svc.applied_props(parsed)
+    if applied != nil {
+      aspec = build_door_server_spec(arena, base_dir, applied)
+      ap = &aspec
+    }
+    rr := svc.read_service_since(arena, &spec, ap, pid)
     if !rr.exists {
       try send_json(res, 200, exists_false(arena, pid))
       return
@@ -1010,10 +1041,10 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProvide
       try send_json(res, 200, exists_false(arena, pid))
       return
     }
-    want_via := via_csv(arena, props)
     have_via := json.get<str>(t, "via") catch ""
-    // A target that lost its `via` would be dialed by the gateway itself: that is drift.
-    drifted := !bytes.equal(want_via, have_via)
+    // A target whose `via` changed on the gateway (lost: it would be dialed by the gateway
+    // itself) is drift; a `via` changed in the stack is an update the plan shows.
+    drifted := target_via_drifted(arena, baseline, have_via)
     ds := "false"
     if drifted { ds = "true" }
     proto := json.get<str>(t, "protocol") catch ""
@@ -1045,11 +1076,11 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProvide
       try send_json(res, 200, exists_false(arena, pid))
       return
     }
-    // roles / max_client_sessions changed on the gateway (door connector roles, door.dcf) are
-    // drift; props that are not set are not checked.
-    csp := connector_client_spec(arena, props)
+    // roles / max_client_sessions changed on the gateway (door connector roles, door.dcf)
+    // since dam applied them are drift; props that were not set are not checked. A change to
+    // them in the stack is not: the plan shows it as an update (`~ roles: ...`).
     ds := "false"
-    if csp.error.len == 0 && connector_client_drift(arena, &csp, lk.entry).len > 0 { ds = "true" }
+    if connector_read_drift(arena, baseline, lk.entry).len > 0 { ds = "true" }
     try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{{}}}}}", ds, json.write_string(arena, name), connector_outputs(arena, name, cl.server, lk.entry)))
     return
   }

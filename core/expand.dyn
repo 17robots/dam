@@ -607,10 +607,14 @@ pub fn expand_stack_dynamic(
 
 pub struct DataEvalResult {
   entries: []ResourceOutputsEntry,
-  // Per entry: the hash of the props it was read with, or "" when they held
-  // a sensitive value (a snapshot records it to tell whether a plan's props
-  // match).
+  // Per entry: the snapshot hash of the props it was read with
+  // (data_snapshot_hash), or "" when there is none (a snapshot records it to
+  // tell whether a plan's props match).
   props_hashes: []str,
+  // Per entry read from a provider: the secret values its props used (its
+  // `${secret.*}` values and credential props), so a redacted snapshot can
+  // redact any copy of them in what it records.
+  secret_values: [][]str,
   // The data sources switched off by `when` (not read), as `data.NAME`.
   switched_off: []str,
   // With DataReadOptions.tolerant: why a data source was not read.
@@ -634,6 +638,122 @@ pub struct DataReadOptions {
 // Hash of a data source's evaluated props.
 pub fn data_props_hash(arena: *mem.Arena, props: *const dcf.Value) str {
   return short_hash(arena, dcf.format_value(arena, props))
+}
+
+// The hash a redacted snapshot records a data source under, computed the same
+// way at `dam state pull --redact` and at `dam plan --state-file`, without
+// any secret value: the props without the credential props its provider
+// declares (`credentials` in GET /info, which the snapshot records per
+// provider), and each other `${secret.NAME}` as that reference text. So a
+// rotated credential or secret still matches, while other props, or a switch
+// to another secret, do not. "" with `why` set when the props have no such
+// hash: a value not known yet, or another sensitive value (a sensitive input,
+// an ephemeral output) outside the credential props.
+pub fn data_snapshot_hash(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  ds: *const DataSourceSpec,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  why: *str,
+) str {
+  props := without_credentials(arena, provider_replace_rules(stack, ds.provider_name), ds.kind, ds.props)
+  ev := eval_value_mode(arena, props, inputs, live_outputs, store, true, false, SecretsByReference)
+  if !ev.ok {
+    why.* = ev.error
+    return ""
+  }
+  if ev.has_unknown {
+    why.* = "its props hold a value that is not known yet"
+    return ""
+  }
+  if ev.has_sensitive {
+    why.* = "its props hold a sensitive value (a sensitive input or an ephemeral output) outside its provider's credential props; only `${secret.*}` references and credential props can be left out of the props a snapshot matches"
+    return ""
+  }
+  return data_props_hash(arena, ev.value)
+}
+
+// The `secret.NAME` operands written anywhere in `v`'s strings.
+fn collect_secret_names(arena: *mem.Arena, v: *const dcf.Value, out: *array.Array<str>) {
+  if v == nil { return }
+  k := dcf.kind(v)
+  if k == .Table || k == .List {
+    c := v.first
+    for c != nil {
+      collect_secret_names(arena, c, out)
+      c = c.next
+    }
+    return
+  }
+  if k != .String { return }
+  t := v.text
+  i: usize = 0
+  for i + 7 < t.len {
+    if bytes.equal(t[i..i + 7], "secret.") && (i == 0 || !is_secret_name_byte(t[i - 1])) {
+      e := i + 7
+      for e < t.len && is_secret_name_byte(t[e]) { e += 1 }
+      if e > i + 7 {
+        name := t[i + 7..e]
+        seen := false
+        for n in out.items {
+          if bytes.equal(n, name) { seen = true }
+        }
+        if !seen { array.push(out, name) }
+      }
+      i = e
+      continue
+    }
+    i += 1
+  }
+}
+
+fn is_secret_name_byte(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/'
+}
+
+fn collect_string_leaves(v: *const dcf.Value, out: *array.Array<str>) {
+  if v == nil { return }
+  k := dcf.kind(v)
+  if k == .Table || k == .List {
+    c := v.first
+    for c != nil {
+      collect_string_leaves(c, out)
+      c = c.next
+    }
+    return
+  }
+  if v.text.len > 0 { array.push(out, v.text) }
+}
+
+// The secret values a data source's read used: the values of the secrets its
+// props name, and its credential props as sent (`props`, evaluated).
+fn data_read_secret_values(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  ds: *const DataSourceSpec,
+  props: *const dcf.Value,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  store: *const StateStore,
+) []str {
+  out := array.make_in<str>(arena)
+  names := array.make_in<str>(arena)
+  collect_secret_names(arena, ds.props, &names)
+  for n in names.items {
+    ev := eval_value(arena, make_string_val(arena, strings.format(arena, "${{secret.{}}}", n)), inputs, live_outputs, store, false, false)
+    if ev.ok && dcf.kind(ev.value) == .String && ev.value.text.len > 0 { array.push(&out, ev.value.text) }
+  }
+  rules := provider_replace_rules(stack, ds.provider_name)
+  if props != nil && dcf.kind(props) == .Table {
+    c := props.first
+    for c != nil {
+      if is_credential_key(rules, ds.kind, c.key) { collect_string_leaves(c, &out) }
+      c = c.next
+    }
+  }
+  return out.items
 }
 
 // Evaluates all read-only `data` sources without creating, modifying, or storing managed state.
@@ -666,6 +786,7 @@ pub fn evaluate_data_sources_opts(
 ) DataEvalResult {
   outs := array.make_borrowing<ResourceOutputsEntry>(arena)
   hashes := array.make_in<str>(arena)
+  secret_vals := array.make_borrowing<[]str>(arena)
   off := array.make_in<str>(arena)
   warnings := array.make_in<str>(arena)
   for ds_in in stack.data_sources {
@@ -687,14 +808,17 @@ pub fn evaluate_data_sources_opts(
       continue
     }
     if opts.use_recorded {
-      // Only props this plan knows exactly can match what was read.
-      ev := eval_value_mode(arena, ds.props, inputs, outs.items, store, true, false, SecretsUnknown)
-      if !ev.ok || ev.has_unknown || ev.has_sensitive { continue }
-      h := data_props_hash(arena, ev.value)
+      // Only props this plan knows exactly (credentials aside, secrets by
+      // name) can match what was read.
+      hwhy: str = ""
+      h := data_snapshot_hash(arena, stack, &ds, inputs, outs.items, store, &hwhy)
+      if h.len == 0 { continue }
       rec := find_recorded_data(opts.recorded, ds.name, ds.kind, h)
       if rec == nil { continue }
       array.push(&outs, ResourceOutputsEntry{ address: strings.format(arena, "data.{}", ds.name), outputs: parse_stored_dcf(arena, rec.outputs_dcf) })
       array.push(&hashes, h)
+      none: []str
+      array.push(&secret_vals, none)
       continue
     }
     ev := eval_value(arena, ds.props, inputs, outs.items, store, false, false)
@@ -715,15 +839,21 @@ pub fn evaluate_data_sources_opts(
       }
       return DataEvalResult{ ok: false, error: msg }
     }
+    // The hash before this read joins `outs`, as a snapshot plan computes it.
+    hwhy: str = ""
+    h := data_snapshot_hash(arena, stack, &ds, inputs, outs.items, store, &hwhy)
+    if h.len == 0 && opts.tolerant {
+      array.push(&warnings, strings.format(arena, "data '{}' ({}): {}", ds.name, ds.kind, hwhy))
+    }
+    sv := data_read_secret_values(arena, stack, &ds, ev.value, inputs, outs.items, store)
     array.push(&outs, ResourceOutputsEntry{
       address: strings.format(arena, "data.{}", ds.name),
       outputs: res.outputs,
     })
-    h: str = ""
-    if !ev.has_sensitive { h = data_props_hash(arena, ev.value) }
     array.push(&hashes, h)
+    array.push(&secret_vals, sv)
   }
-  return DataEvalResult{ entries: outs.items, props_hashes: hashes.items, switched_off: off.items, warnings: warnings.items, ok: true }
+  return DataEvalResult{ entries: outs.items, props_hashes: hashes.items, secret_values: secret_vals.items, switched_off: off.items, warnings: warnings.items, ok: true }
 }
 
 // Built-in local + HTTP provider read-only data source dispatcher.

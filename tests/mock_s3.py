@@ -15,6 +15,7 @@ Test control:
   GET  /_keys                 the stored keys, as a JSON list
   GET  /_has/<bucket>/<key>   200 if the object exists, else 404
   GET  /_last_key             the access key id of the last signed request
+  GET  /_count                how many requests (any method, any path but /_*) were served
 """
 import http.server
 import json
@@ -26,6 +27,12 @@ ctl = {"fail_get": 0, "deny_missing": False, "ignore_if_none_match": False, "if_
 
 
 last = {"key": ""}
+served = [0]
+
+
+def count(path):
+    if not path.startswith("/_"):
+        served[0] += 1
 
 
 def note_key(headers):
@@ -36,6 +43,10 @@ def note_key(headers):
 
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        count(self.path)
+        if self.path == "/_count":
+            self._reply(200, str(served[0]).encode())
+            return
         if self.path == "/_last_key":
             self._reply(200, last["key"].encode())
             return
@@ -58,6 +69,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self._reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
 
     def do_PUT(self):
+        count(self.path)
         note_key(self.headers)
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
@@ -68,10 +80,12 @@ class H(http.server.BaseHTTPRequestHandler):
         self._reply(200)
 
     def do_DELETE(self):
+        count(self.path)
         store.pop(self.path, None)
         self._reply(204)
 
     def do_POST(self):
+        count(self.path)
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
         if self.path == "/_ctl":

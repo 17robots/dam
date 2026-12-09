@@ -11,6 +11,7 @@ Test control:
     fail_create: [address]   /create answers HTTP 500 for these addresses
     fail_delete: [address]   /delete answers HTTP 500 for these addresses
   GET  /_log  JSON list of {"op", "address", "provider_id", "props"} seen so far
+  GET  /_gets how many GET /info and /health requests were served
   POST /_reset  forget objects, log and switches
 Kinds ending in ".secret" return a fresh {"token": "eph-s3cret-<n>"} ONLY in ephemeral_outputs on
 create (like dial.token or door.connector), so stacks can test secrets that flow into other props.
@@ -24,6 +25,7 @@ objects = {}
 log = []
 ctl = {}
 counter = [0]
+gets = [0]
 
 
 def reset():
@@ -38,8 +40,12 @@ reset()
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path in ("/health", "/info"):
+            gets[0] += 1
         if self.path == "/_log":
             self._send(log)
+        elif self.path == "/_gets":
+            self._send(gets[0])
         elif self.path == "/health":
             self._send({"status": "ok"})
         elif self.path == "/info":

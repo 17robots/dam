@@ -13,6 +13,7 @@
    - Validates every reference target statically and runs deterministic Kahn's topological sort (`apply_order` + reverse `destroy_order`) with cycle reporting.
 4. **State Store & Secrets (`core/store.dyn`, `core/crypto.dyn`)**
    - Embedded SQLite (`vendor/sqlite`, WAL mode) with exclusive state locking (`state_lock`), tracked resource props/hashes/outputs, stack outputs, run audit history, and ChaCha20-Poly1305 AEAD-encrypted secrets (`0600` `master.key`).
+   - Redacted state snapshots (`core/snapshot.dyn`): `dam state pull --redact` writes the state as a digest-checked JSON document with every sensitive value `<redacted>`; `dam plan --state-file` loads it into an in-memory store and plans with no backend, provider or secret access (never applied).
 5. **Provider Engine (`core/provider.dyn`)**
    - Built-in `local` provider (`local.dir`, `local.file`, `local.template_dcf`, `local.exec`) with SHA-256 content drift detection.
    - Out-of-process HTTP provider plugin protocol (`kind = http`, `POST /read`, `/create`, `/update`, `/delete`) exchanging JSON `{ address, kind, provider_id, props }` ↔ `{ exists, drifted, provider_id, outputs }`.

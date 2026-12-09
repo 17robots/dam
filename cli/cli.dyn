@@ -42,6 +42,12 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     find_flag(rest, "--key-file", ""),
     find_flag(rest, "--key", ""),
   )
+  // A redacted snapshot is only ever planned against (and read by `dam output`);
+  // nothing that writes state or reaches a provider takes one.
+  if has_flag(rest, "--state-file") && !bytes.equal(cmd, "plan") && !bytes.equal(cmd, "output") {
+    console.eprintln("error: --state-file (a redacted state snapshot) is only for `dam plan` and `dam output`; dam {} needs the real state", cmd)
+    return 2
+  }
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
   if bytes.equal(cmd, "policy") { return cmd_policy(arena, rest) }
   if bytes.equal(cmd, "cost") { return cmd_cost(arena, rest) }
@@ -78,13 +84,15 @@ fn print_usage() {
   console.println("  dam cost      <stack.dcf>... --prices <p.dcf> [--plan F] [--ceiling N|--approved a.dcf] [--json]  Cost gate")
   console.println("  dam graph     <stack.dcf> [--dot]                           Print resource dependency DAG")
   console.println("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR] [--refresh=false]")
+  console.println("  dam plan      <stack.dcf> --state-file SNAPSHOT [--refresh=false] [--out plan.json]  Plan against a redacted snapshot (no backend)")
   console.println("  dam drift     <stack.dcf> [--json] [--var k=v] [--state PATH]  Read-only CI drift audit (exit 2 on drift)")
   console.println("  dam apply     <stack.dcf|plan.json> [--policy p.dcf] [--target ADDR] [--replace ADDR] [--allow-other-stacks]")
   console.println("  dam refresh   <stack.dcf> [--state PATH]                    Refresh live state from providers")
   console.println("  dam destroy   <stack.dcf> [--policy p.dcf] [--target ADDR] [--vars-file f.dcf] [--state PATH]  Destroy in reverse DAG order")
-  console.println("  dam output    [name] [--stack NAME] [--dcf] [--state PATH]  Print stack outputs (or valid .dcf)")
+  console.println("  dam output    [name] [--stack NAME] [--dcf] [--state PATH|--state-file SNAPSHOT]  Print stack outputs (or valid .dcf)")
   console.println("  dam state     list|show|mv|rm|force-unlock [args]           Inspect or manage state entries")
   console.println("  dam state     pull <stack.dcf> [--out F|-] | push <stack.dcf> F [--force]  Copy remote state to or from a file")
+  console.println("  dam state     pull <stack.dcf> --redact --out F|- [--no-provider-info]  Write a redacted snapshot for dam plan --state-file")
   console.println("  dam state     lock-test <stack.dcf> [--backend-config K=V]  Check the S3 endpoint honours the lock's conditional PUT")
   console.println("  dam workspace show|list|new|select|delete [name]            Isolate state per environment workspace")
   console.println("  dam history   [--state PATH]                                Show apply/refresh/destroy runs")
@@ -119,7 +127,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--state") || bytes.equal(arg, "--backend-config") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack") || bytes.equal(arg, "--plan") || bytes.equal(arg, "--prices") || bytes.equal(arg, "--ceiling") || bytes.equal(arg, "--approved")
+  return bytes.equal(arg, "--state") || bytes.equal(arg, "--backend-config") || bytes.equal(arg, "--var") || bytes.equal(arg, "--vars-file") || bytes.equal(arg, "--cloud") || bytes.equal(arg, "--pg-url") || bytes.equal(arg, "--target") || bytes.equal(arg, "--replace") || bytes.equal(arg, "--out") || bytes.equal(arg, "-out") || bytes.equal(arg, "-o") || bytes.equal(arg, "--policy") || bytes.equal(arg, "--kms-key") || bytes.equal(arg, "--old-kms-key") || bytes.equal(arg, "--version") || bytes.equal(arg, "--from-json") || bytes.equal(arg, "--secrets-file") || bytes.equal(arg, "--key-file") || bytes.equal(arg, "--key") || bytes.equal(arg, "--user") || bytes.equal(arg, "--port") || bytes.equal(arg, "--stack") || bytes.equal(arg, "--plan") || bytes.equal(arg, "--prices") || bytes.equal(arg, "--ceiling") || bytes.equal(arg, "--approved") || bytes.equal(arg, "--state-file")
 }
 
 // Whether `--refresh=false` was given. `ok` is false for any other
@@ -546,10 +554,44 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: --refresh takes true or false (--refresh=false)")
     return 2
   }
+  // --state-file: plan against a redacted snapshot. Nothing outside this
+  // process is contacted: no backend, no provider, no secret source.
+  state_file := find_flag(args, "--state-file", "")
+  if has_flag(args, "--state-file") && state_file.len == 0 {
+    console.eprintln("error: --state-file takes the path of a snapshot written by `dam state pull --redact`")
+    return 2
+  }
+  if state_file.len > 0 {
+    if has_flag(args, "--refresh=true") {
+      console.eprintln("error: --state-file plans from a redacted snapshot without provider reads; it can't be combined with --refresh=true")
+      return 2
+    }
+    for f in ["--state", "--pg-url", "--backend-config"] {
+      if has_flag(args, f) {
+        console.eprintln("error: --state-file plans without the state backend; {} does not apply", f)
+        return 2
+      }
+    }
+    no_refresh = true
+    core.disable_secret_sources()
+  }
   loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
+  }
+  snap := core.RedactedSnapshot{}
+  if state_file.len > 0 {
+    snap = core.load_redacted_snapshot(arena, state_file)
+    if !snap.ok {
+      console.eprintln("error: {}", snap.error)
+      return 1
+    }
+    if !bytes.equal(snap.header.stack, loaded.stack.name) {
+      console.eprintln("error: state snapshot '{}' was pulled for stack '{}', not '{}'; pull one with `dam state pull <this stack> --redact`", state_file, snap.header.stack, loaded.stack.name)
+      return 1
+    }
+    core.use_snapshot_provider_rules(&loaded.stack, &snap)
   }
   vars_ok := true
   vars_file := load_optional_vars_file(arena, args, &vars_ok)
@@ -564,37 +606,51 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
     if pol_rc != 0 { return pol_rc }
   }
 
-  db_path := resolve_state_path(arena, args, loaded.stack.state_path)
-  pg_url := find_flag(args, "--pg-url", "")
+  db_path: str = ":memory:"
   rconn := core.PgRemoteConn{}
-  if !core.remote_pg_pull(arena, pg_url, loaded.stack.name, db_path, false, &rconn) { return 1 }
-  defer core.remote_pg_close(&rconn)
-
-  ws := core.current_workspace(arena)
   s3conn := core.S3StateConn{}
-  if bytes.equal(loaded.stack.state_driver, "s3") {
-    s3_why: str = ""
-    s3conn = core.s3_remote_begin_report(arena, &loaded.stack.state_s3, ws, db_path, &s3_why) catch {
-      if s3_why.len > 0 {
-        console.eprintln("error: {}", s3_why)
-      } else {
-        console.eprintln("error: failed to pull/lock S3 remote state (check AWS credentials & bucket)")
+  if state_file.len == 0 {
+    db_path = resolve_state_path(arena, args, loaded.stack.state_path)
+    pg_url := find_flag(args, "--pg-url", "")
+    if !core.remote_pg_pull(arena, pg_url, loaded.stack.name, db_path, false, &rconn) { return 1 }
+    if bytes.equal(loaded.stack.state_driver, "s3") {
+      s3_why: str = ""
+      s3conn = core.s3_remote_begin_report(arena, &loaded.stack.state_s3, core.current_workspace(arena), db_path, &s3_why) catch {
+        core.remote_pg_close(&rconn)
+        if s3_why.len > 0 {
+          console.eprintln("error: {}", s3_why)
+        } else {
+          console.eprintln("error: failed to pull/lock S3 remote state (check AWS credentials & bucket)")
+        }
+        return 1
       }
-      return 1
     }
   }
+  defer core.remote_pg_close(&rconn)
   defer {
     core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
   }
 
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
-    return 1
+  store := core.StateStore{}
+  if state_file.len > 0 {
+    store = core.open_snapshot_store(arena, &snap) catch {
+      console.eprintln("error: cannot load state snapshot '{}'", state_file)
+      return 1
+    }
+  } else {
+    store = core.open_sqlite_store(arena, db_path) catch {
+      console.eprintln("error: cannot open state store '{}'", db_path)
+      return 1
+    }
   }
   defer core.close_store(&store)
 
   eng_opts := collect_engine_opts(arena, args)
   eng_opts.no_refresh = no_refresh
+  if state_file.len > 0 {
+    eng_opts.from_snapshot = true
+    eng_opts.snapshot = snap.header
+  }
   // --refresh=false reads nothing through providers, so none are started.
   plugins := core.PluginRuntime{ ok: true }
   if !no_refresh {
@@ -626,7 +682,9 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
       console.eprintln("error: failed to write saved plan file '{}'", out_plan)
       return 1
     }
-    if plan.unrefreshed {
+    if plan.from_snapshot {
+      console.println("saved snapshot plan -> {} (for review, policy and cost; dam apply refuses it)", out_plan)
+    } else if plan.unrefreshed {
       console.println("saved unrefreshed plan -> {} (for review, policy and cost; dam apply refuses it)", out_plan)
     } else {
       console.println("saved verified plan -> {} (apply with: dam apply {})", out_plan, out_plan)
@@ -635,7 +693,7 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
 
   if has_flag(args, "--json") {
     console.println(
-      "{{\"stack\":\"{}\",\"create\":{},\"update\":{},\"move\":{},\"drift\":{},\"destroy\":{},\"unchanged\":{},\"has_changes\":{},\"refreshed\":{}}}",
+      "{{\"stack\":\"{}\",\"create\":{},\"update\":{},\"move\":{},\"drift\":{},\"destroy\":{},\"unchanged\":{},\"has_changes\":{},\"refreshed\":{}{}}}",
       plan.stack_name,
       plan.creates,
       plan.updates,
@@ -645,6 +703,7 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
       plan.unchanged,
       plan.has_changes,
       !plan.unrefreshed,
+      snapshot_json_fields(arena, &plan),
     )
     if has_flag(args, "--detailed-exitcode") && plan.has_changes { return 2 }
     return 0
@@ -652,6 +711,12 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   console.print("{}", core.format_plan(arena, &plan))
   if has_flag(args, "--detailed-exitcode") && plan.has_changes { return 2 }
   return 0
+}
+
+// `,"snapshot":true,"snapshot_serial":N` for a plan made from a snapshot, else "".
+fn snapshot_json_fields(arena: *mem.Arena, plan: *const core.StackPlan) str {
+  if !plan.from_snapshot { return "" }
+  return strings.format(arena, ",\"snapshot\":true,\"snapshot_serial\":{},\"snapshot_digest\":\"{}\"", plan.snapshot.serial, plan.snapshot.digest)
 }
 
 fn cmd_drift(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -1126,10 +1191,18 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
   has_saved_plan := bytes.ends_with(path, ".json")
   saved_plan := core.SavedPlanFile{}
   stack_path := path
+  if core.is_redacted_snapshot_file(path) {
+    console.eprintln("error: '{}' is a redacted state snapshot (dam state pull --redact); it is only for dam plan --state-file and can't be applied", path)
+    return 1
+  }
   if has_saved_plan {
     saved_plan = core.load_plan_file(arena, path)
     if !saved_plan.ok {
       console.eprintln("error: {}", saved_plan.error)
+      return 1
+    }
+    if saved_plan.from_snapshot {
+      console.eprintln("error: plan file '{}' was made with --state-file, against a redacted state snapshot (serial {}), and can't be applied; plan against the real state in a trusted job and apply that plan", path, saved_plan.snapshot_serial)
       return 1
     }
     if !saved_plan.refreshed {
@@ -1537,10 +1610,29 @@ fn cmd_workspace(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_output(arena: *mem.Arena, args: [][]const u8) i32 {
-  db_path := resolve_state_path(arena, args, "")
-  store := core.open_sqlite_store(arena, db_path) catch {
-    console.eprintln("error: cannot open state store '{}'", db_path)
-    return 1
+  state_file := find_flag(args, "--state-file", "")
+  store := core.StateStore{}
+  snap := core.RedactedSnapshot{}
+  if state_file.len > 0 {
+    if has_flag(args, "--state") {
+      console.eprintln("error: pass either --state or --state-file, not both")
+      return 2
+    }
+    snap = core.load_redacted_snapshot(arena, state_file)
+    if !snap.ok {
+      console.eprintln("error: {}", snap.error)
+      return 1
+    }
+    store = core.open_snapshot_store(arena, &snap) catch {
+      console.eprintln("error: cannot load state snapshot '{}'", state_file)
+      return 1
+    }
+  } else {
+    db_path := resolve_state_path(arena, args, "")
+    store = core.open_sqlite_store(arena, db_path) catch {
+      console.eprintln("error: cannot open state store '{}'", db_path)
+      return 1
+    }
   }
   defer core.close_store(&store)
 
@@ -1573,6 +1665,10 @@ fn cmd_output(arena: *mem.Arena, args: [][]const u8) i32 {
       }
     }
     console.println("// Generated by dam output --dcf")
+    if state_file.len > 0 {
+      // A stack reading this file plans <redacted> inputs as unknown.
+      console.println("// From a redacted state snapshot ({}): <redacted> values are not known", core.snapshot_label(arena, &snap.header))
+    }
     last: str = ""
     for i in 0..outs.len {
       o := outs[i]
@@ -1589,6 +1685,9 @@ fn cmd_output(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
 
+  if state_file.len > 0 {
+    console.eprintln("note: outputs from a redacted state snapshot ({}); <redacted> values are not known", core.snapshot_label(arena, &snap.header))
+  }
   if outs.len == 0 {
     if filter_name.len > 0 {
       console.eprintln("output '{}' not found", filter_name)
@@ -1867,7 +1966,9 @@ fn cmd_state_pull(arena: *mem.Arena, args: [][]const u8) i32 {
   pos := positionals(arena, args)
   if pos.len != 1 {
     console.eprintln("usage: dam state pull <stack.dcf> [--out FILE|-] [--pg-url URL] [--state PATH]")
-    console.eprintln("  copies the stack's remote state to FILE (default: its local state copy), or to stdout with --out -")
+    console.eprintln("       dam state pull <stack.dcf> --redact --out FILE|- [--no-provider-info] [--pg-url URL] [--state PATH]")
+    console.eprintln("  copies the stack's remote state to FILE (default: its local state copy), or to stdout with --out -;")
+    console.eprintln("  with --redact, writes a snapshot with every sensitive value redacted, for dam plan --state-file")
     return 2
   }
   loaded := load_stack_cli(arena, pos[0], args)
@@ -1877,6 +1978,7 @@ fn cmd_state_pull(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   pg_url := find_flag(args, "--pg-url", "")
   db_path := resolve_state_path(arena, args, loaded.stack.state_path)
+  if has_flag(args, "--redact") { return state_pull_redacted(arena, args, &loaded.stack, db_path, pg_url) }
   out := find_flag(args, "--out", db_path)
   x := RemoteXfer{}
   err := remote_fetch(arena, &loaded.stack, db_path, pg_url, false, &x)
@@ -1909,6 +2011,82 @@ fn cmd_state_pull(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   console.println("pulled {} to {} ({} bytes)", remote, out, raw.len)
+  return 0
+}
+
+// `dam state pull --redact`: the stack's state (remote, or the local file for a
+// stack without a remote backend) as a redacted snapshot. The providers are
+// started first, so the credential props they declare (`GET /info`) are
+// redacted and recorded; --no-provider-info skips that.
+fn state_pull_redacted(arena: *mem.Arena, args: [][]const u8, stack: *core.StackSpec, db_path: str, pg_url: str) i32 {
+  out := find_flag(args, "--out", "")
+  if out.len == 0 {
+    console.eprintln("error: --redact needs --out FILE (or --out - for stdout); a redacted snapshot never replaces the state")
+    return 2
+  }
+  if bytes.equal(out, db_path) {
+    console.eprintln("error: --out '{}' is the stack's state file; write the snapshot elsewhere", out)
+    return 2
+  }
+  plugins := core.PluginRuntime{ ok: true }
+  if !has_flag(args, "--no-provider-info") {
+    plugins = core.start_stack_plugins(arena, stack)
+    if !plugins.ok {
+      console.eprintln("plugin error: {} (pass --no-provider-info to snapshot without the providers' credential props)", plugins.error)
+      return 1
+    }
+  }
+  defer core.stop_stack_plugins(&plugins)
+
+  remote := remote_state_name(arena, stack, pg_url)
+  src := db_path
+  source := db_path
+  x := RemoteXfer{}
+  if remote.len > 0 {
+    err := remote_fetch(arena, stack, db_path, pg_url, false, &x)
+    if err.len > 0 {
+      remote_release(arena, &x)
+      console.eprintln("error: {}", err)
+      return 1
+    }
+    if !x.found {
+      remote_release(arena, &x)
+      console.eprintln("error: {} does not exist yet (nothing to pull)", remote)
+      return 1
+    }
+    src = x.tmp
+    source = remote
+  } else if !fs.exists(db_path) {
+    console.eprintln("error: stack '{}' has no remote state backend and no state at '{}'", stack.name, db_path)
+    return 1
+  }
+  store := core.open_sqlite_store(arena, src) catch {
+    if remote.len > 0 { remote_release(arena, &x) }
+    console.eprintln("error: cannot open the state pulled from {}", source)
+    return 1
+  }
+  snap := core.build_redacted_snapshot(arena, &store, stack, core.current_workspace(arena), source)
+  core.close_store(&store)
+  if remote.len > 0 { remote_release(arena, &x) }
+  if !snap.ok {
+    console.eprintln("error: {}", snap.error)
+    return 1
+  }
+  text := core.format_redacted_snapshot(arena, &snap)
+  summary := strings.format(arena, "redacted snapshot of {} ({}): {} resource(s), {} value(s) redacted, {}", source, core.snapshot_label(arena, &snap.header), snap.resources.len, snap.header.redactions, snap.header.digest)
+  if snap.header.unreadable_secrets > 0 {
+    console.eprintln("warning: {} secret(s) in the state could not be decrypted (no master key); copies of their values are redacted only where a key name marks them", snap.header.unreadable_secrets)
+  }
+  if bytes.equal(out, "-") {
+    console.print("{}", text)
+    console.eprintln("{}", summary)
+    return 0
+  }
+  fs.write_all(out, text) catch {
+    console.eprintln("error: cannot write '{}'", out)
+    return 1
+  }
+  console.println("wrote {} -> {}", summary, out)
   return 0
 }
 
@@ -1948,6 +2126,10 @@ fn cmd_state_push(arena: *mem.Arena, args: [][]const u8) i32 {
   file := pos[1]
   if !fs.exists(file) {
     console.eprintln("error: state file '{}' does not exist", file)
+    return 1
+  }
+  if core.is_redacted_snapshot_file(file) {
+    console.eprintln("error: '{}' is a redacted state snapshot (dam state pull --redact), not a state file; it can't be pushed", file)
     return 1
   }
   // Only a readable dam state file is pushed.

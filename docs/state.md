@@ -133,6 +133,129 @@ dam state push infra/prod.dcf prod-state.db        # upload a (repaired) state f
 
 `pull` takes the lock for the moment it reads (so it fails while an apply holds it) and decrypts as a run would. `push` holds the lock while it uploads, and accepts only a dam state file. It refuses, unless you pass `--force`, a file that lacks the newest run recorded in the remote: the remote is newer than the file (another run happened since you pulled it) or comes from another history. A file identical to the remote is not pushed again.
 
+### Plans in pull requests: redacted state snapshots
+
+`dam plan --refresh=false` reads no provider, but it still reads the remote state, which needs
+the backend's credentials and the state encryption key. A job that runs untrusted code (a pull
+request from anyone) should have neither. Split the work in two:
+
+1. A **trusted** job (on `main`, with the backend credentials) writes a redacted snapshot:
+
+   ```bash
+   dam state pull infra/prod.dcf --redact --out prod.snapshot.json
+   ```
+
+2. The **untrusted** job (no credentials, no `DIAL_*`, no state) plans against it:
+
+   ```bash
+   dam plan infra/prod.dcf --state-file prod.snapshot.json --refresh=false
+   ```
+
+`--state-file` implies `--refresh=false`, so the flag is optional; `--refresh=true`, `--state`,
+`--pg-url` and `--backend-config` are refused with it. The snapshot must have been pulled for the
+stack being planned (its `name`); the current workspace plays no part, since the snapshot is the
+state (its header names the workspace it came from).
+
+**What the snapshot holds.** A JSON document (`dam-state-snapshot/v1`) with the stack's resource
+rows, stack outputs, run history and the providers' `GET /info` rules, and a header recording the
+stack, workspace, source (`s3://bucket/key`), **serial** (the newest run id, as `dam history`
+numbers runs), **lineage** (a hash of the oldest run: snapshots with the same lineage share a
+history), the time it was taken and a `sha256` **digest** over all of it. A snapshot that was
+edited or truncated is refused (`digest mismatch`). Every sensitive value reads `<redacted>`:
+
+- props and outputs under a sensitive key: the names plan diffs already mask (`password`,
+  `secret`, `token`, `api_key`, `private_key`), a resource's `sensitive = [...]`, and the
+  credential props its provider declares in `GET /info`;
+- any string equal to a known secret value (6 bytes or more), or containing one (8 bytes or
+  more), wherever it appears: the values found under sensitive keys, the state's secrets
+  (`dam secret set`), and the real values behind props and ephemeral outputs that state already
+  masks as `<sensitive>`/`<ephemeral>`;
+- ephemeral outputs keep their names, with `<redacted>` values, so a reference to one is known
+  to be redacted rather than missing;
+- sensitive stack outputs stay `<sensitive>`, as in state.
+
+The secrets table, rollback snapshots and the lock are left out. To read the real values behind
+masked props and ephemeral outputs, the pull needs the state's master key (`.dam/master.key`
+beside the local state copy, or `DAM_KMS_KEY`); without it, it warns that N secrets could not be
+decrypted and redacts copies of them only where a key name marks them. To learn the credential
+props, the pull starts the stack's providers as `dam plan` does (it reads `GET /info` only);
+`--no-provider-info` skips that. `--redact` needs `--out FILE` (or `--out -` for stdout): a
+snapshot never replaces the state. A stack without a remote backend is snapshotted from its local
+state file.
+
+Kept as they are, because a plan needs them: provider ids, non-sensitive props and outputs, and
+each row's props hash (which every plan prints already). A hash of secret-bearing values (the
+props hash, or an output such as a file's `sha256`) still lets someone holding the snapshot test
+guesses of a low-entropy secret offline: use secrets with real entropy, and treat the artifact
+like any other CI log. A value a stack received from another stack's outputs through an input
+that is not `sensitive = true` looks like any other value to this state; declare such inputs
+sensitive.
+
+**What the snapshot plan does.** It loads the snapshot into an in-memory state and plans as
+`--refresh=false` does, with these differences:
+
+- nothing outside the process is contacted: no backend (the `state` block's `${secret.*}`
+  credentials and encryption key are never resolved), no provider (none is started, no `/info`,
+  `/read` or data source), and **no secret source**: every `${secret.*}` is unknown, without
+  looking at dial, `--secrets-file`, mounted files or the environment. Nothing is written to
+  `.dam/`. A `when`, `count` or `for_each` that reads a secret is an error here;
+- the providers' credential and replacement rules come from the snapshot, so a credential stays
+  out of the hash and diff, and a change the provider can't make in place plans as a replacement
+  (`-/+`) when both sides of it are known;
+- a value the snapshot redacted never shows as a diff, and neither does a desired value that
+  reads one (a reference to a redacted output, an input fed `<redacted>`). A resource whose
+  desired values are all known is compared through its props hash: unchanged when it matches,
+  and when it doesn't and no visible prop changed, the plan says which redacted props may have
+  (`~ api_token: <redacted> -> (changed; the snapshot redacts the old value)`). A resource with
+  unknown values (secrets, redacted references) is unchanged unless a visible prop changed;
+- the plan begins with `Snapshot plan: against a redacted state snapshot (stack 'x', workspace
+  'default', serial 7, taken 2026-12-09T10:00:00Z), not the live state. Not authoritative; dam
+  apply refuses it.` and ends with a note naming the serial; `--json` adds
+  `"snapshot":true,"snapshot_serial":7,"snapshot_digest":"sha256:..."` (and `"refreshed":false`).
+
+**Nothing made from a snapshot is applied.** `--out plan.json` writes format
+`dam-plan/v2+snapshot` with a `snapshot` record (serial, lineage, digest); sensitive inputs are
+written as `<redacted>` instead of sealed. `dam policy check --plan` and `dam cost --plan` accept
+it; `dam apply` refuses it, refuses the snapshot itself, and every command but `dam plan` and
+`dam output` refuses `--state-file`. `dam state push` refuses a snapshot. Older dam releases do
+not know the plan format and refuse it too. Plan in the trusted job before applying.
+
+**Stacks that read other stacks' outputs.** Dam has no cross-stack data source: a stack reads
+another's outputs as inputs, from `dam output --dcf` passed as `--vars-file`. `dam output` reads
+snapshots too:
+
+```bash
+dam output --dcf --stack base --state-file base.snapshot.json > base.outputs.dcf
+dam plan app.dcf --state-file app.snapshot.json --vars-file base.outputs.dcf
+```
+
+The document starts with a comment naming the snapshot; outputs it redacted read `<redacted>`,
+and the plan treats an input holding `<redacted>` as unknown (an input typed other than `string`
+fails its type check with that value). Pull a snapshot of each stack whose outputs are read.
+
+**In GitHub Actions.** The trusted workflow (on pushes to `main`, or on a schedule) uploads the
+snapshots as an artifact; the pull request workflow downloads the latest one and plans:
+
+```yaml
+# trusted: has the state credentials (e.g. from dial or repository secrets)
+- run: dam state pull stacks/app/stack.dcf --redact --out snapshots/app.json
+- uses: actions/upload-artifact@v4
+  with: { name: dam-snapshots, path: snapshots/ }
+
+# pull request: permissions { contents: read, actions: read }, no secrets
+- env: { GH_TOKEN: "${{ github.token }}" }
+  run: |
+    run_id="$(gh run list --workflow snapshot.yml --branch main --status success -L 1 --json databaseId -q '.[0].databaseId')"
+    gh run download "$run_id" -n dam-snapshots -D snapshots
+- run: dam plan stacks/app/stack.dcf --state-file snapshots/app.json --refresh=false
+```
+
+The plan shows the serial it was made from; if `main` applied since, the snapshot is stale and
+the plan says so only through that serial. `scripts/smoke_engine_fixes.sh` (section 22) runs the
+whole flow against `tests/mock_s3.py`: it greps the snapshot for every known secret, plans with
+`env -i` (no credentials, `DIAL_ADDR` pointed at the mock so a lookup would be counted), and checks
+that no S3, dial or provider request was made.
+
 ## AEAD-Encrypted Secrets
 
 Store sensitive values encrypted at rest inside the state store and reference them via `${secret.<name>}`:

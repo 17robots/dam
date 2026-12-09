@@ -1,0 +1,866 @@
+// Redacted state snapshots: plans for pull requests without backend access.
+//
+// `dam state pull --redact` (in a trusted job, with the backend's credentials)
+// writes the stack's state as a JSON document in which every sensitive value
+// is replaced by `<redacted>`, with a header naming the stack, workspace,
+// serial (newest run id), lineage (hash of the oldest run) and a digest.
+// `dam plan --state-file` (in an untrusted job, with no credentials) loads it
+// into an in-memory state store and plans from state alone: no backend, no
+// provider, no secret source is contacted. Such a plan is never applied.
+//
+// What is redacted (values already masked as `<sensitive>`/`<ephemeral>` stay):
+//   - props and outputs under a sensitive key: the heuristic plan diffs use
+//     (password, secret, token, api_key, private_key), a resource's
+//     `sensitive = [...]`, and the credential props its provider declares in
+//     `GET /info` (recorded when the pull could start the providers);
+//   - any string equal to a known secret value, or containing one of 8 bytes
+//     or more, wherever it appears: the values found under sensitive keys, the
+//     state's secrets (`dam secret set`) and the real values behind masked
+//     props and ephemeral outputs (when the state's master key can read them);
+//   - the names of ephemeral outputs are kept, with `<redacted>` values, so a
+//     reference to one is known to be redacted rather than missing.
+// The secrets table, rollback snapshots and the lock are left out entirely.
+//
+// The props hash of every row is kept (every plan already prints it): a plan
+// whose desired values are all known can still tell "unchanged" exactly.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+use sq "vendor/sqlite"
+
+pub const StateSnapshotFormat := "dam-state-snapshot/v1"
+/// What a redacted value reads as in a snapshot (and in plans made from one).
+pub const RedactedMarker := "<redacted>"
+
+// A copied secret is recognised when a whole string equals a known secret of
+// at least this many bytes...
+const TaintExactMin: usize = 6
+// ...or contains one of at least this many.
+const TaintSubstringMin: usize = 8
+
+pub struct SnapshotHeader {
+  stack: str,
+  workspace: str,
+  // Where the state came from (`s3://bucket/key`, `postgres state of stack 'x'`, a path).
+  source: str,
+  // The newest run id in the state (`dam history`): 0 for a state with no runs.
+  serial: i64,
+  // Hash of the oldest run recorded in the state: states with the same lineage
+  // share a history.
+  lineage: str,
+  taken_at: i64,
+  dam_version: str,
+  redactions: i64,
+  // Secrets in the state the pull could not decrypt (no master key): copies of
+  // them are only redacted where a key name marks them.
+  unreadable_secrets: i64,
+  digest: str,
+}
+
+pub struct SnapshotProvider {
+  name: str,
+  rules: []ReplaceRule,
+}
+
+pub struct RedactedSnapshot {
+  header: SnapshotHeader,
+  // Providers' `GET /info` rules (credential props, replacements) at pull time.
+  providers: []SnapshotProvider,
+  resources: []ResourceState,
+  outputs: []OutputState,
+  runs: []RunRecord,
+  ok: bool,
+  error: str,
+}
+
+struct EphemeralKeys {
+  address: str,
+  keys: []str,
+}
+
+struct RedactCtx {
+  arena: *mem.Arena,
+  taint: array.Array<str>,
+  count: i64,
+}
+
+/// Whether `s` holds a value dam already masks or a snapshot redacted.
+pub fn has_mask_marker(s: []const u8) bool {
+  return bytes.contains(s, RedactedMarker) || bytes.contains(s, "<sensitive>") || bytes.contains(s, "<ephemeral>")
+}
+
+// A value a plan could not know: masked, redacted, or unknown before apply.
+fn is_unknownish_text(s: []const u8) bool {
+  return has_mask_marker(s) || bytes.contains(s, UnknownMarker) || bytes.contains(s, "<known after")
+}
+
+/// Whether any scalar in `v` holds the redaction marker.
+pub fn value_has_redaction(v: *const dcf.Value) bool {
+  if v == nil { return false }
+  k := dcf.kind(v)
+  if k == .Table || k == .List {
+    c := v.first
+    for c != nil {
+      if value_has_redaction(c) { return true }
+      c = c.next
+    }
+    return false
+  }
+  if k == .String { return bytes.contains(v.text, RedactedMarker) }
+  return false
+}
+
+fn add_taint(ctx: *RedactCtx, s: str) {
+  if s.len < TaintExactMin || has_mask_marker(s) { return }
+  for t in ctx.taint.items {
+    if bytes.equal(t, s) { return }
+  }
+  array.push(&ctx.taint, s)
+}
+
+fn is_tainted(ctx: *const RedactCtx, s: []const u8) bool {
+  for t in ctx.taint.items {
+    if bytes.equal(s, t) { return true }
+    if t.len >= TaintSubstringMin && bytes.contains(s, t) { return true }
+  }
+  return false
+}
+
+fn snap_key_path(arena: *mem.Arena, prefix: str, key: str) str {
+  if prefix.len == 0 { return key }
+  return strings.format(arena, "{}.{}", prefix, key)
+}
+
+// Every string leaf of `v` becomes a known secret.
+fn taint_all_leaves(ctx: *RedactCtx, v: *const dcf.Value) {
+  if v == nil { return }
+  k := dcf.kind(v)
+  if k == .Table || k == .List {
+    c := v.first
+    for c != nil {
+      taint_all_leaves(ctx, c)
+      c = c.next
+    }
+    return
+  }
+  if k == .String { add_taint(ctx, v.text) }
+}
+
+// Pass 1: the string values under sensitive keys are known secrets.
+fn collect_sensitive_leaves(ctx: *RedactCtx, v: *const dcf.Value, prefix: str, extra: []const str, under: bool) {
+  if v == nil { return }
+  k := dcf.kind(v)
+  if k == .Table {
+    c := v.first
+    for c != nil {
+      path := snap_key_path(ctx.arena, prefix, c.key)
+      sens := under || is_sensitive_key(c.key, extra) || is_sensitive_key(path, extra)
+      collect_sensitive_leaves(ctx, c, path, extra, sens)
+      c = c.next
+    }
+    return
+  }
+  if k == .List {
+    c := v.first
+    for c != nil {
+      collect_sensitive_leaves(ctx, c, prefix, extra, under)
+      c = c.next
+    }
+    return
+  }
+  if under && k == .String { add_taint(ctx, v.text) }
+}
+
+// The leaves of `full` (real values) that differ from the same path in
+// `stored` (the masked copy in state) are known secrets.
+fn collect_unmasked_leaves(ctx: *RedactCtx, full: *const dcf.Value, stored: *const dcf.Value) {
+  if full == nil { return }
+  k := dcf.kind(full)
+  if k == .Table {
+    c := full.first
+    for c != nil {
+      sv: *const dcf.Value = nil
+      if stored != nil && dcf.kind(stored) == .Table { sv = dcf.get(stored, c.key) }
+      if sv == nil || dcf.is_missing(sv) {
+        taint_all_leaves(ctx, c)
+      } else {
+        collect_unmasked_leaves(ctx, c, sv)
+      }
+      c = c.next
+    }
+    return
+  }
+  if k == .List {
+    if stored == nil || !bytes.equal(format_inline_val(ctx.arena, full), format_inline_val(ctx.arena, stored)) {
+      taint_all_leaves(ctx, full)
+    }
+    return
+  }
+  if k == .String {
+    if stored == nil || dcf.kind(stored) != .String || !bytes.equal(stored.text, full.text) { add_taint(ctx, full.text) }
+  }
+}
+
+// Pass 2: a copy of `v` with sensitive keys and known secrets redacted.
+fn redact_tree(ctx: *RedactCtx, v: *const dcf.Value, prefix: str, extra: []const str, under: bool) *dcf.Value {
+  k := dcf.kind(v)
+  if k == .Table {
+    out := make_table_val(ctx.arena)
+    c := v.first
+    for c != nil {
+      path := snap_key_path(ctx.arena, prefix, c.key)
+      sens := under || is_sensitive_key(c.key, extra) || is_sensitive_key(path, extra)
+      table_add(out, c.key, redact_tree(ctx, c, path, extra, sens))
+      c = c.next
+    }
+    return out
+  }
+  if k == .List {
+    out := make_list_val(ctx.arena)
+    c := v.first
+    for c != nil {
+      list_add(out, redact_tree(ctx, c, prefix, extra, under))
+      c = c.next
+    }
+    return out
+  }
+  if k == .String {
+    if is_tainted(ctx, v.text) || (under && !is_exact_mask(v.text)) {
+      ctx.count += 1
+      return make_string_val(ctx.arena, RedactedMarker)
+    }
+    return clone_dcf_node(ctx.arena, v)
+  }
+  if under {
+    ctx.count += 1
+    return make_string_val(ctx.arena, RedactedMarker)
+  }
+  return clone_dcf_node(ctx.arena, v)
+}
+
+fn is_exact_mask(s: []const u8) bool {
+  return bytes.equal(s, RedactedMarker) || bytes.equal(s, "<sensitive>") || bytes.equal(s, "<ephemeral>")
+}
+
+// `web[0]` -> `web`, `db#deposed-ab12` -> `db`.
+fn base_address(addr: str) str {
+  for i in 0..addr.len {
+    if addr[i] == '[' || addr[i] == '#' { return addr[..i] }
+  }
+  return addr
+}
+
+// Keys that are sensitive for a state row: the resource's `sensitive = [...]`
+// and its provider's credential props for this kind.
+fn row_sensitive_keys(arena: *mem.Arena, stack: *const StackSpec, r: *const ResourceState) []str {
+  out := array.make_in<str>(arena)
+  spec := find_resource_spec(stack, base_address(r.address))
+  if spec != nil {
+    for s in spec.sensitive { array.push(&out, s) }
+  }
+  for rule in provider_replace_rules(stack, r.provider) {
+    if rule.credential && (bytes.equal(rule.kind, r.kind) || bytes.equal(rule.kind, "*")) { array.push(&out, rule.key) }
+  }
+  return out.items
+}
+
+fn find_row(rows: []const ResourceState, address: str) *const ResourceState {
+  for i in 0..rows.len {
+    if bytes.equal(rows[i].address, address) { return &rows[i] }
+  }
+  return nil
+}
+
+// Redacts one DCF text ("" stays ""); `changed` is set when anything was redacted.
+fn redact_dcf_text(ctx: *RedactCtx, text: str, extra: []const str, under: bool, changed: *bool) *dcf.Value {
+  before := ctx.count
+  v := redact_tree(ctx, parse_stored_dcf(ctx.arena, text), "", extra, under)
+  changed.* = ctx.count != before
+  return v
+}
+
+/// Builds the redacted snapshot of `store` (opened with its own master key,
+/// so the real values behind masked props can be read where possible).
+/// `stack` gives the resources' `sensitive` lists and, once its providers are
+/// started, their credential props.
+pub fn build_redacted_snapshot(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec, workspace: str, source: str) RedactedSnapshot {
+  rows := list_resources(arena, store) catch {
+    return RedactedSnapshot{ ok: false, error: "cannot read the state's resources" }
+  }
+  outs := list_outputs(arena, store, "") catch {
+    return RedactedSnapshot{ ok: false, error: "cannot read the state's outputs" }
+  }
+  runs := list_runs(arena, store, 1000000000) catch {
+    return RedactedSnapshot{ ok: false, error: "cannot read the state's run history" }
+  }
+  ctx := RedactCtx{ arena: arena, taint: array.make_in<str>(arena) }
+
+  // The state's own secrets, and the real values behind masked props and
+  // ephemeral outputs, are known secrets wherever a copy turns up.
+  unreadable: i64 = 0
+  eph := array.make_borrowing<EphemeralKeys>(arena)
+  metas := list_secrets(arena, store) catch []
+  for m in metas {
+    plain := get_secret(arena, store, m.name) catch ""
+    if plain.len == 0 {
+      unreadable += 1
+      continue
+    }
+    if !is_internal_secret_name(m.name) {
+      add_taint(&ctx, plain)
+      continue
+    }
+    rest := m.name[InternalSecretPrefix.len..]
+    if bytes.starts_with(rest, "props:") {
+      row := find_row(rows, rest[6..])
+      stored: *const dcf.Value = nil
+      if row != nil { stored = parse_stored_dcf(arena, row.props_dcf) }
+      collect_unmasked_leaves(&ctx, parse_stored_dcf(arena, plain), stored)
+    } else if bytes.starts_with(rest, "ephemeral:") {
+      ev := parse_stored_dcf(arena, plain)
+      taint_all_leaves(&ctx, ev)
+      keys := array.make_in<str>(arena)
+      if dcf.kind(ev) == .Table {
+        c := ev.first
+        for c != nil {
+          array.push(&keys, c.key)
+          c = c.next
+        }
+      }
+      array.push(&eph, EphemeralKeys{ address: rest[10..], keys: keys.items })
+    } else {
+      add_taint(&ctx, plain)
+    }
+  }
+  for r in rows {
+    extra := row_sensitive_keys(arena, stack, &r)
+    collect_sensitive_leaves(&ctx, parse_stored_dcf(arena, r.props_dcf), "", extra, false)
+    collect_sensitive_leaves(&ctx, parse_stored_dcf(arena, r.outputs_dcf), "", extra, false)
+  }
+  for o in outs {
+    collect_sensitive_leaves(&ctx, parse_stored_dcf(arena, o.value_dcf), "", [], o.sensitive)
+  }
+
+  out_rows := array.make_borrowing<ResourceState>(arena)
+  for r in rows {
+    nr := r
+    extra := row_sensitive_keys(arena, stack, &r)
+    changed := false
+    pv := redact_dcf_text(&ctx, r.props_dcf, extra, false, &changed)
+    if changed { nr.props_dcf = dcf.format_value(arena, pv) }
+    ov := redact_dcf_text(&ctx, r.outputs_dcf, extra, false, &changed)
+    for e in eph.items {
+      if !bytes.equal(e.address, r.address) { continue }
+      for key in e.keys {
+        if dcf.is_missing(dcf.get(ov, key)) {
+          table_add(ov, key, make_string_val(arena, RedactedMarker))
+          changed = true
+        }
+      }
+    }
+    if changed { nr.outputs_dcf = dcf.format_value(arena, ov) }
+    array.push(&out_rows, nr)
+  }
+  out_outs := array.make_borrowing<OutputState>(arena)
+  for o in outs {
+    no := o
+    if o.value_dcf.len > 0 {
+      changed := false
+      vv := redact_dcf_text(&ctx, o.value_dcf, [], o.sensitive, &changed)
+      if changed { no.value_dcf = trim_ascii(dcf.format_value(arena, vv)) }
+    }
+    array.push(&out_outs, no)
+  }
+
+  provs := array.make_borrowing<SnapshotProvider>(arena)
+  for p in stack.providers {
+    if p.replace_rules.len > 0 { array.push(&provs, SnapshotProvider{ name: p.name, rules: p.replace_rules }) }
+  }
+  // Runs oldest first, as `dam history` numbers them.
+  asc := array.make_borrowing<RunRecord>(arena)
+  ri := runs.len
+  for ri > 0 {
+    ri -= 1
+    array.push(&asc, runs[ri])
+  }
+  serial: i64 = 0
+  lineage: str = ""
+  if asc.items.len > 0 {
+    first := asc.items[0]
+    serial = asc.items[asc.items.len - 1].id
+    lineage = short_hash(arena, strings.format(arena, "{}|{}|{}|{}", first.id, first.stack_name, first.action, first.created_at))
+  }
+  return RedactedSnapshot{
+    header: SnapshotHeader{
+      stack: stack.name,
+      workspace: workspace,
+      source: source,
+      serial: serial,
+      lineage: lineage,
+      taken_at: now_unix_secs(),
+      dam_version: dam_version(),
+      redactions: ctx.count,
+      unreadable_secrets: unreadable,
+    },
+    providers: provs.items,
+    resources: out_rows.items,
+    outputs: out_outs.items,
+    runs: asc.items,
+    ok: true,
+  }
+}
+
+fn jb(b: bool) str {
+  if b { return "true" }
+  return "false"
+}
+
+fn rule_json(arena: *mem.Arena, r: *const ReplaceRule) str {
+  return strings.format(
+    arena,
+    "{{\"kind\":{},\"key\":{},\"any_key\":{},\"has_default\":{},\"default\":{},\"has_from\":{},\"from\":{},\"has_to\":{},\"to\":{},\"set_only\":{},\"unordered\":{},\"credential\":{}}}",
+    json.write_string(arena, r.kind),
+    json.write_string(arena, r.key),
+    jb(r.any_key),
+    jb(r.has_default),
+    json.write_string(arena, r.default_val),
+    jb(r.has_from),
+    json.write_string(arena, r.from_val),
+    jb(r.has_to),
+    json.write_string(arena, r.to_val),
+    jb(r.set_only),
+    jb(r.unordered),
+    jb(r.credential),
+  )
+}
+
+// The snapshot's body, one record per line: deterministic, so the digest can
+// be recomputed from the parsed document.
+fn snapshot_body_json(arena: *mem.Arena, snap: *const RedactedSnapshot) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\n\"providers\":[")
+  for i in 0..snap.providers.len {
+    p := &snap.providers[i]
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, strings.format(arena, "\n{{\"name\":{},\"rules\":[", json.write_string(arena, p.name)))
+    for j in 0..p.rules.len {
+      if j > 0 { strings.push(&b, ",") }
+      strings.push(&b, rule_json(arena, &p.rules[j]))
+    }
+    strings.push(&b, "]}")
+  }
+  strings.push(&b, "],\n\"resources\":[")
+  for i in 0..snap.resources.len {
+    r := &snap.resources[i]
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(
+      &b,
+      strings.format(
+        arena,
+        "\n{{\"address\":{},\"kind\":{},\"provider\":{},\"provider_id\":{},\"status\":{},\"stack\":{},\"props_hash\":{},\"updated_at\":{},\"depends_on\":{},\"props_dcf\":{},\"outputs_dcf\":{}}}",
+        json.write_string(arena, r.address),
+        json.write_string(arena, r.kind),
+        json.write_string(arena, r.provider),
+        json.write_string(arena, r.provider_id),
+        json.write_string(arena, r.status),
+        json.write_string(arena, r.stack),
+        json.write_string(arena, r.props_hash),
+        r.updated_at,
+        json.write_string(arena, r.depends_on),
+        json.write_string(arena, r.props_dcf),
+        json.write_string(arena, r.outputs_dcf),
+      ),
+    )
+  }
+  strings.push(&b, "],\n\"outputs\":[")
+  for i in 0..snap.outputs.len {
+    o := &snap.outputs[i]
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(
+      &b,
+      strings.format(
+        arena,
+        "\n{{\"stack\":{},\"name\":{},\"sensitive\":{},\"updated_at\":{},\"value_dcf\":{}}}",
+        json.write_string(arena, o.stack),
+        json.write_string(arena, o.name),
+        jb(o.sensitive),
+        o.updated_at,
+        json.write_string(arena, o.value_dcf),
+      ),
+    )
+  }
+  strings.push(&b, "],\n\"runs\":[")
+  for i in 0..snap.runs.len {
+    r := &snap.runs[i]
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(
+      &b,
+      strings.format(
+        arena,
+        "\n{{\"id\":{},\"stack\":{},\"action\":{},\"created_at\":{},\"summary\":{}}}",
+        r.id,
+        json.write_string(arena, r.stack_name),
+        json.write_string(arena, r.action),
+        r.created_at,
+        json.write_string(arena, r.summary),
+      ),
+    )
+  }
+  strings.push(&b, "]\n}")
+  return strings.bytes(&b)
+}
+
+// The digest binds the identifying header fields to the body.
+fn snapshot_digest(arena: *mem.Arena, h: *const SnapshotHeader, body: str) str {
+  input := strings.format(
+    arena,
+    "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+    StateSnapshotFormat,
+    h.stack,
+    h.workspace,
+    h.source,
+    h.serial,
+    h.lineage,
+    h.taken_at,
+    h.redactions,
+    h.unreadable_secrets,
+    body,
+  )
+  return strings.format(arena, "sha256:{}", sha256_hex(arena, input))
+}
+
+/// The snapshot as the JSON document `dam state pull --redact` writes; sets
+/// `snap.header.digest`.
+pub fn format_redacted_snapshot(arena: *mem.Arena, snap: *RedactedSnapshot) str {
+  body := snapshot_body_json(arena, snap)
+  snap.header.digest = snapshot_digest(arena, &snap.header, body)
+  h := &snap.header
+  return strings.format(
+    arena,
+    "{{\"format\":{},\"redacted\":true,\"note\":{},\n\"stack\":{},\"workspace\":{},\"source\":{},\"serial\":{},\"lineage\":{},\"taken_at\":{},\"dam_version\":{},\"redactions\":{},\"unreadable_secrets\":{},\n\"digest\":{},\n\"body\":{}}}\n",
+    json.write_string(arena, StateSnapshotFormat),
+    json.write_string(arena, "redacted dam state snapshot for `dam plan --state-file`: sensitive values read <redacted>; it is not a state file and nothing made from it can be applied"),
+    json.write_string(arena, h.stack),
+    json.write_string(arena, h.workspace),
+    json.write_string(arena, h.source),
+    h.serial,
+    json.write_string(arena, h.lineage),
+    h.taken_at,
+    json.write_string(arena, h.dam_version),
+    h.redactions,
+    h.unreadable_secrets,
+    json.write_string(arena, h.digest),
+    body,
+  )
+}
+
+fn snap_fail(arena: *mem.Arena, msg: str) RedactedSnapshot {
+  return RedactedSnapshot{ ok: false, error: strings.clone(arena, msg) }
+}
+
+fn jstr(v: *const json.Value, key: str) str {
+  return json.get<str>(v, key) catch ""
+}
+
+fn ji64(v: *const json.Value, key: str) i64 {
+  return json.get<i64>(v, key) catch 0
+}
+
+fn jbool(v: *const json.Value, key: str) bool {
+  return json.get<bool>(v, key) catch false
+}
+
+/// Parses and verifies a snapshot document (format, redaction flag, digest).
+pub fn parse_redacted_snapshot(arena: *mem.Arena, text: []const u8) RedactedSnapshot {
+  parsed := json.parse(arena, text) catch {
+    return snap_fail(arena, "not a JSON document (a redacted snapshot is written by `dam state pull --redact`)")
+  }
+  if !json.is_object(parsed) { return snap_fail(arena, "not a dam state snapshot") }
+  fmt := jstr(parsed, "format")
+  if !bytes.equal(fmt, StateSnapshotFormat) {
+    return snap_fail(arena, strings.format(arena, "not a dam state snapshot (format '{}', expected {})", fmt, StateSnapshotFormat))
+  }
+  if !jbool(parsed, "redacted") { return snap_fail(arena, "the snapshot is not marked redacted") }
+  snap := RedactedSnapshot{
+    header: SnapshotHeader{
+      stack: jstr(parsed, "stack"),
+      workspace: jstr(parsed, "workspace"),
+      source: jstr(parsed, "source"),
+      serial: ji64(parsed, "serial"),
+      lineage: jstr(parsed, "lineage"),
+      taken_at: ji64(parsed, "taken_at"),
+      dam_version: jstr(parsed, "dam_version"),
+      redactions: ji64(parsed, "redactions"),
+      unreadable_secrets: ji64(parsed, "unreadable_secrets"),
+      digest: jstr(parsed, "digest"),
+    },
+    ok: true,
+  }
+  body := json.object_get(parsed, "body")
+  if !json.is_object(body) { return snap_fail(arena, "the snapshot has no body") }
+
+  provs := array.make_borrowing<SnapshotProvider>(arena)
+  pa := json.object_get(body, "providers")
+  if json.is_array(pa) {
+    it := pa.first
+    for it != nil {
+      rules := array.make_borrowing<ReplaceRule>(arena)
+      ra := json.object_get(it, "rules")
+      if json.is_array(ra) {
+        rv := ra.first
+        for rv != nil {
+          array.push(&rules, ReplaceRule{
+            kind: jstr(rv, "kind"),
+            key: jstr(rv, "key"),
+            any_key: jbool(rv, "any_key"),
+            has_default: jbool(rv, "has_default"),
+            default_val: jstr(rv, "default"),
+            has_from: jbool(rv, "has_from"),
+            from_val: jstr(rv, "from"),
+            has_to: jbool(rv, "has_to"),
+            to_val: jstr(rv, "to"),
+            set_only: jbool(rv, "set_only"),
+            unordered: jbool(rv, "unordered"),
+            credential: jbool(rv, "credential"),
+          })
+          rv = rv.next
+        }
+      }
+      array.push(&provs, SnapshotProvider{ name: jstr(it, "name"), rules: rules.items })
+      it = it.next
+    }
+  }
+  rows := array.make_borrowing<ResourceState>(arena)
+  rsa := json.object_get(body, "resources")
+  if json.is_array(rsa) {
+    it := rsa.first
+    for it != nil {
+      array.push(&rows, ResourceState{
+        address: jstr(it, "address"),
+        kind: jstr(it, "kind"),
+        provider: jstr(it, "provider"),
+        provider_id: jstr(it, "provider_id"),
+        status: jstr(it, "status"),
+        stack: jstr(it, "stack"),
+        props_hash: jstr(it, "props_hash"),
+        updated_at: ji64(it, "updated_at"),
+        depends_on: jstr(it, "depends_on"),
+        props_dcf: jstr(it, "props_dcf"),
+        outputs_dcf: jstr(it, "outputs_dcf"),
+      })
+      it = it.next
+    }
+  }
+  outs := array.make_borrowing<OutputState>(arena)
+  oa := json.object_get(body, "outputs")
+  if json.is_array(oa) {
+    it := oa.first
+    for it != nil {
+      array.push(&outs, OutputState{
+        stack: jstr(it, "stack"),
+        name: jstr(it, "name"),
+        sensitive: jbool(it, "sensitive"),
+        updated_at: ji64(it, "updated_at"),
+        value_dcf: jstr(it, "value_dcf"),
+      })
+      it = it.next
+    }
+  }
+  runs := array.make_borrowing<RunRecord>(arena)
+  rna := json.object_get(body, "runs")
+  if json.is_array(rna) {
+    it := rna.first
+    for it != nil {
+      array.push(&runs, RunRecord{
+        id: ji64(it, "id"),
+        stack_name: jstr(it, "stack"),
+        action: jstr(it, "action"),
+        created_at: ji64(it, "created_at"),
+        summary: jstr(it, "summary"),
+      })
+      it = it.next
+    }
+  }
+  snap.providers = provs.items
+  snap.resources = rows.items
+  snap.outputs = outs.items
+  snap.runs = runs.items
+  want := snapshot_digest(arena, &snap.header, snapshot_body_json(arena, &snap))
+  if !bytes.equal(want, snap.header.digest) {
+    return snap_fail(arena, "digest mismatch: the snapshot was changed or truncated after `dam state pull --redact` wrote it")
+  }
+  return snap
+}
+
+/// Reads and verifies the snapshot at `path`.
+pub fn load_redacted_snapshot(arena: *mem.Arena, path: str) RedactedSnapshot {
+  raw := fs.read_all(arena, path, 256 * mem.MiB) catch {
+    return snap_fail(arena, strings.format(arena, "cannot read state snapshot '{}'", path))
+  }
+  snap := parse_redacted_snapshot(arena, raw)
+  if !snap.ok { snap.error = strings.format(arena, "state snapshot '{}': {}", path, snap.error) }
+  return snap
+}
+
+/// Whether the file at `path` is a redacted state snapshot (by its format field).
+pub fn is_redacted_snapshot_file(path: str) bool {
+  f := fs.open(path) catch { return false }
+  defer fs.close(&f)
+  buf: [64]u8
+  n := fs.read(&f, buf[..]) catch { return false }
+  return bytes.starts_with(buf[..n], "{\"format\":\"dam-state-snapshot/")
+}
+
+fn exec_text(store: *const StateStore, sql: str, args: []const str, ints: []const i64) !io.IoErr {
+  prep := try sq.prepare(store.db, sql)
+  defer sq.finalize(&prep.statement)
+  n: usize = 1
+  for a in args {
+    try sq.bind_text(&prep.statement, n, a)
+    n += 1
+  }
+  for v in ints {
+    try sq.bind_i64(&prep.statement, n, v)
+    n += 1
+  }
+  _ = try sq.step(&prep.statement)
+}
+
+fn fill_snapshot_store(store: *const StateStore, snap: *const RedactedSnapshot) !io.IoErr {
+  for r in snap.resources { try put_resource(store, &r) }
+  for o in snap.outputs {
+    sens: i64 = 0
+    if o.sensitive { sens = 1 }
+    t: [3]str = [o.stack, o.name, o.value_dcf]
+    nums: [2]i64 = [sens, o.updated_at]
+    try exec_text(store, "INSERT OR REPLACE INTO stack_outputs (stack, name, value_dcf, sensitive, updated_at) VALUES (?, ?, ?, ?, ?)", t[..], nums[..])
+  }
+  for r in snap.runs {
+    t: [3]str = [r.stack_name, r.action, r.summary]
+    nums: [2]i64 = [r.created_at, r.id]
+    try exec_text(store, "INSERT OR REPLACE INTO runs (stack_name, action, summary, created_at, id) VALUES (?, ?, ?, ?, ?)", t[..], nums[..])
+  }
+}
+
+/// An in-memory state store holding the snapshot's rows, outputs and runs
+/// (no secrets: every `${secret.*}` and masked value is unknown to it).
+pub fn open_snapshot_store(arena: *mem.Arena, snap: *const RedactedSnapshot) StateStore!io.IoErr {
+  store := try open_sqlite_store(arena, ":memory:")
+  fill_snapshot_store(&store, snap) catch {
+    close_store(&store)
+    fail .InvalidInput
+  }
+  return store
+}
+
+/// Gives the stack's providers the `GET /info` rules recorded in the snapshot,
+/// so credential props stay out of hashes and diffs without starting them.
+pub fn use_snapshot_provider_rules(stack: *StackSpec, snap: *const RedactedSnapshot) {
+  for i in 0..stack.providers.len {
+    for p in snap.providers {
+      if bytes.equal(p.name, stack.providers[i].name) { stack.providers[i].replace_rules = p.rules }
+    }
+  }
+}
+
+fn two_digits(arena: *mem.Arena, n: i64) str {
+  if n < 10 { return strings.format(arena, "0{}", n) }
+  return strings.format(arena, "{}", n)
+}
+
+/// `secs` (Unix time) as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn format_utc_time(arena: *mem.Arena, secs: i64) str {
+  if secs < 0 { return strings.format(arena, "{}", secs) }
+  days := secs / 86400
+  rem := secs % 86400
+  // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+  z := days + 719468
+  era := z / 146097
+  doe := z - era * 146097
+  yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y := yoe + era * 400
+  doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp := (5 * doy + 2) / 153
+  d := doy - (153 * mp + 2) / 5 + 1
+  m := mp + 3
+  if mp >= 10 { m = mp - 9 }
+  if m <= 2 { y += 1 }
+  return strings.format(
+    arena,
+    "{}-{}-{}T{}:{}:{}Z",
+    y,
+    two_digits(arena, m),
+    two_digits(arena, d),
+    two_digits(arena, rem / 3600),
+    two_digits(arena, (rem % 3600) / 60),
+    two_digits(arena, rem % 60),
+  )
+}
+
+/// "stack 'x', workspace 'default', serial 7, taken 2026-12-09T10:00:00Z".
+pub fn snapshot_label(arena: *mem.Arena, h: *const SnapshotHeader) str {
+  return strings.format(arena, "stack '{}', workspace '{}', serial {}, taken {}", h.stack, h.workspace, h.serial, format_utc_time(arena, h.taken_at))
+}
+
+pub struct SnapshotDiffView {
+  // The desired props with every value that can't be compared against the
+  // snapshot replaced by the snapshot's value, so it shows no diff.
+  value: *const dcf.Value,
+  // Paths whose snapshot value is redacted.
+  redacted_paths: []str,
+}
+
+fn align_for_diff(arena: *mem.Arena, old: *const dcf.Value, new: *const dcf.Value, prefix: str, paths: *array.Array<str>) *dcf.Value {
+  if dcf.kind(old) == .Table && dcf.kind(new) == .Table {
+    out := make_table_val(arena)
+    c := new.first
+    for c != nil {
+      oc := dcf.get(old, c.key)
+      if dcf.is_missing(oc) {
+        table_add(out, c.key, clone_dcf_node(arena, c))
+      } else {
+        table_add(out, c.key, align_for_diff(arena, oc, c, snap_key_path(arena, prefix, c.key), paths))
+      }
+      c = c.next
+    }
+    return out
+  }
+  old_s := format_inline_val(arena, old)
+  new_s := format_inline_val(arena, new)
+  if bytes.contains(old_s, RedactedMarker) { array.push(paths, prefix) }
+  if bytes.equal(old_s, new_s) { return clone_dcf_node(arena, new) }
+  // The snapshot's value is redacted, or the desired one depends on a value
+  // the snapshot redacted: neither side can be compared.
+  if bytes.contains(old_s, RedactedMarker) || bytes.contains(new_s, RedactedMarker) { return clone_dcf_node(arena, old) }
+  // A masked value against one dam can't know without credentials.
+  if has_mask_marker(old_s) && is_unknownish_text(new_s) { return clone_dcf_node(arena, old) }
+  return clone_dcf_node(arena, new)
+}
+
+/// The desired props `new` as a snapshot plan diffs them against the
+/// snapshot's props `old_text`: values neither side can compare (redacted, or
+/// masked against unknown) show no change.
+pub fn snapshot_diff_view(arena: *mem.Arena, old_text: str, new: *const dcf.Value) SnapshotDiffView {
+  paths := array.make_in<str>(arena)
+  v := align_for_diff(arena, parse_stored_dcf(arena, old_text), new, "", &paths)
+  return SnapshotDiffView{ value: v, redacted_paths: paths.items }
+}
+
+/// Top-level keys of `keys` whose old or new value a snapshot plan can't know.
+pub fn snapshot_comparable_keys(arena: *mem.Arena, keys: []const str, old: *const dcf.Value, new: *const dcf.Value) []str {
+  out := array.make_in<str>(arena)
+  for k in keys {
+    ov := dcf.get(old, k)
+    nv := dcf.get(new, k)
+    if !dcf.is_missing(ov) && is_unknownish_text(format_inline_val(arena, ov)) { continue }
+    if !dcf.is_missing(nv) && is_unknownish_text(format_inline_val(arena, nv)) { continue }
+    array.push(&out, k)
+  }
+  return out.items
+}

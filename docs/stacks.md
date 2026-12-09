@@ -246,6 +246,8 @@ request can show a plan without cloud credentials:
   `Note: not refreshed (--refresh=false) ...`; `--json` reports `"refreshed":false`.
 
 The state backend is still read (an S3 or PostgreSQL backend needs its own credentials).
+To plan with no backend access at all, plan against a redacted snapshot of the state with
+`--state-file` (see [State](state.md#plans-in-pull-requests-redacted-state-snapshots)).
 
 `dam plan --refresh=false --out plan.json` writes a plan of format `dam-plan/v2+unrefreshed`
 with `"refreshed": false`. `dam policy check --plan` and `dam cost --plan` accept it, but

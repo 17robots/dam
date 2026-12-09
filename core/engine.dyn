@@ -54,6 +54,9 @@ pub struct StackPlan {
   has_changes: bool,
   // Made with --refresh=false: diffed against state only, never applied.
   unrefreshed: bool,
+  // Made with --state-file: against a redacted snapshot, never applied.
+  from_snapshot: bool,
+  snapshot: SnapshotHeader,
   ok: bool,
   error: str,
 }
@@ -96,6 +99,11 @@ pub struct EngineOptions {
   // provider or data-source reads, and secrets dam can't resolve are unknown
   // instead of an error. The plan is marked unrefreshed; apply refuses it.
   no_refresh: bool,
+  // `dam plan --state-file`: `store` holds a redacted snapshot (implies
+  // no_refresh). Every secret is unknown, and values the snapshot redacted are
+  // compared only through the props hash.
+  from_snapshot: bool,
+  snapshot: SnapshotHeader,
 }
 
 fn str_in_slice(list: []const str, needle: str) bool {
@@ -927,6 +935,7 @@ pub fn plan_stack_opts(
 
     secrets_mode := SecretsRequired
     if opts.no_refresh { secrets_mode = SecretsOrUnknown }
+    if opts.from_snapshot { secrets_mode = SecretsUnknown }
     eval_real := eval_value_mode(arena, spec.props, in_res.inputs, live_outs.items, store, true, false, secrets_mode)
     if !eval_real.ok {
       return StackPlan{ stack_name: stack.name, ok: false, error: strings.format(arena, "resource '{}': {}", addr, eval_real.error) }
@@ -937,6 +946,9 @@ pub fn plan_stack_opts(
       // Ignored keys keep their previous REAL values (the state snapshot may hold `<sensitive>`).
       effective_val = apply_ignore_changes(arena, eval_real.value, prev_full_props(arena, store, prev), spec.lifecycle.ignore_changes)
     }
+    // A value read from what a snapshot redacted (an output, an ignored key,
+    // or an input fed from a snapshot's `dam output --dcf`) is not known.
+    if opts.from_snapshot && (value_has_redaction(eval_real.value) || value_has_redaction(effective_val)) { eval_real.has_unknown = true }
     prules := provider_replace_rules(stack, spec.provider_name)
     desired_hash := desired_props_hash(arena, prules, spec, effective_val, prev)
     forced_replace := prev != nil && targeted(opts.replace, addr)
@@ -1032,7 +1044,16 @@ pub fn plan_stack_opts(
       // From state alone: no read, so no drift and no provider replace rules.
       // A secret dam could not resolve is unknown; with the redacted diff
       // showing no change, the resource counts as unchanged.
-      nr_diffs := compute_prop_diffs(arena, prev.props_dcf, props_for_diff, spec.sensitive)
+      // From a snapshot, values it redacted are not compared (only the props
+      // hash can tell they changed), and the replace rules it recorded apply.
+      nr_new := props_for_diff
+      redacted_paths: []str
+      if opts.from_snapshot {
+        view := snapshot_diff_view(arena, prev_for_diff, props_for_diff)
+        nr_new = view.value
+        redacted_paths = view.redacted_paths
+      }
+      nr_diffs := compute_prop_diffs(arena, prev_for_diff, nr_new, spec.sensitive)
       same_kind := bytes.equal(prev.kind, spec.kind)
       if same_kind && bytes.equal(prev.props_hash, desired_hash) {
         unchanged += 1
@@ -1047,22 +1068,51 @@ pub fn plan_stack_opts(
         })
       } else if same_kind && nr_diffs.len == 0 && eval_real.has_unknown {
         unchanged += 1
+        nr_note: str = "values dam could not resolve without credentials not compared"
+        if opts.from_snapshot { nr_note = "values redacted in the snapshot or unknown without credentials not compared" }
         array.push(&items, ResourcePlanItem{
           kind: .Unchanged,
           address: addr,
           resource_kind: spec.kind,
-          summary: strings.format(arena, "unchanged ({}; values dam could not resolve without credentials not compared)", prev.props_hash),
+          summary: strings.format(arena, "unchanged ({}; {})", prev.props_hash, nr_note),
           old_hash: prev.props_hash,
           new_hash: desired_hash,
           has_sensitive: eval_real.has_sensitive,
         })
       } else {
+        // Every desired value is known and the hash differs, yet the visible
+        // props match: what changed is a value the snapshot redacted.
+        if same_kind && nr_diffs.len == 0 && redacted_paths.len > 0 {
+          one := mem.push_array<str>(arena, 1)
+          one[0] = strings.format(arena, "~ {}: {} -> (changed; the snapshot redacts the old value)", join_paths(arena, redacted_paths), RedactedMarker)
+          nr_diffs = one
+        }
+        summary := strings.format(arena, "update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash)
+        is_replace := false
+        if opts.from_snapshot && same_kind {
+          rk := replacement_keys(arena, prules, spec.kind, parse_stored_dcf(arena, prev.props_dcf), row.effective_val, false, [], spec.lifecycle.ignore_changes)
+          rk = snapshot_comparable_keys(arena, rk, parse_stored_dcf(arena, prev.props_dcf), row.effective_val)
+          if rk.len > 0 {
+            note := replacement_note(arena, rk)
+            if spec.lifecycle.prevent_destroy {
+              return StackPlan{
+                stack_name: stack.name,
+                ok: false,
+                error: strings.format(arena, "refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note),
+              }
+            }
+            if spec.lifecycle.create_before_destroy { note = strings.format(arena, "{}; create_before_destroy", note) }
+            summary = strings.format(arena, "replace {} ({})", spec.kind, note)
+            is_replace = true
+          }
+        }
         updates += 1
         array.push(&items, ResourcePlanItem{
           kind: .Update,
           address: addr,
           resource_kind: spec.kind,
-          summary: strings.format(arena, "update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash),
+          summary: summary,
+          replace: is_replace,
           diffs: nr_diffs,
           old_hash: prev.props_hash,
           new_hash: desired_hash,
@@ -1217,8 +1267,19 @@ pub fn plan_stack_opts(
     foreign: split.foreign.len + kept_legacy,
     has_changes: (creates + updates + moves + drifts + destroys) > 0,
     unrefreshed: opts.no_refresh,
+    from_snapshot: opts.from_snapshot,
+    snapshot: opts.snapshot,
     ok: true,
   }
+}
+
+fn join_paths(arena: *mem.Arena, paths: []const str) str {
+  b := strings.Builder{ arena: arena }
+  for i in 0..paths.len {
+    if i > 0 { strings.push(&b, ", ") }
+    strings.push(&b, paths[i])
+  }
+  return strings.bytes(&b)
 }
 
 fn use_ansi_color(arena: *mem.Arena) bool {
@@ -1249,6 +1310,9 @@ pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
 
   b := strings.Builder{ arena: arena }
   strings.push(&b, strings.format(arena, "Stack: {}\n", plan.stack_name))
+  if plan.from_snapshot {
+    strings.push(&b, strings.format(arena, "Snapshot plan: against a redacted state snapshot ({}), not the live state. Not authoritative; dam apply refuses it.\n", snapshot_label(arena, &plan.snapshot)))
+  }
   for item in plan.items {
     sym: str = "="
     col: str = c_dim
@@ -1318,7 +1382,9 @@ pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
     ),
     )
   }
-  if plan.unrefreshed {
+  if plan.from_snapshot {
+    strings.push(&b, strings.format(arena, "Note: snapshot plan from serial {} (--state-file): no backend, provider or secret store was read; drift, and changes to values the snapshot redacted or dam can't know without credentials, may not show. Plan in a trusted job before applying.\n", plan.snapshot.serial))
+  } else if plan.unrefreshed {
     strings.push(&b, "Note: not refreshed (--refresh=false): diffed against state only, with no provider reads, so drift and provider-side replacements are not shown. This plan can't be applied.\n")
   }
   if plan.foreign > 0 {

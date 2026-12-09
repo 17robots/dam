@@ -1,0 +1,306 @@
+// Redacted state snapshots (`dam state pull --redact`, `dam plan --state-file`):
+// no secret value survives redaction, the document round-trips and is
+// tamper-evident, and a plan against it shows config changes but never a
+// diff for a value the snapshot redacted.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+
+// Every value here must be gone from a snapshot.
+const SnapSecrets: [9]str = [
+  "k3y-literal-v4lue",
+  "n3sted-pass-word",
+  "real-s3cret-tok",
+  "eph-v4lue-12345",
+  "user-s3cret-val",
+  "cred-v4lue-xyz",
+  "out-tok3n-v4lue",
+  "out-pw-literal",
+  "lic-v4lue-9999",
+]
+
+fn snap_expect_clean(arena: *mem.Arena, text: str) {
+  for s in SnapSecrets {
+    testing.expect(!bytes.contains(text, s), strings.format(arena, "secret '{}' survived redaction:\n{}", s, text))
+  }
+}
+
+fn snap_row(arena: *mem.Arena, address: str, kind: str, props: str, outputs: str) ResourceState {
+  return ResourceState{
+    address: address,
+    kind: kind,
+    provider: "cloud",
+    provider_id: strings.format(arena, "{}-id", address),
+    props_dcf: props,
+    props_hash: "0123456789abcdef",
+    outputs_dcf: outputs,
+    status: "ready",
+    updated_at: 1700000000,
+    stack: "snap",
+  }
+}
+
+const SnapStackSrc: str = "name = snap\nproviders = [\n  { kind = http, name = cloud, endpoint = \"http://127.0.0.1:9\" }\n]\nresources {\n  vm {\n    kind = cloud.vm\n    size = small\n  }\n  lic {\n    kind = cloud.license\n    sensitive = [license]\n    seats = 3\n  }\n}\n"
+
+fn test_redacted_snapshot_holds_no_secret() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  loaded := parse_stack_source(arena, SnapStackSrc, "snap.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  stack := loaded.stack
+  // The provider declared `auth` a credential of cloud.vm (GET /info).
+  rules: [1]ReplaceRule = [ReplaceRule{ kind: "cloud.vm", key: "auth", credential: true }]
+  stack.providers[0].replace_rules = rules[..]
+
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  rows: [6]ResourceState = [
+    // Sensitive key names (also nested), a credential, and a copy of a key's value.
+    snap_row(arena, "vm", "cloud.vm", "size = small\napi_key = \"k3y-literal-v4lue\"\nauth = \"cred-v4lue-xyz\"\nnested {\n  password = \"n3sted-pass-word\"\n}\nnote = \"copy of k3y-literal-v4lue here\"\n", "id = vm-1\nadmin_token = \"out-tok3n-v4lue\"\n"),
+    // Masked in state; the real values sit in the internal props copy.
+    snap_row(arena, "app", "cloud.vm", "token = \"<sensitive>\"\nuser_data = \"boot <ephemeral>\"\n", "id = app-1\n"),
+    snap_row(arena, "key", "cloud.secret", "name = k\n", "id = key-1\n"),
+    // Copies of a masked value and of a user secret, as whole value and inside one.
+    snap_row(arena, "copy", "cloud.vm", "ref_copy = \"real-s3cret-tok\"\nconn = \"postgres://u:user-s3cret-val@h/db\"\n", "id = copy-1\n"),
+    snap_row(arena, "lic", "cloud.license", "license = \"lic-v4lue-9999\"\nseats = 3\n", "id = lic-1\n"),
+    snap_row(arena, "web[0]", "cloud.vm", "size = small\nshort = abc\n", "id = web-0\n"),
+  ]
+  for r in rows {
+    put_resource(&store, &r) catch { testing.expect(false, "put_resource failed") }
+  }
+  put_internal_secret(arena, &store, "props", "app", "token = \"real-s3cret-tok\"\nuser_data = \"boot eph-v4lue-12345\"\n") catch { testing.expect(false, "put props") }
+  put_internal_secret(arena, &store, "ephemeral", "key", "token = \"eph-v4lue-12345\"\n") catch { testing.expect(false, "put eph") }
+  put_secret(arena, &store, "db", "user-s3cret-val") catch { testing.expect(false, "put secret") }
+  put_output(&store, "snap", "vm_id", "vm_id = vm-1", false) catch {}
+  put_output(&store, "snap", "db_password", "db_password = \"out-pw-literal\"", false) catch {}
+  put_output(&store, "snap", "pw", "pw = \"<sensitive>\"", true) catch {}
+  _ = record_run(&store, "snap", "apply", "created=6") catch 0
+  _ = record_run(&store, "snap", "apply", "updated=1") catch 0
+
+  snap := build_redacted_snapshot(arena, &store, &stack, "default", "s3://b/k")
+  testing.expect(snap.ok, snap.error)
+  text := format_redacted_snapshot(arena, &snap)
+  snap_expect_clean(arena, text)
+  testing.expect(bytes.starts_with(text, "{\"format\":\"dam-state-snapshot/v1\",\"redacted\":true"), text)
+  testing.expect(snap.header.serial == 2 && snap.header.lineage.len == 16 && snap.header.unreadable_secrets == 0, strings.format(arena, "header: serial {} lineage '{}'", snap.header.serial, snap.header.lineage))
+  testing.expect(bytes.starts_with(snap.header.digest, "sha256:"), snap.header.digest)
+  // Masks dam already wrote stay; plain values stay; short values are not matched as copies.
+  testing.expect(bytes.contains(text, "user_data = \\\"boot <ephemeral>\\\""), text)
+  testing.expect(bytes.contains(text, "size = small") && bytes.contains(text, "short = abc") && bytes.contains(text, "seats = 3"), text)
+  // An ephemeral output keeps its name, redacted, so a reference to it reads as redacted.
+  testing.expect(bytes.contains(text, "id = key-1\\ntoken = \\\"<redacted>\\\""), text)
+  testing.expect(bytes.contains(text, "\"credential\":true"), "credential rules are recorded")
+
+  back := parse_redacted_snapshot(arena, text)
+  testing.expect(back.ok, back.error)
+  testing.expect(back.resources.len == 6 && back.outputs.len == 3 && back.runs.len == 2 && back.providers.len == 1, "round trip")
+  testing.expect(back.runs[0].id == 1 && back.runs[1].id == 2, "runs oldest first")
+  testing.expect(bytes.equal(back.header.digest, snap.header.digest) && bytes.equal(back.header.stack, "snap"), back.header.digest)
+  testing.expect(back.providers[0].rules[0].credential && bytes.equal(back.providers[0].rules[0].key, "auth"), "rules round trip")
+
+  // Any edit breaks the digest, header fields included.
+  for edit in ["\"serial\":2", "size = small"] {
+    i: usize = 0
+    for i + edit.len <= text.len && !bytes.equal(text[i..i + edit.len], edit) { i += 1 }
+    testing.expect(i + edit.len <= text.len, edit)
+    changed := strings.format(arena, "{}{}3{}", text[..i], edit[..edit.len - 1], text[i + edit.len..])
+    bad := parse_redacted_snapshot(arena, changed)
+    testing.expect(!bad.ok && bytes.contains(bad.error, "digest mismatch"), strings.format(arena, "edit of '{}': {}", edit, bad.error))
+  }
+  testing.expect(!parse_redacted_snapshot(arena, "{\"format\":\"dam-plan/v2\"}").ok, "a plan file is not a snapshot")
+  testing.expect(!parse_redacted_snapshot(arena, "not json").ok, "garbage")
+
+  // The in-memory store holds the rows, outputs and runs, and no secret.
+  mem_store := open_snapshot_store(arena, &back) catch {
+    testing.expect(false, "open_snapshot_store failed")
+    return
+  }
+  defer close_store(&mem_store)
+  got := list_resources(arena, &mem_store) catch []
+  testing.expect(got.len == 6, "rows")
+  secs := list_secrets(arena, &mem_store) catch []
+  testing.expect(secs.len == 0, "no secrets in a snapshot store")
+  runs := list_runs(arena, &mem_store, 10) catch []
+  testing.expect(runs.len == 2 && runs[0].id == 2, "run ids kept")
+}
+
+fn test_snapshot_diff_view_hides_values_it_cannot_compare() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  old := "a = \"<redacted>\"\nb = x\nc = \"<ephemeral>\"\nd = \"<sensitive>\"\ne = keep\n"
+  new_v := parse_stored_dcf(arena, "a = anything\nb = y\nc = \"<known after apply: ref.k.token>\"\nd = \"Bearer <redacted>\"\ne = keep\nf = added\n")
+  view := snapshot_diff_view(arena, old, new_v)
+  diffs := compute_prop_diffs(arena, old, view.value, [])
+  testing.expect(diffs.len == 2, strings.format(arena, "diffs: {}", diffs.len))
+  testing.expect(bytes.equal(diffs[0], "~ b: x -> y"), diffs[0])
+  testing.expect(bytes.equal(diffs[1], "+ f = added"), diffs[1])
+  testing.expect(view.redacted_paths.len == 1 && bytes.equal(view.redacted_paths[0], "a"), "redacted paths")
+  // A masked value against a literal is a real change of the expression.
+  view2 := snapshot_diff_view(arena, "c = \"<ephemeral>\"\n", parse_stored_dcf(arena, "c = literal\n"))
+  testing.expect(compute_prop_diffs(arena, "c = \"<ephemeral>\"\n", view2.value, []).len == 1, "masked -> literal shows")
+}
+
+const SnapPlanDir: str = "/tmp/dam-snapshot-test"
+
+fn snap_plan_src(arena: *mem.Arena, greeting: str) str {
+  return strings.format(
+    arena,
+    "name = snapplan\ninputs {{\n  greeting = {}\n  pw {{ default = \"pw-s3cret-input\", sensitive = true }}\n}}\nresources {{\n  a {{\n    kind = local.file\n    path = \"{}/a.txt\"\n    content = \"${{input.greeting}}\"\n  }}\n  b {{\n    kind = local.file\n    path = \"{}/b.txt\"\n    content = \"${{secret.app_key}}\"\n  }}\n  c {{\n    kind = local.file\n    path = \"{}/c.txt\"\n    content = \"pw=${{input.pw}}\"\n  }}\n}}\noutputs {{\n  a_path = \"${{ref.a.path}}\"\n  pw = \"${{input.pw}}\"\n}}\n",
+    greeting,
+    SnapPlanDir,
+    SnapPlanDir,
+    SnapPlanDir,
+  )
+}
+
+fn snap_cleanup() {
+  _ = fs.remove("/tmp/dam-snapshot-test/a.txt") catch {}
+  _ = fs.remove("/tmp/dam-snapshot-test/b.txt") catch {}
+  _ = fs.remove("/tmp/dam-snapshot-test/c.txt") catch {}
+  _ = fs.remove("/tmp/dam-snapshot-test/plan.json") catch {}
+  _ = fs.remove_directory(SnapPlanDir) catch {}
+}
+
+fn test_plan_against_a_snapshot() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  snap_cleanup()
+  _ = fs.make_directory_all(SnapPlanDir) catch {}
+  defer snap_cleanup()
+
+  l1 := parse_stack_source(arena, snap_plan_src(arena, "hello"), "snapplan.dcf")
+  testing.expect(l1.ok, l1.error)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  put_secret(arena, &store, "app_key", "app-key-s3cret-value") catch { testing.expect(false, "put_secret") }
+  ap := apply_stack(arena, &store, &l1.stack, [], nil)
+  testing.expect(ap.ok && ap.created == 3, ap.error)
+
+  snap := build_redacted_snapshot(arena, &store, &l1.stack, "default", "test")
+  testing.expect(snap.ok, snap.error)
+  text := format_redacted_snapshot(arena, &snap)
+  testing.expect(!bytes.contains(text, "app-key-s3cret-value") && !bytes.contains(text, "pw-s3cret-input"), text)
+  back := parse_redacted_snapshot(arena, text)
+  testing.expect(back.ok, back.error)
+  sstore := open_snapshot_store(arena, &back) catch {
+    testing.expect(false, "open_snapshot_store failed")
+    return
+  }
+  defer close_store(&sstore)
+  opts := EngineOptions{ no_refresh: true, from_snapshot: true, snapshot: back.header }
+
+  // Unchanged config: no diff. `b`'s secret is unknown (the snapshot store has
+  // no secrets), and its masked value matches, so it is unchanged too.
+  p0 := plan_stack_opts(arena, &sstore, &l1.stack, [], nil, &opts)
+  testing.expect(p0.ok, p0.error)
+  testing.expect(!p0.has_changes && p0.unchanged == 3, format_plan(arena, &p0))
+  out0 := format_plan(arena, &p0)
+  testing.expect(bytes.contains(out0, "Snapshot plan: against a redacted state snapshot (stack 'snapplan', workspace 'default', serial 1, taken "), out0)
+  testing.expect(bytes.contains(out0, "Note: snapshot plan from serial 1"), out0)
+  testing.expect(!bytes.contains(out0, "app-key-s3cret-value") && !bytes.contains(out0, "pw-s3cret-input"), out0)
+
+  // A config change shows as its diff.
+  l2 := parse_stack_source(arena, snap_plan_src(arena, "bonjour"), "snapplan.dcf")
+  testing.expect(l2.ok, l2.error)
+  p1 := plan_stack_opts(arena, &sstore, &l2.stack, [], nil, &opts)
+  testing.expect(p1.ok, p1.error)
+  testing.expect(p1.updates == 1 && p1.unchanged == 2, format_plan(arena, &p1))
+  out1 := format_plan(arena, &p1)
+  testing.expect(bytes.contains(out1, "~ content: hello -> bonjour"), out1)
+
+  // A saved snapshot plan is marked as one, and loads as unrefreshed.
+  plan_path := strings.format(arena, "{}/plan.json", SnapPlanDir)
+  save_plan_file(arena, plan_path, "snapplan.dcf", &l2.stack, &sstore, [], nil, "", &opts, &p1) catch { testing.expect(false, "save_plan_file failed") }
+  pf := load_plan_file(arena, plan_path)
+  testing.expect(pf.ok, pf.error)
+  testing.expect(pf.from_snapshot && !pf.refreshed && pf.snapshot_serial == 1 && bytes.equal(pf.snapshot_digest, back.header.digest), "saved snapshot plan")
+  testing.expect(is_redacted_snapshot_file(plan_path) == false, "a plan file is not a snapshot")
+}
+
+// The provider's rules travel in the snapshot: a credential stays out of the
+// hash and diff, and a prop the provider can't change in place plans as a
+// replacement, with no provider started.
+fn test_snapshot_plan_uses_recorded_provider_rules() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "name = snaprules\nproviders = [\n  { kind = http, name = cloud, endpoint = \"http://127.0.0.1:9\" }\n]\nresources {\n  vm {\n    kind = cloud.vm\n    size = SIZE\n    token = rotated-token-value\n  }\n}\n"
+  small := parse_stack_source(arena, bytes_replace(arena, src, "SIZE", "small"), "r.dcf")
+  large := parse_stack_source(arena, bytes_replace(arena, src, "SIZE", "large"), "r.dcf")
+  testing.expect(small.ok && large.ok, small.error)
+  rules: [2]ReplaceRule = [
+    ReplaceRule{ kind: "cloud.vm", key: "token", credential: true },
+    ReplaceRule{ kind: "cloud.vm", key: "size" },
+  ]
+  // The hash state holds: the props as applied, credential left out.
+  spec := find_resource_spec(&small.stack, "vm")
+  applied := parse_stored_dcf(arena, "size = small\ntoken = old-token-value\n")
+  hash := desired_props_hash(arena, rules[..], spec, applied, nil)
+  rows: [1]ResourceState = [ResourceState{ address: "vm", kind: "cloud.vm", provider: "cloud", provider_id: "vm-1", props_dcf: "size = small\ntoken = \"<redacted>\"\n", props_hash: hash, outputs_dcf: "id = vm-1\n", status: "ready", stack: "snaprules" }]
+  provs: [1]SnapshotProvider = [SnapshotProvider{ name: "cloud", rules: rules[..] }]
+  runs: [1]RunRecord = [RunRecord{ id: 4, stack_name: "snaprules", action: "apply", created_at: 1700000000 }]
+  snap := RedactedSnapshot{ header: SnapshotHeader{ stack: "snaprules", workspace: "default", serial: 4 }, providers: provs[..], resources: rows[..], runs: runs[..], ok: true }
+  sstore := open_snapshot_store(arena, &snap) catch {
+    testing.expect(false, "open_snapshot_store failed")
+    return
+  }
+  defer close_store(&sstore)
+  opts := EngineOptions{ no_refresh: true, from_snapshot: true, snapshot: snap.header }
+
+  st1 := small.stack
+  use_snapshot_provider_rules(&st1, &snap)
+  p1 := plan_stack_opts(arena, &sstore, &st1, [], nil, &opts)
+  testing.expect(p1.ok, p1.error)
+  testing.expect(!p1.has_changes, strings.format(arena, "a rotated credential plans nothing:\n{}", format_plan(arena, &p1)))
+
+  st2 := large.stack
+  use_snapshot_provider_rules(&st2, &snap)
+  p2 := plan_stack_opts(arena, &sstore, &st2, [], nil, &opts)
+  testing.expect(p2.ok, p2.error)
+  out := format_plan(arena, &p2)
+  testing.expect(p2.updates == 1 && p2.items.len == 1 && p2.items[0].replace, out)
+  testing.expect(bytes.contains(out, "-/+ vm: replace cloud.vm (size forces replacement)") && bytes.contains(out, "~ size: small -> large"), out)
+  testing.expect(!bytes.contains(out, "token"), out)
+}
+
+fn bytes_replace(arena: *mem.Arena, s: str, from: str, to: str) str {
+  b := strings.Builder{ arena: arena }
+  i: usize = 0
+  for i < s.len {
+    if i + from.len <= s.len && bytes.equal(s[i..i + from.len], from) {
+      strings.push(&b, to)
+      i += from.len
+      continue
+    }
+    strings.push_byte(&b, s[i])
+    i += 1
+  }
+  return strings.bytes(&b)
+}
+
+fn test_format_utc_time() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(format_utc_time(arena, 0), "1970-01-01T00:00:00Z"), format_utc_time(arena, 0))
+  testing.expect(bytes.equal(format_utc_time(arena, 951782400), "2000-02-29T00:00:00Z"), format_utc_time(arena, 951782400))
+  testing.expect(bytes.equal(format_utc_time(arena, 1796830756), "2026-12-09T15:39:16Z"), format_utc_time(arena, 1796830756))
+  testing.expect(bytes.equal(format_utc_time(arena, 1798761599), "2026-12-31T23:59:59Z"), format_utc_time(arena, 1798761599))
+}
+
+fn fuzz_redacted_snapshot_parser(data: []const u8) {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  snap := parse_redacted_snapshot(arena, data)
+  if snap.ok {
+    _ = format_redacted_snapshot(arena, &snap)
+  }
+  _ = snapshot_diff_view(arena, data, parse_stored_dcf(arena, data))
+}

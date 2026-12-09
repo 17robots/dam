@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mock Cloudflare / AWS / GCP API with a switchable failure status, for
-scripts/smoke_engine_fixes.sh (checks that provider plugins report API errors
+scripts/smoke_providers.sh (checks that provider plugins report API errors
 as errors, and only a definite "not found" as a missing object).
 
 Usage: mock_cloud_api.py PORT

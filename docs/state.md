@@ -164,7 +164,7 @@ lock test PASSED: the endpoint honours If-None-Match: *, so dam's S3 state lock 
 
 The backend is resolved exactly as for `plan` and `apply`: `--backend-config` and the `DAM_STATE_S3_*` variables override the stack's `endpoint`, `bucket`, `region` and `key`, and the credentials come from `DAM_STATE_S3_ACCESS_KEY_ID`/`_SECRET_ACCESS_KEY`, the `state` block's `${secret.NAME}` references (with `--secrets-file` and the other secret sources) or `AWS_*`, in that order. So `dam state lock-test infra/prod.dcf --backend-config bucket=acme-dam-state-staging` tests the endpoint and bucket a staging run would use.
 
-It writes a temporary key next to the state key (`<key>.locktest-<pid>-<time>`, so it needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` there, like the lock itself), never touches the state or `.lock` objects, and deletes the key whatever the result (a warning names it if the delete fails). It exits 0 when the second write gets `412`, 1 when the endpoint overwrites (`2xx`) or answers anything else, and 2 when the stack has no S3 `state` block. `scripts/smoke_engine_fixes.sh` runs it against `tests/mock_s3.py` in both modes.
+It writes a temporary key next to the state key (`<key>.locktest-<pid>-<time>`, so it needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` there, like the lock itself), never touches the state or `.lock` objects, and deletes the key whatever the result (a warning names it if the delete fails). It exits 0 when the second write gets `412`, 1 when the endpoint overwrites (`2xx`) or answers anything else, and 2 when the stack has no S3 `state` block. `scripts/smoke_state.sh` runs it against `tests/mock_s3.py` in both modes.
 
 Commands such as `dam output` read the local copy. To refresh it, or to copy the remote state elsewhere:
 
@@ -336,7 +336,7 @@ snapshots as an artifact; the pull request workflow downloads the latest one and
 ```
 
 The plan shows the serial it was made from; if `main` applied since, the snapshot is stale and
-the plan says so only through that serial. `scripts/smoke_engine_fixes.sh` (section 22) runs the
+the plan says so only through that serial. `scripts/smoke_state.sh` (section 5) runs the
 whole flow against `tests/mock_s3.py`: it greps the snapshot for every known secret, plans with
 `env -i` (no credentials, `DIAL_ADDR` pointed at the mock so a lookup would be counted), and checks
 that no S3, dial or provider request was made.

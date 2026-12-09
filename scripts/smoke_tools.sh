@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dam v0.19 end-to-end smoke: the 17robots tools as first-class resources.
+# The 17robots tools (dial, door, desk, draw) as first-class dam resources, end to end:
 #
 #   1. a zero-exec stack: dial server + transit key + PKI CA + scoped token + generated
 #      secret, door gateway + target, desk control plane + agent + an applied workload
@@ -14,42 +14,36 @@
 # DAM_SMOKE_TOOLS=installed to use desk/dial/door/draw from PATH instead (offline);
 # that also skips section 3. Needs curl and python3; sqlite3 enables the leak check.
 #
-# Usage: scripts/smoke_v019.sh [path/to/dam]   (default: build/dam; providers beside it)
+# Usage: scripts/smoke_tools.sh [path/to/dam]   (default: build/dam; providers beside it)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DAM_BIN="$(realpath "${1:-$ROOT/build/dam}")"
-export PATH="$(dirname "$DAM_BIN"):$PATH"
-TMPD="$(mktemp -d "${TMPDIR:-/tmp}/dam-smoke-v019.XXXXXX")"
-export DAM_TOOLS_DIR="$TMPD/tools"
+. "$(dirname "$0")/lib/common.sh"
+smoke_init tools "${1:-}"
+export PATH="$BIN_DIR:$PATH"
+export DAM_TOOLS_DIR="$TMP/tools"
 MODE="${DAM_SMOKE_TOOLS:-latest}"
 if [ "$MODE" = installed ]; then VERSION_LINE='version = "installed"'; else VERSION_LINE=''; fi
-
-cleanup() {
-  for d in "$TMPD/stack" "$TMPD/draw" "$TMPD/versions"; do
-    [ -f "$d/infra.dcf" ] && (cd "$d" && dam destroy ./infra.dcf >/dev/null 2>&1) || true
-  done
-  for f in "$TMPD"/*/.dam/services/*.pid; do
-    [ -f "$f" ] && kill "$(cut -d'|' -f1 "$f" 2>/dev/null)" 2>/dev/null || true
-  done
-  [ "${KEEP:-0}" = 1 ] && echo "kept $TMPD" || rm -rf "$TMPD"
-}
-trap cleanup EXIT
-fail() { echo "FAIL: $*" >&2; exit 1; }
+destroy_stacks "$TMP/stack" "$TMP/draw" "$TMP/versions"
+P_DIAL="$(free_port)"
+P_DOOR="$(free_port)"
+P_DOOR_TUN="$(free_port)"
+P_DESK="$(free_port)"
+P_APP="$(free_port)"
+P_DIAL2="$(free_port)"
 plan_changes() { dam plan ./infra.dcf | tail -1; }
 
 # ---------------------------------------------------------------------------
 echo "### 1. zero-exec stack (tools: $MODE)"
-mkdir -p "$TMPD/stack"; cd "$TMPD/stack"
+mkdir -p "$TMP/stack"; cd "$TMP/stack"
 cat > demo_app.py << 'EOF'
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import os, json
+import os, json, sys
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         body = json.dumps({"app": "v019-demo", "has_secret": len(os.environ.get("DB_PASS", "")) >= 16}).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
-HTTPServer(("127.0.0.1", 18088), H).serve_forever()
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 EOF
 cat > cluster.dcf << EOF
 name = "v019-demo"
@@ -57,8 +51,8 @@ namespace = "demo"
 workloads {
   web {
     runtime = process
-    cmd = "python3 $TMPD/stack/demo_app.py"
-    port = 18088
+    cmd = "python3 $TMP/stack/demo_app.py $P_APP"
+    port = $P_APP
     health = "/"
     env {
       DB_PASS = "dial://demo/db_pass"
@@ -82,7 +76,7 @@ resources {
   dial {
     kind = "dial.server"
     @VERSION@
-    port = 18200
+    port = @P_DIAL@
     ui = true
     auto_unseal_keyfile = ".dial/unseal.key"
     root_token = "${input.dial_root_token}"
@@ -127,8 +121,8 @@ resources {
     kind = "door.server"
     @VERSION@
     depends_on = ["root_ca"]
-    port = 19200
-    tunnel_port = 19202
+    port = @P_DOOR@
+    tunnel_port = @P_DOOR_TUN@
     ui = true
     dial_addr = "${ref.dial.addr}"
     admin_token = "${input.door_token}"
@@ -141,7 +135,7 @@ resources {
     token = "${input.door_token}"
     name = "demo-web"
     protocol = "http"
-    address = "127.0.0.1:18088"
+    address = "127.0.0.1:@P_APP@"
     description = "Demo app managed by desk"
     allowed_roles = ["admin"]
     record_session = true
@@ -150,7 +144,7 @@ resources {
     kind = "desk.control_plane"
     @VERSION@
     depends_on = ["desk_dial_token"]
-    port = 17443
+    port = @P_DESK@
     ui = true
     token = "${input.desk_token}"
     dial_addr = "${ref.dial.addr}"
@@ -185,17 +179,17 @@ outputs {
   desk_ui = "${ref.desk.ui_url}"
 }
 EOF
-sed -i.bak "s|@VERSION@|$VERSION_LINE|" infra.dcf && rm -f infra.dcf.bak
+sed -i.bak -e "s|@VERSION@|$VERSION_LINE|" -e "s|@P_DIAL@|$P_DIAL|; s|@P_DOOR@|$P_DOOR|; s|@P_DOOR_TUN@|$P_DOOR_TUN|; s|@P_DESK@|$P_DESK|; s|@P_APP@|$P_APP|" infra.dcf && rm -f infra.dcf.bak
 
 dam validate ./infra.dcf
 dam apply ./infra.dcf | tail -2
 dam output
-curl -fsS http://127.0.0.1:18200/v1/sys/health >/dev/null || fail "dial not healthy"
-curl -fsS -H "Authorization: Bearer v019-door-tok" http://127.0.0.1:19200/v1/targets | grep demo-web >/dev/null || fail "door target missing"
-curl -fsS http://127.0.0.1:17443/api/v1/health >/dev/null || fail "desk not healthy"
+curl -fsS http://127.0.0.1:$P_DIAL/v1/sys/health >/dev/null || fail "dial not healthy"
+curl -fsS -H "Authorization: Bearer v019-door-tok" http://127.0.0.1:$P_DOOR/v1/targets | grep demo-web >/dev/null || fail "door target missing"
+curl -fsS http://127.0.0.1:$P_DESK/api/v1/health >/dev/null || fail "desk not healthy"
 ok=0; out=""
 for _ in $(seq 1 100); do
-  if out=$(curl -fsS http://127.0.0.1:18088/ 2>/dev/null); then ok=1; break; fi
+  if out=$(curl -fsS http://127.0.0.1:$P_APP/ 2>/dev/null); then ok=1; break; fi
   sleep 0.2
 done
 [ $ok = 1 ] || fail "desk workload not serving"
@@ -211,7 +205,7 @@ plan_changes | grep "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || fail 
 # dial.pki_ca with replace_existing = true replaces only a CA whose common_name differs: an
 # update that keeps the name adopts the CA, it never regenerates it.
 ca_field() {
-  curl -fsS -H "X-Vault-Token: v019-dial-root" http://127.0.0.1:18200/v1/pki/ca |
+  curl -fsS -H "X-Vault-Token: v019-dial-root" http://127.0.0.1:$P_DIAL/v1/pki/ca |
     python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
 }
 set_ca_props() { # COMMON_NAME TTL_DAYS
@@ -238,7 +232,7 @@ dam apply ./infra.dcf | tail -1
 [ "$(ca_field fingerprint)" = "$fp2" ] || fail "replace_existing regenerated the replacement CA on a later update"
 echo "pki_ca replace_existing OK"
 dam destroy ./infra.dcf | tail -1
-for p in 18200 19200 17443 18088; do
+for p in "$P_DIAL" "$P_DOOR" "$P_DESK" "$P_APP"; do
   if curl -fsS --max-time 1 "http://127.0.0.1:$p/" >/dev/null 2>&1; then fail "port $p still listening after destroy"; fi
 done
 echo "stack OK"
@@ -248,7 +242,7 @@ echo "### 2. draw supply-chain gates"
 if ! command -v podman >/dev/null 2>&1; then
   echo "skipped: podman not found"
 else
-  mkdir -p "$TMPD/draw/keys" "$TMPD/draw/ctx"; cd "$TMPD/draw"; echo data > ctx/data.txt
+  mkdir -p "$TMP/draw/keys" "$TMP/draw/ctx"; cd "$TMP/draw"; echo data > ctx/data.txt
   cat > app.dcf << 'EOF'
 name = gate-demo
 target = oci
@@ -330,7 +324,7 @@ echo "### 3. tool versions"
 if [ "$MODE" = installed ]; then
   echo "skipped: DAM_SMOKE_TOOLS=installed"
 else
-  mkdir -p "$TMPD/versions"; cd "$TMPD/versions"
+  mkdir -p "$TMP/versions"; cd "$TMP/versions"
   stack() {
     cat > infra.dcf << EOF
 //@schema \$dam/stack
@@ -339,14 +333,14 @@ state = ".dam/state.db"
 resources {
   dial {
     kind = "dial.server"
-    port = 18210
+    port = $P_DIAL2
     dev = true
     $1
   }
 }
 EOF
   }
-  running() { ps -eo args | grep -E "^[^ ]*dial server .*18210" | grep -v grep | awk '{print $1}' | head -1; }
+  running() { ps -eo args | grep -E "^[^ ]*dial server .*$P_DIAL2" | grep -v grep | awk '{print $1}' | head -1; }
   latest=$(curl -fsSI https://github.com/17robots/dial/releases/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/v##p')
   [ -n "$latest" ] || fail "cannot look up the latest dial release"
   older=$(curl -fsSL "https://api.github.com/repos/17robots/dial/releases?per_page=5" | python3 -c 'import json,sys; t=[r["tag_name"].lstrip("v") for r in json.load(sys.stdin)]; print(t[1] if len(t)>1 else t[0])')
@@ -364,4 +358,4 @@ EOF
   echo "versions OK ($older -> $latest)"
 fi
 
-echo "DAM v0.19 SMOKE PASSED"
+echo "smoke_tools: all checks passed"

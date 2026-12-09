@@ -106,19 +106,21 @@ site:
     {{dyn}} build site --release --output build/dam-site
     ./build/dam-site . build/site
 
-# Run full verification suite (schemas, unit tests, build, live smoke + v0.8 + podman/desk integration)
-verify: test build
-    ./scripts/smoke.sh ./build/dam
-    ./scripts/smoke_v08.sh ./build/dam ./build/dam-provider-aws
-    ./scripts/smoke_policy.sh ./build/dam
-    ./scripts/smoke_project.sh ./build/dam
-    ./scripts/smoke_digitalocean.sh ./build/dam
-    ./scripts/smoke_aws.sh ./build/dam
+# The offline smoke suites (what CI runs): mocks only, no cloud account or network
+smoke: build
+    for suite in smoke smoke_engine smoke_state smoke_policy smoke_project smoke_providers smoke_aws smoke_digitalocean; do ./scripts/$suite.sh ./build/dam; done
+
+# Run full verification suite (schemas, unit tests, build, the offline smoke suites + podman/desk integration)
+verify: test smoke
     ./scripts/smoke_podman_and_desk.sh ./build/dam ./build/dam-provider-podman ../desk/build/desk
 
 # End-to-end smoke of dial/desk/door/draw resources and tool versions (DAM_SMOKE_TOOLS=installed: offline)
 smoke-tools: build
-    ./scripts/smoke_v019.sh ./build/dam
+    ./scripts/smoke_tools.sh ./build/dam
+
+# door connectors and TLS against a real door (DOOR_BIN=/path/to/door, 0.4.0+; 0.6.0+ for every section)
+smoke-door: build
+    ./scripts/smoke_door_connectors.sh ./build/dam
 
 # Remote SSH/systemd smoke against a throwaway systemd+sshd podman container
 smoke-ssh: build

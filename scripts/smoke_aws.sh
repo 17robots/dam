@@ -19,50 +19,22 @@
 #      are errors before anything is created
 #   5. a group whose rules cannot be applied is removed again (no orphan)
 #   6. destroy deletes everything but the default group, which is only forgotten
+#   7. a plugin given as a binary path (`providers { aws = "/path/dam-provider-aws" }`)
+#      is started by dam with the AWS_* credentials: an IAM role, a VPC and an AMI looked
+#      up by name (data aws.ami) apply, their outputs reach `dam output`, and destroy runs
 #
 # Usage: scripts/smoke_aws.sh [path/to/dam]
 #   dam-provider-aws is taken from the dam binary's directory. Needs python3 and curl.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DAM_IN="${1:-$ROOT/build/dam}"
-DAM="$(cd "$(dirname "$DAM_IN")" && pwd)/$(basename "$DAM_IN")"
-BIN_DIR="$(dirname "$DAM")"
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/dam-aws-smoke.XXXXXX")"
-PIDS=()
-P_API="${DAM_AWS_SMOKE_PORT:-19791}"
-P_PLUGIN="$((P_API + 1))"
-
-cleanup() {
-  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null || true; done
-  for p in ${PIDS[@]+"${PIDS[@]}"}; do wait "$p" 2>/dev/null || true; done
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
-
+. "$(dirname "$0")/lib/common.sh"
+smoke_init aws "${1:-}"
 [[ -x "$BIN_DIR/dam-provider-aws" ]] || fail "missing $BIN_DIR/dam-provider-aws (build plugins/aws next to dam)"
-
+start_mock P_API ec2
 API="http://127.0.0.1:$P_API"
-python3 "$ROOT/tests/mock_ec2.py" "$P_API" &
-PIDS+=($!)
-for _ in $(seq 1 100); do
-  if curl -s -o /dev/null "$API/_log"; then break; fi
-  sleep 0.05
-done
-curl -s -o /dev/null "$API/_log" || fail "mock EC2 API did not start"
-
-AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$BIN_DIR/dam-provider-aws" --port "$P_PLUGIN" >/dev/null 2>&1 &
-PIDS+=($!)
-for _ in $(seq 1 100); do
-  if curl -s -o /dev/null "http://127.0.0.1:$P_PLUGIN/health"; then break; fi
-  sleep 0.05
-done
-curl -s -o /dev/null "http://127.0.0.1:$P_PLUGIN/health" || fail "dam-provider-aws did not start"
+P_PLUGIN="$(free_port)"
+AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST start "$BIN_DIR/dam-provider-aws" --port "$P_PLUGIN"
+wait_port "$P_PLUGIN" health
 
 export NO_COLOR=1
 mkdir -p "$TMP/work"
@@ -322,4 +294,43 @@ out="$("$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "destroy"; }
   || fail "destroy calls: $(py 'sorted(c["action"] for c in log)')"
 [[ "$(py "[c for c in log if '$DEFAULT' in json.dumps(c)]")" == "[]" ]] || fail "destroy touched the default group"
 
-echo "PASS: smoke_aws (EC2 groups, metadata, root volume, IPv6, default group, SSM lookups)"
+echo "==> 7. a plugin started from its binary path: IAM role, VPC, data aws.ami"
+cat >core.dcf <<EOF
+name = aws-core-demo
+providers {
+  aws = "$BIN_DIR/dam-provider-aws"
+}
+data {
+  ubuntu {
+    kind = aws.ami
+    name_filter = "ubuntu-24.04"
+    endpoint = "$API"
+  }
+}
+resources {
+  vpc {
+    kind = aws.vpc
+    cidr_block = "10.0.0.0/16"
+    endpoint = "$API"
+  }
+  role {
+    kind = aws.iam_role
+    name = "app-role"
+    endpoint = "$API"
+  }
+}
+outputs {
+  ami_id = "\${data.ubuntu.image_id}"
+  vpc_id = "\${ref.vpc.vpc_id}"
+  role_arn = "\${ref.role.arn}"
+}
+EOF
+out="$(AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" apply core.dcf --state core.db 2>&1)" || { echo "$out" >&2; fail "apply through a plugin binary path"; }
+outs="$("$DAM" output --dcf --state core.db)"
+for want in 'ami_id = .*ami-ubuntu-2404' 'vpc_id = .*vpc-[0-9]+' 'role_arn = .*arn:aws:iam::123456789012:role/app-role'; do
+  grep -E "$want" >/dev/null <<<"$outs" || { echo "$outs" >&2; fail "outputs lack /$want/"; }
+done
+out="$(AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" destroy core.dcf --state core.db 2>&1)" || { echo "$out" >&2; fail "destroy through a plugin binary path"; }
+[[ "$(py 'len(calls("DeleteRole"))')" == 1 ]] || fail "the IAM role was not deleted"
+
+echo "PASS: smoke_aws (EC2 groups, metadata, root volume, IPv6, default group, SSM and AMI lookups, IAM roles)"

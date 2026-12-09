@@ -17,71 +17,61 @@
 #      fails (the service keeps running and stays in state) instead of reporting success.
 #
 # Needs podman (rootless is fine), ssh, ssh-keygen, curl and network access for the
-# container image and the dial/door/desk releases. Uses ports 2222, 17600, 18300, 19300
-# and 18951-18954.
+# container image and the dial/door/desk releases. Uses ports 2222, 17600, 18300 and 19300.
 #
 # Usage: scripts/smoke_ssh.sh [path/to/dam]   (default: build/dam; providers beside it)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DAM_BIN="$(realpath "${1:-$ROOT/build/dam}")"
 for c in podman ssh ssh-keygen curl; do
   command -v "$c" >/dev/null 2>&1 || { echo "skipped: $c not found"; exit 0; }
 done
-
-TMPD="$(mktemp -d "${TMPDIR:-/tmp}/dam-smoke-ssh.XXXXXX")"
+. "$(dirname "$0")/lib/common.sh"
+smoke_init ssh "${1:-}"
 CTR="dam-smoke-ssh-$$"
 IMG="localhost/dam-smoke-ssh:latest"
 PROV_PIDS=""
-cleanup() {
-  for p in $PROV_PIDS; do kill "$p" 2>/dev/null || true; done
-  [ -f "$TMPD/stack/infra.dcf" ] && (cd "$TMPD/stack" && dam destroy ./infra.dcf >/dev/null 2>&1) || true
-  podman rm -f "$CTR" >/dev/null 2>&1 || true
-  [ "${KEEP:-0}" = 1 ] && echo "kept $TMPD" || rm -rf "$TMPD"
-}
-trap cleanup EXIT
-fail() { echo "FAIL: $*" >&2; exit 1; }
+on_exit 'podman rm -f "$CTR"'
+destroy_stacks "$TMP/stack"
+on_exit 'for p in $PROV_PIDS; do kill "$p"; done'
 
 # A private known_hosts so the test never touches ~/.ssh/known_hosts: dam's providers
 # find `ssh` on PATH, so a wrapper first on PATH adds the option to every connection.
-mkdir -p "$TMPD/bin" "$TMPD/img" "$TMPD/stack"
-cat > "$TMPD/bin/ssh" << EOF
+mkdir -p "$TMP/bin" "$TMP/img" "$TMP/stack"
+cat > "$TMP/bin/ssh" << EOF
 #!/bin/sh
-exec "$(command -v ssh)" -o UserKnownHostsFile="$TMPD/known_hosts" "\$@"
+exec "$(command -v ssh)" -o UserKnownHostsFile="$TMP/known_hosts" "\$@"
 EOF
-chmod +x "$TMPD/bin/ssh"
-export PATH="$TMPD/bin:$(dirname "$DAM_BIN"):$PATH"
-export DAM_TOOLS_DIR="$TMPD/tools"
+chmod +x "$TMP/bin/ssh"
+export PATH="$TMP/bin:$BIN_DIR:$PATH"
+export DAM_TOOLS_DIR="$TMP/tools"
 
 echo "### 0. destroy of a remote service fails while the service may still run"
 # Props that fail validation -> 400, an unreachable host -> 502; never {"exists":false}.
-PDIR="$(dirname "$DAM_BIN")"
 del_status() { # PORT BODY -> HTTP status of POST /delete
-  curl -sS -o "$TMPD/del.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data "$2" "http://127.0.0.1:$1/delete"
+  curl -sS -o "$TMP/del.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data "$2" "http://127.0.0.1:$1/delete"
 }
-pport=18951
 for spec in "dial dial.server" "door door.server" "desk desk.control_plane" "desk desk.agent"; do
   set -- $spec
-  "$PDIR/dam-provider-$1" --port "$pport" >/dev/null 2>&1 &
+  pport="$(free_port)"
+  "$BIN_DIR/dam-provider-$1" --port "$pport" >/dev/null 2>&1 &
   PROV_PIDS="$PROV_PIDS $!"
   for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$pport/health" >/dev/null 2>&1 && break; sleep 0.1; done
   bad='{"kind":"'"$2"'","props":{"host":"-oProxyCommand=touch /tmp/dam-pwned","name":"n","server":"http://127.0.0.1:1","token":"t"}}'
   code=$(del_status "$pport" "$bad")
-  [ "$code" = 400 ] || fail "$2: delete with an invalid host returned $code, want 400: $(cat "$TMPD/del.json")"
-  grep 'props.host' "$TMPD/del.json" >/dev/null || fail "$2: 400 does not name props.host: $(cat "$TMPD/del.json")"
+  [ "$code" = 400 ] || fail "$2: delete with an invalid host returned $code, want 400: $(cat "$TMP/del.json")"
+  grep 'props.host' "$TMP/del.json" >/dev/null || fail "$2: 400 does not name props.host: $(cat "$TMP/del.json")"
   down='{"kind":"'"$2"'","props":{"host":"127.0.0.1","ssh_port":1,"name":"n","server":"http://127.0.0.1:1","token":"t"}}'
   code=$(del_status "$pport" "$down")
-  [ "$code" = 502 ] || fail "$2: delete with an unreachable host returned $code, want 502: $(cat "$TMPD/del.json")"
-  pport=$((pport + 1))
+  [ "$code" = 502 ] || fail "$2: delete with an unreachable host returned $code, want 502: $(cat "$TMP/del.json")"
 done
 for p in $PROV_PIDS; do kill "$p" 2>/dev/null || true; done
 PROV_PIDS=""
 echo "delete errors OK"
 
-KEY="$TMPD/id_test"
+KEY="$TMP/id_test"
 ssh-keygen -q -t ed25519 -N '' -f "$KEY" -C dam-smoke-ssh
-cp "$KEY.pub" "$TMPD/img/authorized_keys"
-cat > "$TMPD/img/Containerfile" << 'EOF'
+cp "$KEY.pub" "$TMP/img/authorized_keys"
+cat > "$TMP/img/Containerfile" << 'EOF'
 FROM registry.fedoraproject.org/fedora:41
 RUN dnf -y install systemd openssh-server curl tar gzip coreutils sudo procps-ng && dnf clean all
 RUN systemctl enable sshd && mkdir -p /root/.ssh && chmod 700 /root/.ssh \
@@ -95,13 +85,13 @@ STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
 EOF
 echo "### building the systemd + sshd test host"
-podman build -q -t "$IMG" "$TMPD/img" >/dev/null
+podman build -q -t "$IMG" "$TMP/img" >/dev/null
 podman run -d --name "$CTR" --systemd=always -p 2222:22 -p 18300:18300 -p 19300:19300 -p 17600:17600 "$IMG" >/dev/null
 on_host() { ssh -o BatchMode=yes -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -p 2222 -i "$KEY" root@127.0.0.1 "$@"; }
 for _ in $(seq 1 30); do on_host true 2>/dev/null && break; sleep 1; done
 on_host '[ -d /run/systemd/system ]' || fail "systemd is not running in the test host"
 
-cd "$TMPD/stack"
+cd "$TMP/stack"
 # stack USER EXTRA_DIAL_LINE [EXTRA_RESOURCES]
 stack() {
   cat > infra.dcf << EOF

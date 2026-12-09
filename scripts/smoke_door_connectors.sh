@@ -32,21 +32,15 @@
 #   Needs openssl, curl and python3.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DAM_BIN="$(cd "$(dirname "${1:-$ROOT/build/dam}")" && pwd)/$(basename "${1:-$ROOT/build/dam}")"
-export PATH="$(dirname "$DAM_BIN"):$PATH"
+. "$(dirname "$0")/lib/common.sh"
+smoke_init door-conn "${1:-}"
+export PATH="$BIN_DIR:$PATH"
 DOOR_BIN="${DOOR_BIN:-$(command -v door || true)}"
-TMPD="$(mktemp -d "${TMPDIR:-/tmp}/dam-smoke-door-conn.XXXXXX")"
-PIDS=""
-
-P_API=19400
-P_TUN=19402
-P_CONN=19403
-P_ECHO=19480
-P_LISTEN=19481
-
-fail() { echo "FAIL: $*" >&2; exit 1; }
-skip() { echo "SKIP: $*"; rm -rf "$TMPD"; exit 0; }
+P_API="$(free_port)"
+P_TUN="$(free_port)"
+P_CONN="$(free_port)"
+P_ECHO="$(free_port)"
+P_LISTEN="$(free_port)"
 
 [ "$(uname -s)" = Linux ] || skip "door serves TLS on Linux only"
 [ -n "$DOOR_BIN" ] && [ -x "$DOOR_BIN" ] || skip "no door binary (set DOOR_BIN)"
@@ -56,25 +50,7 @@ case "$DOOR_VER" in
 esac
 for t in openssl curl python3; do command -v "$t" >/dev/null 2>&1 || fail "needs $t"; done
 
-cleanup() {
-  for p in $PIDS; do kill "$p" 2>/dev/null || true; done
-  for d in "$TMPD/stack" "$TMPD/old" "$TMPD/oldgw"; do
-    [ -f "$d/infra.dcf" ] && (cd "$d" && dam destroy ./infra.dcf >/dev/null 2>&1) || true
-  done
-  for f in "$TMPD"/*/.dam/services/*.pid; do
-    [ -f "$f" ] && kill "$(cut -d'|' -f1 "$f" 2>/dev/null)" 2>/dev/null || true
-  done
-  [ "${KEEP:-0}" = 1 ] && echo "kept $TMPD" || rm -rf "$TMPD"
-}
-trap cleanup EXIT
-
-wait_port() {
-  for _ in $(seq 1 100); do
-    if python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), 0.2)" "$1" 2>/dev/null; then return 0; fi
-    sleep 0.1
-  done
-  fail "nothing listening on port $1"
-}
+destroy_stacks "$TMP/stack" "$TMP/old" "$TMP/oldgw"
 
 # A token value must appear nowhere in dam's state files.
 assert_not_in_state() {
@@ -85,12 +61,12 @@ assert_not_in_state() {
   done
 }
 
-api() { curl -fsS --cacert "$TMPD/stack/tls/cert.pem" -H "Authorization: Bearer $ADMIN" "https://127.0.0.1:$P_API$1"; }
+api() { curl -fsS --cacert "$TMP/stack/tls/cert.pem" -H "Authorization: Bearer $ADMIN" "https://127.0.0.1:$P_API$1"; }
 
 echo "### door $DOOR_VER at $DOOR_BIN"
-mkdir -p "$TMPD/stack/tls" "$TMPD/stack/secrets"
-chmod 700 "$TMPD/stack/secrets"
-cd "$TMPD/stack"
+mkdir -p "$TMP/stack/tls" "$TMP/stack/secrets"
+chmod 700 "$TMP/stack/secrets"
+cd "$TMP/stack"
 ADMIN="smoke-door-admin-$$"
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
@@ -111,8 +87,8 @@ socketserver.ThreadingTCPServer.allow_reuse_address = True
 socketserver.ThreadingTCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 EOF
 python3 echo.py "$P_ECHO" >/dev/null 2>&1 &
-PIDS="$PIDS $!"
-wait_port "$P_ECHO"
+SMOKE_PIDS+=("$!")
+wait_tcp "$P_ECHO"
 
 # write_stack ROTATE TARGET_PIN
 write_stack() {
@@ -213,7 +189,7 @@ chmod 600 secrets/vpc-a.token
 "$DOOR_BIN" connector run --gateway "127.0.0.1:$P_CONN" --token-file secrets/vpc-a.token \
   --allow "127.0.0.1:$P_ECHO" --ca tls/cert.pem > connector1.log 2>&1 &
 CONN1=$!
-PIDS="$PIDS $CONN1"
+SMOKE_PIDS+=("$CONN1")
 for _ in $(seq 1 100); do
   api /v1/connectors | grep -F '"connected":true' >/dev/null && break
   sleep 0.1
@@ -221,9 +197,9 @@ done
 api /v1/connectors | grep -F '"connected":true' >/dev/null || { cat connector1.log >&2; fail "connector did not link in"; }
 dam plan ./infra.dcf | tail -1 | grep -F "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || { dam plan ./infra.dcf >&2; fail "re-plan is not clean"; }
 
-DOOR_ADDR="https://127.0.0.1:$P_API" DOOR_TOKEN="$ADMIN" DOOR_CA="$TMPD/stack/tls/cert.pem" \
+DOOR_ADDR="https://127.0.0.1:$P_API" DOOR_TOKEN="$ADMIN" DOOR_CA="$TMP/stack/tls/cert.pem" \
   "$DOOR_BIN" connect echo --listen-port "$P_LISTEN" > connect.log 2>&1 &
-PIDS="$PIDS $!"
+SMOKE_PIDS+=("$!")
 # `door connect` serves one client connection, so wait for its banner instead of probing the port.
 for _ in $(seq 1 100); do
   grep -F "tunnel ready" connect.log >/dev/null 2>&1 && break
@@ -264,7 +240,7 @@ chmod 600 secrets/vpc-a.token
 "$DOOR_BIN" connector run --gateway "127.0.0.1:$P_CONN" --token-file secrets/vpc-a.token \
   --allow "127.0.0.1:$P_ECHO" --pin "$WANT_PIN" > connector2.log 2>&1 &
 CONN2=$!
-PIDS="$PIDS $CONN2"
+SMOKE_PIDS+=("$CONN2")
 for _ in $(seq 1 100); do
   api /v1/connectors | grep -F '"connected":true' >/dev/null && break
   sleep 0.1
@@ -302,7 +278,7 @@ done
 api /v1/connectors | grep -F '"connected":true' >/dev/null || { cat connector2.log >&2; fail "the connector did not link in again after the gateway restart"; }
 
 echo "### 4c. door.token client tokens"
-whoami() { curl -sS -o /dev/null -w '%{http_code}' --cacert "$TMPD/stack/tls/cert.pem" -H "Authorization: Bearer $1" "https://127.0.0.1:$P_API/v1/whoami"; }
+whoami() { curl -sS -o /dev/null -w '%{http_code}' --cacert "$TMP/stack/tls/cert.pem" -H "Authorization: Bearer $1" "https://127.0.0.1:$P_API/v1/whoami"; }
 ST1="$(cat secrets/ship.token)"
 [ -n "$ST1" ] || fail "the door.token did not reach the downstream local.file"
 [ "$(whoami "$ST1")" = 200 ] || fail "the minted token is not accepted"
@@ -425,8 +401,8 @@ wait "$CONN2" 2>/dev/null || rc=$?
 dam destroy ./infra.dcf > destroy2.log 2>&1 || { cat destroy2.log >&2; fail "destroy"; }
 if curl -ksS "https://127.0.0.1:$P_API/v1/health" >/dev/null 2>&1; then fail "door still runs after destroy"; fi
 
-mkdir -p "$TMPD/old" && cd "$TMPD/old"
-printf '#!/bin/sh\nif [ "$1" = version ]; then echo "door 0.3.1"; exit 0; fi\ntouch "%s/old/started"\nexec sleep 30\n' "$TMPD" > door-0.3.1
+mkdir -p "$TMP/old" && cd "$TMP/old"
+printf '#!/bin/sh\nif [ "$1" = version ]; then echo "door 0.3.1"; exit 0; fi\ntouch "%s/old/started"\nexec sleep 30\n' "$TMP" > door-0.3.1
 chmod 755 door-0.3.1
 cat > infra.dcf <<EOF
 name = "door-old"
@@ -434,7 +410,7 @@ state = ".dam/state.db"
 resources {
   door {
     kind = "door.server"
-    bin = "$TMPD/old/door-0.3.1"
+    bin = "$TMP/old/door-0.3.1"
     port = $P_API
     tls_cert = "c.pem"
     tls_key = "k.pem"
@@ -446,8 +422,8 @@ grep -F "need door 0.4.0 or newer" apply_old.log >/dev/null || { cat apply_old.l
 [ ! -e started ] || fail "the older door was started"
 
 echo "### 5b. a door 0.5 gateway: client-tunnel props are refused before anything is created"
-mkdir -p "$TMPD/oldgw" && cd "$TMPD/oldgw"
-P_OLD=19490
+mkdir -p "$TMP/oldgw" && cd "$TMP/oldgw"
+P_OLD="$(free_port)"
 cat > old_door.py <<'PYEOF'
 import http.server, json, sys
 created = []
@@ -481,8 +457,8 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PYEOF
 python3 old_door.py "$P_OLD" >/dev/null 2>&1 &
-PIDS="$PIDS $!"
-wait_port "$P_OLD"
+SMOKE_PIDS+=("$!")
+wait_tcp "$P_OLD"
 # write_old_stack EXTRA
 write_old_stack() {
   cat > infra.dcf <<STACKEOF

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stateful mock dam HTTP provider with failure switches, for scripts/smoke_engine_fixes.sh.
+"""Stateful mock dam HTTP provider with failure switches, for the scripts/smoke*.sh suites.
 
 Usage: mock_provider.py PORT
 
@@ -13,6 +13,7 @@ Test control:
   GET  /_log  JSON list of {"op", "address", "provider_id", "props"} seen so far
   GET  /_gets how many GET /info and /health requests were served
   POST /_reset  forget objects, log and switches
+Kinds ending in ".vm" also output ip = 10.0.1.42 (a value other resources can read).
 Kinds ending in ".secret" return a fresh {"token": "eph-s3cret-<n>"} ONLY in ephemeral_outputs on
 create (like dial.token or door.connector), so stacks can test secrets that flow into other props.
 """
@@ -92,6 +93,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             counter[0] += 1
             new_id = f"{kind.replace('.', '-')}-{counter[0]}"
             outs = {"id": new_id}
+            if kind.endswith(".vm"):
+                outs["ip"] = "10.0.1.42"
             objects[new_id] = {"address": addr, "props": props, "outputs": outs}
             reply = {"exists": True, "provider_id": new_id, "outputs": outs}
             if kind.endswith(".secret"):

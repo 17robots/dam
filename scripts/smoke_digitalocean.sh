@@ -42,17 +42,9 @@
 #   section 8 lets dam auto-discover it. Needs python3 and curl.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DAM_IN="${1:-$ROOT/build/dam}"
-DAM="$(cd "$(dirname "$DAM_IN")" && pwd)/$(basename "$DAM_IN")"
-BIN_DIR="$(dirname "$DAM")"
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/dam-do-smoke.XXXXXX")"
-PIDS=()
-P_API="${DAM_DO_SMOKE_PORT:-19761}"
-P_DEAD="$((P_API + 1))"
-P_PLUGIN="$((P_API + 2))"
-P_PLUGIN_DEAD="$((P_API + 3))"
-P_PLUGIN_ONCE="$((P_API + 4))"
+. "$(dirname "$0")/lib/common.sh"
+smoke_init do "${1:-}"
+[[ -x "$BIN_DIR/dam-provider-do" ]] || fail "missing $BIN_DIR/dam-provider-do (build plugins/digitalocean next to dam)"
 
 TOKEN="do-t0ken-smoke-1234"
 SPACES_AK="DO00SMOKEACCESSKEY"
@@ -61,68 +53,37 @@ UD_WEB_1="#cloud-config ud-web-one-c0nfig"
 UD_WEB_2="#cloud-config ud-web-two-c0nfig"
 UD_WORKER="#cloud-config ud-worker-c0nfig"
 
-cleanup() {
-  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null || true; done
-  for p in ${PIDS[@]+"${PIDS[@]}"}; do wait "$p" 2>/dev/null || true; done
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
-
-[[ -x "$BIN_DIR/dam-provider-do" ]] || fail "missing $BIN_DIR/dam-provider-do (build plugins/digitalocean next to dam)"
-
+start_mock P_API digitalocean "$TOKEN" "$SPACES_AK" "$SPACES_SK"
 API="http://127.0.0.1:$P_API"
-REAL_CURL="$(command -v curl)"
-ctl() { "$REAL_CURL" -sS -X POST -d "$1" "$API/_ctl" >/dev/null; }
+P_DEAD="$(free_port)"
+# The plugin runs curl through a wrapper that records curl's argv and stdin.
+fake_curl
+mkdir -p "$TMP/work"
 oob() { "$REAL_CURL" -sS -X POST -d "$1" "$API/_oob" >/dev/null; }
 mock_state() { "$REAL_CURL" -sS "$API/_state"; }
 # py EXPR: evaluates EXPR with `s` bound to the mock's state.
 py() { mock_state | python3 -c "import json,sys; s=json.load(sys.stdin); print($1)"; }
-
-python3 "$ROOT/tests/mock_digitalocean.py" "$P_API" "$TOKEN" "$SPACES_AK" "$SPACES_SK" &
-PIDS+=($!)
-for _ in $(seq 1 100); do
-  if curl -s -o /dev/null "$API/_log"; then break; fi
-  sleep 0.05
-done
-curl -s -o /dev/null "$API/_log" || fail "mock API did not start"
-
-# The plugin runs curl through a wrapper that records curl's argv and stdin.
-mkdir -p "$TMP/fakecurl" "$TMP/work"
-cat >"$TMP/fakecurl/curl" <<EOF
-#!/bin/sh
-printf '%s\n' "\$*" >>"$TMP/curl-argv.log"
-tee -a "$TMP/curl-stdin.log" | "$REAL_CURL" "\$@"
-EOF
-chmod +x "$TMP/fakecurl/curl"
 
 export PATH="$TMP/fakecurl:$BIN_DIR:$PATH" NO_COLOR=1
 # The SSH key lookup's token, as a `${secret.*}` from outside the state (as CI
 # passes it); a snapshot plan runs without them.
 export DAM_SECRET_do_token="$TOKEN" DAM_SECRET_do_token_b="$TOKEN"
 
-# start_plugin PORT [VAR=value...]: dam-provider-do with the credentials in
-# its environment (plus overrides).
+# start_plugin VAR [NAME=value...]: dam-provider-do on a free port (stored in VAR)
+# with the credentials in its environment (plus overrides).
 start_plugin() {
-  local port="$1"
+  local var="$1" port
   shift
-  env DIGITALOCEAN_TOKEN="$TOKEN" SPACES_ACCESS_KEY_ID="$SPACES_AK" SPACES_SECRET_ACCESS_KEY="$SPACES_SK" \
+  port="$(free_port)"
+  start env DIGITALOCEAN_TOKEN="$TOKEN" SPACES_ACCESS_KEY_ID="$SPACES_AK" SPACES_SECRET_ACCESS_KEY="$SPACES_SK" \
     DO_API_ENDPOINT="$API" DO_SPACES_ENDPOINT="$API" DO_POLL_INTERVAL_MS=20 DO_MAX_RETRY_WAIT_SECS=2 \
-    "$@" "$BIN_DIR/dam-provider-do" --port "$port" >/dev/null 2>&1 &
-  PIDS+=($!)
-  for _ in $(seq 1 100); do
-    if "$REAL_CURL" -s -o /dev/null "http://127.0.0.1:$port/health"; then return 0; fi
-    sleep 0.05
-  done
-  fail "dam-provider-do did not start on port $port"
+    "$@" "$BIN_DIR/dam-provider-do" --port "$port"
+  printf -v "$var" '%s' "$port"
+  wait_port "$port" health
 }
-start_plugin "$P_PLUGIN"
-start_plugin "$P_PLUGIN_DEAD" DO_API_ENDPOINT="http://127.0.0.1:$P_DEAD"
-start_plugin "$P_PLUGIN_ONCE" DO_MAX_ATTEMPTS=1
+start_plugin P_PLUGIN
+start_plugin P_PLUGIN_DEAD DO_API_ENDPOINT="http://127.0.0.1:$P_DEAD"
+start_plugin P_PLUGIN_ONCE DO_MAX_ATTEMPTS=1
 PROVIDER_URL="http://127.0.0.1:$P_PLUGIN"
 
 # A request body over the plugins' 1 MiB limit gets a JSON 413 dam can show.
@@ -568,27 +529,27 @@ must_apply "recreate"
 idempotent "after the recreate"
 
 echo "==> 6. API errors are errors, 429 is retried"
-ctl '{"rate_limit": 2, "retry_after": 1}'
+ctl "$P_API" '{"rate_limit": 2, "retry_after": 1}'
 "$REAL_CURL" -sS -X POST "$API/_log" >/dev/null
 idempotent "with 429 answers"
 [[ "$("$REAL_CURL" -sS "$API/_log" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" -gt 2 ]] || fail "no retries seen"
-ctl '{"fail_status": 500, "fail_count": -1, "fail_methods": ["GET"], "fail_prefix": "/v2/"}'
+ctl "$P_API" '{"fail_status": 500, "fail_count": -1, "fail_methods": ["GET"], "fail_prefix": "/v2/"}'
 out="$(plan)" && { echo "$out" >&2; fail "a plan during an API outage succeeded"; }
 grep -F 'HTTP 500' >/dev/null <<<"$out" || { echo "$out" >&2; fail "outage error lacks the HTTP status"; }
 grep -E 'recreate|missing externally' >/dev/null <<<"$out" && fail "an outage was read as a missing object"
-ctl '{"fail_status": 503, "fail_count": -1, "fail_methods": ["GET"], "fail_prefix": "/cah-smoke-state"}'
+ctl "$P_API" '{"fail_status": 503, "fail_count": -1, "fail_methods": ["GET"], "fail_prefix": "/cah-smoke-state"}'
 out="$(plan)" && { echo "$out" >&2; fail "a plan during a Spaces outage succeeded"; }
-ctl '{"fail_status": 0}'
+ctl "$P_API" '{"fail_status": 0}'
 PROVIDER_URL="http://127.0.0.1:$P_PLUGIN_DEAD"
 write_stack
 out="$(plan)" && { echo "$out" >&2; fail "a plan against an unreachable API succeeded"; }
 grep -F 'API unreachable' >/dev/null <<<"$out" || { echo "$out" >&2; fail "unreachable API error"; }
 PROVIDER_URL="http://127.0.0.1:$P_PLUGIN_ONCE"
 write_stack
-ctl '{"rate_limit": 1, "retry_after": 1}'
+ctl "$P_API" '{"rate_limit": 1, "retry_after": 1}'
 out="$(plan)" && { echo "$out" >&2; fail "a plan that stays rate limited succeeded"; }
 grep -F 'HTTP 429' >/dev/null <<<"$out" || { echo "$out" >&2; fail "rate limit error"; }
-ctl '{"rate_limit": 0}'
+ctl "$P_API" '{"rate_limit": 0}'
 PROVIDER_URL="http://127.0.0.1:$P_PLUGIN"
 write_stack
 idempotent "after the outages"
@@ -614,13 +575,13 @@ CASES=(
 for c in "${CASES[@]}"; do
   read -r kind id rpre dmeth dpre missing <<<"$c"
   req="{\"kind\":\"$kind\",\"provider_id\":\"$id\",\"props\":{}}"
-  ctl "{\"fail_status\": 500, \"fail_count\": -1, \"fail_methods\": [\"GET\"], \"fail_prefix\": \"$rpre\"}"
+  ctl "$P_API" "{\"fail_status\": 500, \"fail_count\": -1, \"fail_methods\": [\"GET\"], \"fail_prefix\": \"$rpre\"}"
   code="$(plugin_call read "$req")"
-  ctl '{"fail_status": 0}'
+  ctl "$P_API" '{"fail_status": 0}'
   [[ "$code" == 502 ]] || { cat "$TMP/pc.out" >&2; fail "$kind: a failing read answered HTTP $code"; }
-  ctl "{\"fail_status\": 500, \"fail_count\": -1, \"fail_methods\": [\"$dmeth\"], \"fail_prefix\": \"$dpre\"}"
+  ctl "$P_API" "{\"fail_status\": 500, \"fail_count\": -1, \"fail_methods\": [\"$dmeth\"], \"fail_prefix\": \"$dpre\"}"
   code="$(plugin_call delete "$req")"
-  ctl '{"fail_status": 0}'
+  ctl "$P_API" '{"fail_status": 0}'
   [[ "$code" != 200 ]] || { cat "$TMP/pc.out" >&2; fail "$kind: a failing delete answered HTTP 200"; }
   code="$(plugin_call read "$req")"
   [[ "$code" == 200 ]] && grep -F '"exists":true' "$TMP/pc.out" >/dev/null || { cat "$TMP/pc.out" >&2; fail "$kind: the object is gone after a failed delete"; }
@@ -639,10 +600,10 @@ done
 idempotent "after the per-kind checks"
 
 echo "==> 7. destroy"
-ctl '{"fail_status": 500, "fail_count": -1, "fail_methods": ["DELETE"], "fail_prefix": "/v2/firewalls"}'
+ctl "$P_API" '{"fail_status": 500, "fail_count": -1, "fail_methods": ["DELETE"], "fail_prefix": "/v2/firewalls"}'
 out="$("$DAM" destroy stack.dcf "${VARS[@]}" 2>&1)" && { echo "$out" >&2; fail "destroy with failing deletes succeeded"; }
 "$DAM" state list 2>&1 | grep -E 'baseline_fw' >/dev/null || fail "a firewall whose delete failed left the state"
-ctl '{"fail_status": 0}'
+ctl "$P_API" '{"fail_status": 0}'
 out="$("$DAM" destroy stack.dcf "${VARS[@]}" 2>&1)" || { echo "$out" >&2; fail "destroy failed"; }
 echo "$out" >>"$TMP/all-output.log"
 [[ "$(py 'len(s["droplets"]) + len(s["vpcs"]) + len(s["firewalls"]) + len(s["tags"]) + len(s["reserved_ips"]) + len(s["spaces_keys"]) + len(s["buckets"])')" == 0 ]] || { mock_state >&2; fail "destroy left objects behind"; }

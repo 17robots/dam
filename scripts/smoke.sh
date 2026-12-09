@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
+# The core smoke suite: the lifecycle every build must pass, with only the dam binary,
+# python3 and the repository (release.yml runs it on each release build):
+#
+#   1. version, validate and graph of the examples
+#   2. encrypted secrets
+#   3-8. plan and apply with --vars-file and --var against an HTTP provider, outputs as
+#      DCF, state that never shows a secret, an idempotent re-plan, drift detected and
+#      repaired, a reverse-DAG destroy and the run history
+#   9. cloud-init user data: cloud_config, file(), template(), locals, compress = gzip,
+#      max_bytes, and file() confined to the project root
+#
+# Usage: scripts/smoke.sh [path/to/dam]   (default: build/dam)
+# The other suites (README.md, "Development") cover the engine, state, policy, projects,
+# providers and the 17robots tools in depth.
 set -euo pipefail
-
-DAM="${1:-./build/dam}"
-TMP_DIR="$(mktemp -d /tmp/dam-smoke.XXXXXX)"
-STATE_DB="$TMP_DIR/state.db"
-PROV_PID=""
-
-cleanup() {
-  if [[ -n "$PROV_PID" ]]; then
-    kill "$PROV_PID" 2>/dev/null || true
-    wait "$PROV_PID" 2>/dev/null || true
-  fi
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
+. "$(dirname "$0")/lib/common.sh"
+smoke_init smoke "${1:-}"
+STATE_DB="$TMP/state.db"
+cd "$ROOT"
 
 echo "==> 1. version / validate / graph"
 "$DAM" version
@@ -28,89 +32,19 @@ echo "==> 2. encrypted secrets"
 GOT="$("$DAM" secret get deploy_token --state "$STATE_DB")"
 [[ "$GOT" == "tok-super-secret" ]]
 
-echo "==> 3. start live HTTP provider plugin (mock cloud provider)"
-cat > "$TMP_DIR/mock_provider.py" <<'PY'
-import http.server, json, sys
+echo "==> 3. plan & apply against an HTTP provider (tests/mock_provider.py)"
+start_mock P_PROV provider
 
-port = int(sys.argv[1])
-store = {}
-order_log = []
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        req = json.loads(self.rfile.read(length).decode() or "{}")
-        addr = req.get("address", "")
-        kind = req.get("kind", "")
-        pid = req.get("provider_id", "")
-        props = req.get("props", {})
-
-        if self.path == "/create":
-            new_id = f"{kind.replace('.', '-')}-{addr}-01"
-            outs = {"id": new_id}
-            if kind == "cloud.vpc":
-                outs["cidr"] = props.get("cidr", "10.0.0.0/16")
-            elif kind == "cloud.vm":
-                outs["ip"] = "10.0.1.42"
-                outs["vpc_id"] = props.get("vpc_id", "")
-            store[new_id] = {"kind": kind, "props": props, "outputs": outs}
-            order_log.append(("create", addr))
-            self._send({"exists": True, "provider_id": new_id, "outputs": outs})
-        elif self.path == "/read":
-            item = store.get(pid)
-            if not item:
-                self._send({"exists": False, "drifted": True, "provider_id": pid, "outputs": {}})
-            else:
-                self._send({"exists": True, "drifted": False, "provider_id": pid, "outputs": item["outputs"]})
-        elif self.path == "/update":
-            item = store.get(pid, {"outputs": {"id": pid}})
-            outs = item["outputs"]
-            if kind == "cloud.vm":
-                outs["vpc_id"] = props.get("vpc_id", "")
-            store[pid] = {"kind": kind, "props": props, "outputs": outs}
-            order_log.append(("update", addr))
-            self._send({"exists": True, "provider_id": pid, "outputs": outs})
-        elif self.path == "/delete":
-            store.pop(pid, None)
-            order_log.append(("delete", addr))
-            self._send({"exists": False, "provider_id": pid, "outputs": {}})
-        else:
-            self._send({"error": f"unknown path {self.path}"}, 404)
-
-    def _send(self, payload, status=200):
-        body = json.dumps(payload).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, fmt, *args):
-        pass
-
-http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
-PY
-
-python3 "$TMP_DIR/mock_provider.py" 18921 &
-PROV_PID=$!
-# Wait until the mock accepts connections (a fixed sleep raced on slow macOS runners).
-i=0
-until curl -s -o /dev/null http://127.0.0.1:18921/; do
-  i=$((i + 1))
-  if [ "$i" -ge 100 ]; then echo "mock provider did not start" >&2; exit 1; fi
-  sleep 0.1
-done
-
-cat > "$TMP_DIR/vars.dcf" <<DCF
+cat > "$TMP/vars.dcf" <<DCF
 env = staging
-base_dir = "$TMP_DIR/out"
+base_dir = "$TMP/out"
 DCF
 
-cat > "$TMP_DIR/stack.dcf" <<DCF
+cat > "$TMP/stack.dcf" <<DCF
 name = smoke-iac
 
 providers = [
-  { kind = http, name = cloud, endpoint = "http://127.0.0.1:18921" }
+  { kind = http, name = cloud, endpoint = "http://127.0.0.1:$P_PROV" }
 ]
 
 inputs {
@@ -171,40 +105,40 @@ outputs {
 DCF
 
 echo "==> 4. plan & apply (with --vars-file + --var override + HTTP provider)"
-"$DAM" plan "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB" | grep '5 create' >/dev/null
-"$DAM" apply "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB"
+"$DAM" plan "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB" | grep '5 create' >/dev/null
+"$DAM" apply "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB"
 
-grep -q 'vpc_id = cloud-vpc-vpc-01' "$TMP_DIR/out/prod/nodes.dcf"
-grep -q 'vm_ip = "10.0.1.42"' "$TMP_DIR/out/prod/nodes.dcf"
-grep -q 'token=tok-super-secret' "$TMP_DIR/out/prod/token.txt"
+grep -Eq 'vpc_id = cloud-vpc-[0-9]+' "$TMP/out/prod/nodes.dcf"
+grep -q 'vm_ip = "10.0.1.42"' "$TMP/out/prod/nodes.dcf"
+grep -q 'token=tok-super-secret' "$TMP/out/prod/token.txt"
 
 echo "==> 5. verify outputs --dcf is valid DCF and state never leaks secrets"
-"$DAM" output --dcf --state "$STATE_DB" > "$TMP_DIR/exported.dcf"
-grep -q 'vm_ip = "10.0.1.42"' "$TMP_DIR/exported.dcf"
+"$DAM" output --dcf --state "$STATE_DB" > "$TMP/exported.dcf"
+grep -q 'vm_ip = "10.0.1.42"' "$TMP/exported.dcf"
 "$DAM" state list --state "$STATE_DB" | grep 'app_vm.*cloud.vm.*ready' >/dev/null
 if "$DAM" state show token_file --state "$STATE_DB" | grep 'tok-super-secret' >/dev/null; then
   echo "secret value leaked into state show" >&2; exit 1
 fi
 
 echo "==> 6. idempotent plan (0 changes)"
-"$DAM" plan "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB" | grep '0 create, 0 update, 0 drift, 0 destroy, 5 unchanged' >/dev/null
+"$DAM" plan "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB" | grep '0 create, 0 update, 0 drift, 0 destroy, 5 unchanged' >/dev/null
 
 echo "==> 7. external drift detection & repair"
-echo "drifted-content" > "$TMP_DIR/out/prod/token.txt"
-"$DAM" refresh "$TMP_DIR/stack.dcf" --state "$STATE_DB" | grep '1 drifted' >/dev/null
-"$DAM" plan "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB" | grep '1 drift' >/dev/null
-"$DAM" apply "$TMP_DIR/stack.dcf" --vars-file "$TMP_DIR/vars.dcf" --var env=prod --state "$STATE_DB"
-grep -q 'token=tok-super-secret' "$TMP_DIR/out/prod/token.txt"
+echo "drifted-content" > "$TMP/out/prod/token.txt"
+"$DAM" refresh "$TMP/stack.dcf" --state "$STATE_DB" | grep '1 drifted' >/dev/null
+"$DAM" plan "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB" | grep '1 drift' >/dev/null
+"$DAM" apply "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB"
+grep -q 'token=tok-super-secret' "$TMP/out/prod/token.txt"
 
 echo "==> 8. reverse-DAG destroy"
-"$DAM" destroy "$TMP_DIR/stack.dcf" --state "$STATE_DB" | grep 'destroyed 5 resource' >/dev/null
-[[ ! -e "$TMP_DIR/out/prod" ]]
+"$DAM" destroy "$TMP/stack.dcf" --state "$STATE_DB" | grep 'destroyed 5 resource' >/dev/null
+[[ ! -e "$TMP/out/prod" ]]
 "$DAM" state list --state "$STATE_DB" | grep 'State is empty.' >/dev/null
 "$DAM" history --state "$STATE_DB" | grep 'action=destroy' >/dev/null
 
 echo "==> 9. cloud-init user data: cloud_config, file(), template(), locals"
-CC="$TMP_DIR/cc"
-CC_DB="$TMP_DIR/cc-state.db"
+CC="$TMP/cc"
+CC_DB="$TMP/cc-state.db"
 mkdir -p "$CC/lib/parts"
 # A part with shell expansions dam must leave alone, quotes, backslashes and a tab.
 cat > "$CC/lib/parts/install.sh" <<'SH'
@@ -284,7 +218,7 @@ resources {
 DCF
 "$DAM" secret set deploy_token "tok-super-secret" --state "$CC_DB"
 "$DAM" validate "$CC/stack.dcf"
-"$DAM" apply "$CC/stack.dcf" --state "$CC_DB" > "$TMP_DIR/cc-apply.log"
+"$DAM" apply "$CC/stack.dcf" --state "$CC_DB" > "$TMP/cc-apply.log"
 head -n 1 "$CC/user-data.yaml" | grep -qx '#cloud-config'
 grep -qF 'asset="${tool}-${version}-linux.tar.gz"   # not a dam token' "$CC/user-data.yaml"
 grep -qF 'NAME=web' "$CC/user-data.yaml"
@@ -321,25 +255,25 @@ fi
 [[ "$(od -An -tx1 -N4 "$CC/public.yaml.gz" | tr -d ' ')" == 1f8b0800 ]]
 gzip -dc "$CC/public.yaml.gz" | cmp - "$CC/public.yaml"
 "$DAM" plan "$CC/stack.dcf" --state "$CC_DB" | grep '0 create, 0 update, 0 drift, 0 destroy, 3 unchanged' >/dev/null
-"$DAM" plan "$CC/stack.dcf" --state "$CC_DB" --var name=api > "$TMP_DIR/cc-plan.log"
-grep -q 'content: 2 removed, 2 added (35 -> 35 lines)' "$TMP_DIR/cc-plan.log"
-[[ "$(grep -c 'content: 2 removed, 2 added (35 -> 35 lines)' "$TMP_DIR/cc-plan.log")" == 2 ]]
-grep -Eq '^ *- +NAME=web$' "$TMP_DIR/cc-plan.log"
-grep -Eq '^ *\+ +NAME=api$' "$TMP_DIR/cc-plan.log"
-grep -q 'content: <sensitive> -> <sensitive>' "$TMP_DIR/cc-plan.log"
-if grep 'tok-super-secret' "$TMP_DIR/cc-plan.log" >/dev/null; then
+"$DAM" plan "$CC/stack.dcf" --state "$CC_DB" --var name=api > "$TMP/cc-plan.log"
+grep -q 'content: 2 removed, 2 added (35 -> 35 lines)' "$TMP/cc-plan.log"
+[[ "$(grep -c 'content: 2 removed, 2 added (35 -> 35 lines)' "$TMP/cc-plan.log")" == 2 ]]
+grep -Eq '^ *- +NAME=web$' "$TMP/cc-plan.log"
+grep -Eq '^ *\+ +NAME=api$' "$TMP/cc-plan.log"
+grep -q 'content: <sensitive> -> <sensitive>' "$TMP/cc-plan.log"
+if grep 'tok-super-secret' "$TMP/cc-plan.log" >/dev/null; then
   echo "secret value leaked into plan output" >&2; exit 1
 fi
 # max_bytes stops an oversized document; file() cannot leave the project root.
-if "$DAM" plan "$CC/stack.dcf" --state "$CC_DB" --var limit=100B > "$TMP_DIR/cc-limit.log" 2>&1; then
+if "$DAM" plan "$CC/stack.dcf" --state "$CC_DB" --var limit=100B > "$TMP/cc-limit.log" 2>&1; then
   echo "max_bytes did not stop an oversized cloud-config" >&2; exit 1
 fi
-grep -q 'over its max_bytes (100 bytes)' "$TMP_DIR/cc-limit.log"
+grep -q 'over its max_bytes (100 bytes)' "$TMP/cc-limit.log"
 sed 's|parts/install.sh|../../../etc/passwd|' "$CC/lib/head.dcf" > "$CC/lib/head.dcf.new"
 mv "$CC/lib/head.dcf.new" "$CC/lib/head.dcf"
-if "$DAM" validate "$CC/stack.dcf" > "$TMP_DIR/cc-escape.log" 2>&1; then
+if "$DAM" validate "$CC/stack.dcf" > "$TMP/cc-escape.log" 2>&1; then
   echo "file() read outside the project root" >&2; exit 1
 fi
-grep -q 'outside the project root' "$TMP_DIR/cc-escape.log"
+grep -q 'outside the project root' "$TMP/cc-escape.log"
 
 echo "DAM SMOKE TEST PASSED!"

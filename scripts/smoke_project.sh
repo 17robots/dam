@@ -22,77 +22,16 @@
 #      shared state block (a key per stack, a per-stack override, a stack's own
 #      block winning; found by single-stack commands from the stack file, with
 #      --backend-config, DAM_STATE_S3_*, snapshots and the lock test), and named
-#      cost phases in one approved file (cost.phase, --phase, the old separate files)
+#      cost phases in one approved file (cost.phase, --phase; an --approved file of its
+#      own is read at its top level)
 #
 # Usage: scripts/smoke_project.sh [path/to/dam]   (needs python3 and curl)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DAM="$(realpath "${1:-$ROOT/build/dam}")"
-TMP="$(mktemp -d /tmp/dam-project.XXXXXX)"
-PIDS=()
-P_PROV=19761
-P_S3=19762
-
-cleanup() {
-  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-  for p in "${PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
-
-# expect_fail PATTERN CMD...: CMD must exit non-zero and print PATTERN (ERE).
-expect_fail() {
-  local pat="$1"
-  shift
-  local out rc=0
-  out="$("$@" 2>&1)" || rc=$?
-  [[ $rc -ne 0 ]] || { echo "$out" >&2; fail "expected a non-zero exit from: $*"; }
-  grep -E -- "$pat" >/dev/null <<<"$out" || { echo "$out" >&2; fail "output lacks /$pat/: $*"; }
-}
-
-# expect_ok PATTERN CMD...: CMD must succeed and print PATTERN (ERE).
-expect_ok() {
-  local pat="$1"
-  shift
-  local out rc=0
-  out="$("$@" 2>&1)" || rc=$?
-  [[ $rc -eq 0 ]] || { echo "$out" >&2; fail "exit $rc from: $*"; }
-  grep -E -- "$pat" >/dev/null <<<"$out" || { echo "$out" >&2; fail "output lacks /$pat/: $*"; }
-}
-
-# expect_rc RC PATTERN CMD...: CMD must exit RC and print PATTERN (ERE).
-expect_rc() {
-  local want="$1" pat="$2"
-  shift 2
-  local out rc=0
-  out="$("$@" 2>&1)" || rc=$?
-  [[ $rc -eq $want ]] || { echo "$out" >&2; fail "exit $rc (want $want) from: $*"; }
-  grep -E -- "$pat" >/dev/null <<<"$out" || { echo "$out" >&2; fail "output lacks /$pat/: $*"; }
-}
-
-wait_port() {
-  for _ in $(seq 1 100); do
-    if curl -s -o /dev/null "http://127.0.0.1:$1/"; then return 0; fi
-    sleep 0.05
-  done
-  fail "nothing listening on port $1"
-}
-
-start() {
-  "$@" >"$TMP/server-$#-$RANDOM.log" 2>&1 &
-  PIDS+=("$!")
-}
-
-start python3 "$ROOT/tests/mock_provider.py" "$P_PROV"
-start python3 "$ROOT/tests/mock_s3.py" "$P_S3"
-wait_port "$P_PROV"
-wait_port "$P_S3"
+. "$(dirname "$0")/lib/common.sh"
+smoke_init project "${1:-}"
+start_mock P_PROV provider
+start_mock P_S3 s3
 S3EP="http://127.0.0.1:$P_S3"
 
 W="$TMP/lab"
@@ -472,7 +411,7 @@ expect_fail "input 'size': unknown type 'vm_sise' \(built-in types: .*; named ty
 expect_fail "input 'size': unknown type 'vm_sise'" lab2 project validate --project typo.dcf
 expect_fail "lists no stack at" lab2 validate stacks/net/stack.dcf --project "$W/project.dcf"
 
-# Cost phases: cost.phase, --phase, a missing phase, the old separate file.
+# Cost phases: cost.phase, --phase, a missing phase; another --approved file is read at its top level.
 expect_ok "cost gate PASSED \(approved phase small\)" lab2 project cost
 expect_fail "planned total 15.00 USD is above the ceiling 5.00" lab2 project cost --project nophase.dcf
 expect_fail "above the approved total 15.00" lab2 project cost --var net:size=large

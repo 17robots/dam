@@ -13,63 +13,16 @@
 #   5. `dam cost`: passes under the ceiling, fails over it, honours count and
 #      --plan, reads an approved file, lists unpriced kinds
 #   6. --json shapes of `dam policy check` and `dam cost`
-#   7. existing flat rules still work (forbid_kinds, require_values)
+#   7. flat rules: forbid_kinds, require/forbid with severity warn; a misspelled field is an error
 #   8. `dam destroy --policy`: a denied destroy exits 3 and destroys nothing;
 #      teardown_stacks lets it through
 #
 # Usage: scripts/smoke_policy.sh [path/to/dam]   (needs python3 and curl)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DAM_IN="${1:-$ROOT/build/dam}"
-DAM="$(cd "$(dirname "$DAM_IN")" && pwd)/$(basename "$DAM_IN")"
-TMP="$(mktemp -d /tmp/dam-policy-smoke.XXXXXX)"
-PORT=19741
-PID=""
-
-cleanup() {
-  if [[ -n "$PID" ]]; then
-    kill "$PID" 2>/dev/null || true
-    wait "$PID" 2>/dev/null || true
-  fi
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
-
-# expect_rc RC PATTERN CMD...: CMD must exit with RC and print PATTERN (ERE).
-expect_rc() {
-  local want="$1" pat="$2"
-  shift 2
-  local out rc=0
-  out="$("$@" 2>&1)" || rc=$?
-  [[ $rc -eq $want ]] || { echo "$out" >&2; fail "expected exit $want, got $rc from: $*"; }
-  grep -E -- "$pat" >/dev/null <<<"$out" || { echo "$out" >&2; fail "output lacks /$pat/: $*"; }
-}
-
-# expect_no PATTERN CMD...: CMD's output must not contain PATTERN (exit code ignored).
-expect_no() {
-  local pat="$1"
-  shift
-  local out
-  out="$("$@" 2>&1)" || true
-  if grep -E -- "$pat" >/dev/null <<<"$out"; then
-    echo "$out" >&2
-    fail "output has /$pat/: $*"
-  fi
-}
-
-python3 "$ROOT/tests/mock_provider.py" "$PORT" >"$TMP/provider.log" 2>&1 &
-PID=$!
-for _ in $(seq 1 100); do
-  if curl -s -o /dev/null "http://127.0.0.1:$PORT/health"; then break; fi
-  sleep 0.05
-done
-curl -s -o /dev/null "http://127.0.0.1:$PORT/health" || fail "mock provider did not start"
+. "$(dirname "$0")/lib/common.sh"
+smoke_init policy "${1:-}"
+start_mock PORT provider
 
 # write_stack FILE NAME DROPLETS INBOUND OUTBOUND
 write_stack() {
@@ -330,7 +283,7 @@ assert by["ip"]["planned"] == 5.0 and by["notes"]["status"] == "unpriced" and by
 assert cost["problems"], cost
 PY
 
-echo "==> 7. flat rules unchanged"
+echo "==> 7. flat rules and misspelled fields"
 cat >"$TMP/flat.policy.dcf" <<'EOF'
 forbid_kinds = ["mock.spaces_bucket"]
 rules {

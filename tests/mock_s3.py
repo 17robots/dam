@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""In-memory path-style S3 mock for dam's remote state, for scripts/smoke_engine_fixes.sh.
+"""In-memory path-style S3 mock for dam's remote state, for scripts/smoke_state.sh and smoke_project.sh.
 
 Usage: mock_s3.py PORT
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Stateful mock of the EC2 / SSM calls dam-provider-aws makes for VPCs,
-subnets, security groups (rules kept as AWS keeps them) and instances, for
-scripts/smoke_aws.sh.
+"""Stateful mock of the EC2 / SSM / IAM calls dam-provider-aws makes for VPCs,
+subnets, security groups (rules kept as AWS keeps them), instances, AMI lookups
+by name and IAM roles, for scripts/smoke_aws.sh.
 
 Usage: mock_ec2.py PORT
 
@@ -23,6 +23,7 @@ vpcs = {}
 subnets = {}
 groups = {}  # id -> {"vpc": str, "name": str, "ingress": set, "egress": set}
 instances = {}
+roles = {}
 fail_once = set()
 counter = [0]
 SSM = {
@@ -166,6 +167,8 @@ def ec2(action, p):
                 return error("InvalidPermission.NotFound", "not found")
             have -= rules
         return 200, "<%sResponse><return>true</return></%sResponse>" % (action, action)
+    if action == "DescribeImages" and p.get("Filter.1.Name") == "name":
+        return 200, "<DescribeImagesResponse><imagesSet><item><imageId>ami-ubuntu-2404</imageId><name>%s</name></item></imagesSet></DescribeImagesResponse>" % p.get("Filter.1.Value.1", "")
     if action == "DescribeImages":
         return 200, "<DescribeImagesResponse><imagesSet><item><imageId>%s</imageId><name>img</name><rootDeviceName>/dev/sda1</rootDeviceName></item></imagesSet></DescribeImagesResponse>" % p.get("ImageId.1", "ami-x")
     if action == "RunInstances":
@@ -180,6 +183,16 @@ def ec2(action, p):
     if action == "TerminateInstances":
         instances.pop(p["InstanceId.1"], None)
         return 200, "<TerminateInstancesResponse/>"
+    if action in ("CreateRole", "GetRole"):
+        name = p.get("RoleName", "")
+        if action == "CreateRole":
+            roles[name] = "arn:aws:iam::123456789012:role/" + name
+        if name not in roles:
+            return error("NoSuchEntity", "no role " + name, 404)
+        return 200, "<%sResponse><%sResult><Role><RoleName>%s</RoleName><Arn>%s</Arn></Role></%sResult></%sResponse>" % (action, action, name, roles[name], action, action)
+    if action == "DeleteRole":
+        roles.pop(p.get("RoleName", ""), None)
+        return 200, "<DeleteRoleResponse/>"
     return error("InvalidAction", "mock_ec2 does not know %s" % action)
 
 

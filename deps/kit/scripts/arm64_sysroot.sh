@@ -7,7 +7,7 @@
 # Debian 12, Ubuntu 22.04+ and Raspberry Pi OS bookworm. Packages come from Debian's
 # arm64 archive through an amd64 container, so no emulation is needed to build it.
 #
-# Usage: deps/kit/scripts/arm64_sysroot.sh DIR
+# Usage: bash deps/kit/scripts/arm64_sysroot.sh DIR
 #   Prints the DYN_LIBRARY_PATH to build with; run the result with `qemu-aarch64 -L DIR`.
 set -euo pipefail
 

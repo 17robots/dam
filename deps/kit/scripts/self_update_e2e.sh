@@ -2,7 +2,8 @@
 # End-to-end self-update check against the real GitHub releases: copy BIN into a
 # scratch prefix, install the newest published release over it with
 # `self-update VERSION --force`, and check the replaced binary runs and reports it.
-# Usage: scripts/self_update_e2e.sh BIN
+# The release repo is 17robots/<basename of BIN>.
+# Usage: deps/kit/scripts/self_update_e2e.sh BIN
 set -euo pipefail
 BIN="${1:?usage: self_update_e2e.sh BIN}"
 name="$(basename "$BIN")"

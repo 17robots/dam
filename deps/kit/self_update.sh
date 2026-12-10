@@ -1,4 +1,4 @@
-# Install script for `<tool> self-update`, embedded by core/self_update.dyn.
+# Install script for `<tool> self-update`, embedded by self_update.dyn.
 # Usage: sh -c "$script" self-update EXE BIN VERSION ASSET BASE_URL
 # Downloads, verifies and swaps in a release. Stdout lists the files written.
 set -e

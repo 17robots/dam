@@ -125,7 +125,3 @@ smoke-door: build
 # Remote SSH/systemd smoke against a throwaway systemd+sshd podman container
 smoke-ssh: build
     ./scripts/smoke_ssh.sh ./build/dam
-
-# Copy core/self_update.* into ../draw ../desk ../dial ../door (pass --check to only compare)
-sync-shared *ARGS:
-    ./scripts/sync_shared.sh {{ARGS}}

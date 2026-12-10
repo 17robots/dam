@@ -866,8 +866,89 @@ fn import_object(arena: *mem.Arena, app: *const TfApp, r: *const TfReq, out: *st
   return object_response(arena, app, workdir, r, out)
 }
 
+// Whether the sensitivity `marks` (a tofu `after_sensitive` value) cover the state
+// path `path` (a `sensitive_attributes` entry: get_attr / index steps).
+fn marks_cover(marks: *const json.Value, path: *const json.Value) bool {
+  cur := marks
+  step: *const json.Value = nil
+  if json.is_array(path) { step = path.first }
+  for step != nil {
+    if json.is_bool(cur) { return cur.boolean }
+    ty := json.get<str>(step, "type") catch ""
+    v := json.object_get(step, "value")
+    if bytes.equal(ty, "get_attr") && json.is_string(v) {
+      cur = json.object_get(cur, v.text)
+    } else if bytes.equal(ty, "index") {
+      key := json.object_get(v, "value")
+      if json.is_object(cur) && json.is_string(key) {
+        cur = json.object_get(cur, key.text)
+      } else if json.is_array(cur) && json.is_number(key) {
+        n := parse.value<u64>(key.text) catch 0
+        cur = json.at(cur, #cast(usize, n))
+      } else {
+        return false
+      }
+    } else {
+      return false
+    }
+    step = step.next
+  }
+  return json.is_bool(cur) && cur.boolean
+}
+
+// An adopted object's state (`private`) without the sensitivity marks its new
+// configuration does not give (`after_sensitive` of its plan): a mark that came from
+// a sensitive variable or data source in the tofu configuration would otherwise plan
+// an update of nothing but the mark. "" when nothing changes.
+fn drop_config_marks(arena: *mem.Arena, private: str, after_sensitive: *const json.Value) str {
+  st := json.parse(arena, private) catch { return "" }
+  inst := json.at(json.object_get(json.at(json.object_get(st, "resources"), 0), "instances"), 0)
+  marks := json.object_get(inst, "sensitive_attributes")
+  if !json.is_array(marks) || marks.first == nil { return "" }
+  old := strings.format(arena, "\"sensitive_attributes\":{}", json.encode(arena, marks))
+  if !bytes.contains(private, old) { return "" }
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "\"sensitive_attributes\":[")
+  first := true
+  dropped := false
+  it := marks.first
+  for it != nil {
+    if marks_cover(after_sensitive, it) {
+      if !first { strings.push(&b, ",") }
+      first = false
+      strings.push(&b, json.encode(arena, it))
+    } else {
+      dropped = true
+    }
+    it = it.next
+  }
+  strings.push(&b, "]")
+  if !dropped { return "" }
+  at := bytes.find(private, old) catch { return "" }
+  return strings.format(arena, "{}{}{}", private[..at], strings.bytes(&b), private[at + old.len..])
+}
+
+// An object adopted from a tofu state (`dam state import-tfstate`): read as any
+// object, with the marks its configuration no longer gives dropped from its state,
+// which the response carries as `private`.
+fn adopt_object(arena: *mem.Arena, app: *const TfApp, r: *TfReq, out: *str) str {
+  err := read_object_in(arena, app, r, out, true)
+  if err.len > 0 { return err }
+  workdir := object_workdir(arena, app, r)
+  private := read_private(arena, workdir)
+  if private.len == 0 || bytes.starts_with(out.*, "{\"exists\":false") { return "" }
+  // read_object_in ends its JSON with "}": add the state.
+  body := out.*
+  out.* = strings.format(arena, "{},\"private\":{}}}", body[..body.len - 1], json.write_string(arena, private))
+  return ""
+}
+
 // An object in state: plans the desired props against it (refreshing it first).
 fn read_object(arena: *mem.Arena, app: *const TfApp, r: *const TfReq, out: *str) str {
+  return read_object_in(arena, app, r, out, false)
+}
+
+fn read_object_in(arena: *mem.Arena, app: *const TfApp, r: *const TfReq, out: *str, adopt: bool) str {
   workdir := object_workdir(arena, app, r)
   if r.private.len == 0 && !fs.exists(state_path_of(arena, workdir)) {
     out.* = "{\"exists\":false,\"outputs\":{}}"
@@ -917,6 +998,17 @@ fn read_object(arena: *mem.Arena, app: *const TfApp, r: *const TfReq, out: *str)
   }
   rkeys := array.make_in<str>(arena)
   rc := find_change(json.object_get(shown, "resource_changes"), addr)
+  if adopt && rc != nil && actions_have(rc, "update") {
+    ch := json.object_get(rc, "change")
+    if same_json(arena, json.object_get(ch, "before"), json.object_get(ch, "after")) {
+      fixed := drop_config_marks(arena, read_private(arena, workdir), json.object_get(ch, "after_sensitive"))
+      if fixed.len > 0 {
+        again := r.*
+        again.private = fixed
+        return read_object_in(arena, app, &again, out, false)
+      }
+    }
+  }
   if rc != nil && !actions_have(rc, "no-op") {
     if config_is_applied {
       // The object no longer matches the props it was applied with: drift.
@@ -978,6 +1070,11 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *TfApp) !io.I
     err = read_data(arena, app, &r, &out)
   } else if r.id.len > 0 && !is_bridge_id(r.id) && r.private.len == 0 {
     err = import_object(arena, app, &r, &out)
+  } else if r.id.len == 0 && r.private.len > 0 {
+    // An object adopted from a tofu state (`dam state import-tfstate`): its state
+    // comes as private data, and it gets a work directory of its own.
+    r.id = id_of_workdir(arena, app, new_workdir(arena, app, r.tf_type, r.address))
+    err = adopt_object(arena, app, &r, &out)
   } else {
     err = read_object(arena, app, &r, &out)
   }

@@ -1,0 +1,361 @@
+// `dam convert` (an OpenTofu / Terraform configuration as a stack) and
+// `dam state import-tfstate` (adopting what a tfstate holds).
+
+use "core/bytes"
+use "core/sort"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use core "../core"
+
+fn cvc_str_less(a: str, b: str) bool {
+  n := a.len
+  if b.len < n { n = b.len }
+  for i in 0..n {
+    if a[i] != b[i] { return a[i] < b[i] }
+  }
+  return a.len < b.len
+}
+
+fn cvc_is_dir(path: str) bool {
+  md := fs.metadata(path) catch { return false }
+  return fs.is_directory(md)
+}
+
+fn cvc_dirname(path: str) str {
+  i := path.len
+  for i > 0 {
+    if path[i - 1] == '/' {
+      if i == 1 { return "/" }
+      return path[..i - 1]
+    }
+    i -= 1
+  }
+  return "."
+}
+
+fn cvc_basename(path: str) str {
+  p := path
+  for p.len > 1 && p[p.len - 1] == '/' { p = p[..p.len - 1] }
+  i := p.len
+  for i > 0 {
+    if p[i - 1] == '/' { return p[i..] }
+    i -= 1
+  }
+  return p
+}
+
+fn cvc_join(arena: *mem.Arena, dir: str, rel: str) str {
+  r := rel
+  for bytes.starts_with(r, "./") { r = r[2..] }
+  if r.len == 0 { return dir }
+  if bytes.equal(dir, ".") || dir.len == 0 { return r }
+  if dir[dir.len - 1] == '/' { return strings.format(arena, "{}{}", dir, r) }
+  return strings.format(arena, "{}/{}", dir, r)
+}
+
+// A path with `.` and `x/..` folded away, for telling module directories apart.
+fn cvc_clean(arena: *mem.Arena, path: str) str {
+  parts := array.make_in<str>(arena)
+  abs := path.len > 0 && path[0] == '/'
+  start: usize = 0
+  for i in 0..path.len + 1 {
+    if i == path.len || path[i] == '/' {
+      seg := path[start..i]
+      start = i + 1
+      if seg.len == 0 || bytes.equal(seg, ".") { continue }
+      if bytes.equal(seg, "..") && parts.items.len > 0 && !bytes.equal(parts.items[parts.items.len - 1], "..") {
+        _ = array.pop(&parts) catch ""
+        continue
+      }
+      array.push(&parts, seg)
+    }
+  }
+  b := strings.Builder{ arena: arena }
+  if abs { strings.push(&b, "/") }
+  for i in 0..parts.items.len {
+    if i > 0 { strings.push(&b, "/") }
+    strings.push(&b, parts.items[i])
+  }
+  if strings.len(&b) == 0 { return "." }
+  return strings.bytes(&b)
+}
+
+// A stack name from a directory name: letters, digits, '-' and '_'.
+fn cvc_stack_name(arena: *mem.Arena, dir: str) str {
+  base := cvc_basename(cvc_clean(arena, dir))
+  if bytes.equal(base, ".") || bytes.equal(base, "/") || bytes.equal(base, "..") {
+    cwd := process_cwd(arena)
+    if cwd.len > 0 { base = cvc_basename(cwd) }
+  }
+  b := strings.Builder{ arena: arena }
+  for c in base {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+    if ok { strings.push_byte(&b, c) } else { strings.push_byte(&b, '-') }
+  }
+  if strings.len(&b) == 0 { return "converted" }
+  return strings.bytes(&b)
+}
+
+fn process_cwd(arena: *mem.Arena) str {
+  empty: []u8
+  return process.current_directory(arena) catch empty
+}
+
+struct CvcModule {
+  // The configuration directory, cleaned.
+  dir: str,
+  out_file: str,
+}
+
+// Reads the .tf files of `dir` (sorted), noting .tf.json files it can't read.
+fn cvc_read_dir(arena: *mem.Arena, dir: str, sources: *array.Array<core.ConvertSource>, skipped: *array.Array<str>) str {
+  entries := fs.list(arena, dir) catch { return strings.format(arena, "cannot list '{}'", dir) }
+  names := array.make_in<str>(arena)
+  for e in entries {
+    if bytes.ends_with(e.name, ".tf") && e.name[0] != '.' { array.push(&names, e.name) }
+    if bytes.ends_with(e.name, ".tf.json") { array.push(skipped, cvc_join(arena, dir, e.name)) }
+  }
+  sort.sort_by(names.items, cvc_str_less)
+  for n in names.items {
+    p := cvc_join(arena, dir, n)
+    text := fs.read_all(arena, p, 16 * mem.MiB) catch { return strings.format(arena, "cannot read '{}'", p) }
+    array.push(sources, core.ConvertSource{ path: p, text: text })
+  }
+  if names.items.len == 0 { return strings.format(arena, "'{}' has no .tf files", dir) }
+  return ""
+}
+
+fn cvc_print_notes(notes: []const core.ConvertNote) {
+  for n in notes {
+    if n.unsupported {
+      console.eprintln("{}:{}: unsupported: {}", n.file, n.line, n.msg)
+    } else {
+      console.eprintln("{}:{}: note: {}", n.file, n.line, n.msg)
+    }
+  }
+}
+
+fn cmd_convert(arena: *mem.Arena, args: [][]const u8) i32 {
+  pos := array.make_in<str>(arena)
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if bytes.equal(a, "--out") {
+      i += 2
+      continue
+    }
+    if bytes.starts_with(a, "--") {
+      if !bytes.equal(a, "--force") && !bytes.equal(a, "--allow-partial") {
+        console.eprintln("error: unknown flag '{}'", a)
+        return 2
+      }
+      i += 1
+      continue
+    }
+    array.push(&pos, a)
+    i += 1
+  }
+  if pos.items.len == 0 || has_flag(args, "--help") {
+    console.eprintln("usage: dam convert <dir|file.tf...> [--out stack.dcf] [--force] [--allow-partial]")
+    console.eprintln("  converts an OpenTofu/Terraform configuration into a dam stack (stdout without --out);")
+    console.eprintln("  local modules become <name>.dcf next to --out. What dam has no form for is reported")
+    console.eprintln("  with its file and line and left as a comment; that exits 1 unless --allow-partial")
+    return 2
+  }
+  out_path := find_flag(args, "--out", "")
+  force := has_flag(args, "--force")
+  allow_partial := has_flag(args, "--allow-partial")
+
+  sources := array.make_borrowing<core.ConvertSource>(arena)
+  skipped := array.make_in<str>(arena)
+  root_dir := ""
+  if pos.items.len == 1 && cvc_is_dir(pos.items[0]) {
+    root_dir = pos.items[0]
+    err := cvc_read_dir(arena, root_dir, &sources, &skipped)
+    if err.len > 0 {
+      console.eprintln("error: {}", err)
+      return 1
+    }
+  } else {
+    for p in pos.items {
+      if cvc_is_dir(p) {
+        console.eprintln("error: give one directory, or .tf files ('{}' is a directory)", p)
+        return 2
+      }
+      text := fs.read_all(arena, p, 16 * mem.MiB) catch {
+        console.eprintln("error: cannot read '{}'", p)
+        return 1
+      }
+      array.push(&sources, core.ConvertSource{ path: p, text: text })
+    }
+    root_dir = cvc_dirname(pos.items[0])
+  }
+
+  out_dir := "."
+  if out_path.len > 0 { out_dir = cvc_dirname(out_path) }
+  name := cvc_stack_name(arena, root_dir)
+
+  // Root first, then each local module (once per directory), breadth first.
+  outputs := array.make_in<str>(arena)
+  texts := array.make_in<str>(arena)
+  mods := array.make_borrowing<CvcModule>(arena)
+  unsupported: usize = 0
+  res := core.convert_tf(arena, sources.items, name)
+  if !res.ok {
+    console.eprintln("error: {}", res.error)
+    return 1
+  }
+  for s in skipped.items {
+    console.eprintln("{}:1: unsupported: JSON configuration files (.tf.json) are not converted", s)
+    unsupported += 1
+  }
+  cvc_print_notes(res.notes)
+  unsupported += res.unsupported
+  array.push(&outputs, out_path)
+  array.push(&texts, res.text)
+  // Queue of (config dir, module refs).
+  q_dirs := array.make_in<str>(arena)
+  q_refs := array.make_borrowing<[]core.ConvertModuleRef>(arena)
+  array.push(&q_dirs, root_dir)
+  array.push(&q_refs, res.modules)
+  qi: usize = 0
+  for qi < q_dirs.items.len {
+    base := q_dirs.items[qi]
+    refs := q_refs.items[qi]
+    qi += 1
+    for r in refs {
+      if out_path.len == 0 {
+        console.eprintln("error: module '{}' is local ({}); give --out so its stack can be written next to the converted one", r.name, r.source)
+        return 2
+      }
+      mdir := cvc_clean(arena, cvc_join(arena, base, r.source))
+      dup := false
+      for m in mods.items {
+        if bytes.equal(m.out_file, r.out_file) {
+          dup = true
+          if !bytes.equal(m.dir, mdir) {
+            console.eprintln("error: two local modules named '{}' come from different directories ({} and {}); rename one", r.name, m.dir, mdir)
+            return 1
+          }
+        }
+      }
+      if dup { continue }
+      array.push(&mods, CvcModule{ dir: mdir, out_file: r.out_file })
+      msrc := array.make_borrowing<core.ConvertSource>(arena)
+      err := cvc_read_dir(arena, mdir, &msrc, &skipped)
+      if err.len > 0 {
+        console.eprintln("error: module '{}': {}", r.name, err)
+        return 1
+      }
+      mres := core.convert_tf(arena, msrc.items, r.name)
+      if !mres.ok {
+        console.eprintln("error: {}", mres.error)
+        return 1
+      }
+      cvc_print_notes(mres.notes)
+      unsupported += mres.unsupported
+      array.push(&outputs, cvc_join(arena, out_dir, r.out_file))
+      array.push(&texts, mres.text)
+      array.push(&q_dirs, mdir)
+      array.push(&q_refs, mres.modules)
+    }
+  }
+
+  if out_path.len == 0 {
+    console.print("{}", texts.items[0])
+  } else {
+    for o in outputs.items {
+      if fs.exists(o) && !force {
+        console.eprintln("error: '{}' exists; pass --force to overwrite it", o)
+        return 1
+      }
+    }
+    fs.make_directory_all(out_dir) catch {}
+    for k in 0..outputs.items.len {
+      fs.write_all(outputs.items[k], texts.items[k]) catch {
+        console.eprintln("error: cannot write '{}'", outputs.items[k])
+        return 1
+      }
+      console.eprintln("wrote {}", outputs.items[k])
+    }
+  }
+  if unsupported > 0 {
+    if allow_partial {
+      console.eprintln("dam convert: {} unsupported item(s) left as comments (--allow-partial)", unsupported)
+      return 0
+    }
+    console.eprintln("dam convert: {} unsupported item(s) left as `// dam convert: unsupported` comments; rewrite them by hand, or pass --allow-partial", unsupported)
+    return 1
+  }
+  return 0
+}
+
+fn cmd_state_import_tfstate(arena: *mem.Arena, args: [][]const u8) i32 {
+  pos := positionals(arena, args)
+  if pos.len != 2 || has_flag(args, "--help") {
+    console.eprintln("usage: dam state import-tfstate <stack.dcf> <terraform.tfstate> [--dry-run] [--var k=v] [--vars-file f.dcf] [--state PATH] [--pg-url URL]")
+    console.eprintln("  adopts every managed object of an OpenTofu/Terraform state (v4) into dam's state,")
+    console.eprintln("  matched by address the way dam convert names resources; nothing is created or changed")
+    return 2
+  }
+  dry_run := has_flag(args, "--dry-run")
+  loaded := load_stack_cli(arena, pos[0], args)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  text := fs.read_all(arena, pos[1], 256 * mem.MiB) catch {
+    console.eprintln("error: cannot read '{}'", pos[1])
+    return 1
+  }
+  vars_ok := true
+  vars_file := load_optional_vars_file(arena, args, &vars_ok)
+  if !vars_ok { return 1 }
+  cli_vars := collect_cli_vars(arena, args)
+
+  db_path := resolve_state_path(arena, args, loaded.stack.state_path)
+  pg_url := find_flag(args, "--pg-url", "")
+  rconn := core.PgRemoteConn{}
+  if !core.remote_pg_pull(arena, pg_url, loaded.stack.name, db_path, !dry_run, &rconn) { return 1 }
+  defer core.remote_pg_close(&rconn)
+
+  store := core.open_sqlite_store(arena, db_path) catch {
+    console.eprintln("error: cannot open state store '{}'", db_path)
+    return 1
+  }
+  plugins := core.start_stack_plugins(arena, &loaded.stack)
+  if !plugins.ok {
+    core.close_store(&store)
+    console.eprintln("plugin error: {}", plugins.error)
+    return 1
+  }
+  defer core.stop_stack_plugins(&plugins)
+
+  res := core.import_tfstate(arena, &store, &loaded.stack, text, cli_vars, vars_file, dry_run)
+  core.close_store(&store)
+  if !res.ok {
+    console.eprintln("import-tfstate failed: {}", res.error)
+    return 1
+  }
+  for it in res.items {
+    if it.tf_addr.len == 0 {
+      console.println("{} {}: {}", it.status, it.dam_addr, it.detail)
+    } else if it.dam_addr.len == 0 {
+      console.println("{} {}: {}", it.status, it.tf_addr, it.detail)
+    } else {
+      console.println("{} {} -> {}: {}", it.status, it.tf_addr, it.dam_addr, it.detail)
+    }
+  }
+  if dry_run {
+    console.println("dry run: nothing was written")
+    return 0
+  }
+  if !core.remote_pg_push(arena, &rconn, db_path) { return 1 }
+  console.println("adopted {} object(s); {} skipped, {} failed", res.adopted, res.skipped, res.failed)
+  if res.failed > 0 { return 1 }
+  return 0
+}

@@ -1,0 +1,299 @@
+// `dam convert` and `dam state import-tfstate`: the HCL parser (hcl.dyn), the
+// conversion against golden stacks (testdata/convert), and tfstate address mapping
+// and per-object private state (tfstate.dyn). The tofu round trip is in
+// scripts/smoke_convert.sh.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+use dcf "../deps/dcf"
+
+const CvRtMain: []const u8 = #load("testdata/convert/roundtrip/main.tf")
+const CvRtOutputs: []const u8 = #load("testdata/convert/roundtrip/outputs.tf")
+const CvRtVariables: []const u8 = #load("testdata/convert/roundtrip/variables.tf")
+const CvRtExpected: []const u8 = #load("testdata/convert/roundtrip/expected.dcf")
+const CvRtNotes: []const u8 = #load("testdata/convert/roundtrip/expected.notes")
+const CvPetMain: []const u8 = #load("testdata/convert/roundtrip/modules/pet/main.tf")
+const CvPetExpected: []const u8 = #load("testdata/convert/roundtrip/modules/pet/expected.dcf")
+const CvUnMain: []const u8 = #load("testdata/convert/unsupported/main.tf")
+const CvUnExpected: []const u8 = #load("testdata/convert/unsupported/expected.dcf")
+const CvUnNotes: []const u8 = #load("testdata/convert/unsupported/expected.notes")
+
+fn cvt_parse(arena: *mem.Arena, src: str) *HclBody {
+  r := hcl_parse(arena, src)
+  testing.expect(r.ok, strings.format(arena, "line {}: {}", r.line, r.error))
+  return r.body
+}
+
+fn cvt_attr(body: *const HclBody, name: str) *const HclExpr {
+  for a in body.attrs {
+    if bytes.equal(a.name, name) { return a.expr }
+  }
+  testing.expect(false, name)
+  return nil
+}
+
+// The notes as dam convert prints them.
+fn cvt_notes(arena: *mem.Arena, notes: []const ConvertNote) str {
+  b := strings.Builder{ arena: arena }
+  for n in notes {
+    kind := "note"
+    if n.unsupported { kind = "unsupported" }
+    strings.push(&b, strings.format(arena, "{}:{}: {}: {}\n", n.file, n.line, kind, n.msg))
+  }
+  return strings.bytes(&b)
+}
+
+fn cvt_same(arena: *mem.Arena, got: str, want: str, what: str) {
+  if bytes.equal(got, want) { return }
+  // The first line that differs.
+  line: usize = 1
+  i: usize = 0
+  for i < got.len && i < want.len && got[i] == want[i] {
+    if got[i] == '\n' { line += 1 }
+    i += 1
+  }
+  testing.expect(false, strings.format(arena, "{} differs from its golden file at line {}:\n--- got\n{}\n--- want\n{}", what, line, got, want))
+}
+
+fn test_hcl_parses_bodies_and_expressions() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  body := cvt_parse(arena, "# c\nresource \"a_b\" \"n\" {\n  x = 1 + 2 * 3 // c\n  y = !true || false && 1 < 2\n  z = a.b[0].c[*].d\n  w = f(1, [2, 3]...)\n  v = { k = 1, \"q\" : 2\n    m = 3 }\n  u = cond ? \"t${var.x}\" : -1.5e3\n  nested {\n    deep = null\n  }\n}\n/* block\n comment */\nlocals {\n  h = <<-EOT\n    one\n      two ${x}\n    EOT\n  t = [for v in xs : v if v != \"\"]\n  s = \"$${a} %%{b} \\u00e9\\n\"\n}\n")
+  testing.expect(body.blocks.len == 2, "two blocks")
+  r := body.blocks[0]
+  testing.expect(bytes.equal(r.type_name, "resource") && r.labels.len == 2 && bytes.equal(r.labels[1], "n") && r.line == 2, "labels and line")
+  x := cvt_attr(r.body, "x")
+  testing.expect(x.kind == .Binary && bytes.equal(x.text, "+") && x.b.kind == .Binary && bytes.equal(x.b.text, "*"), "* binds tighter than +")
+  y := cvt_attr(r.body, "y")
+  testing.expect(y.kind == .Binary && bytes.equal(y.text, "||") && y.b.kind == .Binary && bytes.equal(y.b.text, "&&"), "&& binds tighter than ||")
+  z := cvt_attr(r.body, "z")
+  testing.expect(z.kind == .Traversal && bytes.equal(z.text, "a") && z.steps.len == 5 && z.steps[3].kind == .Splat, "a traversal with index and splat")
+  w := cvt_attr(r.body, "w")
+  testing.expect(w.kind == .Call && w.items.len == 2 && w.expand_final, "a call with an expanded final argument")
+  v := cvt_attr(r.body, "v")
+  testing.expect(v.kind == .Object && v.keys.len == 3, "an object across lines with = and :")
+  u := cvt_attr(r.body, "u")
+  testing.expect(u.kind == .Cond && u.b.kind == .Template && u.c.kind == .Literal && bytes.equal(u.c.text, "-1.5e3"), "a conditional with a template and a negative number")
+  testing.expect(r.body.blocks.len == 1 && r.body.blocks[0].line == 10, "a nested block and its line")
+  l := body.blocks[1]
+  testing.expect(l.line == 16, "a block after a block comment keeps its line")
+  h := cvt_attr(l.body, "h")
+  testing.expect(h.kind == .Template && h.items.len == 3 && bytes.equal(h.items[0].text, "one\n  two "), "a flush heredoc strips the common indent")
+  t := cvt_attr(l.body, "t")
+  testing.expect(t.kind == .For, "a for expression")
+  s := cvt_attr(l.body, "s")
+  testing.expect(s.kind == .Literal && bytes.equal(s.text, "${a} %{b} \xc3\xa9\n"), s.text)
+}
+
+fn test_hcl_reports_errors_with_lines() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  bad := ["a = \n", "a = \"open\n", "b {\n  c = 1\n", "x = (1\n", "y = <<EOT\nnever closed\n", "z = 1 2\n", "}\n", "q = [1, 2\n", "r = \"${a\"\n", "s = /* x\n"]
+  for src in bad {
+    r := hcl_parse(arena, src)
+    testing.expect(!r.ok && r.line >= 1 && r.error.len > 0, src)
+  }
+  r := hcl_parse(arena, "a = 1\n\nb {\n  c = [\n    1,\n  ]\n  d = \n}\n")
+  testing.expect(!r.ok && r.line == 7, strings.format(arena, "line {}: {}", r.line, r.error))
+  // Deep nesting is an error, not a crash.
+  deep := strings.Builder{ arena: arena }
+  strings.push(&deep, "a = ")
+  for _ in 0..5000 { strings.push(&deep, "[") }
+  testing.expect(!hcl_parse(arena, strings.bytes(&deep)).ok, "deep nesting")
+}
+
+fn test_convert_roundtrip_matches_golden() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  srcs: [3]ConvertSource = [
+    ConvertSource{ path: "main.tf", text: CvRtMain },
+    ConvertSource{ path: "outputs.tf", text: CvRtOutputs },
+    ConvertSource{ path: "variables.tf", text: CvRtVariables },
+  ]
+  res := convert_tf(arena, srcs[..], "roundtrip")
+  testing.expect(res.ok, res.error)
+  testing.expect(res.unsupported == 0, cvt_notes(arena, res.notes))
+  cvt_same(arena, res.text, CvRtExpected, "roundtrip/expected.dcf")
+  cvt_same(arena, cvt_notes(arena, res.notes), CvRtNotes, "roundtrip/expected.notes")
+  testing.expect(res.modules.len == 1 && bytes.equal(res.modules[0].source, "./modules/pet") && bytes.equal(res.modules[0].out_file, "pet.dcf"), "the local module")
+
+  pet: [1]ConvertSource = [ConvertSource{ path: "modules/pet/main.tf", text: CvPetMain }]
+  pres := convert_tf(arena, pet[..], "pet")
+  testing.expect(pres.ok && pres.unsupported == 0, pres.error)
+  cvt_same(arena, pres.text, CvPetExpected, "roundtrip/modules/pet/expected.dcf")
+  // The module's stack loads on its own.
+  l := parse_stack_source(arena, pres.text, "pet.dcf")
+  testing.expect(l.ok, l.error)
+}
+
+fn test_convert_reports_what_it_cannot_convert() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  srcs: [1]ConvertSource = [ConvertSource{ path: "main.tf", text: CvUnMain }]
+  res := convert_tf(arena, srcs[..], "unsupported")
+  testing.expect(res.ok, res.error)
+  cvt_same(arena, res.text, CvUnExpected, "unsupported/expected.dcf")
+  cvt_same(arena, cvt_notes(arena, res.notes), CvUnNotes, "unsupported/expected.notes")
+  // Every unsupported note is also a comment in the stack.
+  n: usize = 0
+  for note in res.notes {
+    if note.unsupported { n += 1 }
+  }
+  testing.expect(n == res.unsupported && n > 15, "counted")
+  testing.expect(bytes.count_occurrences(res.text, "// dam convert: unsupported") >= n, "a comment for each")
+  // It is DCF (unsupported items are comments, not broken values); loading it
+  // as a stack would read its file('init.sh').
+  problem: dcf.Problem
+  _ = dcf.parse_tree(arena, res.text, &problem) catch {
+    testing.expect(false, problem.message)
+    return
+  }
+}
+
+fn test_convert_rewrites_references() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  src := "resource \"random_pet\" \"a\" {\n  count = 2\n  prefix = \"${var.p}-${count.index}\"\n}\nresource \"random_pet\" \"b\" {\n  for_each = var.m\n  prefix = each.value.name\n  keepers = { k = each.key, first = random_pet.a[0].id, all = random_pet.a[*].id, mod = module.m.out, loc = local.l.x, d = data.null_data_source.n.outputs }\n  length = var.on ? 1 : 2\n  tags = tolist([var.p, \"x\"])\n  text = \"$${not} ${path.module}/f\"\n  user = file(\"${path.module}/u.sh\")\n  key = random_pet.a[each.key].id\n}\ndata \"null_data_source\" \"n\" {\n  inputs = { a = var.p }\n}\nresource \"local_file\" \"f\" {\n  filename = \"out.txt\"\n  content = random_pet.b[\"x\"].id\n}\noutput \"path\" {\n  value = local_file.f.filename\n}\n"
+  srcs: [1]ConvertSource = [ConvertSource{ path: "m.tf", text: src }]
+  res := convert_tf(arena, srcs[..], "refs")
+  testing.expect(res.ok, res.error)
+  testing.expect(res.unsupported == 0, cvt_notes(arena, res.notes))
+  want := [
+    "prefix = \"${input.p}-${each.index}\"",
+    "for_each = \"${input.m}\"",
+    "prefix = \"${each.value.name}\"",
+    "k = \"${each.key}\"",
+    "first = \"${ref.a[0].id}\"",
+    "all = \"${ref.a[*].id}\"",
+    "mod = \"${module.m.out}\"",
+    "loc = \"${locals.l.x}\"",
+    "d = \"${data.n.outputs}\"",
+    "length = \"${input.on ? 1 : 2}\"",
+    "tags = [\"${input.p}\", x]",
+    "text = \"$${not} ./f\"",
+    "user = \"${file('u.sh')}\"",
+    "key = \"${ref.a[${each.key}].id}\"",
+    "kind = local.file",
+    "path = out.txt",
+    "content = \"${ref.b[x].id}\"",
+    "path = \"${ref.f.path}\"",
+  ]
+  for w in want {
+    testing.expect(bytes.contains(res.text, w), strings.format(arena, "missing `{}` in:\n{}", w, res.text))
+  }
+}
+
+fn test_convert_names_and_collisions() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  c := tf_dam_name_candidates(arena, "random_pet", "x")
+  testing.expect(c.len == 10 && bytes.equal(c[0], "x") && bytes.equal(c[1], "random_pet_x") && bytes.equal(c[2], "random_pet_x_2"), "candidates")
+  src := "resource \"a_t\" \"x\" {}\nresource \"b_t\" \"x\" {}\nresource \"c_t\" \"a_t_x\" {}\nresource \"a_t\" \"y\" { v = b_t.x.id }\n"
+  srcs: [1]ConvertSource = [ConvertSource{ path: "m.tf", text: src }]
+  res := convert_tf(arena, srcs[..], "n")
+  testing.expect(res.ok, res.error)
+  testing.expect(bytes.contains(res.text, "  b_t_x {\n    kind = tf.b_t\n"), res.text)
+  testing.expect(bytes.contains(res.text, "v = \"${ref.b_t_x.id}\""), res.text)
+  testing.expect(bytes.contains(cvt_notes(arena, res.notes), "m.tf:2: note: resource b_t.x is named 'b_t_x'"), cvt_notes(arena, res.notes))
+  // A file that doesn't parse names the file and line.
+  bad: [1]ConvertSource = [ConvertSource{ path: "bad.tf", text: "a {\n  b = \n}\n" }]
+  br := convert_tf(arena, bad[..], "n")
+  testing.expect(!br.ok && bytes.starts_with(br.error, "bad.tf:2: "), br.error)
+}
+
+const CvTfState: str = "{\"version\":4,\"terraform_version\":\"1.10.10\",\"serial\":3,\"lineage\":\"l-1\",\"outputs\":{},\"resources\":[{\"mode\":\"managed\",\"type\":\"random_pet\",\"name\":\"pet\",\"provider\":\"provider[\\\"registry.opentofu.org/hashicorp/random\\\"]\",\"instances\":[{\"index_key\":0,\"schema_version\":0,\"attributes\":{\"id\":\"a-b\",\"length\":2},\"sensitive_attributes\":[],\"dependencies\":[\"random_string.s\"]},{\"index_key\":1,\"schema_version\":0,\"attributes\":{\"id\":\"c-d\",\"length\":2},\"sensitive_attributes\":[]}]},{\"mode\":\"data\",\"type\":\"local_file\",\"name\":\"seed\",\"provider\":\"p\",\"instances\":[{\"attributes\":{}}]},{\"module\":\"module.m\",\"mode\":\"managed\",\"type\":\"random_string\",\"name\":\"s\",\"provider\":\"p\",\"instances\":[{\"index_key\":\"eu\",\"attributes\":{\"id\":\"x\"}}]},{\"module\":\"module.a.module.b\",\"mode\":\"managed\",\"type\":\"null_resource\",\"name\":\"n\",\"provider\":\"p\",\"instances\":[{\"attributes\":{}}]}]}"
+
+fn test_tfstate_addresses_and_private() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := parse_tfstate(arena, CvTfState)
+  testing.expect(st.ok, st.error)
+  testing.expect(st.entries.len == 5, "five instances")
+  e0 := &st.entries[0]
+  testing.expect(bytes.equal(e0.tf_addr, "random_pet.pet[0]") && e0.has_index && bytes.equal(e0.index, "0"), e0.tf_addr)
+  c0 := tfstate_dam_candidates(arena, e0)
+  testing.expect(bytes.equal(c0[0], "pet[0]") && bytes.equal(c0[1], "random_pet_pet[0]"), c0[0])
+  testing.expect(st.entries[2].is_data && bytes.equal(st.entries[2].tf_addr, "data.local_file.seed"), st.entries[2].tf_addr)
+  e3 := &st.entries[3]
+  testing.expect(bytes.equal(e3.tf_addr, "module.m.random_string.s[\"eu\"]") && bytes.equal(e3.module, "m"), e3.tf_addr)
+  testing.expect(bytes.equal(tfstate_dam_candidates(arena, e3)[0], "m/s[eu]"), "module address")
+  testing.expect(st.entries[4].module_unsupported, "a nested module")
+
+  priv := tfstate_private(arena, &st, e0)
+  pj := json.parse(arena, priv) catch {
+    testing.expect(false, priv)
+    return
+  }
+  testing.expect(bytes.equal(json.get<str>(pj, "lineage") catch "", "l-1"), "lineage kept")
+  r := json.at(json.object_get(pj, "resources"), 0)
+  testing.expect(bytes.equal(json.get<str>(r, "name") catch "", "managed") && bytes.equal(json.get<str>(r, "type") catch "", "random_pet"), priv)
+  testing.expect(bytes.contains(priv, "registry.opentofu.org/hashicorp/random"), "provider kept")
+  inst := json.at(json.object_get(r, "instances"), 0)
+  testing.expect(json.is_missing(json.object_get(inst, "index_key")) && json.is_missing(json.object_get(inst, "dependencies")), priv)
+  testing.expect(bytes.equal(json.object_get(json.object_get(inst, "attributes"), "id").text, "a-b"), priv)
+
+  testing.expect(!parse_tfstate(arena, "{\"version\":3}").ok, "version 3")
+  testing.expect(!parse_tfstate(arena, "nope").ok, "not JSON")
+}
+
+fn test_tfstate_import_dry_run_maps_by_kind() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  // random_pet "pet" became `random_pet_pet` (a resource of another type took `pet`).
+  stack_src := "name = s\nresources {\n  pet { kind = tf.null_resource }\n  random_pet_pet {\n    kind = tf.random_pet\n    count = 2\n    length = 2\n  }\n  extra { kind = tf.random_id, byte_length = 2 }\n}\n"
+  l := parse_stack_source(arena, stack_src, strings.format(arena, "{}/s.dcf", td.path))
+  testing.expect(l.ok, l.error)
+  store := open_sqlite_store(arena, strings.format(arena, "{}/state.db", td.path)) catch {
+    testing.expect(false, "store")
+    return
+  }
+  defer close_store(&store)
+  no_vars: []KvPair
+  res := import_tfstate(arena, &store, &l.stack, CvTfState, no_vars, nil, true)
+  testing.expect(res.ok, res.error)
+  lines := strings.Builder{ arena: arena }
+  for it in res.items { strings.push(&lines, strings.format(arena, "{} {} {} {}\n", it.status, it.tf_addr, it.dam_addr, it.detail)) }
+  out := strings.bytes(&lines)
+  testing.expect(bytes.contains(out, "would adopt random_pet.pet[0] random_pet_pet[0] tf.random_pet"), out)
+  testing.expect(bytes.contains(out, "would adopt random_pet.pet[1] random_pet_pet[1]"), out)
+  testing.expect(bytes.contains(out, "skipped data.local_file.seed"), out)
+  testing.expect(bytes.contains(out, "skipped module.m.random_string.s[\"eu\"]"), out)
+  testing.expect(bytes.contains(out, "skipped module.a.module.b.null_resource.n"), out)
+  testing.expect(bytes.contains(out, "missing  extra not in the tfstate"), out)
+  testing.expect(bytes.contains(out, "missing  pet not in the tfstate"), out)
+  testing.expect(res.adopted == 0 && res.skipped == 3, out)
+  states := list_resources(arena, &store) catch []
+  testing.expect(states.len == 0, "a dry run writes nothing")
+}
+
+fn cvt_fuzz_convert(arena: *mem.Arena, text: str) {
+  srcs: [1]ConvertSource = [ConvertSource{ path: "f.tf", text: text }]
+  res := convert_tf(arena, srcs[..], "f")
+  if res.ok {
+    // Only parsed: loading it as a stack would read its module files.
+    problem: dcf.Problem
+    _ = dcf.parse_tree(arena, res.text, &problem) catch { return }
+    _ = problem
+  }
+}
+
+// The input alone, and spliced into the unsupported fixture (so most of the
+// converter runs on mostly valid HCL), and as a tfstate.
+fn fuzz_hcl_convert(data: []const u8) {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cvt_fuzz_convert(arena, data)
+  at: usize = 0
+  for b in data { at = (at * 31 + b) % CvUnMain.len }
+  cvt_fuzz_convert(arena, strings.format(arena, "{}{}{}", CvUnMain[..at], data, CvUnMain[at..]))
+  _ = parse_tfstate(arena, data)
+  at = 0
+  for b in data { at = (at * 17 + b) % CvTfState.len }
+  _ = parse_tfstate(arena, strings.format(arena, "{}{}{}", CvTfState[..at], data, CvTfState[at..]))
+}

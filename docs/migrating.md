@@ -26,6 +26,7 @@ If you already know Terraform or OpenTofu, every core command and lifecycle prim
 | `terraform apply -target=... -replace=...` | `dam apply infra.dcf --target ... --replace ...` |
 | `terraform state list\|show\|mv\|rm` | `dam state list\|show\|mv\|rm` |
 | `terraform import` | `dam import infra.dcf <addr> <provider_id>` (`--generate` prints the resource as typed DCF) |
+| `*.tf` and `terraform.tfstate` | `dam convert` and `dam state import-tfstate` (see [Converting a configuration](#converting-a-configuration)) |
 | `terraform refresh` / `destroy` | `dam refresh` / `dam destroy` |
 | S3 + DynamoDB remote state backend | `state { driver = s3, ... }` (conditional-write lock, client-side AEAD encryption), or `--pg-url postgres://...` (advisory lock); see [State](state.md) |
 | Sentinel / OPA / Checkov | `dam policy check` and `--policy guardrails.dcf` (exit 3 on a deny); see [Policy](policy.md) |
@@ -124,6 +125,105 @@ resources {
 `dam tf-schema DataDog/datadog --version "~> 3.40"` turns the provider's schema into
 `~/.dam/schemas/providers/tf_datadog.schema.dcf` and adds it to `$dam/stack`, so `dcf lsp`
 completes and checks those resources too.
+
+### Converting a configuration
+
+`dam convert` reads the `.tf` files of a directory (or the files named) and writes a stack:
+
+```bash
+dam convert ./terraform --out infra/infra.dcf    # local modules land beside it as <name>.dcf
+dam convert main.tf vars.tf                       # one stack to stdout
+```
+
+| OpenTofu / Terraform | Converted to |
+| --- | --- |
+| `variable "x" { type, default, description, sensitive, validation }` | `inputs { x { ... } }` (`x = value` for a plain default). `number` is `int` (or `float` for a fractional default), `list`/`set`/`tuple` are `list`, `map`/`object` are `map`. A validation of `can(regex(...))` becomes `regex` (anchored as dam matches the whole value) and `contains([...], var.x)` becomes `in`. |
+| `locals { ... }`, `local.x` | `locals { ... }`, `${locals.x}` |
+| `resource "random_pet" "a" { ... }` | `resources { a { kind = tf.random_pet, provider_source, provider_version, ... } }`; the provider's block becomes `provider_config`. A `local_file` that sets only `filename`, `content` and `file_permission` (and whose other attributes nothing reads) becomes the native `local.file` (`path`, `content`, `mode`). |
+| nested blocks | a table, or a list of tables when the block repeats |
+| `count`, `for_each` (`toset([...])` is a list), `depends_on`, `lifecycle { prevent_destroy, create_before_destroy, ignore_changes }` | the same keys. Props named like dam's own keys (`triggers`, `count`, ...) go inside `props { }`. |
+| `data "t" "n" { ... }`, `data.t.n.attr` | `data { n { kind = tf.t, ... } }`, `${data.n.attr}` |
+| `module "m" { source = "./mod", ... }`, `module.m.out` | `modules { m { source = "./m.dcf", ... } }` (the directory is converted too), `${module.m.out}`. A `git::...?ref=` or `https://` source is kept as written (it must hold a dam stack). |
+| `output "o" { value = ... }` | `outputs { o = ... }` (a description becomes a comment) |
+| `precondition` / `postcondition` (in `lifecycle`, or an output's `precondition`), `check "c" { assert { ... } }` | `lifecycle { precondition { value, condition, message } }`, `outputs { o { value, precondition } }`, `checks { c { assert { ... } } }` ([Conditions](stacks.md#preconditions-postconditions-and-checks)), when the condition is `can(regex(..., X))` or `contains([...], X)` with input-only operands: X becomes the `value` (`self.attr` is `${self.attr}`), `error_message` the `message`. |
+| `moved { from, to }` | `moved = [{ from, to }]` |
+| `var.x`, `t.n.attr`, `t.n[0].attr`, `t.n["k"].attr`, `t.n[*].attr`, `count.index`, `each.key`, `each.value.f`, `path.module` | `${input.x}`, `${ref.n.attr}`, `${ref.n[0].attr}`, `${ref.n[k].attr}`, `${ref.n[*].attr}`, `${each.index}`, `${each.key}`, `${each.value.f}`, `.` |
+| `"a-${var.x}"`, heredocs, `$${` | the same text with dam tokens; a literal `${` is `$${` |
+| `cond ? a : b` (a bool reference as the condition), `file("${path.module}/x")`, `tolist(...)`/`toset(...)`/`tostring(...)` | `${cond ? a : b}`, `${file('x')}`, the argument |
+
+Resources take their tf names. When two resources of different types share a name, the
+first (in file order: files sorted by name) keeps it and the others become
+`<type>_<name>` (then `<type>_<name>_2`, ...); a note says so, and
+`dam state import-tfstate` follows the same rule.
+
+What dam has no form for is never dropped silently. Each item is printed on stderr with
+its file and line, and left in the stack as a comment where it was:
+
+```text
+main.tf:51: unsupported: local 'joined': the function join() (dam's expressions have file() and template() only): joined = join(",", var.names)
+```
+
+```dcf
+locals {
+  // dam convert: unsupported main.tf:51: local 'joined': the function join() ...
+}
+```
+
+With unsupported items `dam convert` still writes the stack but exits 1; `--allow-partial`
+makes that 0. The unsupported constructs are: functions other than `file()` and the
+`to*()` conversions, operators (`==`, `+`, `!`, ...), `for` expressions, template
+directives (`%{ if }`), a conditional whose condition is not a reference, indexes into a
+list variable (`var.names[0]`), nested attribute paths (`t.n.a.b`; dam reads one
+attribute), a whole resource as a value, `dynamic` blocks, provisioners and
+`connection`, provider aliases and `provider =`, `count`/`for_each` on a data source or
+module, a data source that reads a resource or module (dam reads data sources first),
+registry module sources (vendor and convert the module), `replace_triggered_by`,
+`import` and `removed` blocks, a `check` block's own data sources, `.tf.json` files, and
+validations, pre/postconditions and check assertions other than the two forms above.
+Notes (not failures) cover what has no counterpart: `required_version`, a `backend` or
+`cloud` block (dam keeps state in
+`.dam/state.db`, a `state` block or `--pg-url`, see [State](state.md)), `null`
+attributes (left out), `sensitive = true` on an output (dam masks outputs that read
+sensitive values itself) and a module's `version`.
+
+### Adopting existing state
+
+`dam state import-tfstate` adopts what a tofu state holds, so a converted stack takes over
+the live objects instead of creating new ones:
+
+```bash
+tofu state pull > terraform.tfstate          # a local copy, also from a remote backend
+dam convert . --out infra.dcf
+dam state import-tfstate infra.dcf terraform.tfstate --dry-run   # what maps to what
+dam state import-tfstate infra.dcf terraform.tfstate
+dam plan infra.dcf --detailed-exitcode       # 0: dam and the objects agree
+```
+
+- Every managed instance maps to the stack's resource as `dam convert` names it:
+  `random_pet.a[0]` is `a[0]`, `random_string.s["eu"]` is `s[eu]`,
+  `module.net.aws_vpc.main` is `net/main`; the stack resource must be of kind
+  `tf.<type>` (or the native kind, for `local_file`). Data sources are skipped (dam reads
+  them on every plan); so are instances of nested modules or of modules with
+  `count`/`for_each`, objects the stack has no resource for, and addresses already in
+  dam's state, so running it again adopts nothing twice.
+- A `tf.<type>` object keeps its tofu state: dam stores a state holding only that object
+  (as `<type>.managed`, the way the bridge keeps every object) as its encrypted private
+  data, and the bridge reads it in a work directory of its own, so nothing is created
+  or replaced. A `local_file` that became `local.file` is read from its path.
+- Adoption reads each object with the stack's props in dependency order. An object that
+  differs from the stack is adopted with a note (`differs from the stack in ...: dam
+  plan shows the update`, or `a change of ... replaces it`), so you can fix the stack
+  before the first apply. A failed object is reported and the exit status is 1.
+- Sensitivity marks that came from the configuration (a sensitive variable or data
+  source written into a plain attribute) are dropped from the adopted state, since dam's
+  props don't carry them and tofu would otherwise plan an update of the mark alone. The
+  attribute is then kept in state like any output, as for an object dam creates itself.
+  Attributes the provider marks sensitive (`random_password.result`, private keys) stay
+  out of the plain state.
+- OpenTofu reads a Terraform state's `registry.terraform.io/...` provider addresses as
+  they are (the smoke test adopts such a state).
+- Afterwards dam owns the objects: stop running `tofu apply` on that configuration, and
+  keep the old state only as a backup.
 
 ## From Terragrunt & Workspaces
 

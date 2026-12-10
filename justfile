@@ -116,6 +116,7 @@ site:
 # The offline smoke suites (what CI runs): mocks only, no cloud account or network
 smoke: build
     for suite in smoke smoke_engine smoke_state smoke_policy smoke_project smoke_modules smoke_providers smoke_aws smoke_digitalocean smoke_test_cmd; do ./scripts/$suite.sh ./build/dam; done
+    DAM_CONVERT_OFFLINE=1 ./scripts/smoke_convert.sh ./build/dam
 
 # Run full verification suite (schemas, unit tests, build, the offline smoke suites + podman/desk integration)
 verify: test smoke
@@ -136,6 +137,10 @@ smoke-pg: build
 # The tf bridge (dam-provider-tf) with real registry providers (random, null, tls, local, time) run by OpenTofu
 smoke-tf: build
     ./scripts/smoke_tf.sh ./build/dam
+
+# dam convert and dam state import-tfstate: golden conversions, then a tofu round trip (needs tofu and the registry)
+smoke-convert: build
+    ./scripts/smoke_convert.sh ./build/dam
 
 # Remote SSH/systemd smoke against a throwaway systemd+sshd podman container
 smoke-ssh: build

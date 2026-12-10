@@ -1,0 +1,945 @@
+// A parser for HCL native syntax (Terraform / OpenTofu `.tf` files), for `dam convert`.
+//
+// It reads a body of attributes (`name = expr`) and blocks (`type "label" { ... }`) and
+// every expression form: literals, quoted templates with `${...}` and `%{...}`, heredocs
+// (`<<EOT`, `<<-EOT`), tuples, objects, references with `.attr`, `[index]`, `.*` and
+// `[*]`, function calls (with `...`), operators, conditionals and for expressions. It
+// does not evaluate anything: the converter decides what each form becomes in DCF.
+// Every node keeps its line and its source text, for the converter's reports.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+
+pub enum HclKind { Literal, Template, Tuple, Object, Traversal, Call, Cond, Binary, Unary, For, Paren }
+
+pub enum HclLit { Str, Num, Bool, Null }
+
+pub enum HclStepKind { Attr, Index, Splat }
+
+pub struct HclStep {
+  kind: HclStepKind,
+  // Attr: the name.
+  name: str,
+  // Index: the key.
+  index: *HclExpr,
+}
+
+pub struct HclExpr {
+  kind: HclKind,
+  line: usize,
+  // The expression as written.
+  src: str,
+  // Literal: its kind and text (a string decoded, a number as written).
+  lit: HclLit,
+  text: str,
+  // Template: its parts (literal strings and interpolated expressions); a
+  // template directive (`%{ if }`, `%{ for }`) sets has_directive.
+  // Tuple: the items. Call: the arguments. Object: the values.
+  items: []*HclExpr,
+  // Object: the keys (in items' order).
+  keys: []*HclExpr,
+  has_directive: bool,
+  // Call: the name in text; expand_final for `f(xs...)`.
+  expand_final: bool,
+  // Traversal: the root name in text (a: nil), or the expression a the steps follow.
+  steps: []HclStep,
+  // Cond: a ? b : c. Binary: a op b (op in text). Unary: op a. Paren: (a).
+  a: *HclExpr,
+  b: *HclExpr,
+  c: *HclExpr,
+}
+
+pub struct HclAttr {
+  name: str,
+  expr: *HclExpr,
+  line: usize,
+}
+
+pub struct HclBlock {
+  type_name: str,
+  labels: []str,
+  body: *HclBody,
+  line: usize,
+}
+
+// A body's attributes and blocks, each in source order.
+pub struct HclBody {
+  attrs: []HclAttr,
+  blocks: []HclBlock,
+}
+
+pub struct HclParseResult {
+  body: *HclBody,
+  ok: bool,
+  error: str,
+  line: usize,
+}
+
+struct HclParser {
+  arena: *mem.Arena,
+  src: str,
+  pos: usize,
+  line: usize,
+  err: str,
+  err_line: usize,
+  depth: usize,
+}
+
+const HclMaxDepth: usize = 200
+
+fn hcl_fail(p: *HclParser, msg: str) {
+  if p.err.len == 0 {
+    p.err = msg
+    p.err_line = p.line
+  }
+}
+
+fn hcl_peek(p: *const HclParser, off: usize) u8 {
+  if p.pos + off < p.src.len { return p.src[p.pos + off] }
+  return 0
+}
+
+fn hcl_adv(p: *HclParser) {
+  if p.pos < p.src.len {
+    if p.src[p.pos] == '\n' { p.line += 1 }
+    p.pos += 1
+  }
+}
+
+// Skips blanks and comments; newlines too when nl.
+fn hcl_skip(p: *HclParser, nl: bool) {
+  for p.pos < p.src.len {
+    c := p.src[p.pos]
+    if c == ' ' || c == '\t' || c == '\r' {
+      hcl_adv(p)
+    } else if c == '\n' && nl {
+      hcl_adv(p)
+    } else if c == '#' || (c == '/' && hcl_peek(p, 1) == '/') {
+      for p.pos < p.src.len && p.src[p.pos] != '\n' { hcl_adv(p) }
+    } else if c == '/' && hcl_peek(p, 1) == '*' {
+      hcl_adv(p)
+      hcl_adv(p)
+      for p.pos < p.src.len && !(p.src[p.pos] == '*' && hcl_peek(p, 1) == '/') { hcl_adv(p) }
+      if p.pos >= p.src.len {
+        hcl_fail(p, "unterminated /* comment")
+        return
+      }
+      hcl_adv(p)
+      hcl_adv(p)
+    } else {
+      return
+    }
+  }
+}
+
+fn hcl_ident_start(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+}
+
+fn hcl_ident_char(c: u8) bool {
+  return hcl_ident_start(c) || (c >= '0' && c <= '9') || c == '-'
+}
+
+fn hcl_ident(p: *HclParser) str {
+  start := p.pos
+  if p.pos >= p.src.len || !hcl_ident_start(p.src[p.pos]) { return "" }
+  for p.pos < p.src.len && hcl_ident_char(p.src[p.pos]) { hcl_adv(p) }
+  return p.src[start..p.pos]
+}
+
+fn hcl_new(p: *HclParser, kind: HclKind, line: usize, start: usize) *HclExpr {
+  e := mem.push<HclExpr>(p.arena)
+  e.* = HclExpr{ kind: kind, line: line, src: p.src[start..start] }
+  return e
+}
+
+fn hcl_end(p: *const HclParser, e: *HclExpr, start: usize) *HclExpr {
+  end := p.pos
+  if end > p.src.len { end = p.src.len }
+  e.src = p.src[start..end]
+  return e
+}
+
+/// Parses a whole file's body.
+pub fn hcl_parse(arena: *mem.Arena, src: str) HclParseResult {
+  p := HclParser{ arena: arena, src: src, line: 1 }
+  body := hcl_parse_body(&p, false)
+  if p.err.len > 0 { return HclParseResult{ ok: false, error: p.err, line: p.err_line } }
+  return HclParseResult{ body: body, ok: true }
+}
+
+fn hcl_parse_body(p: *HclParser, in_block: bool) *HclBody {
+  attrs := array.make_borrowing<HclAttr>(p.arena)
+  blocks := array.make_borrowing<HclBlock>(p.arena)
+  body := mem.push<HclBody>(p.arena)
+  p.depth += 1
+  if p.depth > HclMaxDepth {
+    hcl_fail(p, "blocks nested too deep")
+    return body
+  }
+  for p.err.len == 0 {
+    hcl_skip(p, true)
+    if p.pos >= p.src.len {
+      if in_block { hcl_fail(p, "a block is not closed with '}'") }
+      break
+    }
+    if p.src[p.pos] == '}' {
+      if !in_block {
+        hcl_fail(p, "unexpected '}'")
+        break
+      }
+      hcl_adv(p)
+      break
+    }
+    line := p.line
+    name := hcl_ident(p)
+    if name.len == 0 {
+      hcl_fail(p, strings.format(p.arena, "expected an attribute or block name, found '{}'", p.src[p.pos..p.pos + 1]))
+      break
+    }
+    hcl_skip(p, false)
+    c := hcl_peek(p, 0)
+    if c == '=' && hcl_peek(p, 1) != '=' {
+      hcl_adv(p)
+      hcl_skip(p, false)
+      e := hcl_parse_expr(p, false)
+      if p.err.len > 0 { break }
+      array.push(&attrs, HclAttr{ name: name, expr: e, line: line })
+      hcl_skip(p, false)
+      n := hcl_peek(p, 0)
+      if n != '\n' && n != 0 && n != '}' {
+        hcl_fail(p, strings.format(p.arena, "expected a newline after attribute '{}'", name))
+      }
+      continue
+    }
+    labels := array.make_in<str>(p.arena)
+    for p.err.len == 0 {
+      hcl_skip(p, false)
+      c2 := hcl_peek(p, 0)
+      if c2 == '"' {
+        le := hcl_parse_template_string(p)
+        if p.err.len > 0 { break }
+        if le.kind != .Literal {
+          hcl_fail(p, "a block label can't hold an interpolation")
+          break
+        }
+        array.push(&labels, le.text)
+      } else if hcl_ident_start(c2) {
+        array.push(&labels, hcl_ident(p))
+      } else {
+        break
+      }
+    }
+    if p.err.len > 0 { break }
+    if hcl_peek(p, 0) != '{' {
+      hcl_fail(p, strings.format(p.arena, "expected '=' or '{{' after '{}'", name))
+      break
+    }
+    hcl_adv(p)
+    inner := hcl_parse_body(p, true)
+    array.push(&blocks, HclBlock{ type_name: name, labels: labels.items, body: inner, line: line })
+  }
+  p.depth -= 1
+  body.* = HclBody{ attrs: attrs.items, blocks: blocks.items }
+  return body
+}
+
+// expr: conditional, the lowest precedence. nl: newlines are blanks (inside brackets).
+fn hcl_parse_expr(p: *HclParser, nl: bool) *HclExpr {
+  p.depth += 1
+  defer p.depth -= 1
+  if p.depth > HclMaxDepth {
+    hcl_fail(p, "expression nested too deep")
+    return hcl_new(p, .Literal, p.line, p.pos)
+  }
+  start := p.pos
+  line := p.line
+  cond := hcl_parse_binary(p, nl, 0)
+  if p.err.len > 0 { return cond }
+  hcl_skip(p, nl)
+  if hcl_peek(p, 0) != '?' { return cond }
+  hcl_adv(p)
+  hcl_skip(p, nl)
+  t := hcl_parse_expr(p, nl)
+  if p.err.len > 0 { return t }
+  hcl_skip(p, nl)
+  if hcl_peek(p, 0) != ':' {
+    hcl_fail(p, "expected ':' in a conditional")
+    return t
+  }
+  hcl_adv(p)
+  hcl_skip(p, nl)
+  f := hcl_parse_expr(p, nl)
+  e := hcl_new(p, .Cond, line, start)
+  e.a = cond
+  e.b = t
+  e.c = f
+  return hcl_end(p, e, start)
+}
+
+// The binary operator at the cursor with precedence at least min (0 ||, 1 &&,
+// 2 == !=, 3 < > <= >=, 4 + -, 5 * / %), or "".
+fn hcl_binop(p: *const HclParser, min: usize, prec: *usize) str {
+  c := hcl_peek(p, 0)
+  d := hcl_peek(p, 1)
+  op: str = ""
+  pr: usize = 0
+  if c == '|' && d == '|' {
+    op = "||"
+    pr = 0
+  } else if c == '&' && d == '&' {
+    op = "&&"
+    pr = 1
+  } else if c == '=' && d == '=' {
+    op = "=="
+    pr = 2
+  } else if c == '!' && d == '=' {
+    op = "!="
+    pr = 2
+  } else if c == '<' && d == '=' {
+    op = "<="
+    pr = 3
+  } else if c == '>' && d == '=' {
+    op = ">="
+    pr = 3
+  } else if c == '<' && d != '<' {
+    op = "<"
+    pr = 3
+  } else if c == '>' {
+    op = ">"
+    pr = 3
+  } else if c == '+' {
+    op = "+"
+    pr = 4
+  } else if c == '-' {
+    op = "-"
+    pr = 4
+  } else if c == '*' {
+    op = "*"
+    pr = 5
+  } else if c == '/' && d != '/' && d != '*' {
+    op = "/"
+    pr = 5
+  } else if c == '%' {
+    op = "%"
+    pr = 5
+  }
+  if op.len == 0 || pr < min { return "" }
+  prec.* = pr
+  return op
+}
+
+fn hcl_parse_binary(p: *HclParser, nl: bool, min: usize) *HclExpr {
+  start := p.pos
+  line := p.line
+  left := hcl_parse_unary(p, nl)
+  for p.err.len == 0 {
+    hcl_skip(p, nl)
+    pr: usize = 0
+    op := hcl_binop(p, min, &pr)
+    if op.len == 0 { break }
+    for _ in 0..op.len { hcl_adv(p) }
+    hcl_skip(p, nl)
+    right := hcl_parse_binary(p, nl, pr + 1)
+    e := hcl_new(p, .Binary, line, start)
+    e.text = op
+    e.a = left
+    e.b = right
+    left = hcl_end(p, e, start)
+  }
+  return left
+}
+
+fn hcl_parse_unary(p: *HclParser, nl: bool) *HclExpr {
+  c := hcl_peek(p, 0)
+  if (c == '!' && hcl_peek(p, 1) != '=') || c == '-' {
+    start := p.pos
+    line := p.line
+    hcl_adv(p)
+    hcl_skip(p, nl)
+    inner := hcl_parse_unary(p, nl)
+    if c == '-' && inner.kind == .Literal && inner.lit == .Num {
+      inner.text = strings.format(p.arena, "-{}", inner.text)
+      return hcl_end(p, inner, start)
+    }
+    e := hcl_new(p, .Unary, line, start)
+    e.text = p.src[start..start + 1]
+    e.a = inner
+    return hcl_end(p, e, start)
+  }
+  return hcl_parse_postfix(p, nl)
+}
+
+// A primary expression followed by `.attr`, `[index]`, `.*` and `[*]`.
+fn hcl_parse_postfix(p: *HclParser, nl: bool) *HclExpr {
+  start := p.pos
+  line := p.line
+  prim := hcl_parse_primary(p, nl)
+  if p.err.len > 0 { return prim }
+  steps := array.make_borrowing<HclStep>(p.arena)
+  for p.err.len == 0 {
+    c := hcl_peek(p, 0)
+    if c == '.' && hcl_peek(p, 1) == '*' {
+      hcl_adv(p)
+      hcl_adv(p)
+      array.push(&steps, HclStep{ kind: .Splat })
+    } else if c == '.' && (hcl_ident_start(hcl_peek(p, 1)) || (hcl_peek(p, 1) >= '0' && hcl_peek(p, 1) <= '9')) {
+      hcl_adv(p)
+      if hcl_peek(p, 0) >= '0' && hcl_peek(p, 0) <= '9' {
+        // Legacy index form: a.0
+        ns := p.pos
+        nline := p.line
+        for hcl_peek(p, 0) >= '0' && hcl_peek(p, 0) <= '9' { hcl_adv(p) }
+        ie := hcl_new(p, .Literal, nline, ns)
+        ie.lit = .Num
+        ie.text = p.src[ns..p.pos]
+        array.push(&steps, HclStep{ kind: .Index, index: hcl_end(p, ie, ns) })
+      } else {
+        array.push(&steps, HclStep{ kind: .Attr, name: hcl_ident(p) })
+      }
+    } else if c == '[' {
+      hcl_adv(p)
+      hcl_skip(p, true)
+      if hcl_peek(p, 0) == '*' {
+        hcl_adv(p)
+        hcl_skip(p, true)
+        if hcl_peek(p, 0) != ']' {
+          hcl_fail(p, "expected ']' after '[*'")
+          break
+        }
+        hcl_adv(p)
+        array.push(&steps, HclStep{ kind: .Splat })
+      } else {
+        idx := hcl_parse_expr(p, true)
+        hcl_skip(p, true)
+        if hcl_peek(p, 0) != ']' {
+          hcl_fail(p, "expected ']' after an index")
+          break
+        }
+        hcl_adv(p)
+        array.push(&steps, HclStep{ kind: .Index, index: idx })
+      }
+    } else {
+      break
+    }
+  }
+  if steps.items.len == 0 { return prim }
+  if prim.kind == .Traversal && prim.a == nil {
+    all := array.make_borrowing<HclStep>(p.arena)
+    for s in prim.steps { array.push(&all, s) }
+    for s in steps.items { array.push(&all, s) }
+    prim.steps = all.items
+    return hcl_end(p, prim, start)
+  }
+  e := hcl_new(p, .Traversal, line, start)
+  e.a = prim
+  e.steps = steps.items
+  return hcl_end(p, e, start)
+}
+
+fn hcl_parse_number(p: *HclParser) *HclExpr {
+  start := p.pos
+  line := p.line
+  for hcl_peek(p, 0) >= '0' && hcl_peek(p, 0) <= '9' { hcl_adv(p) }
+  if hcl_peek(p, 0) == '.' && hcl_peek(p, 1) >= '0' && hcl_peek(p, 1) <= '9' {
+    hcl_adv(p)
+    for hcl_peek(p, 0) >= '0' && hcl_peek(p, 0) <= '9' { hcl_adv(p) }
+  }
+  if hcl_peek(p, 0) == 'e' || hcl_peek(p, 0) == 'E' {
+    save := p.pos
+    hcl_adv(p)
+    if hcl_peek(p, 0) == '+' || hcl_peek(p, 0) == '-' { hcl_adv(p) }
+    if hcl_peek(p, 0) >= '0' && hcl_peek(p, 0) <= '9' {
+      for hcl_peek(p, 0) >= '0' && hcl_peek(p, 0) <= '9' { hcl_adv(p) }
+    } else {
+      p.pos = save
+    }
+  }
+  e := hcl_new(p, .Literal, line, start)
+  e.lit = .Num
+  e.text = p.src[start..p.pos]
+  return hcl_end(p, e, start)
+}
+
+fn hcl_parse_primary(p: *HclParser, nl: bool) *HclExpr {
+  start := p.pos
+  line := p.line
+  c := hcl_peek(p, 0)
+  if c >= '0' && c <= '9' { return hcl_parse_number(p) }
+  if c == '"' { return hcl_parse_template_string(p) }
+  if c == '<' && hcl_peek(p, 1) == '<' { return hcl_parse_heredoc(p) }
+  if c == '(' {
+    hcl_adv(p)
+    hcl_skip(p, true)
+    inner := hcl_parse_expr(p, true)
+    hcl_skip(p, true)
+    if hcl_peek(p, 0) != ')' {
+      hcl_fail(p, "expected ')'")
+      return inner
+    }
+    hcl_adv(p)
+    e := hcl_new(p, .Paren, line, start)
+    e.a = inner
+    return hcl_end(p, e, start)
+  }
+  if c == '[' { return hcl_parse_tuple(p) }
+  if c == '{' { return hcl_parse_object(p) }
+  if hcl_ident_start(c) {
+    name := hcl_ident(p)
+    if bytes.equal(name, "true") || bytes.equal(name, "false") {
+      e := hcl_new(p, .Literal, line, start)
+      e.lit = .Bool
+      e.text = name
+      return hcl_end(p, e, start)
+    }
+    if bytes.equal(name, "null") {
+      e := hcl_new(p, .Literal, line, start)
+      e.lit = .Null
+      e.text = name
+      return hcl_end(p, e, start)
+    }
+    // A function call: name( or provider::ns::name(.
+    save := p.pos
+    save_line := p.line
+    full := name
+    for hcl_peek(p, 0) == ':' && hcl_peek(p, 1) == ':' {
+      hcl_adv(p)
+      hcl_adv(p)
+      seg := hcl_ident(p)
+      full = p.src[start..p.pos]
+      _ = seg
+    }
+    if hcl_peek(p, 0) == '(' {
+      hcl_adv(p)
+      args := array.make_borrowing<*HclExpr>(p.arena)
+      expand := false
+      for p.err.len == 0 {
+        hcl_skip(p, true)
+        if hcl_peek(p, 0) == ')' {
+          hcl_adv(p)
+          break
+        }
+        a := hcl_parse_expr(p, true)
+        array.push(&args, a)
+        hcl_skip(p, true)
+        if hcl_peek(p, 0) == '.' && hcl_peek(p, 1) == '.' && hcl_peek(p, 2) == '.' {
+          hcl_adv(p)
+          hcl_adv(p)
+          hcl_adv(p)
+          expand = true
+          hcl_skip(p, true)
+        }
+        if hcl_peek(p, 0) == ',' {
+          hcl_adv(p)
+        } else if hcl_peek(p, 0) != ')' {
+          hcl_fail(p, strings.format(p.arena, "expected ',' or ')' in the call of '{}'", full))
+        }
+      }
+      e := hcl_new(p, .Call, line, start)
+      e.text = full
+      e.items = args.items
+      e.expand_final = expand
+      return hcl_end(p, e, start)
+    }
+    p.pos = save
+    p.line = save_line
+    e := hcl_new(p, .Traversal, line, start)
+    e.text = name
+    return hcl_end(p, e, start)
+  }
+  if c == 0 {
+    hcl_fail(p, "expected an expression, found the end of the file")
+  } else {
+    hcl_fail(p, strings.format(p.arena, "expected an expression, found '{}'", p.src[p.pos..p.pos + 1]))
+  }
+  return hcl_new(p, .Literal, line, start)
+}
+
+// `for` inside [ ] or { }: keeps the source only (the converter reports it).
+fn hcl_parse_for(p: *HclParser, close: u8, start: usize, line: usize) *HclExpr {
+  // `for` already read.
+  hcl_skip(p, true)
+  _ = hcl_ident(p)
+  hcl_skip(p, true)
+  if hcl_peek(p, 0) == ',' {
+    hcl_adv(p)
+    hcl_skip(p, true)
+    _ = hcl_ident(p)
+    hcl_skip(p, true)
+  }
+  kw := hcl_ident(p)
+  if !bytes.equal(kw, "in") {
+    hcl_fail(p, "expected 'in' in a for expression")
+    return hcl_new(p, .For, line, start)
+  }
+  hcl_skip(p, true)
+  coll := hcl_parse_expr(p, true)
+  hcl_skip(p, true)
+  if hcl_peek(p, 0) != ':' {
+    hcl_fail(p, "expected ':' in a for expression")
+    return coll
+  }
+  hcl_adv(p)
+  hcl_skip(p, true)
+  v := hcl_parse_expr(p, true)
+  hcl_skip(p, true)
+  if hcl_peek(p, 0) == '=' && hcl_peek(p, 1) == '>' {
+    hcl_adv(p)
+    hcl_adv(p)
+    hcl_skip(p, true)
+    v = hcl_parse_expr(p, true)
+    hcl_skip(p, true)
+    if hcl_peek(p, 0) == '.' && hcl_peek(p, 1) == '.' && hcl_peek(p, 2) == '.' {
+      hcl_adv(p)
+      hcl_adv(p)
+      hcl_adv(p)
+      hcl_skip(p, true)
+    }
+  }
+  save := p.pos
+  save_line := p.line
+  kw2 := hcl_ident(p)
+  if bytes.equal(kw2, "if") {
+    hcl_skip(p, true)
+    _ = hcl_parse_expr(p, true)
+    hcl_skip(p, true)
+  } else {
+    p.pos = save
+    p.line = save_line
+  }
+  if hcl_peek(p, 0) != close {
+    hcl_fail(p, "a for expression is not closed")
+    return v
+  }
+  hcl_adv(p)
+  e := hcl_new(p, .For, line, start)
+  e.a = coll
+  return hcl_end(p, e, start)
+}
+
+fn hcl_at_for(p: *HclParser) bool {
+  if !(hcl_peek(p, 0) == 'f' && hcl_peek(p, 1) == 'o' && hcl_peek(p, 2) == 'r') { return false }
+  n := hcl_peek(p, 3)
+  return n == ' ' || n == '\t' || n == '\n' || n == '\r'
+}
+
+fn hcl_parse_tuple(p: *HclParser) *HclExpr {
+  start := p.pos
+  line := p.line
+  hcl_adv(p)
+  hcl_skip(p, true)
+  if hcl_at_for(p) {
+    hcl_adv(p)
+    hcl_adv(p)
+    hcl_adv(p)
+    return hcl_parse_for(p, ']', start, line)
+  }
+  items := array.make_borrowing<*HclExpr>(p.arena)
+  for p.err.len == 0 {
+    hcl_skip(p, true)
+    if hcl_peek(p, 0) == ']' {
+      hcl_adv(p)
+      break
+    }
+    array.push(&items, hcl_parse_expr(p, true))
+    hcl_skip(p, true)
+    if hcl_peek(p, 0) == ',' {
+      hcl_adv(p)
+    } else if hcl_peek(p, 0) != ']' {
+      hcl_fail(p, "expected ',' or ']' in a list")
+    }
+  }
+  e := hcl_new(p, .Tuple, line, start)
+  e.items = items.items
+  return hcl_end(p, e, start)
+}
+
+fn hcl_parse_object(p: *HclParser) *HclExpr {
+  start := p.pos
+  line := p.line
+  hcl_adv(p)
+  hcl_skip(p, true)
+  if hcl_at_for(p) {
+    hcl_adv(p)
+    hcl_adv(p)
+    hcl_adv(p)
+    return hcl_parse_for(p, '}', start, line)
+  }
+  keys := array.make_borrowing<*HclExpr>(p.arena)
+  vals := array.make_borrowing<*HclExpr>(p.arena)
+  for p.err.len == 0 {
+    hcl_skip(p, true)
+    if hcl_peek(p, 0) == '}' {
+      hcl_adv(p)
+      break
+    }
+    // Newlines end an object's items, so its keys and values don't skip them.
+    k := hcl_parse_expr(p, false)
+    hcl_skip(p, false)
+    if hcl_peek(p, 0) == '=' || hcl_peek(p, 0) == ':' {
+      hcl_adv(p)
+    } else {
+      hcl_fail(p, "expected '=' or ':' after an object key")
+      break
+    }
+    hcl_skip(p, false)
+    v := hcl_parse_expr(p, false)
+    array.push(&keys, k)
+    array.push(&vals, v)
+    hcl_skip(p, false)
+    if hcl_peek(p, 0) == ',' || hcl_peek(p, 0) == '\n' {
+      hcl_adv(p)
+    } else if hcl_peek(p, 0) != '}' {
+      hcl_fail(p, "expected ',', a newline or '}' in an object")
+    }
+  }
+  e := hcl_new(p, .Object, line, start)
+  e.keys = keys.items
+  e.items = vals.items
+  return hcl_end(p, e, start)
+}
+
+fn hcl_hex(c: u8) i32 {
+  if c >= '0' && c <= '9' { return c - '0' }
+  if c >= 'a' && c <= 'f' { return #cast(i32, c - 'a') + 10 }
+  if c >= 'A' && c <= 'F' { return #cast(i32, c - 'A') + 10 }
+  return -1
+}
+
+fn hcl_push_utf8(b: *strings.Builder, cp: u32) {
+  if cp < 0x80 {
+    strings.push_byte(b, #cast(u8, cp))
+  } else if cp < 0x800 {
+    strings.push_byte(b, #cast(u8, 0xC0 | (cp >> 6)))
+    strings.push_byte(b, #cast(u8, 0x80 | (cp & 0x3F)))
+  } else if cp < 0x10000 {
+    strings.push_byte(b, #cast(u8, 0xE0 | (cp >> 12)))
+    strings.push_byte(b, #cast(u8, 0x80 | ((cp >> 6) & 0x3F)))
+    strings.push_byte(b, #cast(u8, 0x80 | (cp & 0x3F)))
+  } else {
+    strings.push_byte(b, #cast(u8, 0xF0 | (cp >> 18)))
+    strings.push_byte(b, #cast(u8, 0x80 | ((cp >> 12) & 0x3F)))
+    strings.push_byte(b, #cast(u8, 0x80 | ((cp >> 6) & 0x3F)))
+    strings.push_byte(b, #cast(u8, 0x80 | (cp & 0x3F)))
+  }
+}
+
+// Template parts up to `stop` (a '"' for a quoted string; 0 for a heredoc body,
+// which is the whole of p.src). quoted: backslash escapes apply.
+fn hcl_template_parts(p: *HclParser, quoted: bool, line: usize, start: usize) *HclExpr {
+  parts := array.make_borrowing<*HclExpr>(p.arena)
+  lit := strings.Builder{ arena: p.arena }
+  lit_line := p.line
+  directive := false
+  for p.err.len == 0 {
+    if p.pos >= p.src.len {
+      if quoted { hcl_fail(p, "unterminated string") }
+      break
+    }
+    c := p.src[p.pos]
+    if quoted && c == '"' {
+      hcl_adv(p)
+      break
+    }
+    if quoted && c == '\n' {
+      hcl_fail(p, "a quoted string can't span lines (use a heredoc)")
+      break
+    }
+    if quoted && c == '\\' {
+      hcl_adv(p)
+      e := hcl_peek(p, 0)
+      hcl_adv(p)
+      if e == 'n' {
+        strings.push_byte(&lit, '\n')
+      } else if e == 't' {
+        strings.push_byte(&lit, '\t')
+      } else if e == 'r' {
+        strings.push_byte(&lit, '\r')
+      } else if e == '"' || e == '\\' {
+        strings.push_byte(&lit, e)
+      } else if e == 'u' || e == 'U' {
+        n: usize = 4
+        if e == 'U' { n = 8 }
+        cp: u32 = 0
+        for _ in 0..n {
+          h := hcl_hex(hcl_peek(p, 0))
+          if h < 0 {
+            hcl_fail(p, "a malformed \\u escape")
+            break
+          }
+          cp = cp * 16 + #cast(u32, h)
+          hcl_adv(p)
+        }
+        hcl_push_utf8(&lit, cp)
+      } else {
+        hcl_fail(p, "an unknown escape sequence in a string")
+      }
+      continue
+    }
+    if (c == '$' || c == '%') && hcl_peek(p, 1) == c && hcl_peek(p, 2) == '{' {
+      // $${ and %%{: a literal ${ / %{.
+      hcl_adv(p)
+      hcl_adv(p)
+      hcl_adv(p)
+      strings.push_byte(&lit, c)
+      strings.push_byte(&lit, '{')
+      continue
+    }
+    if (c == '$' || c == '%') && hcl_peek(p, 1) == '{' {
+      if strings.len(&lit) > 0 {
+        le := hcl_new(p, .Literal, lit_line, start)
+        le.lit = .Str
+        le.text = strings.bytes(&lit)
+        array.push(&parts, le)
+        lit = strings.Builder{ arena: p.arena }
+      }
+      is_dir := c == '%'
+      istart := p.pos
+      iline := p.line
+      hcl_adv(p)
+      hcl_adv(p)
+      if hcl_peek(p, 0) == '~' { hcl_adv(p) }
+      hcl_skip(p, true)
+      if is_dir {
+        // %{ if ... } / %{ for ... } / %{ endif }: kept as source, never converted.
+        directive = true
+        for p.pos < p.src.len && p.src[p.pos] != '}' { hcl_adv(p) }
+        if p.pos >= p.src.len {
+          hcl_fail(p, "an unterminated %{ directive")
+          break
+        }
+        hcl_adv(p)
+        de := hcl_new(p, .Literal, iline, istart)
+        de.lit = .Str
+        de.text = p.src[istart..p.pos]
+        de.has_directive = true
+        array.push(&parts, hcl_end(p, de, istart))
+      } else {
+        ie := hcl_parse_expr(p, true)
+        hcl_skip(p, true)
+        if hcl_peek(p, 0) == '~' { hcl_adv(p) }
+        if hcl_peek(p, 0) != '}' {
+          hcl_fail(p, "expected '}' to close an interpolation")
+          break
+        }
+        hcl_adv(p)
+        array.push(&parts, ie)
+      }
+      lit_line = p.line
+      continue
+    }
+    strings.push_byte(&lit, c)
+    hcl_adv(p)
+  }
+  if strings.len(&lit) > 0 || parts.items.len == 0 {
+    le := hcl_new(p, .Literal, lit_line, start)
+    le.lit = .Str
+    le.text = strings.bytes(&lit)
+    array.push(&parts, le)
+  }
+  if parts.items.len == 1 && parts.items[0].kind == .Literal && !parts.items[0].has_directive {
+    one := parts.items[0]
+    one.line = line
+    return hcl_end(p, one, start)
+  }
+  e := hcl_new(p, .Template, line, start)
+  e.items = parts.items
+  e.has_directive = directive
+  return hcl_end(p, e, start)
+}
+
+fn hcl_parse_template_string(p: *HclParser) *HclExpr {
+  start := p.pos
+  line := p.line
+  hcl_adv(p)
+  return hcl_template_parts(p, true, line, start)
+}
+
+// <<EOT / <<-EOT ... EOT. The flush form (<<-) strips the smallest indent.
+fn hcl_parse_heredoc(p: *HclParser) *HclExpr {
+  start := p.pos
+  line := p.line
+  hcl_adv(p)
+  hcl_adv(p)
+  flush := false
+  if hcl_peek(p, 0) == '-' {
+    flush = true
+    hcl_adv(p)
+  }
+  marker := hcl_ident(p)
+  if marker.len == 0 {
+    hcl_fail(p, "expected a heredoc marker after <<")
+    return hcl_new(p, .Literal, line, start)
+  }
+  for p.pos < p.src.len && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t' || p.src[p.pos] == '\r') { hcl_adv(p) }
+  if hcl_peek(p, 0) != '\n' {
+    hcl_fail(p, "expected a newline after the heredoc marker")
+    return hcl_new(p, .Literal, line, start)
+  }
+  hcl_adv(p)
+  body_start := p.pos
+  body_line := p.line
+  // Find the closing line: only blanks and the marker.
+  lines := array.make_in<str>(p.arena)
+  found := false
+  for p.pos < p.src.len {
+    ls := p.pos
+    for p.pos < p.src.len && p.src[p.pos] != '\n' { p.pos += 1 }
+    ln := p.src[ls..p.pos]
+    t := ln
+    a: usize = 0
+    for a < t.len && (t[a] == ' ' || t[a] == '\t') { a += 1 }
+    bnd := t.len
+    for bnd > a && (t[bnd - 1] == ' ' || t[bnd - 1] == '\t' || t[bnd - 1] == '\r') { bnd -= 1 }
+    if bytes.equal(t[a..bnd], marker) {
+      found = true
+      break
+    }
+    array.push(&lines, ln)
+    if p.pos < p.src.len {
+      p.pos += 1
+      p.line += 1
+    }
+  }
+  if !found {
+    hcl_fail(p, strings.format(p.arena, "the heredoc {} is not closed", marker))
+    return hcl_new(p, .Literal, line, start)
+  }
+  _ = body_start
+  // The closing marker's line.
+  for p.pos < p.src.len && p.src[p.pos] != '\n' { p.pos += 1 }
+  strip: usize = 0
+  if flush {
+    strip = 1000000
+    for ln in lines.items {
+      a: usize = 0
+      for a < ln.len && (ln[a] == ' ' || ln[a] == '\t') { a += 1 }
+      if a < ln.len && a < strip { strip = a }
+    }
+    if strip == 1000000 { strip = 0 }
+  }
+  b := strings.Builder{ arena: p.arena }
+  for ln in lines.items {
+    s := ln
+    if flush {
+      cut := strip
+      if cut > s.len { cut = s.len }
+      s = s[cut..]
+    }
+    strings.push(&b, s)
+    strings.push_byte(&b, '\n')
+  }
+  text := strings.bytes(&b)
+  // Parse the body as a template on its own.
+  sub := HclParser{ arena: p.arena, src: text, line: body_line, depth: p.depth }
+  e := hcl_template_parts(&sub, false, line, 0)
+  if sub.err.len > 0 {
+    p.err = sub.err
+    p.err_line = sub.err_line
+  }
+  e.line = line
+  e.src = p.src[start..p.pos]
+  return e
+}

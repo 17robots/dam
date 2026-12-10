@@ -1,0 +1,1597 @@
+// `dam convert`: an OpenTofu / Terraform configuration (HCL, hcl.dyn) as a dam stack.
+//
+// Variables become inputs, locals locals, resources and data sources `tf.<type>` (or a
+// native kind where its props map one to one), modules modules, outputs outputs, and
+// references the matching `${...}` tokens. What dam cannot express (functions other
+// than file(), operators, for expressions, provisioners, dynamic blocks, ...) is never
+// dropped silently: each one is a note with its file and line, and a
+// `// dam convert: unsupported ...` comment where it was.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub struct ConvertSource {
+  // As shown in notes (a path relative to where dam convert ran).
+  path: str,
+  text: str,
+}
+
+pub struct ConvertNote {
+  file: str,
+  line: usize,
+  msg: str,
+  // Something the stack does not have (vs. a note on how it was converted).
+  unsupported: bool,
+}
+
+// A local module (`source = "./modules/net"`) to convert into out_file next to the stack.
+pub struct ConvertModuleRef {
+  name: str,
+  source: str,
+  out_file: str,
+}
+
+pub struct ConvertResult {
+  ok: bool,
+  // A parse error (with file and line), when !ok.
+  error: str,
+  text: str,
+  notes: []ConvertNote,
+  unsupported: usize,
+  modules: []ConvertModuleRef,
+}
+
+// A resource or data source and its name in the stack.
+struct CvName {
+  tf_type: str,
+  tf_name: str,
+  dam: str,
+  native: bool,
+}
+
+struct CvProvider {
+  local: str,
+  source: str,
+  version: str,
+  config: *dcf.Value,
+}
+
+struct CvItem {
+  file: str,
+  block: *const HclBlock,
+}
+
+// Whether `count.index` / `each.*` are in scope.
+const CvScopeNone: u8 = 0
+const CvScopeCount: u8 = 1
+const CvScopeEach: u8 = 2
+
+struct Cv {
+  arena: *mem.Arena,
+  notes: array.Array<ConvertNote>,
+  unsupported: usize,
+  file: str,
+  resources: array.Array<CvName>,
+  datas: array.Array<CvName>,
+  providers: array.Array<CvProvider>,
+  // Why the last conversion failed.
+  why: str,
+  scope: u8,
+  // Converting a data source: dam reads those before any resource.
+  in_data: bool,
+  // The module_refs to convert.
+  module_refs: array.Array<ConvertModuleRef>,
+  // Attributes of local_file resources that the configuration reads ("type.name.attr").
+  read_attrs: array.Array<str>,
+  // Converting a postcondition: `self.ATTR` is the object's own attribute.
+  allow_self: bool,
+}
+
+// The key of a comment line in the tables convert builds (no real key is "//").
+const CvCommentKey: str = "//"
+
+fn cv_note(cv: *Cv, line: usize, unsupported: bool, msg: str) {
+  array.push(&cv.notes, ConvertNote{ file: cv.file, line: line, msg: msg, unsupported: unsupported })
+  if unsupported { cv.unsupported += 1 }
+}
+
+// Notes an unsupported item and leaves a comment for it in `table` (when not nil).
+fn cv_unsupported(cv: *Cv, table: *dcf.Value, line: usize, msg: str) {
+  cv_note(cv, line, true, msg)
+  if table != nil {
+    table_add(table, CvCommentKey, make_string_val(cv.arena, strings.format(cv.arena, "dam convert: unsupported {}:{}: {}", cv.file, line, cv_one_line(cv.arena, msg))))
+  }
+}
+
+fn cv_comment(cv: *Cv, table: *dcf.Value, text: str) {
+  table_add(table, CvCommentKey, make_string_val(cv.arena, cv_one_line(cv.arena, text)))
+}
+
+// Text on one line, at most 160 bytes, for a comment.
+fn cv_one_line(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{ arena: arena }
+  n: usize = 0
+  space := false
+  for c in s {
+    if c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+      space = true
+      continue
+    }
+    if space && n > 0 {
+      strings.push_byte(&b, ' ')
+      n += 1
+    }
+    space = false
+    if n >= 160 {
+      strings.push(&b, "...")
+      break
+    }
+    strings.push_byte(&b, c)
+    n += 1
+  }
+  return strings.bytes(&b)
+}
+
+// The source of an expression on one line, for a note.
+fn cv_src(cv: *Cv, e: *const HclExpr) str {
+  return cv_one_line(cv.arena, e.src)
+}
+
+// --- names ---
+
+// The native dam kind for a tf resource type, "" when there is none.
+pub fn tf_native_kind(tf_type: str) str {
+  if bytes.equal(tf_type, "local_file") { return "local.file" }
+  return ""
+}
+
+// The names a tf resource `type.name` may have in a converted stack, in the order
+// convert tries them: the name, then `<type>_<name>`, `<type>_<name>_2`, ...
+pub fn tf_dam_name_candidates(arena: *mem.Arena, tf_type: str, tf_name: str) []str {
+  out := array.make_in<str>(arena)
+  array.push(&out, tf_name)
+  array.push(&out, strings.format(arena, "{}_{}", tf_type, tf_name))
+  for n in 2..10 { array.push(&out, strings.format(arena, "{}_{}_{}", tf_type, tf_name, n)) }
+  return out.items
+}
+
+fn cv_name_taken(list: []const CvName, name: str) bool {
+  for n in list {
+    if bytes.equal(n.dam, name) { return true }
+  }
+  return false
+}
+
+fn cv_assign_name(cv: *Cv, list: *array.Array<CvName>, tf_type: str, tf_name: str, native: bool, line: usize, what: str) {
+  cands := tf_dam_name_candidates(cv.arena, tf_type, tf_name)
+  chosen := ""
+  for c in cands {
+    if !cv_name_taken(list.items, c) {
+      chosen = c
+      break
+    }
+  }
+  if chosen.len == 0 {
+    n: usize = 10
+    for {
+      c := strings.format(cv.arena, "{}_{}_{}", tf_type, tf_name, n)
+      if !cv_name_taken(list.items, c) {
+        chosen = c
+        break
+      }
+      n += 1
+    }
+  }
+  if !bytes.equal(chosen, tf_name) {
+    cv_note(cv, line, false, strings.format(cv.arena, "{} {}.{} is named '{}' in the stack: '{}' is taken by an earlier one", what, tf_type, tf_name, chosen, tf_name))
+  }
+  array.push(list, CvName{ tf_type: tf_type, tf_name: tf_name, dam: chosen, native: native })
+}
+
+fn cv_find(list: []const CvName, tf_type: str, tf_name: str) *const CvName {
+  for i in 0..list.len {
+    if bytes.equal(list[i].tf_type, tf_type) && bytes.equal(list[i].tf_name, tf_name) { return &list[i] }
+  }
+  return nil
+}
+
+// --- values ---
+
+fn cv_escape_dollar(arena: *mem.Arena, s: str) str {
+  if !bytes.contains(s, "${") { return s }
+  b := strings.Builder{ arena: arena }
+  i: usize = 0
+  for i < s.len {
+    if s[i] == '$' && i + 1 < s.len && s[i + 1] == '{' {
+      strings.push(&b, "$${")
+      i += 2
+      continue
+    }
+    strings.push_byte(&b, s[i])
+    i += 1
+  }
+  return strings.bytes(&b)
+}
+
+fn cv_number(arena: *mem.Arena, text: str) *dcf.Value {
+  v := mem.push<dcf.Value>(arena)
+  neg := text.len > 0 && text[0] == '-'
+  digits := text
+  if neg { digits = text[1..] }
+  all := digits.len > 0 && digits.len <= 18
+  for c in digits {
+    if c < '0' || c > '9' { all = false }
+  }
+  if all {
+    m: u64 = 0
+    for c in digits { m = m * 10 + (c - '0') }
+    v.* = dcf.Value{ kind: .Integer, magnitude: m, negative: neg && m > 0, text: text }
+    return v
+  }
+  t := text
+  if !bytes.contains(t, ".") && !bytes.contains(t, "e") && !bytes.contains(t, "E") { t = strings.format(arena, "{}.0", t) }
+  v.* = dcf.Value{ kind: .Float, text: t }
+  return v
+}
+
+fn cv_bool(arena: *mem.Arena, b: bool) *dcf.Value {
+  v := mem.push<dcf.Value>(arena)
+  v.* = dcf.Value{ kind: .Bool, boolean: b }
+  return v
+}
+
+fn cv_strip_parens(e: *const HclExpr) *const HclExpr {
+  x := e
+  for x.kind == .Paren { x = x.a }
+  return x
+}
+
+// The single word of a bare identifier (`name` in an object key or ignore_changes), or "".
+fn cv_bare_word(e: *const HclExpr) str {
+  if e.kind == .Traversal && e.a == nil && e.steps.len == 0 { return e.text }
+  return ""
+}
+
+// A quoted string inside a `${...}` token ('...').
+fn cv_token_string(cv: *Cv, s: str) str {
+  if bytes.contains(s, "'") || bytes.contains(s, "${") || bytes.contains(s, "\n") {
+    cv.why = "a string with a quote, newline or ${ inside an expression"
+    return ""
+  }
+  return strings.format(cv.arena, "'{}'", s)
+}
+
+// `path.module` and friends: the stack's directory.
+fn cv_is_path_ref(e: *const HclExpr) bool {
+  x := cv_strip_parens(e)
+  if x.kind != .Traversal || x.a != nil || !bytes.equal(x.text, "path") || x.steps.len != 1 { return false }
+  s := x.steps[0]
+  return s.kind == .Attr && (bytes.equal(s.name, "module") || bytes.equal(s.name, "root") || bytes.equal(s.name, "cwd"))
+}
+
+// An instance key inside a reference: [0], [a], [${each.key}].
+fn cv_index_text(cv: *Cv, e: *const HclExpr) str {
+  x := cv_strip_parens(e)
+  if x.kind == .Literal && (x.lit == .Num || x.lit == .Str) {
+    if x.lit == .Str && (bytes.contains(x.text, "]") || bytes.contains(x.text, "${") || x.text.len == 0) {
+      cv.why = "an instance key with ']' or '${'"
+      return ""
+    }
+    return x.text
+  }
+  if x.kind == .Traversal {
+    inner := cv_traversal_token(cv, x)
+    if inner.len == 0 { return "" }
+    if bytes.starts_with(inner, "each.") || bytes.starts_with(inner, "input.") {
+      return strings.format(cv.arena, "${{{}}}", inner)
+    }
+  }
+  cv.why = strings.format(cv.arena, "the instance key '{}'", cv_src(cv, x))
+  return ""
+}
+
+// `.a.b` and ["k"] steps after an input or local, as a dotted path.
+fn cv_dotted_rest(cv: *Cv, steps: []const HclStep, from: usize) str {
+  b := strings.Builder{ arena: cv.arena }
+  for i in from..steps.len {
+    s := steps[i]
+    if s.kind == .Attr {
+      strings.push_byte(&b, '.')
+      strings.push(&b, s.name)
+    } else if s.kind == .Index && s.index.kind == .Literal && s.index.lit == .Str && !bytes.contains(s.index.text, ".") && s.index.text.len > 0 {
+      strings.push_byte(&b, '.')
+      strings.push(&b, s.index.text)
+    } else if s.kind == .Index {
+      cv.why = "an index into a list (dam reads map keys with dots, but not list positions)"
+      return "\x00"
+    } else {
+      cv.why = "a splat ([*]) of a variable or local"
+      return "\x00"
+    }
+  }
+  return strings.bytes(&b)
+}
+
+// The inside of a `${...}` token for a reference, "" (cv.why set) when dam has none.
+fn cv_traversal_token(cv: *Cv, e: *const HclExpr) str {
+  if e.a != nil {
+    cv.why = strings.format(cv.arena, "an attribute or index of an expression ('{}')", cv_src(cv, e))
+    return ""
+  }
+  root := e.text
+  steps := e.steps
+  if bytes.equal(root, "var") || bytes.equal(root, "local") {
+    if steps.len == 0 || steps[0].kind != .Attr {
+      cv.why = strings.format(cv.arena, "'{}' without a name", root)
+      return ""
+    }
+    rest := cv_dotted_rest(cv, steps, 1)
+    if bytes.equal(rest, "\x00") { return "" }
+    pfx := "input"
+    if bytes.equal(root, "local") { pfx = "locals" }
+    return strings.format(cv.arena, "{}.{}{}", pfx, steps[0].name, rest)
+  }
+  if bytes.equal(root, "count") {
+    if cv.scope != CvScopeCount || steps.len != 1 || steps[0].kind != .Attr || !bytes.equal(steps[0].name, "index") {
+      cv.why = "count.index outside a resource with count"
+      return ""
+    }
+    return "each.index"
+  }
+  if bytes.equal(root, "each") {
+    if cv.scope != CvScopeEach || steps.len == 0 || steps[0].kind != .Attr {
+      cv.why = "each.* outside a resource with for_each"
+      return ""
+    }
+    if bytes.equal(steps[0].name, "key") && steps.len == 1 { return "each.key" }
+    if bytes.equal(steps[0].name, "value") {
+      rest := cv_dotted_rest(cv, steps, 1)
+      if bytes.equal(rest, "\x00") { return "" }
+      return strings.format(cv.arena, "each.value{}", rest)
+    }
+    cv.why = strings.format(cv.arena, "'{}'", cv_src(cv, e))
+    return ""
+  }
+  if bytes.equal(root, "module") {
+    if cv.in_data {
+      cv.why = "a data source that reads a module output (dam reads data sources before resources)"
+      return ""
+    }
+    if steps.len == 2 && steps[0].kind == .Attr && steps[1].kind == .Attr {
+      return strings.format(cv.arena, "module.{}.{}", steps[0].name, steps[1].name)
+    }
+    cv.why = strings.format(cv.arena, "the module reference '{}' (dam reads module.NAME.OUTPUT)", cv_src(cv, e))
+    return ""
+  }
+  if bytes.equal(root, "data") {
+    if steps.len < 3 || steps[0].kind != .Attr || steps[1].kind != .Attr {
+      cv.why = strings.format(cv.arena, "the data reference '{}'", cv_src(cv, e))
+      return ""
+    }
+    d := cv_find(cv.datas.items, steps[0].name, steps[1].name)
+    if d == nil {
+      cv.why = strings.format(cv.arena, "data.{}.{} is not declared", steps[0].name, steps[1].name)
+      return ""
+    }
+    if steps.len > 2 && steps[2].kind != .Attr {
+      cv.why = strings.format(cv.arena, "an instance of a data source ('{}'; a dam data source has one)", cv_src(cv, e))
+      return ""
+    }
+    if steps.len != 3 {
+      cv.why = strings.format(cv.arena, "a nested attribute path ('{}'; dam reads one attribute)", cv_src(cv, e))
+      return ""
+    }
+    return strings.format(cv.arena, "data.{}.{}", d.dam, steps[2].name)
+  }
+  if bytes.equal(root, "self") && cv.allow_self && steps.len == 1 && steps[0].kind == .Attr {
+    return strings.format(cv.arena, "self.{}", steps[0].name)
+  }
+  if bytes.equal(root, "path") || bytes.equal(root, "terraform") || bytes.equal(root, "self") {
+    cv.why = strings.format(cv.arena, "'{}'", cv_src(cv, e))
+    return ""
+  }
+  // A resource: type.name[key].attr
+  if steps.len < 1 || steps[0].kind != .Attr {
+    cv.why = strings.format(cv.arena, "the reference '{}'", cv_src(cv, e))
+    return ""
+  }
+  r := cv_find(cv.resources.items, root, steps[0].name)
+  if r == nil {
+    cv.why = strings.format(cv.arena, "{}.{} is not declared", root, steps[0].name)
+    return ""
+  }
+  if cv.in_data {
+    cv.why = strings.format(cv.arena, "a data source that reads the resource {}.{} (dam reads data sources before resources)", root, steps[0].name)
+    return ""
+  }
+  i: usize = 1
+  inst := ""
+  if i < steps.len && steps[i].kind == .Index {
+    k := cv_index_text(cv, steps[i].index)
+    if k.len == 0 { return "" }
+    inst = strings.format(cv.arena, "[{}]", k)
+    i += 1
+  } else if i < steps.len && steps[i].kind == .Splat {
+    inst = "[*]"
+    i += 1
+  }
+  if i >= steps.len || steps[i].kind != .Attr {
+    cv.why = strings.format(cv.arena, "a whole resource as a value ('{}'; dam reads one attribute)", cv_src(cv, e))
+    return ""
+  }
+  attr := steps[i].name
+  if i + 1 != steps.len {
+    cv.why = strings.format(cv.arena, "a nested attribute path ('{}'; dam reads one attribute)", cv_src(cv, e))
+    return ""
+  }
+  if r.native {
+    // local.file's outputs: path (and sha256, size).
+    if bytes.equal(attr, "filename") {
+      attr = "path"
+    } else {
+      cv.why = strings.format(cv.arena, "{}.{}.{} (local.file has path, sha256 and size)", root, steps[0].name, attr)
+      return ""
+    }
+  }
+  return strings.format(cv.arena, "ref.{}{}.{}", r.dam, inst, attr)
+}
+
+// file("x"), file("${path.module}/x") -> file('x').
+fn cv_file_call(cv: *Cv, e: *const HclExpr) str {
+  if e.items.len != 1 || e.expand_final {
+    cv.why = "file() with other than one argument"
+    return ""
+  }
+  a := cv_strip_parens(e.items[0])
+  path := ""
+  if a.kind == .Literal && a.lit == .Str {
+    path = a.text
+  } else if a.kind == .Template && a.items.len == 2 && cv_is_path_ref(a.items[0]) && a.items[1].kind == .Literal && a.items[1].lit == .Str && bytes.starts_with(a.items[1].text, "/") {
+    path = a.items[1].text[1..]
+  } else {
+    cv.why = strings.format(cv.arena, "file() of '{}' (dam reads a literal path)", cv_src(cv, a))
+    return ""
+  }
+  if bytes.starts_with(path, "./") { path = path[2..] }
+  if path.len == 0 || bytes.contains(path, "'") || path[0] == '/' {
+    cv.why = strings.format(cv.arena, "file() of '{}'", path)
+    return ""
+  }
+  return strings.format(cv.arena, "file('{}')", path)
+}
+
+// The inside of a `${...}` token for any expression dam's tokens can say.
+fn cv_token(cv: *Cv, e0: *const HclExpr, in_branch: bool) str {
+  e := cv_strip_parens(e0)
+  case e.kind {
+    .Traversal => { return cv_traversal_token(cv, e) }
+    .Literal => {
+      if e.lit == .Str { return cv_token_string(cv, e.text) }
+      if e.lit == .Null {
+        cv.why = "null inside an expression"
+        return ""
+      }
+      return e.text
+    }
+    .Call => {
+      if bytes.equal(e.text, "file") { return cv_file_call(cv, e) }
+      if (bytes.equal(e.text, "toset") || bytes.equal(e.text, "tolist") || bytes.equal(e.text, "tomap") || bytes.equal(e.text, "tostring") || bytes.equal(e.text, "tonumber") || bytes.equal(e.text, "tobool")) && e.items.len == 1 && !e.expand_final {
+        return cv_token(cv, e.items[0], in_branch)
+      }
+      cv.why = strings.format(cv.arena, "the function {}() (dam's expressions have file() and template() only)", e.text)
+      return ""
+    }
+    .Cond => {
+      if in_branch {
+        cv.why = "a conditional inside a conditional"
+        return ""
+      }
+      c := cv_token(cv, e.a, true)
+      if c.len == 0 { return "" }
+      ca := cv_strip_parens(e.a)
+      if ca.kind != .Traversal && !(ca.kind == .Literal && ca.lit == .Bool) {
+        cv.why = strings.format(cv.arena, "the condition '{}' (dam's condition is a bool reference)", cv_src(cv, ca))
+        return ""
+      }
+      t := cv_token(cv, e.b, true)
+      if t.len == 0 { return "" }
+      f := cv_token(cv, e.c, true)
+      if f.len == 0 { return "" }
+      return strings.format(cv.arena, "{} ? {} : {}", c, t, f)
+    }
+    .Tuple => {
+      b := strings.Builder{ arena: cv.arena }
+      strings.push_byte(&b, '[')
+      for i in 0..e.items.len {
+        it := cv_strip_parens(e.items[i])
+        if it.kind != .Traversal && it.kind != .Literal {
+          cv.why = "a list of other than references and literals inside an expression"
+          return ""
+        }
+        t := cv_token(cv, it, true)
+        if t.len == 0 { return "" }
+        if i > 0 { strings.push(&b, ", ") }
+        strings.push(&b, t)
+      }
+      strings.push_byte(&b, ']')
+      return strings.bytes(&b)
+    }
+    .Binary => {
+      cv.why = strings.format(cv.arena, "the operator '{}' (dam's expressions have no operators)", e.text)
+      return ""
+    }
+    .Unary => {
+      cv.why = strings.format(cv.arena, "the operator '{}' (dam's expressions have no operators)", e.text)
+      return ""
+    }
+    .For => {
+      cv.why = "a for expression"
+      return ""
+    }
+    _ => {
+      cv.why = strings.format(cv.arena, "the expression '{}'", cv_src(cv, e))
+      return ""
+    }
+  }
+}
+
+// A template as DCF string text: literal parts escaped, interpolations as tokens.
+fn cv_template(cv: *Cv, e: *const HclExpr) str {
+  if e.has_directive {
+    cv.why = "a template directive (%{ if } / %{ for })"
+    return "\x00"
+  }
+  b := strings.Builder{ arena: cv.arena }
+  for i in 0..e.items.len {
+    p := e.items[i]
+    if p.kind == .Literal && p.lit == .Str {
+      strings.push(&b, cv_escape_dollar(cv.arena, p.text))
+      continue
+    }
+    if cv_is_path_ref(p) {
+      // path.module is the stack's directory: "${path.module}/x" is "./x".
+      strings.push_byte(&b, '.')
+      continue
+    }
+    if p.kind == .Literal && (p.lit == .Num || p.lit == .Bool) {
+      strings.push(&b, p.text)
+      continue
+    }
+    t := cv_token(cv, p, false)
+    if t.len == 0 { return "\x00" }
+    strings.push(&b, "${")
+    strings.push(&b, t)
+    strings.push(&b, "}")
+  }
+  return strings.bytes(&b)
+}
+
+// An expression as a DCF value; nil when dam has none (cv.why says why) or it is null
+// (cv.why empty).
+fn cv_value(cv: *Cv, e0: *const HclExpr) *dcf.Value {
+  cv.why = ""
+  e := cv_strip_parens(e0)
+  case e.kind {
+    .Literal => {
+      case e.lit {
+        .Str => { return make_string_val(cv.arena, cv_escape_dollar(cv.arena, e.text)) }
+        .Num => { return cv_number(cv.arena, e.text) }
+        .Bool => { return cv_bool(cv.arena, bytes.equal(e.text, "true")) }
+        .Null => { return nil }
+      }
+    }
+    .Template => {
+      t := cv_template(cv, e)
+      if bytes.equal(t, "\x00") { return nil }
+      return make_string_val(cv.arena, t)
+    }
+    .Tuple => {
+      list := make_list_val(cv.arena)
+      for it in e.items {
+        v := cv_value(cv, it)
+        if v == nil {
+          if cv.why.len == 0 { cv.why = "null in a list" }
+          return nil
+        }
+        list_add(list, v)
+      }
+      return list
+    }
+    .Object => {
+      t := make_table_val(cv.arena)
+      for i in 0..e.keys.len {
+        k := cv_strip_parens(e.keys[i])
+        key := cv_bare_word(k)
+        if key.len == 0 && k.kind == .Literal && k.lit == .Str { key = k.text }
+        if key.len == 0 {
+          cv.why = strings.format(cv.arena, "the computed object key '{}'", cv_src(cv, k))
+          return nil
+        }
+        v := cv_value(cv, e.items[i])
+        if v == nil {
+          if cv.why.len > 0 { return nil }
+          continue
+        }
+        table_add(t, key, v)
+      }
+      return t
+    }
+    .Call => {
+      if (bytes.equal(e.text, "toset") || bytes.equal(e.text, "tolist") || bytes.equal(e.text, "tomap")) && e.items.len == 1 && !e.expand_final {
+        inner := cv_strip_parens(e.items[0])
+        if inner.kind == .Tuple || inner.kind == .Object { return cv_value(cv, inner) }
+      }
+    }
+    _ => {}
+  }
+  if cv_is_path_ref(e) { return make_string_val(cv.arena, ".") }
+  t := cv_token(cv, e, false)
+  if t.len == 0 { return nil }
+  return make_string_val(cv.arena, strings.format(cv.arena, "${{{}}}", t))
+}
+
+// Converts attribute `a` into `table` under `key`, or notes why it can't be.
+fn cv_attr_into(cv: *Cv, table: *dcf.Value, key: str, a: *const HclAttr, what: str) {
+  cv_attr_labeled(cv, table, key, a, strings.format(cv.arena, "{} '{}'", what, a.name))
+}
+
+fn cv_attr_labeled(cv: *Cv, table: *dcf.Value, key: str, a: *const HclAttr, label: str) {
+  v := cv_value(cv, a.expr)
+  if v != nil {
+    table_add(table, key, v)
+    return
+  }
+  if cv.why.len == 0 {
+    cv_note(cv, a.line, false, strings.format(cv.arena, "{} is null and was left out", label))
+    return
+  }
+  cv_unsupported(cv, table, a.line, strings.format(cv.arena, "{}: {}: {} = {}", label, cv.why, a.name, cv_src(cv, a.expr)))
+}
+
+// A block body (a resource's nested blocks) as a table, into `out`.
+fn cv_body_into(cv: *Cv, out: *dcf.Value, notes_to: *dcf.Value, body: *const HclBody, what: str) {
+  for a in body.attrs { cv_attr_into(cv, out, a.name, &a, what) }
+  // Blocks of one type: one table, or a list of tables when repeated.
+  done := array.make_in<str>(cv.arena)
+  for bl in body.blocks {
+    seen := false
+    for d in done.items {
+      if bytes.equal(d, bl.type_name) { seen = true }
+    }
+    if seen { continue }
+    array.push(&done, bl.type_name)
+    if bytes.equal(bl.type_name, "dynamic") {
+      cv_unsupported(cv, notes_to, bl.line, strings.format(cv.arena, "a dynamic block in {} (write the blocks out, or use a list prop)", what))
+      continue
+    }
+    if bl.labels.len > 0 {
+      cv_unsupported(cv, notes_to, bl.line, strings.format(cv.arena, "the labeled block '{}' in {}", bl.type_name, what))
+      continue
+    }
+    n: usize = 0
+    for b2 in body.blocks {
+      if bytes.equal(b2.type_name, bl.type_name) { n += 1 }
+    }
+    if n == 1 {
+      t := make_table_val(cv.arena)
+      cv_body_into(cv, t, notes_to, bl.body, what)
+      table_add(out, bl.type_name, t)
+    } else {
+      list := make_list_val(cv.arena)
+      for b2 in body.blocks {
+        if bytes.equal(b2.type_name, bl.type_name) {
+          t := make_table_val(cv.arena)
+          cv_body_into(cv, t, notes_to, b2.body, what)
+          list_add(list, t)
+        }
+      }
+      table_add(out, bl.type_name, list)
+    }
+  }
+}
+
+fn cv_find_attr(body: *const HclBody, name: str) *const HclAttr {
+  for i in 0..body.attrs.len {
+    if bytes.equal(body.attrs[i].name, name) { return &body.attrs[i] }
+  }
+  return nil
+}
+
+fn cv_lit_string(e: *const HclExpr) str {
+  x := cv_strip_parens(e)
+  if x.kind == .Literal && x.lit == .Str { return x.text }
+  return ""
+}
+
+// --- references, for the native-kind check ---
+
+fn cv_walk_expr(cv: *Cv, e: *const HclExpr) {
+  if e == nil { return }
+  if e.kind == .Traversal && e.a == nil && bytes.equal(e.text, "local_file") && e.steps.len >= 2 && e.steps[0].kind == .Attr {
+    i: usize = 1
+    if e.steps[i].kind == .Index || e.steps[i].kind == .Splat { i += 1 }
+    attr := "*"
+    if i < e.steps.len && e.steps[i].kind == .Attr { attr = e.steps[i].name }
+    array.push(&cv.read_attrs, strings.format(cv.arena, "{}.{}", e.steps[0].name, attr))
+  }
+  for it in e.items { cv_walk_expr(cv, it) }
+  for k in e.keys { cv_walk_expr(cv, k) }
+  for s in e.steps {
+    if s.kind == .Index { cv_walk_expr(cv, s.index) }
+  }
+  cv_walk_expr(cv, e.a)
+  cv_walk_expr(cv, e.b)
+  cv_walk_expr(cv, e.c)
+}
+
+fn cv_walk_body(cv: *Cv, body: *const HclBody) {
+  for a in body.attrs { cv_walk_expr(cv, a.expr) }
+  for bl in body.blocks { cv_walk_body(cv, bl.body) }
+}
+
+// local_file maps to local.file when it sets only filename, content and file_permission,
+// and nothing reads an attribute of it but filename.
+fn cv_local_file_native(cv: *Cv, name: str, body: *const HclBody) bool {
+  if body.blocks.len > 0 { return false }
+  has_file := false
+  for a in body.attrs {
+    if bytes.equal(a.name, "filename") {
+      has_file = true
+    } else if !bytes.equal(a.name, "content") && !bytes.equal(a.name, "file_permission") && !bytes.equal(a.name, "count") && !bytes.equal(a.name, "for_each") && !bytes.equal(a.name, "depends_on") {
+      return false
+    }
+  }
+  if !has_file { return false }
+  for r in cv.read_attrs.items {
+    dot := find_dot(r)
+    if dot < r.len && bytes.equal(r[..dot], name) && !bytes.equal(r[dot + 1..], "filename") { return false }
+  }
+  return true
+}
+
+// --- the stack ---
+
+fn cv_provider(cv: *Cv, local: str) *CvProvider {
+  for i in 0..cv.providers.items.len {
+    if bytes.equal(cv.providers.items[i].local, local) { return &cv.providers.items[i] }
+  }
+  array.push(&cv.providers, CvProvider{ local: local })
+  return &cv.providers.items[cv.providers.items.len - 1]
+}
+
+fn cv_type_local(tf_type: str) str {
+  for i in 0..tf_type.len {
+    if tf_type[i] == '_' { return tf_type[..i] }
+  }
+  return tf_type
+}
+
+fn cv_terraform_block(cv: *Cv, out: *dcf.Value, bl: *const HclBlock) {
+  for a in bl.body.attrs {
+    if bytes.equal(a.name, "required_version") {
+      cv_note(cv, a.line, false, strings.format(cv.arena, "terraform.required_version ({}) does not apply to dam", cv_src(cv, a.expr)))
+    } else {
+      cv_unsupported(cv, out, a.line, strings.format(cv.arena, "terraform.{}", a.name))
+    }
+  }
+  for sub in bl.body.blocks {
+    if bytes.equal(sub.type_name, "required_providers") {
+      for a in sub.body.attrs {
+        p := cv_provider(cv, a.name)
+        x := cv_strip_parens(a.expr)
+        if x.kind == .Object {
+          for i in 0..x.keys.len {
+            k := cv_bare_word(cv_strip_parens(x.keys[i]))
+            if k.len == 0 { k = cv_lit_string(x.keys[i]) }
+            if bytes.equal(k, "source") {
+              p.source = cv_lit_string(x.items[i])
+            } else if bytes.equal(k, "version") {
+              p.version = cv_lit_string(x.items[i])
+            } else if bytes.equal(k, "configuration_aliases") {
+              cv_unsupported(cv, out, a.line, strings.format(cv.arena, "configuration_aliases of provider '{}'", a.name))
+            }
+          }
+        } else if x.kind == .Literal && x.lit == .Str {
+          p.version = x.text
+        }
+      }
+    } else if bytes.equal(sub.type_name, "backend") || bytes.equal(sub.type_name, "cloud") {
+      cv_note(cv, sub.line, false, strings.format(cv.arena, "the {} block is not converted: dam keeps state in .dam/state.db, or in `state {{ ... }}` / --pg-url (see docs/state.md)", sub.type_name))
+      cv_comment(cv, out, strings.format(cv.arena, "dam convert: {}:{}: the terraform {} block is not converted (see docs/state.md)", cv.file, sub.line, sub.type_name))
+    } else {
+      cv_unsupported(cv, out, sub.line, strings.format(cv.arena, "the terraform.{} block", sub.type_name))
+    }
+  }
+}
+
+fn cv_provider_block(cv: *Cv, out: *dcf.Value, bl: *const HclBlock) {
+  if bl.labels.len != 1 { return }
+  if cv_find_attr(bl.body, "alias") != nil {
+    cv_unsupported(cv, out, bl.line, strings.format(cv.arena, "the provider alias {} (each tf.* resource has one provider_config; give the aliased resources their own)", cv_src(cv, cv_find_attr(bl.body, "alias").expr)))
+    return
+  }
+  p := cv_provider(cv, bl.labels[0])
+  cfg := make_table_val(cv.arena)
+  cv_body_into(cv, cfg, out, bl.body, strings.format(cv.arena, "provider '{}'", bl.labels[0]))
+  if cfg.first != nil { p.config = cfg }
+}
+
+fn cv_type_name(arena: *mem.Arena, e: *const HclExpr) str {
+  x := cv_strip_parens(e)
+  if x.kind == .Literal && x.lit == .Str { return x.text }
+  if x.kind != .Traversal || x.a != nil { return "" }
+  if x.steps.len == 0 { return x.text }
+  return ""
+}
+
+fn cv_input_type(cv: *Cv, e: *const HclExpr, dflt: *const HclExpr) str {
+  x := cv_strip_parens(e)
+  name := ""
+  if x.kind == .Traversal && x.a == nil && x.steps.len == 0 {
+    name = x.text
+  } else if x.kind == .Call {
+    name = x.text
+  }
+  if bytes.equal(name, "string") || bytes.equal(name, "bool") { return name }
+  if bytes.equal(name, "number") {
+    if dflt != nil {
+      d := cv_strip_parens(dflt)
+      if d.kind == .Literal && d.lit == .Num && (bytes.contains(d.text, ".") || bytes.contains(d.text, "e") || bytes.contains(d.text, "E")) { return "float" }
+    }
+    return "int"
+  }
+  if bytes.equal(name, "list") || bytes.equal(name, "set") || bytes.equal(name, "tuple") { return "list" }
+  if bytes.equal(name, "map") || bytes.equal(name, "object") { return "map" }
+  return ""
+}
+
+// can(regex("^re$", var.x)) / contains([...], var.x) as a dam condition, nil when there is none.
+fn cv_validation_condition(cv: *Cv, e0: *const HclExpr) *dcf.Value {
+  subject: *const HclExpr = nil
+  return cv_predicate(cv, e0, &subject)
+}
+
+// The predicate of can(regex("re", X)) / contains([...], X) as a dam condition, and
+// X in `subject`; nil when the expression is neither.
+fn cv_predicate(cv: *Cv, e0: *const HclExpr, subject: **const HclExpr) *dcf.Value {
+  e := cv_strip_parens(e0)
+  if e.kind == .Call && bytes.equal(e.text, "can") && e.items.len == 1 { e = cv_strip_parens(e.items[0]) }
+  if e.kind == .Call && bytes.equal(e.text, "regex") && e.items.len == 2 {
+    pat := cv_lit_string(e.items[0])
+    if pat.len == 0 { return nil }
+    for i in 0..pat.len {
+      if pat[i] == '\\' && i + 1 < pat.len {
+        c := pat[i + 1]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return nil }
+      }
+    }
+    // tf's regex() finds a match anywhere; dam's regex matches the whole value.
+    if bytes.starts_with(pat, "^") {
+      pat = pat[1..]
+    } else {
+      pat = strings.format(cv.arena, ".*{}", pat)
+    }
+    if bytes.ends_with(pat, "$") && !bytes.ends_with(pat, "\\$") {
+      pat = pat[..pat.len - 1]
+    } else {
+      pat = strings.format(cv.arena, "{}.*", pat)
+    }
+    t := make_table_val(cv.arena)
+    table_add(t, "regex", make_string_val(cv.arena, pat))
+    subject.* = e.items[1]
+    return t
+  }
+  if e.kind == .Call && bytes.equal(e.text, "contains") && e.items.len == 2 {
+    lst := cv_strip_parens(e.items[0])
+    if lst.kind != .Tuple { return nil }
+    v := cv_value(cv, lst)
+    if v == nil { return nil }
+    t := make_table_val(cv.arena)
+    table_add(t, "in", v)
+    subject.* = e.items[1]
+    return t
+  }
+  return nil
+}
+
+// Whether every `${...}` token in `v` is an input (a dam condition's operands may only
+// reference inputs).
+fn cv_inputs_only(v: *const dcf.Value) bool {
+  case dcf.kind(v) {
+    .String => {
+      t := v.text
+      for i in 0..t.len {
+        if t[i] == '$' && i + 1 < t.len && t[i + 1] == '{' && !(i > 0 && t[i - 1] == '$') {
+          if !bytes.starts_with(t[i + 2..], "input.") { return false }
+        }
+      }
+      return true
+    }
+    .List, .Table => {
+      it := v.first
+      for it != nil {
+        if !cv_inputs_only(it) { return false }
+        it = it.next
+      }
+      return true
+    }
+    _ => { return true }
+  }
+}
+
+// A precondition, postcondition or check `assert` block (`condition`, `error_message`)
+// as dam's `{ value, condition, message }`; nil when its condition is not
+// can(regex(...)) or contains([...], ...) (cv.why says what it is).
+fn cv_condition_block(cv: *Cv, body: *const HclBody, allow_self: bool) *dcf.Value {
+  cv.why = ""
+  c := cv_find_attr(body, "condition")
+  if c == nil {
+    cv.why = "no condition"
+    return nil
+  }
+  subject: *const HclExpr = nil
+  cond := cv_predicate(cv, c.expr, &subject)
+  if cond == nil || subject == nil {
+    cv.why = strings.format(cv.arena, "the condition '{}' (dam converts can(regex(...)) and contains([...], ...))", cv_src(cv, c.expr))
+    return nil
+  }
+  if !cv_inputs_only(cond) {
+    cv.why = strings.format(cv.arena, "the condition '{}' (a dam condition's operands may reference only inputs)", cv_src(cv, c.expr))
+    return nil
+  }
+  cv.allow_self = allow_self
+  v := cv_value(cv, subject)
+  cv.allow_self = false
+  if v == nil {
+    if cv.why.len == 0 { cv.why = "a null value" }
+    return nil
+  }
+  if dcf.kind(v) != .String {
+    cv.why = strings.format(cv.arena, "the value '{}' (a condition checks a string with ${{...}} tokens)", cv_src(cv, subject))
+    return nil
+  }
+  out := make_table_val(cv.arena)
+  table_add(out, "value", v)
+  table_add(out, "condition", cond)
+  msg := "the condition does not hold"
+  m := cv_find_attr(body, "error_message")
+  if m != nil {
+    ms := cv_lit_string(m.expr)
+    if ms.len > 0 { msg = ms }
+  }
+  table_add(out, "message", make_string_val(cv.arena, cv_escape_dollar(cv.arena, msg)))
+  return out
+}
+
+// `list` as one block (one item) or the list; nil when empty.
+fn cv_one_or_list(list: *dcf.Value) *dcf.Value {
+  if list.count == 0 { return nil }
+  if list.count == 1 { return list.first }
+  return list
+}
+
+fn cv_variable(cv: *Cv, inputs: *dcf.Value, bl: *const HclBlock) {
+  if bl.labels.len != 1 { return }
+  name := bl.labels[0]
+  body := bl.body
+  t_attr := cv_find_attr(body, "type")
+  d_attr := cv_find_attr(body, "default")
+  decl := make_table_val(cv.arena)
+  dflt_expr: *const HclExpr = nil
+  if d_attr != nil { dflt_expr = d_attr.expr }
+  if t_attr != nil {
+    ty := cv_input_type(cv, t_attr.expr, dflt_expr)
+    if ty.len > 0 {
+      table_add(decl, "type", make_string_val(cv.arena, ty))
+    } else if !bytes.equal(cv_type_name(cv.arena, t_attr.expr), "any") {
+      cv_note(cv, t_attr.line, false, strings.format(cv.arena, "variable '{}': the type {} has no dam input type and was left out", name, cv_src(cv, t_attr.expr)))
+    }
+  }
+  if d_attr != nil {
+    v := cv_value(cv, d_attr.expr)
+    if v != nil {
+      table_add(decl, "default", v)
+    } else if cv.why.len > 0 {
+      cv_unsupported(cv, inputs, d_attr.line, strings.format(cv.arena, "the default of variable '{}': {}", name, cv.why))
+    } else {
+      cv_note(cv, d_attr.line, false, strings.format(cv.arena, "variable '{}': a null default is left out, so the input is required", name))
+    }
+  }
+  for a in body.attrs {
+    if bytes.equal(a.name, "description") {
+      s := cv_lit_string(a.expr)
+      if s.len > 0 { table_add(decl, "description", make_string_val(cv.arena, cv_escape_dollar(cv.arena, s))) }
+    } else if bytes.equal(a.name, "sensitive") {
+      x := cv_strip_parens(a.expr)
+      if x.kind == .Literal && x.lit == .Bool && bytes.equal(x.text, "true") { table_add(decl, "sensitive", cv_bool(cv.arena, true)) }
+    } else if bytes.equal(a.name, "nullable") || bytes.equal(a.name, "ephemeral") {
+      cv_note(cv, a.line, false, strings.format(cv.arena, "variable '{}': {} does not apply to dam inputs", name, a.name))
+    } else if !bytes.equal(a.name, "type") && !bytes.equal(a.name, "default") {
+      cv_unsupported(cv, inputs, a.line, strings.format(cv.arena, "variable '{}': the attribute '{}'", name, a.name))
+    }
+  }
+  vals := make_list_val(cv.arena)
+  for sub in body.blocks {
+    if !bytes.equal(sub.type_name, "validation") {
+      cv_unsupported(cv, inputs, sub.line, strings.format(cv.arena, "variable '{}': the block '{}'", name, sub.type_name))
+      continue
+    }
+    c := cv_find_attr(sub.body, "condition")
+    m := cv_find_attr(sub.body, "error_message")
+    cond: *dcf.Value = nil
+    if c != nil { cond = cv_validation_condition(cv, c.expr) }
+    if cond == nil {
+      src := ""
+      if c != nil { src = cv_src(cv, c.expr) }
+      cv_unsupported(cv, inputs, sub.line, strings.format(cv.arena, "variable '{}': the validation condition '{}' (dam converts can(regex(...)) and contains([...], ...))", name, src))
+      continue
+    }
+    vt := make_table_val(cv.arena)
+    table_add(vt, "condition", cond)
+    msg := "invalid value"
+    if m != nil {
+      s := cv_lit_string(m.expr)
+      if s.len > 0 { msg = s }
+    }
+    table_add(vt, "message", make_string_val(cv.arena, cv_escape_dollar(cv.arena, msg)))
+    list_add(vals, vt)
+  }
+  if vals.count == 1 {
+    table_add(decl, "validation", vals.first)
+  } else if vals.count > 1 {
+    table_add(decl, "validation", vals)
+  }
+  // A plain default (no type needed) keeps the short form `name = value`.
+  if decl.count == 1 && decl.first != nil && bytes.equal(decl.first.key, "default") && dcf.kind(decl.first) != .Table && dcf.kind(decl.first) != .List {
+    table_add(inputs, name, decl.first)
+    return
+  }
+  if decl.count == 0 {
+    // A required input with no type: a string.
+    table_add(decl, "type", make_string_val(cv.arena, "string"))
+  }
+  table_add(inputs, name, decl)
+}
+
+fn cv_locals(cv: *Cv, locals: *dcf.Value, bl: *const HclBlock) {
+  for a in bl.body.attrs { cv_attr_into(cv, locals, a.name, &a, "local") }
+  for sub in bl.body.blocks { cv_unsupported(cv, locals, sub.line, strings.format(cv.arena, "the block '{}' in locals", sub.type_name)) }
+}
+
+fn cv_ref_name(cv: *Cv, e: *const HclExpr) str {
+  x := cv_strip_parens(e)
+  if x.kind != .Traversal || x.a != nil { return "" }
+  if bytes.equal(x.text, "module") && x.steps.len == 1 && x.steps[0].kind == .Attr {
+    // A whole module: every resource in it.
+    return strings.format(cv.arena, "module:{}", x.steps[0].name)
+  }
+  if bytes.equal(x.text, "data") { return "" }
+  if x.steps.len < 1 || x.steps[0].kind != .Attr { return "" }
+  r := cv_find(cv.resources.items, x.text, x.steps[0].name)
+  if r == nil { return "" }
+  if x.steps.len == 1 { return r.dam }
+  if x.steps.len == 2 && x.steps[1].kind == .Index {
+    k := cv_index_text(cv, x.steps[1].index)
+    if k.len == 0 || bytes.contains(k, "${") { return "" }
+    return strings.format(cv.arena, "{}[{}]", r.dam, k)
+  }
+  return ""
+}
+
+fn cv_depends_on(cv: *Cv, out: *dcf.Value, a: *const HclAttr, what: str) {
+  x := cv_strip_parens(a.expr)
+  if x.kind != .Tuple {
+    cv_unsupported(cv, out, a.line, strings.format(cv.arena, "{}: depends_on = {}", what, cv_src(cv, x)))
+    return
+  }
+  list := make_list_val(cv.arena)
+  for it in x.items {
+    n := cv_ref_name(cv, it)
+    if n.len == 0 || bytes.starts_with(n, "module:") {
+      cv_unsupported(cv, out, a.line, strings.format(cv.arena, "{}: depends_on {} (dam's depends_on names resources of this stack)", what, cv_src(cv, it)))
+      continue
+    }
+    list_add(list, make_string_val(cv.arena, n))
+  }
+  if list.count > 0 { table_add(out, "depends_on", list) }
+}
+
+fn cv_is_reserved(k: str) bool {
+  return bytes.equal(k, "kind") || bytes.equal(k, "depends_on") || bytes.equal(k, "props") ||
+    bytes.equal(k, "triggers") || bytes.equal(k, "lifecycle") || bytes.equal(k, "sensitive") ||
+    bytes.equal(k, "count") || bytes.equal(k, "for_each") || bytes.equal(k, "when")
+}
+
+// A resource or data source.
+fn cv_object(cv: *Cv, section: *dcf.Value, item: *const CvItem, is_data: bool) {
+  bl := item.block
+  tf_type := bl.labels[0]
+  tf_name := bl.labels[1]
+  list := &cv.resources
+  if is_data { list = &cv.datas }
+  nm := cv_find(list.items, tf_type, tf_name)
+  what := strings.format(cv.arena, "resource {}.{}", tf_type, tf_name)
+  if is_data { what = strings.format(cv.arena, "data.{}.{}", tf_type, tf_name) }
+  body := bl.body
+  res := make_table_val(cv.arena)
+  props := make_table_val(cv.arena)
+  native := nm != nil && nm.native
+  if native {
+    table_add(res, "kind", make_string_val(cv.arena, tf_native_kind(tf_type)))
+  } else {
+    table_add(res, "kind", make_string_val(cv.arena, strings.format(cv.arena, "tf.{}", tf_type)))
+  }
+  cv.scope = CvScopeNone
+  cv.in_data = is_data
+  if cv_find_attr(body, "count") != nil { cv.scope = CvScopeCount }
+  if cv_find_attr(body, "for_each") != nil { cv.scope = CvScopeEach }
+  for a in body.attrs {
+    if bytes.equal(a.name, "count") || bytes.equal(a.name, "for_each") {
+      if is_data {
+        cv_unsupported(cv, res, a.line, strings.format(cv.arena, "{}: {} on a data source (dam's data sources take when, not count or for_each)", what, a.name))
+        continue
+      }
+      cv_attr_into(cv, res, a.name, &a, what)
+    } else if bytes.equal(a.name, "depends_on") {
+      cv_depends_on(cv, res, &a, what)
+    } else if bytes.equal(a.name, "provider") {
+      cv_unsupported(cv, res, a.line, strings.format(cv.arena, "{}: provider = {} (a provider alias; set this resource's provider_config instead)", what, cv_src(cv, a.expr)))
+    } else if native {
+      key := a.name
+      if bytes.equal(key, "filename") { key = "path" }
+      if bytes.equal(key, "file_permission") { key = "mode" }
+      cv_attr_into(cv, props, key, &a, what)
+    } else {
+      cv_attr_into(cv, props, a.name, &a, what)
+    }
+  }
+  // Nested blocks, lifecycle and what dam has no form for.
+  rest := mem.push<HclBody>(cv.arena)
+  kept := array.make_borrowing<HclBlock>(cv.arena)
+  for sub in body.blocks {
+    if bytes.equal(sub.type_name, "lifecycle") {
+      lc := make_table_val(cv.arena)
+      for la in sub.body.attrs {
+        if bytes.equal(la.name, "prevent_destroy") || bytes.equal(la.name, "create_before_destroy") {
+          cv_attr_into(cv, lc, la.name, &la, strings.format(cv.arena, "{} lifecycle", what))
+        } else if bytes.equal(la.name, "ignore_changes") {
+          x := cv_strip_parens(la.expr)
+          if x.kind == .Tuple {
+            names := make_list_val(cv.arena)
+            for it in x.items {
+              w := cv_bare_word(cv_strip_parens(it))
+              if w.len == 0 { w = cv_lit_string(it) }
+              if w.len == 0 {
+                cv_unsupported(cv, res, la.line, strings.format(cv.arena, "{}: ignore_changes of {} (dam ignores top-level props)", what, cv_src(cv, it)))
+                continue
+              }
+              if native && bytes.equal(w, "filename") { w = "path" }
+              if native && bytes.equal(w, "file_permission") { w = "mode" }
+              list_add(names, make_string_val(cv.arena, w))
+            }
+            if names.count > 0 { table_add(lc, "ignore_changes", names) }
+          } else {
+            cv_unsupported(cv, res, la.line, strings.format(cv.arena, "{}: ignore_changes = {}", what, cv_src(cv, x)))
+          }
+        } else {
+          cv_unsupported(cv, res, la.line, strings.format(cv.arena, "{}: lifecycle.{}", what, la.name))
+        }
+      }
+      pres := make_list_val(cv.arena)
+      posts := make_list_val(cv.arena)
+      for lb in sub.body.blocks {
+        is_pre := bytes.equal(lb.type_name, "precondition")
+        if is_pre || bytes.equal(lb.type_name, "postcondition") {
+          cb := cv_condition_block(cv, lb.body, !is_pre)
+          if cb == nil {
+            cv_unsupported(cv, res, lb.line, strings.format(cv.arena, "{}: the {}: {}", what, lb.type_name, cv.why))
+          } else if is_pre {
+            list_add(pres, cb)
+          } else {
+            list_add(posts, cb)
+          }
+          continue
+        }
+        cv_unsupported(cv, res, lb.line, strings.format(cv.arena, "{}: lifecycle {} block", what, lb.type_name))
+      }
+      if pres.count > 0 { table_add(lc, "precondition", cv_one_or_list(pres)) }
+      if posts.count > 0 { table_add(lc, "postcondition", cv_one_or_list(posts)) }
+      if lc.first != nil { table_add(res, "lifecycle", lc) }
+    } else if bytes.equal(sub.type_name, "provisioner") || bytes.equal(sub.type_name, "connection") {
+      cv_unsupported(cv, res, sub.line, strings.format(cv.arena, "{}: the {} block (use a local.exec or ssh.exec resource)", what, sub.type_name))
+    } else if is_data && (bytes.equal(sub.type_name, "precondition") || bytes.equal(sub.type_name, "postcondition")) {
+      cv_unsupported(cv, res, sub.line, strings.format(cv.arena, "{}: the {} block", what, sub.type_name))
+    } else {
+      array.push(&kept, sub)
+    }
+  }
+  rest.* = HclBody{ blocks: kept.items }
+  cv_body_into(cv, props, res, rest, what)
+  if !native {
+    local := cv_type_local(tf_type)
+    p := cv_provider(cv, local)
+    src := p.source
+    if src.len == 0 { src = strings.format(cv.arena, "hashicorp/{}", local) }
+    pre := make_table_val(cv.arena)
+    table_add(pre, "provider_source", make_string_val(cv.arena, src))
+    if p.version.len > 0 { table_add(pre, "provider_version", make_string_val(cv.arena, p.version)) }
+    // A copy for each resource: a value sits in one table.
+    if p.config != nil { table_add(pre, "provider_config", clone_dcf_node(cv.arena, p.config)) }
+    m := props.first
+    for m != nil {
+      nx := m.next
+      table_add(pre, m.key, m)
+      m = nx
+    }
+    props = pre
+  }
+  // Props named like dam's own keys go inside `props { }`.
+  wrap := false
+  m := props.first
+  for m != nil {
+    if cv_is_reserved(m.key) { wrap = true }
+    m = m.next
+  }
+  // Comments that the props table carries stay with the resource.
+  if wrap {
+    table_add(res, "props", props)
+  } else {
+    m2 := props.first
+    for m2 != nil {
+      nx := m2.next
+      table_add(res, m2.key, m2)
+      m2 = nx
+    }
+  }
+  name := tf_name
+  if nm != nil { name = nm.dam }
+  table_add(section, name, res)
+  cv.scope = CvScopeNone
+  cv.in_data = false
+}
+
+fn cv_module(cv: *Cv, section: *dcf.Value, bl: *const HclBlock) {
+  name := bl.labels[0]
+  body := bl.body
+  m := make_table_val(cv.arena)
+  src_attr := cv_find_attr(body, "source")
+  src := ""
+  if src_attr != nil { src = cv_lit_string(src_attr.expr) }
+  if src.len == 0 {
+    cv_unsupported(cv, section, bl.line, strings.format(cv.arena, "module '{}' without a literal source", name))
+    return
+  }
+  if bytes.starts_with(src, "./") || bytes.starts_with(src, "../") {
+    out_file := strings.format(cv.arena, "{}.dcf", name)
+    array.push(&cv.module_refs, ConvertModuleRef{ name: name, source: src, out_file: out_file })
+    table_add(m, "source", make_string_val(cv.arena, strings.format(cv.arena, "./{}", out_file)))
+  } else if bytes.starts_with(src, "git::") || bytes.starts_with(src, "https://") {
+    cv_note(cv, bl.line, false, strings.format(cv.arena, "module '{}': the source '{}' is kept as written; it must hold a dam stack (convert the module with dam convert first)", name, src))
+    table_add(m, "source", make_string_val(cv.arena, src))
+  } else {
+    cv_unsupported(cv, section, bl.line, strings.format(cv.arena, "module '{}': the registry source '{}' (vendor it and convert it with dam convert, then use a local or git:: source)", name, src))
+    return
+  }
+  for a in body.attrs {
+    if bytes.equal(a.name, "source") { continue }
+    if bytes.equal(a.name, "version") {
+      cv_note(cv, a.line, false, strings.format(cv.arena, "module '{}': version is left out (pin a git:: source with ?ref=)", name))
+    } else if bytes.equal(a.name, "count") || bytes.equal(a.name, "for_each") || bytes.equal(a.name, "providers") || bytes.equal(a.name, "depends_on") {
+      cv_unsupported(cv, m, a.line, strings.format(cv.arena, "module '{}': {} = {}", name, a.name, cv_src(cv, a.expr)))
+    } else {
+      cv_attr_into(cv, m, a.name, &a, strings.format(cv.arena, "module '{}' input", name))
+    }
+  }
+  for sub in body.blocks { cv_unsupported(cv, m, sub.line, strings.format(cv.arena, "module '{}': the block '{}'", name, sub.type_name)) }
+  table_add(section, name, m)
+}
+
+fn cv_output(cv: *Cv, outputs: *dcf.Value, bl: *const HclBlock) {
+  name := bl.labels[0]
+  body := bl.body
+  // Preconditions make the output `NAME { value = ..., precondition = ... }`.
+  pres := make_list_val(cv.arena)
+  for sub in body.blocks {
+    if !bytes.equal(sub.type_name, "precondition") {
+      cv_unsupported(cv, outputs, sub.line, strings.format(cv.arena, "output '{}': the {} block", name, sub.type_name))
+      continue
+    }
+    cb := cv_condition_block(cv, sub.body, false)
+    if cb == nil {
+      cv_unsupported(cv, outputs, sub.line, strings.format(cv.arena, "output '{}': the precondition: {}", name, cv.why))
+    } else {
+      list_add(pres, cb)
+    }
+  }
+  for a in body.attrs {
+    if bytes.equal(a.name, "value") && pres.count > 0 {
+      v := cv_value(cv, a.expr)
+      if v == nil {
+        cv_unsupported(cv, outputs, a.line, strings.format(cv.arena, "output '{}': {}", name, cv.why))
+        continue
+      }
+      ot := make_table_val(cv.arena)
+      table_add(ot, "value", v)
+      table_add(ot, "precondition", cv_one_or_list(pres))
+      table_add(outputs, name, ot)
+    } else if bytes.equal(a.name, "value") {
+      cv_attr_labeled(cv, outputs, name, &a, strings.format(cv.arena, "output '{}'", name))
+    } else if bytes.equal(a.name, "description") {
+      s := cv_lit_string(a.expr)
+      if s.len > 0 { cv_comment(cv, outputs, strings.format(cv.arena, "{}: {}", name, s)) }
+    } else if bytes.equal(a.name, "sensitive") {
+      cv_note(cv, a.line, false, strings.format(cv.arena, "output '{}': sensitive is implied (dam masks an output that reads a sensitive input, secret or attribute)", name))
+    } else {
+      cv_unsupported(cv, outputs, a.line, strings.format(cv.arena, "output '{}': the attribute '{}'", name, a.name))
+    }
+  }
+}
+
+// `check "NAME" { assert { condition, error_message } }` as `checks { NAME { assert } }`.
+fn cv_check(cv: *Cv, checks: *dcf.Value, bl: *const HclBlock) {
+  name := bl.labels[0]
+  asserts := make_list_val(cv.arena)
+  for sub in bl.body.blocks {
+    if !bytes.equal(sub.type_name, "assert") {
+      cv_unsupported(cv, checks, sub.line, strings.format(cv.arena, "check '{}': the {} block (a check reads the stack's own data sources)", name, sub.type_name))
+      continue
+    }
+    cb := cv_condition_block(cv, sub.body, false)
+    if cb == nil {
+      cv_unsupported(cv, checks, sub.line, strings.format(cv.arena, "check '{}': the assert: {}", name, cv.why))
+    } else {
+      list_add(asserts, cb)
+    }
+  }
+  for a in bl.body.attrs { cv_unsupported(cv, checks, a.line, strings.format(cv.arena, "check '{}': the attribute '{}'", name, a.name)) }
+  if asserts.count == 0 { return }
+  ct := make_table_val(cv.arena)
+  table_add(ct, "assert", cv_one_or_list(asserts))
+  table_add(checks, name, ct)
+}
+
+// `T.n[k]` as `n[k]` (the name the resource has, or would have, in the stack).
+fn cv_moved_addr(cv: *Cv, e: *const HclExpr) str {
+  x := cv_strip_parens(e)
+  if x.kind != .Traversal || x.a == nil && (bytes.equal(x.text, "module") || bytes.equal(x.text, "data")) { return "" }
+  if x.a != nil || x.steps.len < 1 || x.steps[0].kind != .Attr { return "" }
+  base := x.steps[0].name
+  r := cv_find(cv.resources.items, x.text, x.steps[0].name)
+  if r != nil { base = r.dam }
+  if x.steps.len == 1 { return base }
+  if x.steps.len == 2 && x.steps[1].kind == .Index {
+    ie := cv_strip_parens(x.steps[1].index)
+    if ie.kind == .Literal && (ie.lit == .Num || ie.lit == .Str) { return strings.format(cv.arena, "{}[{}]", base, ie.text) }
+  }
+  return ""
+}
+
+fn cv_moved(cv: *Cv, moved: *dcf.Value, top: *dcf.Value, bl: *const HclBlock) {
+  f := cv_find_attr(bl.body, "from")
+  t := cv_find_attr(bl.body, "to")
+  fa := ""
+  ta := ""
+  if f != nil { fa = cv_moved_addr(cv, f.expr) }
+  if t != nil { ta = cv_moved_addr(cv, t.expr) }
+  if fa.len == 0 || ta.len == 0 {
+    cv_unsupported(cv, top, bl.line, "a moved block other than resource to resource")
+    return
+  }
+  mv := make_table_val(cv.arena)
+  table_add(mv, "from", make_string_val(cv.arena, fa))
+  table_add(mv, "to", make_string_val(cv.arena, ta))
+  list_add(moved, mv)
+}
+
+// --- writing ---
+
+fn cv_bare_key(k: str) bool {
+  if k.len == 0 { return false }
+  c := k[0]
+  if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') { return false }
+  for b in k {
+    ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn cv_write_key(arena: *mem.Arena, b: *strings.Builder, k: str) {
+  if cv_bare_key(k) {
+    strings.push(b, k)
+    return
+  }
+  // A quoted key: the string form dcf writes.
+  s := make_string_val(arena, k)
+  t := dcf.format_value(arena, s)
+  if t.len > 0 && t[t.len - 1] == '\n' { t = t[..t.len - 1] }
+  if t.len > 0 && t[0] != '"' { t = strings.format(arena, "\"{}\"", t) }
+  strings.push(b, t)
+}
+
+fn cv_indent(b: *strings.Builder, n: usize) {
+  for _ in 0..n { strings.push_byte(b, ' ') }
+}
+
+fn cv_write_members(arena: *mem.Arena, b: *strings.Builder, table: *const dcf.Value, indent: usize) {
+  m := table.first
+  for m != nil {
+    cv_indent(b, indent)
+    if bytes.equal(m.key, CvCommentKey) {
+      strings.push(b, "// ")
+      strings.push(b, m.text)
+      strings.push_byte(b, '\n')
+    } else if dcf.kind(m) == .Table && m.first != nil {
+      cv_write_key(arena, b, m.key)
+      strings.push(b, " {\n")
+      cv_write_members(arena, b, m, indent + 2)
+      cv_indent(b, indent)
+      strings.push(b, "}\n")
+    } else {
+      cv_write_key(arena, b, m.key)
+      strings.push(b, " = ")
+      t := dcf.format_value(arena, m)
+      if t.len > 0 && t[t.len - 1] == '\n' { t = t[..t.len - 1] }
+      // Continuation lines of a multi-line list sit under this key.
+      for i in 0..t.len {
+        strings.push_byte(b, t[i])
+        if t[i] == '\n' { cv_indent(b, indent) }
+      }
+      strings.push_byte(b, '\n')
+    }
+    m = m.next
+  }
+}
+
+fn cv_write_section(arena: *mem.Arena, b: *strings.Builder, key: str, table: *const dcf.Value) {
+  if table.first == nil { return }
+  strings.push(b, "\n")
+  strings.push(b, key)
+  strings.push(b, " {\n")
+  cv_write_members(arena, b, table, 2)
+  strings.push(b, "}\n")
+}
+
+fn cv_sort_notes(notes: []ConvertNote) {
+  // Insertion sort: by file, then line (stable).
+  for i in 1..notes.len {
+    j := i
+    for j > 0 {
+      a := notes[j - 1]
+      c := notes[j]
+      later := bytes.compare(a.file, c.file) > 0 || (bytes.equal(a.file, c.file) && a.line > c.line)
+      if !later { break }
+      notes[j - 1] = c
+      notes[j] = a
+      j -= 1
+    }
+  }
+}
+
+/// Converts the `.tf` sources of one module (the root, or a local module) into a stack
+/// named stack_name. The sources are in file order (dam convert sorts them by name).
+pub fn convert_tf(arena: *mem.Arena, sources: []const ConvertSource, stack_name: str) ConvertResult {
+  cv := Cv{
+    arena: arena,
+    notes: array.make_borrowing<ConvertNote>(arena),
+    resources: array.make_borrowing<CvName>(arena),
+    datas: array.make_borrowing<CvName>(arena),
+    providers: array.make_borrowing<CvProvider>(arena),
+    module_refs: array.make_borrowing<ConvertModuleRef>(arena),
+    read_attrs: array.make_in<str>(arena),
+  }
+  items := array.make_borrowing<CvItem>(arena)
+  top := make_table_val(arena)
+  for src in sources {
+    pr := hcl_parse(arena, src.text)
+    if !pr.ok {
+      return ConvertResult{ ok: false, error: strings.format(arena, "{}:{}: {}", src.path, pr.line, pr.error) }
+    }
+    cv.file = src.path
+    for a in pr.body.attrs {
+      cv_unsupported(&cv, top, a.line, strings.format(arena, "the top-level attribute '{}'", a.name))
+    }
+    for i in 0..pr.body.blocks.len {
+      array.push(&items, CvItem{ file: src.path, block: &pr.body.blocks[i] })
+      cv_walk_body(&cv, pr.body.blocks[i].body)
+    }
+  }
+  // Names first, so references in any file resolve.
+  for it in items.items {
+    bl := it.block
+    cv.file = it.file
+    if bytes.equal(bl.type_name, "resource") && bl.labels.len == 2 {
+      native := tf_native_kind(bl.labels[0]).len > 0 && cv_local_file_native(&cv, bl.labels[1], bl.body)
+      cv_assign_name(&cv, &cv.resources, bl.labels[0], bl.labels[1], native, bl.line, "resource")
+    } else if bytes.equal(bl.type_name, "data") && bl.labels.len == 2 {
+      cv_assign_name(&cv, &cv.datas, bl.labels[0], bl.labels[1], false, bl.line, "data source")
+    }
+  }
+  // Providers before the resources that use them.
+  for it in items.items {
+    cv.file = it.file
+    if bytes.equal(it.block.type_name, "terraform") { cv_terraform_block(&cv, top, it.block) }
+  }
+  for it in items.items {
+    cv.file = it.file
+    if bytes.equal(it.block.type_name, "provider") { cv_provider_block(&cv, top, it.block) }
+  }
+  inputs := make_table_val(arena)
+  locals := make_table_val(arena)
+  datas := make_table_val(arena)
+  modules := make_table_val(arena)
+  resources := make_table_val(arena)
+  outputs := make_table_val(arena)
+  checks := make_table_val(arena)
+  moved := make_list_val(arena)
+  for it in items.items {
+    bl := it.block
+    cv.file = it.file
+    t := bl.type_name
+    if bytes.equal(t, "terraform") || bytes.equal(t, "provider") { continue }
+    if bytes.equal(t, "variable") && bl.labels.len == 1 {
+      cv_variable(&cv, inputs, bl)
+    } else if bytes.equal(t, "locals") && bl.labels.len == 0 {
+      cv_locals(&cv, locals, bl)
+    } else if bytes.equal(t, "resource") && bl.labels.len == 2 {
+      cv_object(&cv, resources, &it, false)
+    } else if bytes.equal(t, "data") && bl.labels.len == 2 {
+      cv_object(&cv, datas, &it, true)
+    } else if bytes.equal(t, "module") && bl.labels.len == 1 {
+      cv_module(&cv, modules, bl)
+    } else if bytes.equal(t, "output") && bl.labels.len == 1 {
+      cv_output(&cv, outputs, bl)
+    } else if bytes.equal(t, "moved") && bl.labels.len == 0 {
+      cv_moved(&cv, moved, top, bl)
+    } else if bytes.equal(t, "import") {
+      cv_unsupported(&cv, top, bl.line, "an import block (adopt existing objects with dam import, or dam state import-tfstate)")
+    } else if bytes.equal(t, "check") && bl.labels.len == 1 {
+      cv_check(&cv, checks, bl)
+    } else if bytes.equal(t, "removed") {
+      cv_unsupported(&cv, top, bl.line, "a removed block (dam state rm forgets an object)")
+    } else {
+      cv_unsupported(&cv, top, bl.line, strings.format(arena, "the block '{}' with {} labels", t, bl.labels.len))
+    }
+  }
+
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "//@schema $dam/stack\n")
+  strings.push(&b, "// Converted by `dam convert` from")
+  for src in sources {
+    strings.push(&b, " ")
+    strings.push(&b, src.path)
+  }
+  strings.push(&b, ".\n")
+  if top.first != nil {
+    strings.push(&b, "\n")
+    cv_write_members(arena, &b, top, 0)
+  }
+  strings.push(&b, "\nname = ")
+  nm := make_string_val(arena, stack_name)
+  nt := dcf.format_value(arena, nm)
+  strings.push(&b, nt)
+  if nt.len == 0 || nt[nt.len - 1] != '\n' { strings.push(&b, "\n") }
+  cv_write_section(arena, &b, "inputs", inputs)
+  cv_write_section(arena, &b, "locals", locals)
+  cv_write_section(arena, &b, "data", datas)
+  cv_write_section(arena, &b, "modules", modules)
+  cv_write_section(arena, &b, "resources", resources)
+  cv_write_section(arena, &b, "outputs", outputs)
+  cv_write_section(arena, &b, "checks", checks)
+  if moved.count > 0 {
+    strings.push(&b, "\nmoved = ")
+    strings.push(&b, dcf.format_value(arena, moved))
+  }
+  notes := cv.notes.items
+  cv_sort_notes(notes)
+  return ConvertResult{
+    ok: true,
+    text: strings.bytes(&b),
+    notes: notes,
+    unsupported: cv.unsupported,
+    modules: cv.module_refs.items,
+  }
+}

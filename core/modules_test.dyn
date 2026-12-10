@@ -1,0 +1,326 @@
+// Remote module sources (modules.dyn): parsing, dam.lock, the tree hash, safe
+// unpacking, and the checks every stack load makes on a remote module.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+const ModSha: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn mt_write(p: str, text: str) {
+  fs.make_directory_all(dir_of(p)) catch {}
+  fs.write_all(p, text) catch { testing.expect(false, p) }
+}
+
+fn test_module_source_strings() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  l := parse_module_source_text(arena, "./modules/vpc.dcf")
+  testing.expect(l.error.len == 0 && l.kind == .Local, l.error)
+  testing.expect(bytes.equal(l.local, "./modules/vpc.dcf"), l.local)
+
+  g := parse_module_source_text(arena, "git::https://example.com/org/net.git//modules/vpc?ref=v1.2.0")
+  testing.expect(g.error.len == 0 && g.kind == .Git, g.error)
+  testing.expect(bytes.equal(g.url, "https://example.com/org/net.git"), g.url)
+  testing.expect(bytes.equal(g.path, "modules/vpc"), g.path)
+  testing.expect(bytes.equal(g.ref, "v1.2.0"), g.ref)
+  testing.expect(bytes.equal(g.key, "git::https://example.com/org/net.git?ref=v1.2.0"), g.key)
+
+  // scp-style ssh, a local repository, and no in-tree path or ref.
+  s := parse_module_source_text(arena, "git::git@example.com:org/net.git//vpc.dcf?ref=main")
+  testing.expect(s.error.len == 0 && bytes.equal(s.url, "git@example.com:org/net.git") && bytes.equal(s.path, "vpc.dcf"), s.url)
+  f := parse_module_source_text(arena, "git::/srv/repos/net.git")
+  testing.expect(f.error.len == 0 && bytes.equal(f.url, "/srv/repos/net.git") && f.path.len == 0 && f.ref.len == 0, f.url)
+  testing.expect(bytes.equal(f.key, "git::/srv/repos/net.git"), f.key)
+  fu := parse_module_source_text(arena, "git::file:///srv/repos/net.git//sub/?ref=abc")
+  testing.expect(fu.error.len == 0 && bytes.equal(fu.url, "file:///srv/repos/net.git") && bytes.equal(fu.path, "sub"), fu.path)
+
+  h := parse_module_source_text(arena, strings.format(arena, "https://example.com/net-1.2.0.tar.gz//vpc.dcf?checksum=sha256:{}", ModSha))
+  testing.expect(h.error.len == 0 && h.kind == .Http, h.error)
+  testing.expect(bytes.equal(h.url, "https://example.com/net-1.2.0.tar.gz") && bytes.equal(h.sha256, ModSha), h.url)
+  testing.expect(bytes.equal(h.key, h.url) && bytes.equal(h.path, "vpc.dcf"), h.key)
+
+  bad: [9]str = [
+    "git::../relative/repo",
+    "git::-oProxyCommand=x//m.dcf",
+    "https://example.com/net.tar.gz//vpc.dcf",
+    "https://example.com/net.zip?checksum=sha256:0123",
+    "https://example.com/net.tgz?checksum=sha256:0123",
+    "git::https://example.com/net.git//../escape.dcf",
+    "git::https://example.com/net.git?depth=1",
+    "git::https://example.com/net.git?ref=--upload-pack=x",
+    "s3::https://bucket/net.zip",
+  ]
+  for b in bad {
+    r := parse_module_source_text(arena, b)
+    testing.expect(r.error.len > 0, b)
+  }
+}
+
+fn test_module_source_tables() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  problem: dcf.Problem
+  root := dcf.parse_tree(
+    arena,
+    strings.format(arena, "a {{ git = \"https://example.com/net.git\", ref = v2, path = modules/vpc.dcf }}\nb {{ url = \"https://example.com/n.tar.gz\", sha256 = \"{}\", path = vpc }}\nc {{ git = x, url = y }}\nd {{ git = x, sha256 = \"{}\" }}\ne {{ git = x, mode = fast }}\n", ModSha, ModSha),
+    &problem,
+  ) catch {
+    testing.expect(false, dcf.describe(arena, &problem))
+    return
+  }
+  a := parse_module_source(arena, dcf.get(root, "a"))
+  testing.expect(a.error.len == 0 && a.kind == .Git, a.error)
+  testing.expect(bytes.equal(a.key, "git::https://example.com/net.git?ref=v2") && bytes.equal(a.path, "modules/vpc.dcf"), a.key)
+  // The table and the string name the same tree, so they share a lock entry.
+  as := parse_module_source_text(arena, "git::https://example.com/net.git//modules/vpc.dcf?ref=v2")
+  testing.expect(bytes.equal(a.key, as.key), as.key)
+  b := parse_module_source(arena, dcf.get(root, "b"))
+  testing.expect(b.error.len == 0 && b.kind == .Http && bytes.equal(b.sha256, ModSha), b.error)
+  for k in ["c", "d", "e"] {
+    r := parse_module_source(arena, dcf.get(root, k))
+    testing.expect(r.error.len > 0, k)
+  }
+}
+
+fn test_module_lock_round_trip() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  entries := array.make_borrowing<ModLockEntry>(arena)
+  array.push(&entries, ModLockEntry{ source: "https://example.com/n.tar.gz", sha256: ModSha, hash: "sha256:bb" })
+  array.push(&entries, ModLockEntry{ source: "git::https://example.com/net.git?ref=v1", commit: "c0ffee", hash: "sha256:aa" })
+  text := format_module_lock(arena, entries.items)
+  // Sorted by source, so the file is stable.
+  gi := bytes.find(text, "git::") catch text.len
+  hi := bytes.find(text, "https://example.com/n.tar.gz") catch 0
+  testing.expect(gi < hi, text)
+  err: str = ""
+  back := parse_module_lock(arena, text, &err)
+  testing.expect(err.len == 0, err)
+  testing.expect(back.len == 2, text)
+  testing.expect(bytes.equal(back[0].commit, "c0ffee") && bytes.equal(back[0].hash, "sha256:aa"), back[0].source)
+  testing.expect(bytes.equal(back[1].sha256, ModSha) && back[1].commit.len == 0, back[1].source)
+  testing.expect(bytes.equal(format_module_lock(arena, back), text), text)
+
+  _ = parse_module_lock(arena, "version = 2\nmodules = []\n", &err)
+  testing.expect(err.len > 0, "version 2")
+  _ = parse_module_lock(arena, "version = 1\nmodules = [ { source = x } ]\n", &err)
+  testing.expect(err.len > 0, "no hash")
+  none := parse_module_lock(arena, "version = 1\n", &err)
+  testing.expect(err.len == 0 && none.len == 0, err)
+}
+
+fn test_module_tree_hash() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  a := tmp_path(arena, "/tmp/dam-a")
+  b := tmp_path(arena, "/tmp/dam-b")
+  // The same tree, written in a different order.
+  mt_write(strings.format(arena, "{}/main.dcf", a), "name = m\n")
+  mt_write(strings.format(arena, "{}/sub/x.dcf", a), "x = 1\n")
+  mt_write(strings.format(arena, "{}/sub/x.dcf", b), "x = 1\n")
+  mt_write(strings.format(arena, "{}/main.dcf", b), "name = m\n")
+  err: str = ""
+  ha := module_tree_hash(arena, a, &err)
+  testing.expect(err.len == 0 && bytes.starts_with(ha, "sha256:") && ha.len == 71, ha)
+  hb := module_tree_hash(arena, b, &err)
+  testing.expect(bytes.equal(ha, hb), hb)
+  // A changed byte, a renamed file and an added file each change it.
+  mt_write(strings.format(arena, "{}/sub/x.dcf", b), "x = 2\n")
+  testing.expect(!bytes.equal(ha, module_tree_hash(arena, b, &err)), "content")
+  mt_write(strings.format(arena, "{}/sub/x.dcf", b), "x = 1\n")
+  testing.expect(bytes.equal(ha, module_tree_hash(arena, b, &err)), "restored")
+  mt_write(strings.format(arena, "{}/extra", b), "")
+  testing.expect(!bytes.equal(ha, module_tree_hash(arena, b, &err)), "added")
+  fs.rename(strings.format(arena, "{}/extra", b), strings.format(arena, "{}/sub/extra", b)) catch {}
+  h2 := module_tree_hash(arena, b, &err)
+  fs.rename(strings.format(arena, "{}/sub/extra", b), strings.format(arena, "{}/extra2", b)) catch {}
+  testing.expect(!bytes.equal(h2, module_tree_hash(arena, b, &err)), "moved")
+  // A link is refused.
+  fs.symbolic_link("main.dcf", strings.format(arena, "{}/link.dcf", a)) catch {}
+  _ = module_tree_hash(arena, a, &err)
+  testing.expect(bytes.contains(err, "symbolic link"), err)
+}
+
+// --- a tar archive, built by hand ---
+
+fn tar_octal(out: []u8, v: usize) {
+  // out.len - 1 octal digits, NUL-terminated.
+  n := v
+  i := out.len - 1
+  out[i] = 0
+  for i > 0 {
+    i -= 1
+    out[i] = '0' + #cast(u8, n % 8)
+    n /= 8
+  }
+}
+
+fn tar_add(list: *array.Array<u8>, name: str, kind: u8, link: str, data: str) {
+  hdr: [512]u8
+  for i in 0..512 { hdr[i] = 0 }
+  for i in 0..name.len { hdr[i] = name[i] }
+  tar_octal(hdr[100..108], 420)
+  tar_octal(hdr[108..116], 0)
+  tar_octal(hdr[116..124], 0)
+  tar_octal(hdr[124..136], data.len)
+  tar_octal(hdr[136..148], 0)
+  for i in 148..156 { hdr[i] = ' ' }
+  hdr[156] = kind
+  for i in 0..link.len { hdr[157 + i] = link[i] }
+  magic := "ustar\x0000"
+  for i in 0..magic.len { hdr[257 + i] = magic[i] }
+  sum: usize = 0
+  for c in hdr { sum += c }
+  tar_octal(hdr[148..155], sum)
+  hdr[155] = ' '
+  for c in hdr { array.push(list, c) }
+  for c in data { array.push(list, c) }
+  pad := (512 - data.len % 512) % 512
+  for _ in 0..pad { array.push(list, 0) }
+}
+
+fn tar_end(list: *array.Array<u8>) []u8 {
+  for _ in 0..1024 { array.push(list, 0) }
+  return list.items
+}
+
+struct TarBad { name: str, kind: u8, link: str }
+
+fn test_extract_tar_safely() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+
+  good := array.make_in<u8>(arena)
+  tar_add(&good, "pkg/", '5', "", "")
+  tar_add(&good, "pkg/main.dcf", '0', "", "name = m\n")
+  tar_add(&good, "./pkg/sub/x.dcf", '0', "", "x = 1\n")
+  out := tmp_path(arena, "/tmp/dam-good")
+  err: str = ""
+  extract_tar(arena, tar_end(&good), out, &err)
+  testing.expect(err.len == 0, err)
+  empty: []u8
+  got := fs.read_all(arena, strings.format(arena, "{}/pkg/sub/x.dcf", out), 1024) catch empty
+  testing.expect(bytes.equal(got, "x = 1\n"), got)
+
+  bads: [6]TarBad = [
+    TarBad{ name: "../escape", kind: '0' },
+    TarBad{ name: "pkg/../../escape", kind: '0' },
+    TarBad{ name: "/etc/escape", kind: '0' },
+    TarBad{ name: "pkg/l", kind: '2', link: "/etc/passwd" },
+    TarBad{ name: "pkg/h", kind: '1', link: "pkg/main.dcf" },
+    TarBad{ name: "pkg/fifo", kind: '6' },
+  ]
+  for i in 0..bads.len {
+    t := array.make_in<u8>(arena)
+    tar_add(&t, "pkg/main.dcf", '0', "", "name = m\n")
+    tar_add(&t, bads[i].name, bads[i].kind, bads[i].link, "x")
+    dir := tmp_path(arena, strings.format(arena, "/tmp/dam-bad{}/tree", i))
+    extract_tar(arena, tar_end(&t), dir, &err)
+    testing.expect(err.len > 0, bads[i].name)
+  }
+  testing.expect(!fs.exists(tmp_path(arena, "/tmp/dam-escape")), "escaped")
+
+  dup := array.make_in<u8>(arena)
+  tar_add(&dup, "a.dcf", '0', "", "1")
+  tar_add(&dup, "a.dcf", '0', "", "2")
+  extract_tar(arena, tar_end(&dup), tmp_path(arena, "/tmp/dam-dup"), &err)
+  testing.expect(bytes.contains(err, "twice"), err)
+}
+
+// A stack whose module comes from a "fetched" tree: the load checks the lock
+// and the cache before it reads the module.
+fn test_remote_module_load_checks_the_lock() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  root := tmp_path(arena, "/tmp/dam-proj")
+  fs.make_directory_all(strings.format(arena, "{}/.git", root)) catch {}
+  src := "git::https://example.com/net.git//net?ref=v1"
+  stack := strings.format(arena, "{}/stack.dcf", root)
+  mt_write(stack, strings.format(arena, "name = app\nmodules {{\n  net {{ source = \"{}\", cidr = \"10.0.0.0/16\" }}\n}}\n", src))
+
+  r := load_stack_file(arena, stack)
+  testing.expect(!r.ok && bytes.contains(r.error, "dam modules get") && bytes.contains(r.error, "dam.lock"), r.error)
+
+  ms := parse_module_source_text(arena, src)
+  cache := module_cache_dir(arena, root, ms.key)
+  mt_write(strings.format(arena, "{}/net/main.dcf", cache), "name = net\ninputs {\n  cidr = \"10.9.0.0/16\"\n}\nresources {\n  vpc {\n    kind = cloud.vpc\n    cidr = \"${input.cidr}\"\n  }\n}\n")
+  err: str = ""
+  h := module_tree_hash(arena, cache, &err)
+  testing.expect(err.len == 0, err)
+  lock := strings.format(arena, "{}/dam.lock", root)
+
+  // Not in the lock.
+  others: [1]ModLockEntry = [ModLockEntry{ source: "git::https://example.com/other.git", commit: "c1", hash: h }]
+  mt_write(lock, format_module_lock(arena, others[..]))
+  r = load_stack_file(arena, stack)
+  testing.expect(!r.ok && bytes.contains(r.error, "is not in") && bytes.contains(r.error, "dam modules get"), r.error)
+
+  // Locked: it loads, the module's resources under its name.
+  ent: [1]ModLockEntry = [ModLockEntry{ source: ms.key, commit: "c1", hash: h }]
+  mt_write(lock, format_module_lock(arena, ent[..]))
+  r = load_stack_file(arena, stack)
+  testing.expect(r.ok, r.error)
+  found := false
+  for res in r.stack.resources {
+    if bytes.equal(res.address, "net/vpc") { found = true }
+  }
+  testing.expect(found, "net/vpc")
+
+  // Edited after the fetch.
+  mt_write(strings.format(arena, "{}/net/main.dcf", cache), "name = net\n")
+  r = load_stack_file(arena, stack)
+  testing.expect(!r.ok && bytes.contains(r.error, "no longer matches"), r.error)
+
+  // Gone.
+  fs.remove_tree_in(arena, cache) catch {}
+  r = load_stack_file(arena, stack)
+  testing.expect(!r.ok && bytes.contains(r.error, "has not been fetched"), r.error)
+}
+
+fn test_remote_archive_pinned_to_another_sha_is_refused() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  root := tmp_path(arena, "/tmp/dam-arch")
+  fs.make_directory_all(strings.format(arena, "{}/.git", root)) catch {}
+  src := parse_module_source_text(arena, strings.format(arena, "https://example.com/n.tar.gz?checksum=sha256:{}", ModSha))
+  testing.expect(src.error.len == 0, src.error)
+  ent: [1]ModLockEntry = [ModLockEntry{ source: src.key, sha256: "ff", hash: "sha256:00" }]
+  mt_write(strings.format(arena, "{}/dam.lock", root), format_module_lock(arena, ent[..]))
+  err: str = ""
+  _ = resolve_module_path(arena, &src, root, root, &err)
+  testing.expect(bytes.contains(err, "pinned to sha256") && bytes.contains(err, "dam modules get"), err)
+}
+
+// Inside a fetched tree, a module's local source may not leave the tree.
+fn test_local_source_inside_a_fetched_tree_stays_inside() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  err: str = ""
+  up := parse_module_source_text(arena, "../../../secrets.dcf")
+  _ = resolve_module_path(arena, &up, "/p/.dam/modules/0123456789abcdef/net", "/p", &err)
+  testing.expect(bytes.contains(err, "inside its tree"), err)
+  abs := parse_module_source_text(arena, "/etc/x.dcf")
+  _ = resolve_module_path(arena, &abs, ".dam/modules/0123456789abcdef", ".", &err)
+  testing.expect(err.len > 0, "absolute")
+  ok := parse_module_source_text(arena, "./sub/x.dcf")
+  p := resolve_module_path(arena, &ok, "/p/.dam/modules/0123456789abcdef/net", "/p", &err)
+  testing.expect(err.len == 0 && bytes.equal(p, "/p/.dam/modules/0123456789abcdef/net/sub/x.dcf"), p)
+  // Outside the cache, local paths behave as they always have.
+  outer := parse_module_source_text(arena, "../shared/x.dcf")
+  p = resolve_module_path(arena, &outer, "/p/stacks/app", "/p/stacks/app", &err)
+  testing.expect(err.len == 0 && bytes.equal(p, "/p/stacks/app/../shared/x.dcf"), p)
+}

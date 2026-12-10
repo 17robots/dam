@@ -5,6 +5,7 @@
 | Command | Description |
 | --- | --- |
 | `dam init [infra.dcf] [--cloud podman\|aws\|gcp]` | Scaffold a starter stack (`//@schema $dam/stack`). |
+| `dam modules get [stack.dcf] [--update]` | Fetch the stack's remote module sources (git, or archives pinned by sha256; the remote modules they use too) into `.dam/modules/` and pin them in `dam.lock` beside the stack. Without `--update`, git sources stay at their locked commits; `--update` moves each `ref` to its current commit. Stack loads never fetch; they refuse a remote module that is not locked and fetched. See [Remote module sources](CONFIG.md#remote-module-sources). |
 | `dam validate <stack.dcf> [--var k=v] [--vars-file f.dcf]` | Validate DCF schemas, typed inputs, and DAG (rejects cycles). |
 | `dam graph <stack.dcf> [--dot]` | Print topological dependency DAG (plain text or Graphviz DOT). |
 | `dam plan <stack.dcf> [--out plan.json] [--detailed-exitcode] [--json] [--policy p.dcf] [--refresh=false]` | Detect drift, preview creates/updates/moves/destroys, and optionally save a verified plan file. With `--policy`, static rules run first and change rules check the plan (a denied plan is not saved; exit 3). `--refresh=false` diffs against state alone: no provider reads, no provider credentials, unresolvable secrets unknown; the plan is marked unrefreshed and `dam apply` refuses its saved file (see [Stacks](stacks.md#plans-from-state-alone---refreshfalse)). |

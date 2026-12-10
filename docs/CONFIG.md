@@ -60,3 +60,76 @@ resources {
   }
 }
 ```
+
+A module's resources are planned under its name (`network/vpc`); a module may use modules
+of its own.
+
+#### Remote module sources
+
+`source` may also name a tree fetched from elsewhere, pinned to exact bytes:
+
+```dcf
+modules {
+  // A git repository at a tag, branch or commit; the path after `//` is the module's file.
+  net { source = "git::https://git.example.com/infra/modules.git//net/vpc.dcf?ref=v1.4.0" }
+  // An archive (.tar.gz, .tgz or .tar), pinned by its sha256.
+  dns { source = "https://example.com/dns-2.0.0.tar.gz//dns?checksum=sha256:9f86d0...0a08" }
+  // The same two, as tables.
+  net2 {
+    source { git = "git@git.example.com:infra/modules.git", ref = "3f2c1b9...", path = "net" }
+  }
+  dns2 {
+    source { url = "https://example.com/dns-2.0.0.tar.gz", sha256 = "9f86d0...0a08", path = "dns" }
+  }
+}
+```
+
+- A git URL may be `https://`, `ssh://`, `git@host:path`, `file://` or an absolute local path; `ref`
+  is a tag, a branch or a commit (none: the remote's default branch). An archive URL is
+  `https://` (or `http://`: the sha256 is what is trusted) and must carry its sha256.
+- The path names the module's `.dcf` file in the tree. A directory, or no path, means its
+  `main.dcf`, else its `infra.dcf`. It may not leave the tree, and neither may a local
+  `source` written inside a fetched module.
+
+`dam modules get infra.dcf` fetches them (and the remote modules they use, at any depth)
+into `.dam/modules/<hash>/` beside the stack, and writes `dam.lock` there:
+
+```dcf
+version = 1
+modules = [
+  {
+    source = "git::https://git.example.com/infra/modules.git?ref=v1.4.0"
+    commit = "3f2c1b9e5d..."          // what the ref resolved to
+    hash = "sha256:6b1f..."           // of the fetched tree
+  }
+  {
+    source = "https://example.com/dns-2.0.0.tar.gz"
+    sha256 = "9f86d0...0a08"          // of the archive
+    hash = "sha256:0c4e..."
+  }
+]
+```
+
+The tree hash is the sha256 of the list of the tree's files, in byte order of their
+relative paths, each as `PATH NUL SHA256-HEX-OF-CONTENT NEWLINE`. Commit `dam.lock` and leave
+`.dam/` out of version control.
+
+Loading a stack never fetches anything. Every command that reads the stack (`validate`,
+`plan`, `apply`, `dam project ...`) refuses a remote source that is not in `dam.lock`, one
+whose cached tree is missing or no longer hashes to the locked value, and an archive whose
+pinned sha256 is not the locked one, each time naming `dam modules get`. Once fetched, a
+stack works offline.
+
+`dam modules get` keeps a git source at its locked commit (a moved branch or tag waits) and
+re-fetches only what is missing or changed; `dam modules get --update` moves every git
+`ref` to its current commit. A changed archive URL or sha256 is fetched again, and refused
+when the bytes are not the pinned ones. Modules the stack no longer uses leave `dam.lock`
+and the cache.
+
+Fetching runs nothing from the module: git runs with hooks off
+(`core.hooksPath=/dev/null`), no submodules, no `ext::` transport and
+`GIT_TERMINAL_PROMPT=0`, fetching into a fresh bare repository from which the tree is read
+with `git archive`. dam unpacks archives itself and refuses links, devices, absolute paths,
+`..` and trees over 256 MiB or 20000 files. `dam init` only scaffolds a stack;
+`dam modules get` is the one step that reaches the network for modules, so CI runs it
+explicitly (or restores `.dam/modules` from a cache keyed on `dam.lock`).

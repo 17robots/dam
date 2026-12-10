@@ -10,7 +10,7 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (Di
 
 ## Highlights
 
-- **Typed Per-Kind DCF Stacks + `dcf lsp`:** Discriminated table union schemas across 8 providers (34+ typed resource kinds + `GenericResource` fallback), dynamic `dam-provider-* --schema` PATH discovery via `dam schemas`, `locals`, rich `for_each`, wildcard `${ref.x[*].attr}` splats, parameterized `modules { ... }`, and static `${ref.<res>.<attr>}` output validation.
+- **Typed Per-Kind DCF Stacks + `dcf lsp`:** Discriminated table union schemas across 8 providers (34+ typed resource kinds + `GenericResource` fallback), dynamic `dam-provider-* --schema` PATH discovery via `dam schemas`, `locals`, rich `for_each`, wildcard `${ref.x[*].attr}` splats, parameterized `modules { ... }` (local, or from git and sha256-pinned archives via `dam modules get` and `dam.lock`), and static `${ref.<res>.<attr>}` output validation.
 - **Auto-Launched Provider Plugins:** Any `dam-provider-<name>` binary on `PATH` is auto-discovered and managed cleanly (or explicitly pinned in `providers { ... }`).
 - **Parallel DAG Engine & CI Drift Detection:** Level-by-level Kahn topological waves execute independent creates/updates/destroys concurrently with property-level `+`/`~`/`-` plan diffs, saved verified plans (`--out plan.json`), and read-only `dam drift --json` (exit `2` on drift).
 - **Real Cloud, Image & Workload Providers (Pure Dyn):**
@@ -88,6 +88,7 @@ mocks in `tests/` unless noted. Each takes the dam binary as its first argument 
 | `smoke_state.sh` | Workspaces, the S3 backend (push/pull, locking, `lock-test`, `--backend-config`). |
 | `smoke_policy.sh` | Policy rules, change rules and the cost gate. |
 | `smoke_project.sh` | Projects: order, stack references, cost, saved plans, shared state, named types, phases; redacted snapshots of a stack and of a project (`state pull --redact`, `plan --state-file`, `project plan --state-dir`). |
+| `smoke_modules.sh` | Remote module sources from local git repositories and a served archive: `dam modules get` (a tag, a commit, a branch, a subdir module, a nested remote module), plan/apply through them, the checks on every load (not locked, edited, missing, another sha256), `--update`, offline use, and refused archives (links, `..`, absolute paths, wrong bytes). Needs git. |
 | `smoke_providers.sh` | The plugin contract (API errors, not-found, deletes, secrets out of curl's argv) and the schemas for `dcf` (`dam schemas`, `dcf check`, `dcf lsp`). Needs dcf. |
 | `smoke_aws.sh`, `smoke_digitalocean.sh` | `dam-provider-aws` and `dam-provider-do` against stateful API mocks. |
 | `smoke_podman_and_desk.sh` | Real Podman resources handed off to desk (`just verify`). |

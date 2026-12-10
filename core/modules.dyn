@@ -1,0 +1,920 @@
+// Remote module sources, pinned in dam.lock.
+//
+// A module's `source` is a local path (as before), or a remote tree:
+//
+//   source = "git::https://example.com/net.git//modules/vpc.dcf?ref=v1.2.0"
+//   source = "https://example.com/net-1.2.0.tar.gz//vpc.dcf?checksum=sha256:<hex>"
+//   source { git = "https://example.com/net.git", ref = "v1.2.0", path = "modules/vpc.dcf" }
+//   source { url = "https://example.com/net-1.2.0.tar.gz", sha256 = "<hex>", path = "vpc.dcf" }
+//
+// The path after `//` (or `path`) names the module's .dcf file inside the tree; a
+// directory (or none) means its main.dcf, else its infra.dcf. A git `ref` is a tag, a
+// branch or a commit; an archive (.tar.gz, .tgz or .tar) must name its sha256.
+//
+// `dam modules get <stack.dcf>` fetches every remote source the stack uses (and the
+// remote sources those modules use) into `.dam/modules/<hash>/` beside the stack and
+// writes `dam.lock` there: per source, the commit a git ref resolved to (or the
+// archive's sha256) and the hash of the fetched tree. Loading a stack never fetches: it
+// takes the tree from the cache after checking that the source is in dam.lock and the
+// cache still hashes to the locked value. `--update` moves git refs to their current
+// commits. Fetching runs nothing from a module: git fetches into a fresh bare repository
+// with hooks off and no submodules, and the tree is read out with `git archive`;
+// archives are unpacked by dam itself, refusing links, absolute paths and `..`.
+
+use "core/archive/tar"
+use "core/bytes"
+use "core/crypto/sha256"
+use "core/sort"
+use "heap/compress/gzip"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+use dcf "../deps/dcf"
+
+pub const ModuleLockFile: str = "dam.lock"
+pub const ModuleCacheDir: str = ".dam/modules"
+
+// The most a fetched tree (or a downloaded archive) may hold.
+const ModuleMaxBytes: usize = 256 * mem.MiB
+const ModuleMaxFiles: usize = 20000
+
+pub enum ModSrcKind { Local, Git, Http }
+
+pub struct ModSource {
+  kind: ModSrcKind,
+  // Local: the path as written.
+  local: str,
+  // Git: the repository; Http: the archive.
+  url: str,
+  // Git: the tag, branch or commit ("": the remote's HEAD).
+  ref: str,
+  // Http: the archive's sha256 (lowercase hex).
+  sha256: str,
+  // The module inside the tree ("": its root).
+  path: str,
+  // What dam.lock and the cache know the tree by: git::URL?ref=REF, or the archive URL.
+  key: str,
+  // Why the source is not valid ("" when it is).
+  error: str,
+}
+
+pub struct ModLockEntry {
+  source: str,
+  commit: str,
+  sha256: str,
+  hash: str,
+}
+
+fn mod_src_error(arena: *mem.Arena, why: str) ModSource {
+  return ModSource{ error: strings.clone(arena, why) }
+}
+
+fn is_hex(s: str) bool {
+  for c in s {
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+  }
+  return true
+}
+
+fn is_archive_url(url: str) bool {
+  return bytes.ends_with(url, ".tar.gz") || bytes.ends_with(url, ".tgz") || bytes.ends_with(url, ".tar")
+}
+
+// Index of the `//` that starts the in-tree path: the first one after the URL's own
+// `scheme://`, or url.len when there is none.
+fn subdir_split(url: str) usize {
+  start: usize = 0
+  for i in 0..url.len {
+    if i + 2 < url.len && url[i] == ':' && url[i + 1] == '/' && url[i + 2] == '/' {
+      start = i + 3
+      break
+    }
+  }
+  i := start
+  for i + 1 < url.len {
+    if url[i] == '/' && url[i + 1] == '/' { return i }
+    i += 1
+  }
+  return url.len
+}
+
+// A path inside a fetched tree: relative, no `..` component.
+fn safe_tree_path(p: str) bool {
+  if p.len > 0 && p[0] == '/' { return false }
+  if bytes.contains(p, "\\") { return false }
+  start: usize = 0
+  for i in 0..p.len + 1 {
+    if i == p.len || p[i] == '/' {
+      if i - start == 2 && p[start] == '.' && p[start + 1] == '.' { return false }
+      start = i + 1
+    }
+  }
+  return true
+}
+
+fn clean_tree_path(p: str) str {
+  q := p
+  for bytes.starts_with(q, "./") { q = q[2..] }
+  for q.len > 0 && q[q.len - 1] == '/' { q = q[..q.len - 1] }
+  if bytes.equal(q, ".") { return "" }
+  return q
+}
+
+// git@host:path: a ':' before any '/'.
+fn is_scp_url(url: str) bool {
+  for c in url {
+    if c == '/' { return false }
+    if c == ':' { return true }
+  }
+  return false
+}
+
+fn finish_remote(arena: *mem.Arena, s: ModSource) ModSource {
+  out := s
+  out.path = clean_tree_path(s.path)
+  if !safe_tree_path(out.path) {
+    return mod_src_error(arena, strings.format(arena, "the module path '{}' must stay inside the fetched tree (relative, no '..')", s.path))
+  }
+  if out.kind == .Git {
+    if out.url.len == 0 { return mod_src_error(arena, "a git module source needs a repository URL") }
+    if out.url[0] == '-' { return mod_src_error(arena, strings.format(arena, "invalid git repository '{}'", out.url)) }
+    if !bytes.contains(out.url, "://") && !is_scp_url(out.url) && out.url[0] != '/' {
+      return mod_src_error(arena, strings.format(arena, "a local git repository must be an absolute path or a file:// URL, not '{}'", out.url))
+    }
+    if out.ref.len > 0 && (out.ref[0] == '-' || bytes.contains(out.ref, "..")) {
+      return mod_src_error(arena, strings.format(arena, "invalid git ref '{}'", out.ref))
+    }
+    if out.ref.len > 0 {
+      out.key = strings.format(arena, "git::{}?ref={}", out.url, out.ref)
+    } else {
+      out.key = strings.format(arena, "git::{}", out.url)
+    }
+  } else {
+    if !is_archive_url(out.url) {
+      return mod_src_error(arena, strings.format(arena, "an HTTP module source must be a .tar.gz, .tgz or .tar archive, not '{}'", out.url))
+    }
+    if out.sha256.len == 0 {
+      return mod_src_error(arena, "an HTTP module source must pin its archive: ?checksum=sha256:<hex> (or sha256 = \"<hex>\")")
+    }
+    if out.sha256.len != 64 || !is_hex(out.sha256) {
+      return mod_src_error(arena, "the archive's sha256 must be 64 lowercase hex digits")
+    }
+    out.key = out.url
+  }
+  return out
+}
+
+// Parses a `source` written as a string.
+pub fn parse_module_source_text(arena: *mem.Arena, text: str) ModSource {
+  if text.len == 0 { return mod_src_error(arena, "a module needs a 'source'") }
+  is_git := bytes.starts_with(text, "git::")
+  is_http := bytes.starts_with(text, "https://") || bytes.starts_with(text, "http://")
+  if !is_git && !is_http {
+    if bytes.contains(text, "::") {
+      return mod_src_error(arena, strings.format(arena, "unsupported module source '{}': use a path, git::URL//PATH?ref=REF or an https:// archive with ?checksum=sha256:HEX", text))
+    }
+    return ModSource{ kind: .Local, local: text, key: text }
+  }
+  rest := text
+  if is_git { rest = text[5..] }
+  query: str = ""
+  q := bytes.find_byte(rest, '?') catch rest.len
+  if q < rest.len {
+    query = rest[q + 1..]
+    rest = rest[..q]
+  }
+  cut := subdir_split(rest)
+  url := rest[..cut]
+  path: str = ""
+  if cut < rest.len { path = rest[cut + 2..] }
+  s := ModSource{ url: url, path: path }
+  if is_git { s.kind = .Git } else { s.kind = .Http }
+  if query.len > 0 {
+    for pair in strings.split(arena, query, "&") {
+      if pair.len == 0 { continue }
+      eq := bytes.find_byte(pair, '=') catch pair.len
+      k := pair[..eq]
+      v: str = ""
+      if eq < pair.len { v = pair[eq + 1..] }
+      if is_git && bytes.equal(k, "ref") {
+        s.ref = v
+      } else if !is_git && bytes.equal(k, "checksum") && bytes.starts_with(v, "sha256:") {
+        s.sha256 = v[7..]
+      } else {
+        return mod_src_error(arena, strings.format(arena, "unsupported module source parameter '{}' (git sources take ?ref=, archives ?checksum=sha256:)", k))
+      }
+    }
+  }
+  return finish_remote(arena, s)
+}
+
+fn dcf_text(v: *const dcf.Value) str {
+  if dcf.kind(v) == .String { return v.text }
+  return ""
+}
+
+// Parses a module's `source`: a string, or a `{ git, ref, path }` / `{ url, sha256, path }` table.
+pub fn parse_module_source(arena: *mem.Arena, v: *const dcf.Value) ModSource {
+  if dcf.kind(v) == .String { return parse_module_source_text(arena, v.text) }
+  if dcf.kind(v) != .Table { return mod_src_error(arena, "a module needs a 'source'") }
+  git := dcf_text(dcf.get(v, "git"))
+  url := dcf_text(dcf.get(v, "url"))
+  if (git.len > 0) == (url.len > 0) {
+    return mod_src_error(arena, "a module source table needs exactly one of git or url")
+  }
+  c := v.first
+  for c != nil {
+    ok := bytes.equal(c.key, "git") || bytes.equal(c.key, "url") || bytes.equal(c.key, "ref") || bytes.equal(c.key, "sha256") || bytes.equal(c.key, "path")
+    if !ok { return mod_src_error(arena, strings.format(arena, "unknown module source key '{}' (git, ref, url, sha256, path)", c.key)) }
+    if git.len > 0 && bytes.equal(c.key, "sha256") { return mod_src_error(arena, "sha256 is for url sources; a git source pins its commit in dam.lock") }
+    if url.len > 0 && bytes.equal(c.key, "ref") { return mod_src_error(arena, "ref is for git sources") }
+    c = c.next
+  }
+  s := ModSource{ path: dcf_text(dcf.get(v, "path")) }
+  if git.len > 0 {
+    s.kind = .Git
+    s.url = git
+    s.ref = dcf_text(dcf.get(v, "ref"))
+  } else {
+    s.kind = .Http
+    s.url = url
+    s.sha256 = dcf_text(dcf.get(v, "sha256"))
+  }
+  return finish_remote(arena, s)
+}
+
+// --- dam.lock ---
+
+fn quote(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push_byte(&b, '"')
+  for c in s {
+    if c == '"' || c == '\\' { strings.push_byte(&b, '\\') }
+    strings.push_byte(&b, c)
+  }
+  strings.push_byte(&b, '"')
+  return strings.bytes(&b)
+}
+
+fn lock_entry_less(a: ModLockEntry, b: ModLockEntry) bool {
+  n := a.source.len
+  if b.source.len < n { n = b.source.len }
+  for i in 0..n {
+    if a.source[i] != b.source[i] { return a.source[i] < b.source[i] }
+  }
+  return a.source.len < b.source.len
+}
+
+pub fn format_module_lock(arena: *mem.Arena, entries: []ModLockEntry) str {
+  sort.sort_by(entries, lock_entry_less)
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "// Written by `dam modules get`: the exact trees of the stack's remote modules.\n")
+  strings.push(&b, "// Commit it, and do not edit it; `dam modules get --update` moves git refs.\n")
+  strings.push(&b, "version = 1\n")
+  strings.push(&b, "modules = [\n")
+  for e in entries {
+    strings.push(&b, "  {\n")
+    strings.push(&b, strings.format(arena, "    source = {}\n", quote(arena, e.source)))
+    if e.commit.len > 0 { strings.push(&b, strings.format(arena, "    commit = {}\n", quote(arena, e.commit))) }
+    if e.sha256.len > 0 { strings.push(&b, strings.format(arena, "    sha256 = {}\n", quote(arena, e.sha256))) }
+    strings.push(&b, strings.format(arena, "    hash = {}\n", quote(arena, e.hash)))
+    strings.push(&b, "  }\n")
+  }
+  strings.push(&b, "]\n")
+  return strings.bytes(&b)
+}
+
+// The entries of a dam.lock; `err` says why the text is not one.
+pub fn parse_module_lock(arena: *mem.Arena, text: str, err: *str) []ModLockEntry {
+  err.* = ""
+  list := array.make_borrowing<ModLockEntry>(arena)
+  problem: dcf.Problem
+  root := dcf.parse_tree(arena, text, &problem) catch {
+    err.* = strings.format(arena, "not valid DCF: {}", dcf.describe(arena, &problem))
+    return list.items
+  }
+  ver := dcf.get(root, "version")
+  if dcf.kind(ver) != .Integer || ver.text.len != 1 || ver.text[0] != '1' {
+    err.* = "unsupported version (want version = 1)"
+    return list.items
+  }
+  mods := dcf.get(root, "modules")
+  if dcf.is_missing(mods) { return list.items }
+  if dcf.kind(mods) != .List {
+    err.* = "modules must be a list"
+    return list.items
+  }
+  it := mods.first
+  for it != nil {
+    e := ModLockEntry{
+      source: dcf_text(dcf.get(it, "source")),
+      commit: dcf_text(dcf.get(it, "commit")),
+      sha256: dcf_text(dcf.get(it, "sha256")),
+      hash: dcf_text(dcf.get(it, "hash")),
+    }
+    if dcf.kind(it) != .Table || e.source.len == 0 || !bytes.starts_with(e.hash, "sha256:") {
+      err.* = "each entry needs a source and a sha256: hash"
+      return list.items
+    }
+    array.push(&list, e)
+    it = it.next
+  }
+  return list.items
+}
+
+fn find_lock_entry(entries: []const ModLockEntry, key: str) *const ModLockEntry {
+  for i in 0..entries.len {
+    if bytes.equal(entries[i].source, key) { return &entries[i] }
+  }
+  return nil
+}
+
+// --- tree hash ---
+
+fn collect_tree(arena: *mem.Arena, dir: str, rel: str, out: *array.Array<str>, err: *str) {
+  entries := fs.list(arena, dir) catch {
+    err.* = strings.format(arena, "cannot list '{}'", dir)
+    return
+  }
+  for e in entries {
+    if bytes.equal(e.name, ".") || bytes.equal(e.name, "..") { continue }
+    name := strings.clone(arena, e.name)
+    full := strings.format(arena, "{}/{}", dir, name)
+    r := name
+    if rel.len > 0 { r = strings.format(arena, "{}/{}", rel, name) }
+    md := fs.link_metadata(full) catch {
+      err.* = strings.format(arena, "cannot stat '{}'", full)
+      return
+    }
+    if fs.is_symbolic_link(md) {
+      err.* = strings.format(arena, "'{}' is a symbolic link", full)
+      return
+    }
+    if fs.is_directory(md) {
+      collect_tree(arena, full, r, out, err)
+      if err.len > 0 { return }
+    } else if fs.is_file(md) {
+      array.push(out, r)
+    } else {
+      err.* = strings.format(arena, "'{}' is not a regular file", full)
+      return
+    }
+  }
+}
+
+// "sha256:<hex>" over the tree's files: for each, in byte order of its relative path,
+// the path, a NUL, the sha256 of its content in hex and a newline. Directories count
+// only through their files; a link or special file is an error.
+pub fn module_tree_hash(arena: *mem.Arena, dir: str, err: *str) str {
+  err.* = ""
+  files := array.make_in<str>(arena)
+  collect_tree(arena, dir, "", &files, err)
+  if err.len > 0 { return "" }
+  sort.sort_by(files.items, str_less)
+  b := strings.Builder{ arena: arena }
+  for f in files.items {
+    data := fs.read_all(arena, strings.format(arena, "{}/{}", dir, f), ModuleMaxBytes) catch {
+      err.* = strings.format(arena, "cannot read '{}/{}'", dir, f)
+      return ""
+    }
+    strings.push(&b, f)
+    strings.push_byte(&b, 0)
+    strings.push(&b, sha256_hex(arena, data))
+    strings.push_byte(&b, '\n')
+  }
+  return strings.format(arena, "sha256:{}", sha256_hex(arena, strings.bytes(&b)))
+}
+
+// --- resolving at load time ---
+
+fn module_cache_dir(arena: *mem.Arena, root: str, key: str) str {
+  return mod_join(arena, root, strings.format(arena, "{}/{}", ModuleCacheDir, short_hash(arena, key)))
+}
+
+fn mod_join(arena: *mem.Arena, dir: str, rel: str) str {
+  if rel.len == 0 { return dir }
+  if dir.len == 0 || bytes.equal(dir, ".") { return rel }
+  if bytes.ends_with(dir, "/") { return strings.format(arena, "{}{}", dir, rel) }
+  return strings.format(arena, "{}/{}", dir, rel)
+}
+
+fn is_dir(path: str) bool {
+  md := fs.metadata(path) catch { return false }
+  return fs.is_directory(md)
+}
+
+// The module file `path` names in tree `dir`: the file, or a directory's main.dcf, else
+// its infra.dcf.
+fn module_file_in(arena: *mem.Arena, dir: str, path: str) str {
+  p := mod_join(arena, dir, path)
+  if !is_dir(p) { return p }
+  main := strings.format(arena, "{}/main.dcf", p)
+  if fs.exists(main) { return main }
+  return strings.format(arena, "{}/infra.dcf", p)
+}
+
+// Whether `dir` is inside a fetched module's tree.
+pub fn in_module_cache(dir: str) bool {
+  return bytes.starts_with(dir, ".dam/modules/") || bytes.contains(dir, "/.dam/modules/")
+}
+
+/// The .dcf file a module `source` names. A local path is relative to `base_dir` (the
+/// stack holding the module); inside a fetched tree it may not leave that tree. A
+/// remote source must be in `<root>/dam.lock` (root: the directory of the stack dam
+/// loads) and its cache must still hash to the locked value.
+pub fn resolve_module_path(arena: *mem.Arena, src: *const ModSource, base_dir: str, root: str, err: *str) str {
+  err.* = ""
+  if src.kind == .Local {
+    if in_module_cache(base_dir) && !safe_tree_path(src.local) {
+      err.* = strings.format(arena, "a module inside a fetched module may only use paths inside its tree, not '{}'", src.local)
+      return ""
+    }
+    return join_path(arena, base_dir, src.local)
+  }
+  lock_path := mod_join(arena, root, ModuleLockFile)
+  hint := "run `dam modules get <stack.dcf>`"
+  text := fs.read_all(arena, lock_path, 4 * mem.MiB) catch {
+    err.* = strings.format(arena, "remote source '{}' needs {}, which does not exist; {}", src.key, lock_path, hint)
+    return ""
+  }
+  lerr: str = ""
+  entries := parse_module_lock(arena, text, &lerr)
+  if lerr.len > 0 {
+    err.* = strings.format(arena, "{}: {}", lock_path, lerr)
+    return ""
+  }
+  e := find_lock_entry(entries, src.key)
+  if e == nil {
+    err.* = strings.format(arena, "remote source '{}' is not in {}; {}", src.key, lock_path, hint)
+    return ""
+  }
+  if src.kind == .Http && !bytes.equal(e.sha256, src.sha256) {
+    err.* = strings.format(arena, "the archive '{}' is pinned to sha256 {} but {} has {}; {}", src.url, src.sha256, lock_path, e.sha256, hint)
+    return ""
+  }
+  cache := module_cache_dir(arena, root, src.key)
+  if !is_dir(cache) {
+    err.* = strings.format(arena, "remote source '{}' has not been fetched into {}; {}", src.key, cache, hint)
+    return ""
+  }
+  herr: str = ""
+  h := module_tree_hash(arena, cache, &herr)
+  if herr.len > 0 {
+    err.* = strings.format(arena, "the fetched tree of '{}': {}; {}", src.key, herr, hint)
+    return ""
+  }
+  if !bytes.equal(h, e.hash) {
+    err.* = strings.format(arena, "the fetched tree of '{}' ({}) no longer matches {} ({} there, {} here): it changed after it was fetched; {}", src.key, cache, lock_path, e.hash, h, hint)
+    return ""
+  }
+  f := module_file_in(arena, cache, src.path)
+  if !fs.exists(f) {
+    err.* = strings.format(arena, "remote source '{}' has no module file '{}'", src.key, src.path)
+    return ""
+  }
+  return f
+}
+
+// --- fetching ---
+
+struct FetchCtx {
+  arena: *mem.Arena,
+  root: str,
+  update: bool,
+  old: []ModLockEntry,
+  entries: array.Array<ModLockEntry>,
+  // Cache directory names in use (to prune the others).
+  used: array.Array<str>,
+  lines: array.Array<str>,
+  git: str,
+  env: [][]const u8,
+  error: str,
+}
+
+pub struct ModulesGetResult {
+  ok: bool,
+  error: str,
+  lock_path: str,
+  // One line per remote source: what was fetched or kept.
+  lines: []str,
+}
+
+struct RunOut {
+  ok: bool,
+  output: []u8,
+  error: str,
+}
+
+fn run_git(c: *FetchCtx, args: []const str) RunOut {
+  argv := array.make_in<[]const u8>(c.arena)
+  array.push(&argv, c.git)
+  // No hooks, no fsmonitor, no ext:: transport, no submodules: nothing from the
+  // repository runs.
+  pre: [8]str = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "submodule.recurse=false"]
+  for p in pre { array.push(&argv, p) }
+  for a in args { array.push(&argv, a) }
+  cap := process.capture(
+    c.arena,
+    c.git,
+    argv.items,
+    process.Options{ environment: c.env, group: true },
+    process.CaptureOptions{ timeout: 600 * time.Second, output_limit: ModuleMaxBytes, error_limit: 256 * 1024 },
+  ) catch {
+    return RunOut{ ok: false, error: "cannot run git" }
+  }
+  if cap.timed_out { return RunOut{ ok: false, error: strings.format(c.arena, "git {} timed out", args[0]) } }
+  if cap.limit_reached { return RunOut{ ok: false, error: strings.format(c.arena, "git {}: output over the {} MiB limit", args[0], ModuleMaxBytes / mem.MiB) } }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    return RunOut{ ok: false, output: cap.output, error: strings.format(c.arena, "git {} failed: {}", args[0], trim_ascii(cap.errors)) }
+  }
+  return RunOut{ ok: true, output: cap.output }
+}
+
+fn tar_entry_path(arena: *mem.Arena, e: *const tar.Entry) str {
+  if e.prefix.len > 0 { return strings.format(arena, "{}/{}", e.prefix, e.name) }
+  return e.name
+}
+
+// Unpacks a tar archive into `dir`: regular files and directories only (any link,
+// device or FIFO is refused), never outside `dir`, within the size limits.
+pub fn extract_tar(arena: *mem.Arena, data: []const u8, dir: str, err: *str) {
+  err.* = ""
+  rd := tar.reader(data)
+  files: usize = 0
+  total: usize = 0
+  for {
+    e := tar.next(&rd) catch {
+      err.* = "malformed tar archive"
+      return
+    }
+    if rd.ended { break }
+    p := tar_entry_path(arena, &e)
+    for bytes.starts_with(p, "./") { p = p[2..] }
+    clean := clean_tree_path(p)
+    if clean.len == 0 { continue }
+    if !safe_tree_path(clean) {
+      err.* = strings.format(arena, "refusing archive entry '{}': outside the tree", p)
+      return
+    }
+    full := mod_join(arena, dir, clean)
+    k := e.kind
+    if k == '5' {
+      fs.make_directory_all(full) catch {
+        err.* = strings.format(arena, "cannot create '{}'", full)
+        return
+      }
+    } else if k == '0' || k == 0 || k == '7' {
+      files += 1
+      total += e.data.len
+      if files > ModuleMaxFiles || total > ModuleMaxBytes {
+        err.* = strings.format(arena, "the archive is over the limit ({} files, {} MiB)", ModuleMaxFiles, ModuleMaxBytes / mem.MiB)
+        return
+      }
+      parent := dir_of(full)
+      fs.make_directory_all(parent) catch {}
+      if fs.exists(full) {
+        err.* = strings.format(arena, "refusing archive entry '{}': it is in the archive twice", p)
+        return
+      }
+      fs.write_all(full, e.data) catch {
+        err.* = strings.format(arena, "cannot write '{}'", full)
+        return
+      }
+    } else if k == 'g' || k == 'x' {
+      continue
+    } else {
+      err.* = strings.format(arena, "refusing archive entry '{}': links and special files are not allowed in a module", p)
+      return
+    }
+  }
+}
+
+// Moves a fetched tree (`tmp`/tree) into the cache for `key`, after hashing it.
+fn install_tree(c: *FetchCtx, tmp: str, key: str, hash_out: *str) bool {
+  herr: str = ""
+  h := module_tree_hash(c.arena, strings.format(c.arena, "{}/tree", tmp), &herr)
+  if herr.len > 0 {
+    c.error = strings.format(c.arena, "'{}': {}", key, herr)
+    return false
+  }
+  cache := module_cache_dir(c.arena, c.root, key)
+  fs.remove_tree_in(c.arena, cache) catch {}
+  fs.rename(strings.format(c.arena, "{}/tree", tmp), cache) catch {
+    c.error = strings.format(c.arena, "cannot move the fetched tree of '{}' to {}", key, cache)
+    return false
+  }
+  hash_out.* = h
+  return true
+}
+
+fn fetch_tmp(c: *FetchCtx, key: str) str {
+  tmp := mod_join(c.arena, c.root, strings.format(c.arena, "{}/.tmp-{}-{}", ModuleCacheDir, short_hash(c.arena, key), process.process_id()))
+  fs.remove_tree_in(c.arena, tmp) catch {}
+  fs.make_directory_all(strings.format(c.arena, "{}/tree", tmp)) catch {}
+  return tmp
+}
+
+fn is_full_sha(s: str) bool {
+  return s.len == 40 && is_hex(s)
+}
+
+// Fetches a git source at the locked commit (or, with --update or no entry, at its
+// ref's current commit) into the cache. Returns the entry, or false with c.error.
+fn fetch_git(c: *FetchCtx, src: *const ModSource, old: *const ModLockEntry, out: *ModLockEntry) bool {
+  if c.git.len == 0 {
+    c.error = "git not found on PATH (needed for git module sources)"
+    return false
+  }
+  tmp := fetch_tmp(c, src.key)
+  defer fs.remove_tree_in(c.arena, tmp) catch {}
+  repo := strings.format(c.arena, "{}/repo.git", tmp)
+  ia: [4]str = ["init", "-q", "--bare", repo]
+  ir := run_git(c, ia[..])
+  if !ir.ok {
+    c.error = ir.error
+    return false
+  }
+  fa: [9]str = ["-C", repo, "fetch", "-q", "--no-tags", "--no-recurse-submodules", src.url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]
+  fr := run_git(c, fa[..])
+  if !fr.ok {
+    c.error = strings.format(c.arena, "'{}': {}", src.key, fr.error)
+    return false
+  }
+  want: str = ""
+  if old != nil && !c.update {
+    want = old.commit
+  } else if src.ref.len == 0 {
+    ha: [7]str = ["-C", repo, "fetch", "-q", "--no-recurse-submodules", src.url, "+HEAD:refs/dam/head"]
+    hr := run_git(c, ha[..])
+    if !hr.ok {
+      c.error = strings.format(c.arena, "'{}': {}", src.key, hr.error)
+      return false
+    }
+    want = "refs/dam/head"
+  } else {
+    cands: [3]str = [
+      strings.format(c.arena, "refs/tags/{}", src.ref),
+      strings.format(c.arena, "refs/heads/{}", src.ref),
+      src.ref,
+    ]
+    for cand in cands {
+      ra: [5]str = ["-C", repo, "rev-parse", "-q", "--verify"]
+      ra2 := array.make_in<str>(c.arena)
+      for a in ra { array.push(&ra2, a) }
+      array.push(&ra2, strings.format(c.arena, "{}^{{commit}}", cand))
+      rr := run_git(c, ra2.items)
+      if rr.ok {
+        want = trim_ascii(rr.output)
+        break
+      }
+    }
+    if want.len == 0 && is_full_sha(src.ref) { want = src.ref }
+    if want.len == 0 {
+      c.error = strings.format(c.arena, "'{}': no tag, branch or commit '{}' in {}", src.key, src.ref, src.url)
+      return false
+    }
+  }
+  // A commit no ref reaches (or the locked one after a force-push): ask for it by id.
+  va: [6]str = ["-C", repo, "rev-parse", "-q", "--verify", strings.format(c.arena, "{}^{{commit}}", want)]
+  vr := run_git(c, va[..])
+  if !vr.ok && is_full_sha(want) {
+    sa: [7]str = ["-C", repo, "fetch", "-q", "--no-recurse-submodules", src.url, want]
+    _ = run_git(c, sa[..])
+    vr = run_git(c, va[..])
+  }
+  if !vr.ok {
+    c.error = strings.format(c.arena, "'{}': commit {} is not in {} any more", src.key, want, src.url)
+    return false
+  }
+  commit := trim_ascii(vr.output)
+  aa: [5]str = ["-C", repo, "archive", "--format=tar", commit]
+  ar := run_git(c, aa[..])
+  if !ar.ok {
+    c.error = strings.format(c.arena, "'{}': {}", src.key, ar.error)
+    return false
+  }
+  xerr: str = ""
+  extract_tar(c.arena, ar.output, strings.format(c.arena, "{}/tree", tmp), &xerr)
+  if xerr.len > 0 {
+    c.error = strings.format(c.arena, "'{}': {}", src.key, xerr)
+    return false
+  }
+  h: str = ""
+  if !install_tree(c, tmp, src.key, &h) { return false }
+  if old != nil && !c.update && !bytes.equal(h, old.hash) {
+    c.error = strings.format(c.arena, "'{}': commit {} now has tree {}, not the locked {}", src.key, commit, h, old.hash)
+    fs.remove_tree_in(c.arena, module_cache_dir(c.arena, c.root, src.key)) catch {}
+    return false
+  }
+  out.* = ModLockEntry{ source: src.key, commit: strings.clone(c.arena, commit), hash: h }
+  return true
+}
+
+fn fetch_http(c: *FetchCtx, src: *const ModSource, old: *const ModLockEntry, out: *ModLockEntry) bool {
+  resp := native_http_do(c.arena, "GET", src.url, [], "", true, 300) catch {
+    c.error = strings.format(c.arena, "'{}': the download failed", src.url)
+    return false
+  }
+  if !resp.ok {
+    c.error = strings.format(c.arena, "'{}': HTTP {}", src.url, resp.status)
+    return false
+  }
+  if resp.body.len > ModuleMaxBytes {
+    c.error = strings.format(c.arena, "'{}': over {} MiB", src.url, ModuleMaxBytes / mem.MiB)
+    return false
+  }
+  got := sha256_hex(c.arena, resp.body)
+  if !bytes.equal(got, src.sha256) {
+    c.error = strings.format(c.arena, "'{}': the archive's sha256 is {}, not the pinned {}; refusing it", src.url, got, src.sha256)
+    return false
+  }
+  data: []const u8 = resp.body
+  if !bytes.ends_with(src.url, ".tar") {
+    inf := gzip.decompress(c.arena, resp.body) catch {
+      c.error = strings.format(c.arena, "'{}': not a gzip archive", src.url)
+      return false
+    }
+    if inf.value.len > ModuleMaxBytes {
+      c.error = strings.format(c.arena, "'{}': over {} MiB unpacked", src.url, ModuleMaxBytes / mem.MiB)
+      return false
+    }
+    data = inf.value
+  }
+  tmp := fetch_tmp(c, src.key)
+  defer fs.remove_tree_in(c.arena, tmp) catch {}
+  xerr: str = ""
+  extract_tar(c.arena, data, strings.format(c.arena, "{}/tree", tmp), &xerr)
+  if xerr.len > 0 {
+    c.error = strings.format(c.arena, "'{}': {}", src.url, xerr)
+    return false
+  }
+  h: str = ""
+  if !install_tree(c, tmp, src.key, &h) { return false }
+  if old != nil && bytes.equal(old.sha256, src.sha256) && !bytes.equal(h, old.hash) {
+    c.error = strings.format(c.arena, "'{}': the tree hashes to {}, not the locked {}", src.url, h, old.hash)
+    return false
+  }
+  out.* = ModLockEntry{ source: src.key, sha256: src.sha256, hash: h }
+  return true
+}
+
+fn used_has(c: *FetchCtx, name: str) bool {
+  for u in c.used.items {
+    if bytes.equal(u, name) { return true }
+  }
+  return false
+}
+
+// Fetches (or keeps) one remote source; returns the module file in its tree.
+fn fetch_source(c: *FetchCtx, src: *const ModSource) str {
+  for e in c.entries.items {
+    if bytes.equal(e.source, src.key) { return module_file_in(c.arena, module_cache_dir(c.arena, c.root, src.key), src.path) }
+  }
+  old := find_lock_entry(c.old, src.key)
+  if old != nil && src.kind == .Http && !bytes.equal(old.sha256, src.sha256) { old = nil }
+  cache := module_cache_dir(c.arena, c.root, src.key)
+  array.push(&c.used, short_hash(c.arena, src.key))
+  // Kept: locked, fetched and unchanged (git refs move only with --update).
+  if old != nil && !(c.update && src.kind == .Git) && is_dir(cache) {
+    herr: str = ""
+    h := module_tree_hash(c.arena, cache, &herr)
+    if herr.len == 0 && bytes.equal(h, old.hash) {
+      array.push(&c.entries, old.*)
+      if old.commit.len > 0 {
+        array.push(&c.lines, strings.format(c.arena, "kept    {} (commit {})", src.key, old.commit))
+      } else {
+        array.push(&c.lines, strings.format(c.arena, "kept    {}", src.key))
+      }
+      return module_file_in(c.arena, cache, src.path)
+    }
+  }
+  e := ModLockEntry{}
+  ok := false
+  if src.kind == .Git {
+    ok = fetch_git(c, src, old, &e)
+  } else {
+    ok = fetch_http(c, src, old, &e)
+  }
+  if !ok { return "" }
+  array.push(&c.entries, e)
+  if e.commit.len > 0 {
+    if old != nil && !bytes.equal(old.commit, e.commit) {
+      array.push(&c.lines, strings.format(c.arena, "updated {} ({} -> {})", src.key, old.commit, e.commit))
+    } else {
+      array.push(&c.lines, strings.format(c.arena, "fetched {} (commit {})", src.key, e.commit))
+    }
+  } else {
+    array.push(&c.lines, strings.format(c.arena, "fetched {} (sha256 {})", src.key, e.sha256))
+  }
+  return module_file_in(c.arena, cache, src.path)
+}
+
+// The modules of one stack (or module) file, fetched; then theirs, depth first.
+fn walk_modules(c: *FetchCtx, file: str, depth: usize) {
+  if depth > 32 {
+    c.error = strings.format(c.arena, "modules nest more than 32 deep at '{}'", file)
+    return
+  }
+  source := fs.read_all(c.arena, file, 16 * mem.MiB) catch {
+    c.error = strings.format(c.arena, "cannot read '{}'", file)
+    return
+  }
+  loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
+  problem: dcf.Problem
+  root := dcf.parse_tree_with_loader(c.arena, source, file, &loader, &problem) catch {
+    c.error = strings.format(c.arena, "{}: {}", file, dcf.describe(c.arena, &problem))
+    return
+  }
+  mods := dcf.get(root, "modules")
+  if dcf.kind(mods) != .Table { return }
+  base := dir_of(file)
+  m := mods.first
+  for m != nil {
+    if dcf.kind(m) == .Table && m.key.len > 0 {
+      src := parse_module_source(c.arena, dcf.get(m, "source"))
+      if src.error.len > 0 {
+        c.error = strings.format(c.arena, "{}: module '{}': {}", file, m.key, src.error)
+        return
+      }
+      next: str = ""
+      if src.kind == .Local {
+        rerr: str = ""
+        next = resolve_module_path(c.arena, &src, base, c.root, &rerr)
+        if rerr.len > 0 {
+          c.error = strings.format(c.arena, "{}: module '{}': {}", file, m.key, rerr)
+          return
+        }
+      } else {
+        next = fetch_source(c, &src)
+        if c.error.len > 0 { return }
+        if !fs.exists(next) {
+          c.error = strings.format(c.arena, "{}: module '{}': '{}' has no module file '{}'", file, m.key, src.key, src.path)
+          return
+        }
+      }
+      if fs.exists(next) {
+        walk_modules(c, next, depth + 1)
+        if c.error.len > 0 { return }
+      }
+    }
+    m = m.next
+  }
+}
+
+/// `dam modules get`: fetches the remote module sources `stack_path` uses (and theirs),
+/// writes dam.lock beside it, and removes cached trees no source uses any more.
+/// Without `update`, a locked git source stays at its locked commit.
+pub fn modules_get(arena: *mem.Arena, stack_path: str, update: bool) ModulesGetResult {
+  root := dir_of(stack_path)
+  lock_path := mod_join(arena, root, ModuleLockFile)
+  old: []ModLockEntry
+  if fs.exists(lock_path) {
+    text := fs.read_all(arena, lock_path, 4 * mem.MiB) catch {
+      return ModulesGetResult{ ok: false, error: strings.format(arena, "cannot read {}", lock_path) }
+    }
+    lerr: str = ""
+    old = parse_module_lock(arena, text, &lerr)
+    if lerr.len > 0 { return ModulesGetResult{ ok: false, error: strings.format(arena, "{}: {}", lock_path, lerr) } }
+  }
+  empty: []u8
+  git := process.find_executable(arena, "git") catch empty
+  envl := array.make_in<[]const u8>(arena)
+  for e in current_environ(arena) {
+    if !bytes.starts_with(e, "GIT_TERMINAL_PROMPT=") { array.push(&envl, e) }
+  }
+  array.push(&envl, "GIT_TERMINAL_PROMPT=0")
+  c := FetchCtx{
+    arena: arena,
+    root: root,
+    update: update,
+    old: old,
+    entries: array.make_borrowing<ModLockEntry>(arena),
+    used: array.make_in<str>(arena),
+    lines: array.make_in<str>(arena),
+    git: git,
+    env: envl.items,
+  }
+  fs.make_directory_all(mod_join(arena, root, ModuleCacheDir)) catch {}
+  walk_modules(&c, stack_path, 0)
+  if c.error.len > 0 { return ModulesGetResult{ ok: false, error: c.error, lines: c.lines.items } }
+  if c.entries.items.len == 0 && !fs.exists(lock_path) {
+    return ModulesGetResult{ ok: true, lines: c.lines.items }
+  }
+  fs.write_all(lock_path, format_module_lock(arena, c.entries.items)) catch {
+    return ModulesGetResult{ ok: false, error: strings.format(arena, "cannot write {}", lock_path), lines: c.lines.items }
+  }
+  // Trees no source uses any more.
+  cache_root := mod_join(arena, root, ModuleCacheDir)
+  listed := fs.list(arena, cache_root) catch []
+  for d in listed {
+    name := strings.clone(arena, d.name)
+    if bytes.equal(name, ".") || bytes.equal(name, "..") || used_has(&c, name) { continue }
+    if name.len == 16 && is_hex(name) {
+      fs.remove_tree_in(arena, mod_join(arena, cache_root, name)) catch {}
+    }
+  }
+  return ModulesGetResult{ ok: true, lock_path: lock_path, lines: c.lines.items }
+}

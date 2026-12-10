@@ -112,7 +112,7 @@ site:
 
 # The offline smoke suites (what CI runs): mocks only, no cloud account or network
 smoke: build
-    for suite in smoke smoke_engine smoke_state smoke_policy smoke_project smoke_providers smoke_aws smoke_digitalocean; do ./scripts/$suite.sh ./build/dam; done
+    for suite in smoke smoke_engine smoke_state smoke_policy smoke_project smoke_modules smoke_providers smoke_aws smoke_digitalocean; do ./scripts/$suite.sh ./build/dam; done
 
 # Run full verification suite (schemas, unit tests, build, the offline smoke suites + podman/desk integration)
 verify: test smoke

@@ -14,7 +14,7 @@ If you already know Terraform or OpenTofu, every core command and lifecycle prim
 | `variable "region" { ... }` | `inputs { region = us-east-1 }` (or full `{ type = string, sensitive = true, description = "..." }`) |
 | `resource "aws_s3_bucket" "uploads" { ... }` | `resources { uploads { kind = aws.s3_bucket, bucket = "..." } }` (flat props, or explicit `props { ... }`) |
 | `data "aws_ami" "base" { ... }` | `data { base { kind = aws.ami, ... } }` and `${data.base.image_id}` |
-| `module "net" { source = ... }` | `modules { net { source = "./mod.dcf", ... } }` and `${module.net.<output>}` (see [Configuration schema](CONFIG.md#modules)) |
+| `module "net" { source = ... }` | `modules { net { source = "./mod.dcf", ... } }` and `${module.net.<output>}` (see [Configuration schema](CONFIG.md#modules)); a `git::URL//PATH?ref=REF` or an `https://...tar.gz//PATH?checksum=sha256:HEX` source is fetched by `dam modules get` and pinned in `dam.lock` (registry sources are not supported: point at the module's git repository) |
 | `moved { from = ..., to = ... }` | `moved = [{ from = ..., to = ... }]` |
 | `${aws_s3_bucket.uploads.bucket}` | `${ref.uploads.bucket}` (implicit DAG edge) |
 | `var.region` | `${input.region}` |

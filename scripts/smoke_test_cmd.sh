@@ -12,6 +12,12 @@
 #   5. vars: a run's beat the file's, which beat --var
 #   6. discovery: a directory's *.test.dcf and tests/*.test.dcf, --filter,
 #      and a malformed test file is an error
+#   7. an apply run that reaches a real provider is refused (naming the
+#      providers and resources) unless --allow-real or `allow_real = true`
+#   8. a real object (a local file) is deleted by its provider at cleanup, also
+#      when a later run overrode its address, or an earlier run's mock made it
+#   9. a failed cleanup keeps the state, lists the objects left and prints a
+#      `dam destroy` command that finishes the job
 #
 # Usage: scripts/smoke_test_cmd.sh [path/to/dam]
 set -euo pipefail
@@ -63,6 +69,7 @@ EOF
 echo "== 2. failures are reported per run"
 cat >"$W/tests/fail.test.dcf" <<'EOF'
 stack = ../stack.dcf
+allow_real = true
 mock_providers { cloud { defaults { network { id = net-1 }, vm { ip = "10.1.0.5" } } } }
 override_data { image { outputs { id = img-1 } } }
 runs {
@@ -101,6 +108,7 @@ expect_rc 1 '"name":"applied","command":"apply","ok":false' dt "$W/tests/fail.te
 echo "== 3. mocks and overrides never reach the provider"
 cat >"$W/tests/mocked.test.dcf" <<'EOF'
 stack = ../stack.dcf
+allow_real = true
 mock_providers { cloud { defaults { network { id = net-1 }, vm { ip = "10.1.0.5" } } } }
 override_data { image { outputs { id = img-7 } } }
 runs {
@@ -149,7 +157,8 @@ runs {
   apply_all {}
 }
 EOF
-expect_rc 1 "create 'net': provider 'cloud': failed to connect" dt "$W/tests/unmocked.test.dcf"
+expect_rc 1 "run 'apply_all' \\(apply\\) would reach real providers: cloud: cloud.network 'net', cloud: cloud.vm 'vm', local: local.file 'note'" dt "$W/tests/unmocked.test.dcf"
+expect_rc 1 "create 'net': provider 'cloud': failed to connect" dt "$W/tests/unmocked.test.dcf" --allow-real
 
 cat >"$W/tests/override.test.dcf" <<'EOF'
 stack = ../stack.dcf
@@ -164,11 +173,12 @@ runs {
   }
 }
 EOF
-expect_ok '1 passed, 0 failed' dt "$W/tests/override.test.dcf"
+expect_ok '1 passed, 0 failed' dt "$W/tests/override.test.dcf" --allow-real
 
 echo "== 4. cleanup after a failed run, and no state left behind"
 cat >"$W/tests/cleanup.test.dcf" <<'EOF'
 stack = ../stack.dcf
+allow_real = true
 mock_providers = [cloud]
 override_data { image { outputs { id = img-7 } } }
 override_resource { net { outputs { id = n } }, vm { outputs { ip = "10.1.0.8" } } }
@@ -233,6 +243,110 @@ EOF
 expect_rc 1 "unknown predicate 'regx'" dt "$W" --filter badcond
 expect_rc 1 'no \*.test.dcf files found' dt "$W" --filter nothing-matches
 expect_rc 1 'no such file or directory' dt "$W/nope"
+leftover="$(find "$STATE_TMP" -mindepth 1 -maxdepth 1 | head -1)"
+[[ -z "$leftover" ]] || fail "dam test left temporary state behind: $leftover"
+
+echo "== 7. apply runs on real providers need --allow-real or allow_real = true"
+R="$TMP/r"
+mkdir -p "$R/out"
+cat >"$R/stack.dcf" <<EOF
+name = real-objects
+providers = [ { kind = http, name = cloud, endpoint = "http://127.0.0.1:9" } ]
+resources {
+  f { kind = local.file, path = "$R/out/f.txt", content = real }
+  vm { kind = cloud.vm, size = small }
+}
+EOF
+cat >"$R/guard.test.dcf" <<'EOF'
+stack = stack.dcf
+mock_providers = [cloud]
+runs {
+  look { command = plan }
+  make {}
+}
+EOF
+expect_rc 1 "run 'make' \\(apply\\) would reach real providers: local: local.file 'f'; .*--allow-real or .allow_real = true. .*\\(nothing was run\\)" dt "$R/guard.test.dcf"
+[[ ! -e "$R/out/f.txt" ]] || fail "a refused file ran"
+# Overriding f covers it; a plan run needs no opt-in.
+cat >"$R/covered.test.dcf" <<'EOF'
+stack = stack.dcf
+mock_providers = [cloud]
+override_resource { f { outputs { path = x } } }
+runs {
+  look { command = plan }
+  make {}
+}
+EOF
+expect_ok '2 passed, 0 failed' dt "$R/covered.test.dcf"
+[[ ! -e "$R/out/f.txt" ]] || fail "an overridden file was made"
+expect_ok '2 passed, 0 failed' dt "$R/guard.test.dcf" --allow-real
+[[ ! -e "$R/out/f.txt" ]] || fail "the real file was not deleted at cleanup"
+
+echo "== 8. real objects get a real delete, whatever the runs overrode"
+cat >"$R/later.test.dcf" <<'EOF'
+stack = stack.dcf
+allow_real = true
+mock_providers = [cloud]
+runs {
+  real { assert { value = "${ref.f.path}", condition { regex = ".*/f.txt" } } }
+  overridden { override_resource { f { outputs { path = mocked } } } }
+}
+EOF
+expect_ok '2 passed, 0 failed' dt "$R/later.test.dcf"
+[[ ! -e "$R/out/f.txt" ]] || fail "a real file a later run overrode was left behind"
+cat >"$R/earlier.test.dcf" <<'EOF'
+stack = stack.dcf
+allow_real = true
+mock_providers = [cloud]
+runs {
+  mocked {
+    override_resource { f { outputs { path = mocked } } }
+    assert { value = "${ref.f.path}", condition { in = [mocked] } }
+  }
+  real { assert { value = "${ref.f.path}", condition { regex = ".*/f.txt" }, message = "the real provider made f" } }
+}
+EOF
+expect_ok '2 passed, 0 failed' dt "$R/earlier.test.dcf"
+[[ ! -e "$R/out/f.txt" ]] || fail "a real file made after a mock was left behind"
+
+echo "== 9. a failed cleanup keeps the state and says how to finish"
+cat >"$R/keep.dcf" <<EOF
+name = keep
+inputs { msg = hi }
+resources {
+  f {
+    kind = local.file
+    path = "$R/out/keep.txt"
+    content = "\${input.msg}"
+    lifecycle { prevent_destroy = true }
+  }
+}
+EOF
+cat >"$R/keep.test.dcf" <<'EOF'
+stack = keep.dcf
+allow_real = true
+runs { make { vars { msg = kept } } }
+EOF
+out="$(dt "$R/keep.test.dcf" 2>&1)" && { echo "$out" >&2; fail "a failed cleanup exits 0"; }
+kept="$(find "$STATE_TMP" -mindepth 1 -maxdepth 1 -name 'dam-test-*')"
+[[ -n "$kept" && -f "$kept/state.db" ]] || { echo "$out" >&2; fail "the test state was not kept"; }
+grep -F "cleanup: destroy failed: refusing to destroy 'f': lifecycle.prevent_destroy is true; the test state is kept in $kept" >/dev/null <<<"$out" ||
+  { echo "$out" >&2; fail "the kept state is not named"; }
+grep -E "^ +f \(local.file\) id=" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the object left is not listed"; }
+retry="$(grep -A1 'retry the destroy with:' <<<"$out" | tail -1 | sed 's/^ *//')"
+[[ "$retry" == "dam destroy "*" --state "*" --vars-file "* ]] || { echo "$out" >&2; fail "no retry command: $retry"; }
+[[ -e "$R/out/keep.txt" ]] || fail "the object the destroy refused is gone"
+# The retry finishes the job once the stack allows the destroy.
+sed 's/prevent_destroy = true/prevent_destroy = false/' "$R/keep.dcf" >"$R/keep.dcf.new"
+mv "$R/keep.dcf.new" "$R/keep.dcf"
+eval "\"\$DAM\" ${retry#dam }" >/dev/null || fail "the retry command failed: $retry"
+[[ ! -e "$R/out/keep.txt" ]] || fail "the retry left the object"
+rm -rf "$kept"
+# --json carries the same.
+sed 's/prevent_destroy = false/prevent_destroy = true/' "$R/keep.dcf" >"$R/keep.dcf.new"
+mv "$R/keep.dcf.new" "$R/keep.dcf"
+expect_rc 1 '"kept_dir":".*","retry":"dam destroy .*","leaked":\["f \(local.file\) id=' dt "$R/keep.test.dcf" --json
+rm -rf "$STATE_TMP"/dam-test-* "$R/out/keep.txt"
 leftover="$(find "$STATE_TMP" -mindepth 1 -maxdepth 1 | head -1)"
 [[ -z "$leftover" ]] || fail "dam test left temporary state behind: $leftover"
 

@@ -10,6 +10,7 @@ dam test                      # ./*.test.dcf and ./tests/*.test.dcf
 dam test examples/testing     # a directory: its *.test.dcf and its tests/*.test.dcf
 dam test tests/web.test.dcf   # one file
 dam test --filter web --json  # only files whose path contains "web"; JSON report
+dam test --allow-real         # let apply runs reach providers that are not mocked
 ```
 
 ## A test file
@@ -59,6 +60,7 @@ runs {
 | Field | Meaning |
 | --- | --- |
 | `stack` | The stack under test, relative to the test file. Required. |
+| `allow_real` | `true` lets apply runs reach providers that are not mocked (see [Real infrastructure](#real-infrastructure)). Default `false`. |
 | `vars` | Inputs for every run. |
 | `mock_providers` | Providers to mock: a list of names (`[aws, tf]`), or a table of name -> `{ defaults { TYPE { ... } } }`. |
 | `override_resource` | Fixed outputs for resources, by address: `web` (every instance), `"web[0]"`, `"net/subnet"`. |
@@ -105,16 +107,53 @@ written) and the value it got; a sensitive value prints as `<sensitive>`.
 A plan run only plans: an object it would create or change has no known outputs yet, so an
 assertion on one fails with `unknown until apply`. Assert those in an apply run.
 
+## Real infrastructure
+
+A resource that no mock or override answers is real: a `local.file` is written and then
+deleted, a provider that is not mocked is started and called as by `dam apply`. So that a
+test does not create real objects by mistake, dam refuses a file with an apply run that
+would create or change such a resource, before it runs anything:
+
+```
+ERROR run 'make' (apply) would reach real providers: local: local.file 'f'; mock them
+(`mock_providers`, `override_resource`) or allow real infrastructure with --allow-real or
+`allow_real = true` in the test file (nothing was run)
+```
+
+The message lists each provider and resource. A resource counts as covered when its
+provider is mocked, or when an `override_resource` of the file or of that run names its
+address. Built-in providers (`local`) count as real. Plan runs and data sources are not
+guarded: a plan on a throwaway state only reads, and only what an allowed apply made.
+`allow_real = true` in the file or `--allow-real` on the command line lifts the guard.
+
 ## State and cleanup
 
 The runs of a file share one throwaway state file under `$TMPDIR`, so a plan run after an
 apply run plans against what it applied. When the file's last run ends, failed or not, dam
-destroys whatever the runs applied (dependents first) and removes the state. A failed
-destroy is reported as an `ERROR` of the file. Each file starts from empty state, and the
-stack's own state (and `state` block) is never touched.
+destroys whatever the runs applied (dependents first) and removes the state. Each file
+starts from empty state, and the stack's own state (and `state` block) is never touched.
 
-Resources that are not mocked are real: a `local.file` is written and then deleted, a
-provider that is not mocked is started and called as by `dam apply`.
+Each object in the test state records whether a mock made it. At cleanup a mock-made
+object is dropped inside dam; every other object is deleted by its real provider, whatever
+the runs mocked or overrode. An object a real provider made in one run and a later run
+overrode is still deleted for real.
+
+If the destroy fails, dam keeps the state directory, reports the file as an `ERROR`, lists
+the objects still out there and prints a command that finishes the destroy:
+
+```
+tests/keep.test.dcf
+  PASS make (apply)
+  ERROR cleanup: destroy failed: refusing to destroy 'f': lifecycle.prevent_destroy is true; the test state is kept in /tmp/dam-test-4242-...
+  objects the cleanup left (they exist outside dam):
+       f (local.file) id=/srv/out/f.txt
+  retry the destroy with:
+       dam destroy /srv/stack.dcf --state /tmp/dam-test-4242-.../state.db --vars-file /tmp/dam-test-4242-.../vars.dcf
+```
+
+The directory holds the state, its key and, when the runs had inputs, those of the last
+run (`vars.dcf`). Fix the
+cause, run the command, then remove the directory.
 
 ## Mocks
 
@@ -124,7 +163,9 @@ anywhere.
 - **create**: the object is named `mock-<address>`; its outputs are the provider's
   `defaults` for its resource type (`ec2_instance` for `aws.ec2_instance`), then its props,
   then any override.
-- **read**: the object exists and never drifts. **delete** succeeds.
+- **read**: the object exists and never drifts. **delete** succeeds without a call.
+- an object a mock made, read or updated by a run that no longer mocks it, reads as gone
+  (so the run creates it for real) or, on update, fails asking for a replacement.
 - **data sources** of a mocked provider return their props over the type's defaults.
 
 A mock knows nothing of what a real provider would compute, so give the outputs other
@@ -148,7 +189,8 @@ tests/web.test.dcf
 ```
 
 `--json` prints one object: `{"ok", "passed", "failed", "files": [{"path", "stack", "ok",
-"error", "runs": [{"name", "command", "ok", "failures": [...]}]}]}`. `dam test` exits 1 when
+"error", "runs": [{"name", "command", "ok", "failures": [...]}]}]}`; a file whose cleanup
+failed also has `"kept_dir"`, `"retry"` and `"leaked"` (the objects left). `dam test` exits 1 when
 any run fails, a file can't run (it does not parse, its stack does not load, a provider does
 not start) or its cleanup fails, and when no test file is found; 0 otherwise.
 

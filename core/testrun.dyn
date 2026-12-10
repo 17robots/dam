@@ -8,6 +8,11 @@
 // state file; whatever they applied is destroyed when the file ends, failed
 // or not. Providers can be mocked and single objects overridden
 // (testmock.dyn), so a test can run without a cloud account.
+//
+// An apply run whose resources are not all mocked or overridden reaches real
+// providers, so it runs only with --allow-real or `allow_real = true`. When the
+// cleanup's destroy fails, the state directory is kept (the only record of what
+// the runs made) with the command that retries the destroy.
 
 use "core/bytes"
 use "heap/container/array"
@@ -51,6 +56,8 @@ pub struct TestFileSpec {
   resources: []MockOutputs,
   data: []MockOutputs,
   runs: []TestRunSpec,
+  // `allow_real = true`: apply runs may reach real providers.
+  allow_real: bool,
 }
 
 pub struct TestParseResult {
@@ -74,12 +81,20 @@ pub struct TestFileResult {
   // The file could not run (parse, stack, providers) or clean up.
   error: str,
   ok: bool,
+  // After a failed cleanup: the state directory dam kept, the objects still in
+  // it that exist outside dam (address, kind and id), and the command that
+  // retries the destroy.
+  kept_dir: str,
+  leaked: []str,
+  retry: str,
 }
 
 pub struct TestOptions {
   // --var and --vars-file: below the file's and the run's `vars`.
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
+  // --allow-real: apply runs may reach real providers.
+  allow_real: bool,
 }
 
 fn dt_dir_of(path: str) str {
@@ -262,13 +277,19 @@ fn parse_test_run(arena: *mem.Arena, v: *const dcf.Value, out: *TestRunSpec) str
 // Decodes a parsed test file. `path` names it (and its directory anchors `stack`).
 pub fn parse_test_value(arena: *mem.Arena, root: *const dcf.Value, path: str) TestParseResult {
   if dcf.kind(root) != .Table { return TestParseResult{ ok: false, error: "a test file is a table" } }
-  allowed: [6]str = ["stack", "vars", "mock_providers", "override_resource", "override_data", "runs"]
+  allowed: [7]str = ["stack", "vars", "mock_providers", "override_resource", "override_data", "runs", "allow_real"]
   c := root.first
   for c != nil {
     if !dt_key_in(c.key, allowed[..]) {
-      return TestParseResult{ ok: false, error: strings.format(arena, "unknown key '{}' (expected stack, vars, mock_providers, override_resource, override_data, runs)", c.key) }
+      return TestParseResult{ ok: false, error: strings.format(arena, "unknown key '{}' (expected stack, vars, mock_providers, override_resource, override_data, runs, allow_real)", c.key) }
     }
     c = c.next
+  }
+  allow_real := false
+  arv := dcf.get(root, "allow_real")
+  if !dcf.is_missing(arv) {
+    if dcf.kind(arv) != .Bool { return TestParseResult{ ok: false, error: "`allow_real` must be true or false" } }
+    allow_real = arv.boolean
   }
   sv := dcf.get(root, "stack")
   if dcf.kind(sv) != .String || sv.text.len == 0 {
@@ -311,6 +332,7 @@ pub fn parse_test_value(arena: *mem.Arena, root: *const dcf.Value, path: str) Te
       resources: res.items,
       data: dat.items,
       runs: runs.items,
+      allow_real: allow_real,
     },
     ok: true,
   }
@@ -495,16 +517,104 @@ fn dt_mocks_for(arena: *mem.Arena, file: *const TestFileSpec, run: *const TestRu
   if run != nil {
     for o in run.resources { array.push(&res, o) }
     for o in run.data { array.push(&dat, o) }
-  } else {
-    // Cleanup: every object any run overrode, so its delete stays in-process.
-    for r in file.runs {
-      for o in r.resources { array.push(&res, o) }
-    }
   }
+  // Cleanup (run nil) takes the file's mocks alone: what decides an object's
+  // delete is whether a mock made it (its private data, testmock.dyn), never
+  // which run overrode its address.
   for o in file.resources { array.push(&res, o) }
   for o in file.data { array.push(&dat, o) }
   m.* = TestMocks{ providers: file.providers, resources: res.items, data: dat.items }
   return m
+}
+
+fn dt_overridden(list: []const MockOutputs, address: str) bool {
+  for m in list {
+    if bytes.equal(m.address, address) { return true }
+  }
+  return false
+}
+
+// The resources an apply run hands to a real provider: neither is their
+// provider mocked nor their address (as declared) overridden by the file or
+// the run. An override of single instances (`web[0]`) does not cover the
+// resource. Each is "PROVIDER: KIND 'ADDRESS'".
+fn dt_unmocked(arena: *mem.Arena, stack: *const StackSpec, file: *const TestFileSpec, run: *const TestRunSpec) []str {
+  out := array.make_in<str>(arena)
+  for r in stack.resources {
+    mocked := false
+    for mp in file.providers {
+      if bytes.equal(mp.name, r.provider_name) { mocked = true }
+    }
+    if mocked || dt_overridden(file.resources, r.address) || dt_overridden(run.resources, r.address) { continue }
+    array.push(&out, strings.format(arena, "{}: {} '{}'", r.provider_name, r.kind, r.address))
+  }
+  return out.items
+}
+
+// Why the file may not run: an apply run that reaches real providers without
+// --allow-real or `allow_real = true`. "" when it may.
+fn dt_real_guard(arena: *mem.Arena, stack: *const StackSpec, file: *const TestFileSpec, opts: *const TestOptions) str {
+  if opts.allow_real || file.allow_real { return "" }
+  lines := array.make_in<str>(arena)
+  for i in 0..file.runs.len {
+    run := &file.runs[i]
+    if !bytes.equal(run.command, TestCommandApply) { continue }
+    real := dt_unmocked(arena, stack, file, run)
+    if real.len == 0 { continue }
+    array.push(&lines, strings.format(arena, "run '{}' (apply) would reach real providers: {}", run.name, strings.join(arena, real, ", ")))
+  }
+  if lines.items.len == 0 { return "" }
+  return strings.format(
+    arena,
+    "{}; mock them (`mock_providers`, `override_resource`) or allow real infrastructure with --allow-real or `allow_real = true` in the test file (nothing was run)",
+    strings.join(arena, lines.items, "; "),
+  )
+}
+
+// The objects left in a test state that exist outside dam: not made by a mock.
+fn dt_leaked(arena: *mem.Arena, store: *const StateStore) []str {
+  out := array.make_in<str>(arena)
+  left := list_resources(arena, store) catch []
+  for st in left {
+    if bytes.equal(get_internal_secret(arena, store, "private", st.address), MockPrivate) { continue }
+    array.push(&out, strings.format(arena, "{} ({}) id={}", st.address, st.kind, st.provider_id))
+  }
+  return out.items
+}
+
+// `s` quoted for a POSIX shell.
+fn dt_shell_quote(arena: *mem.Arena, s: str) str {
+  safe := s.len > 0
+  for c in s {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-' || c == '=' || c == ':' || c == ','
+    if !ok { safe = false }
+  }
+  if safe { return s }
+  return strings.format(arena, "'{}'", strings.replace(arena, s, "'", "'\\''"))
+}
+
+// The command that retries the cleanup's destroy against the kept state `dir`,
+// with the inputs of the last apply run (its vars written to DIR/vars.dcf).
+fn dt_retry_command(arena: *mem.Arena, file: *const TestFileSpec, dir: str, vars: *const dcf.Value, cli: []const KvPair) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, strings.format(arena, "dam destroy {} --state {}", dt_shell_quote(arena, absolute_base_dir(arena, file.stack_path)), dt_shell_quote(arena, strings.format(arena, "{}/state.db", dir))))
+  if vars != nil && dcf.kind(vars) == .Table && vars.first != nil {
+    vpath := strings.format(arena, "{}/vars.dcf", dir)
+    wrote := true
+    f := fs.create_private(vpath) catch {
+      wrote = false
+      break fs.File{}
+    }
+    if wrote {
+      fs.write(&f, dcf.format_value(arena, vars)) catch { wrote = false }
+      fs.close(&f)
+    }
+    if wrote { strings.push(&b, strings.format(arena, " --vars-file {}", dt_shell_quote(arena, vpath))) }
+  }
+  for kv in cli {
+    strings.push(&b, strings.format(arena, " --var {}", dt_shell_quote(arena, strings.format(arena, "{}={}", kv.key, kv.value))))
+  }
+  return strings.bytes(&b)
 }
 
 // Mocked providers become `mock` providers: dam starts no plugin for them.
@@ -634,6 +744,11 @@ pub fn run_test_spec(arena: *mem.Arena, file: *const TestFileSpec, opts: *const 
   }
   stack := mem.push<StackSpec>(arena)
   stack.* = loaded.stack
+  guard := dt_real_guard(arena, stack, file, opts)
+  if guard.len > 0 {
+    result.error = guard
+    return result
+  }
   dt_mock_provider_specs(arena, stack, file)
 
   dir := dt_temp_dir(arena)
@@ -641,10 +756,8 @@ pub fn run_test_spec(arena: *mem.Arena, file: *const TestFileSpec, opts: *const 
     result.error = "cannot create a temporary state directory"
     return result
   }
-  defer {
-    fs.remove_tree_in(arena, dir) catch {}
-  }
   store := open_sqlite_store(arena, strings.format(arena, "{}/state.db", dir)) catch {
+    fs.remove_tree_in(arena, dir) catch {}
     result.error = "cannot open the temporary state file"
     return result
   }
@@ -652,6 +765,7 @@ pub fn run_test_spec(arena: *mem.Arena, file: *const TestFileSpec, opts: *const 
   plugins := start_stack_plugins(arena, stack)
   if !plugins.ok {
     close_store(&store)
+    fs.remove_tree_in(arena, dir) catch {}
     result.error = strings.format(arena, "providers: {}", plugins.error)
     return result
   }
@@ -667,6 +781,7 @@ pub fn run_test_spec(arena: *mem.Arena, file: *const TestFileSpec, opts: *const 
   }
 
   // Clean up whatever the runs applied, even after a failure.
+  cleanup_failed := false
   left := list_resources(arena, &store) catch []
   if left.len > 0 {
     stack.test_mocks = dt_mocks_for(arena, file, nil)
@@ -674,11 +789,20 @@ pub fn run_test_spec(arena: *mem.Arena, file: *const TestFileSpec, opts: *const 
     dr := destroy_stack_full(arena, &store, stack, last_cli, last_vars, &eng)
     if !dr.ok {
       all_ok = false
-      result.error = strings.format(arena, "cleanup: destroy failed: {} (the objects stay where the runs left them)", dr.error)
+      cleanup_failed = true
+      // The state is the only record of what the runs made: keep it, and say
+      // how to finish the destroy.
+      result.kept_dir = dir
+      result.leaked = dt_leaked(arena, &store)
+      result.retry = dt_retry_command(arena, file, dir, last_vars, last_cli)
+      result.error = strings.format(arena, "cleanup: destroy failed: {}; the test state is kept in {}", dr.error, dir)
     }
   }
   stop_stack_plugins(&plugins)
   close_store(&store)
+  if !cleanup_failed {
+    fs.remove_tree_in(arena, dir) catch {}
+  }
 
   result.runs = runs.items
   result.ok = all_ok && result.error.len == 0

@@ -1,0 +1,488 @@
+// Validation and planning for the ssh.* kinds (pure; tested directly in ssh_test.dyn).
+//
+// Each kind has one plan/check function used by read, apply and delete alike, so every value
+// that reaches a remote shell script, unit file, exports file or nft ruleset is checked or
+// quoted in one place. Errors read "invalid props.<name>: <rule>".
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use svc "../service_host"
+
+const OneLineRule := "must be one line without newlines or control characters"
+const DefaultRestart := "always"
+const DefaultAfter := "network-online.target"
+const DefaultNfsOptions := "rw,sync,no_subtree_check,no_root_squash"
+const UnitNameRule := "must be a unit name matching [A-Za-z0-9_][A-Za-z0-9._-]*"
+
+/// The connection props every ssh.* kind shares (`host`, `user`, `port`, `key`).
+pub fn check_conn(arena: *mem.Arena, host: str, user: str, port: str, key: str) str {
+  return svc.check_ssh_target(arena, host, user, port, key, "port")
+}
+
+pub struct FilePlan {
+  /// The `path` prop as given (outputs, provider_id).
+  path: str,
+  /// Single-quoted path for the remote shell; a relative path gets "./" so it can never be
+  /// read as an option.
+  q_path: str,
+  mode: str,
+  error: str,
+}
+
+pub fn plan_file(arena: *mem.Arena, path: str, mode: str) FilePlan {
+  if path.len == 0 || svc.has_control(path) { return FilePlan{ error: svc.invalid(arena, "props.path", "must be a non-empty path without newlines or control characters") } }
+  if !svc.valid_mode(mode) { return FilePlan{ error: svc.invalid(arena, "props.mode", "must be an octal mode matching ^[0-7]{3,4}$") } }
+  sp := path
+  if path[0] != '/' { sp = strings.format(arena, "./{}", path) }
+  return FilePlan{ path: path, q_path: svc.sh_quote(arena, sp), mode: mode }
+}
+
+/// Script that installs `content` at the planned path atomically: a private temp file in the
+/// same directory, chmod, then rename. `reload_cmd` (the user's own command) runs after, in
+/// the login shell (`$SHELL -c`, falling back to /bin/sh) as it did when it was the ssh
+/// argument, so bash syntax keeps working; it is single-quoted so the sh script can't alter it.
+pub fn file_write_script(arena: *mem.Arena, p: *const FilePlan, content: []const u8, reload_cmd: str) str {
+  reload := ""
+  if reload_cmd.len > 0 { reload = strings.format(arena, "\"${{SHELL:-/bin/sh}}\" -c {}\n", svc.sh_quote(arena, reload_cmd)) }
+  return strings.format(
+    arena,
+    "set -e\nP={}\nD=$(dirname -- \"$P\")\nmkdir -p -- \"$D\"\nT=$(mktemp \"$D/.dam-tmp.XXXXXX\")\ntrap 'rm -f -- \"$T\"' EXIT\nprintf '%s' '{}' | base64 -d > \"$T\"\nchmod -- {} \"$T\"\nmv -f -- \"$T\" \"$P\"\ntrap - EXIT\n{}",
+    p.q_path,
+    base64.encode(arena, content),
+    svc.sh_quote(arena, p.mode),
+    reload,
+  )
+}
+
+/// Prints the file's SHA-256 (read from stdin, so no file name is ever echoed or escaped).
+pub fn file_hash_script(arena: *mem.Arena, p: *const FilePlan) str {
+  return strings.format(arena, "P={}\n[ -f \"$P\" ] || exit 1\nsha256sum < \"$P\" | awk '{{print $1}}'\n", p.q_path)
+}
+
+pub fn file_delete_script(arena: *mem.Arena, p: *const FilePlan) str {
+  return strings.format(arena, "rm -f -- {}\n", p.q_path)
+}
+
+pub struct UnitPlan {
+  name: str,
+  unit_src: str,
+  /// EnvironmentFile contents ("" when the unit has no environment).
+  env_src: str,
+  install_sn: str,
+  error: str,
+}
+
+/// Validates and renders an ssh.systemd_unit. `environment` goes to the 0600
+/// /etc/dam/env/<name>.env file the unit references, never into the unit itself.
+pub fn plan_systemd_unit(arena: *mem.Arena, props: *const json.Value, fallback_name: str) UnitPlan {
+  name := svc.sanitize_ident(arena, json_str_or_int(arena, props, "name", fallback_name))
+  if !svc.valid_unit_name(name) { return UnitPlan{ error: svc.invalid(arena, "props.name", UnitNameRule) } }
+  desc := json_str_or_int(arena, props, "description", "")
+  if !svc.valid_line(desc) { return UnitPlan{ error: svc.invalid(arena, "props.description", OneLineRule) } }
+  exec_start := json_str_or_int(arena, props, "exec_start", "")
+  if !svc.valid_line(exec_start) { return UnitPlan{ error: svc.invalid(arena, "props.exec_start", OneLineRule) } }
+  working_dir := json_str_or_int(arena, props, "working_dir", "")
+  if !svc.valid_line(working_dir) { return UnitPlan{ error: svc.invalid(arena, "props.working_dir", OneLineRule) } }
+  service_user := json_str_or_int(arena, props, "service_user", "")
+  if service_user.len > 0 && !svc.valid_user(service_user) {
+    return UnitPlan{ error: svc.invalid(arena, "props.service_user", "must match [A-Za-z0-9._-]+ and not start with '-'") }
+  }
+  // An empty restart or after means the default, as it did before these were validated.
+  restart := json_str_or_int(arena, props, "restart", DefaultRestart)
+  if restart.len == 0 { restart = DefaultRestart }
+  if !svc.valid_restart(restart) {
+    return UnitPlan{ error: svc.invalid(arena, "props.restart", "must be one of no, always, on-success, on-failure, on-abnormal, on-abort, on-watchdog") }
+  }
+  after := json_str_or_int(arena, props, "after", DefaultAfter)
+  if after.len == 0 { after = DefaultAfter }
+  if !svc.valid_unit_list(after) {
+    return UnitPlan{ error: svc.invalid(arena, "props.after", "must be space-separated unit names ([A-Za-z0-9._@:-])") }
+  }
+  envs := json_str_list(arena, props, "environment")
+  env_err := svc.check_env_entries(arena, "props.environment", envs)
+  if env_err.len > 0 { return UnitPlan{ error: env_err } }
+  gh := json_str_or_int(arena, props, "install_github", "")
+  iv := json_str_or_int(arena, props, "install_version", "")
+  ib := json_str_or_int(arena, props, "install_bin", "")
+  if gh.len > 0 && !svc.valid_repo(gh) { return UnitPlan{ error: svc.invalid(arena, "props.install_github", "must be a GitHub \"owner/repo\"") } }
+  if iv.len > 0 && !svc.valid_version(iv) { return UnitPlan{ error: svc.invalid(arena, "props.install_version", "must be a release version matching ^v?[0-9A-Za-z.+-]+$") } }
+  if ib.len > 0 && !svc.valid_bin_name(ib) { return UnitPlan{ error: svc.invalid(arena, "props.install_bin", "must match [A-Za-z0-9][A-Za-z0-9._-]*") } }
+  install_sn := ""
+  if gh.len > 0 && iv.len > 0 && ib.len > 0 { install_sn = svc.build_install_snippet(arena, gh, iv, ib) }
+  env_src := ""
+  env_file := ""
+  if envs.len > 0 {
+    env_src = svc.render_env_file(arena, envs)
+    env_file = strings.format(arena, "/etc/dam/env/{}.env", name)
+  }
+  unit_src := render_systemd_unit(arena, name, desc, exec_start, working_dir, service_user, env_file, restart, after)
+  return UnitPlan{ name: name, unit_src: unit_src, env_src: env_src, install_sn: install_sn }
+}
+
+// "<sha256 of unit>\n<sha256 of env file or none>", as unit_hash_script prints it.
+pub fn unit_want_hashes(arena: *mem.Arena, unit_src: str, env_src: str) str {
+  env_h: str = "none"
+  if env_src.len > 0 { env_h = sha256_hex(arena, env_src) }
+  return strings.format(arena, "{}\n{}", sha256_hex(arena, unit_src), env_h)
+}
+
+// Script installing `unit_src` as /etc/systemd/system/<name>.service (and `env_src` as its
+// 0600 environment file), then enabling and restarting it.
+pub fn unit_install_script(arena: *mem.Arena, name: str, unit_src: str, env_src: str, install_sn: str) str {
+  ufile := svc.sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", name))
+  q_name := svc.sh_quote(arena, name)
+  envf := strings.format(arena, "\"$ED\"/{}", svc.sh_quote(arena, strings.format(arena, "{}.env", name)))
+  return strings.format(
+    arena,
+    "set -e\n{}{}dam_dirs\n{}printf '%s' '{}' | base64 -d > {}.tmp\nchmod 644 {}.tmp\nmv -f {}.tmp {}\nsystemctl daemon-reload\nsystemctl enable -- {}\nsystemctl restart -- {}\n",
+    svc.RemoteHelpersSh,
+    install_sn,
+    svc.write_private_file_sh(arena, envf, env_src),
+    base64.encode(arena, unit_src),
+    ufile,
+    ufile,
+    ufile,
+    ufile,
+    q_name,
+    q_name,
+  )
+}
+
+pub fn unit_hash_script(arena: *mem.Arena, name: str) str {
+  return strings.format(
+    arena,
+    "set -e\n{}dam_paths\nU={}\n[ -f \"$U\" ]\nsystemctl is-active --quiet -- {}\nsha256sum < \"$U\" | awk '{{print $1}}'\nE=\"$ED\"/{}\nif [ -f \"$E\" ]; then sha256sum < \"$E\" | awk '{{print $1}}'; else echo none; fi\n",
+    svc.RemoteHelpersSh,
+    svc.sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", name)),
+    svc.sh_quote(arena, name),
+    svc.sh_quote(arena, strings.format(arena, "{}.env", name)),
+  )
+}
+
+pub fn unit_delete_script(arena: *mem.Arena, name: str) str {
+  return strings.format(
+    arena,
+    "{}dam_paths\nsystemctl disable --now -- {} 2>/dev/null || true\nrm -f -- {} \"$ED\"/{}\nsystemctl daemon-reload\n",
+    svc.RemoteHelpersSh,
+    svc.sh_quote(arena, name),
+    svc.sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", name)),
+    svc.sh_quote(arena, strings.format(arena, "{}.env", name)),
+  )
+}
+
+pub struct NfsPlan {
+  name: str,
+  path: str,
+  cidr: str,
+  src: str,
+  error: str,
+}
+
+/// Validates an ssh.nfs_export; an empty `opts` means DefaultNfsOptions.
+pub fn plan_nfs_export(arena: *mem.Arena, raw_name: str, path: str, cidr: str, raw_opts: str) NfsPlan {
+  opts := raw_opts
+  if opts.len == 0 { opts = DefaultNfsOptions }
+  name := svc.sanitize_ident(arena, raw_name)
+  if !svc.valid_unit_name(name) { return NfsPlan{ error: svc.invalid(arena, "props.name", UnitNameRule) } }
+  if !svc.valid_nfs_path(path) {
+    return NfsPlan{ error: svc.invalid(arena, "props.path", "must be an absolute path of [A-Za-z0-9/._+@:,=~-] (no spaces, quotes or newlines)") }
+  }
+  if !svc.valid_nfs_client(cidr) {
+    return NfsPlan{ error: svc.invalid(arena, "props.allowed_cidr", "must be a CIDR, host, wildcard or @netgroup without spaces, parentheses or newlines") }
+  }
+  if !svc.valid_nfs_options(opts) {
+    return NfsPlan{ error: svc.invalid(arena, "props.options", "must be a comma-separated option list of [A-Za-z0-9_,=:./@-]") }
+  }
+  return NfsPlan{ name: name, path: path, cidr: cidr, src: render_nfs_export(arena, path, cidr, opts) }
+}
+
+fn nfs_file(arena: *mem.Arena, name: str) str {
+  return svc.sh_quote(arena, strings.format(arena, "/etc/exports.d/dam-{}.exports", name))
+}
+
+pub fn nfs_apply_script(arena: *mem.Arena, p: *const NfsPlan) str {
+  ef := nfs_file(arena, p.name)
+  return strings.format(
+    arena,
+    "set -e\nmkdir -p -- {} /etc/exports.d\nprintf '%s' '{}' | base64 -d > {}.tmp\nmv -f {}.tmp {}\nexportfs -ra\n",
+    svc.sh_quote(arena, p.path),
+    base64.encode(arena, p.src),
+    ef,
+    ef,
+    ef,
+  )
+}
+
+pub fn nfs_hash_script(arena: *mem.Arena, name: str) str {
+  return strings.format(arena, "E={}\n[ -f \"$E\" ] || exit 1\nsha256sum < \"$E\" | awk '{{print $1}}'\n", nfs_file(arena, name))
+}
+
+/// Checks every value ssh.nftables_edge writes into the ruleset.
+pub fn check_nftables(
+  arena: *mem.Arena,
+  house_iface: str,
+  homelab_iface: str,
+  house_cidr: str,
+  homelab_cidr: str,
+  clients: []const str,
+  forwards: []const str,
+  allow_egress: []const str,
+  vpn_iface: str,
+  vpn_ports: []const str,
+) str {
+  iface_rule := "must be an interface name matching [A-Za-z0-9_.-]{1,15}"
+  if !svc.valid_iface(house_iface) { return svc.invalid(arena, "props.house_iface", iface_rule) }
+  if !svc.valid_iface(homelab_iface) { return svc.invalid(arena, "props.homelab_iface", iface_rule) }
+  if vpn_iface.len > 0 && !svc.valid_iface(vpn_iface) { return svc.invalid(arena, "props.vpn_iface", iface_rule) }
+  if house_cidr.len > 0 && !svc.valid_ipv4_cidr(house_cidr) { return svc.invalid(arena, "props.house_cidr", "must be an IPv4 address or CIDR (e.g. 192.168.10.0/24)") }
+  if !svc.valid_ipv4_cidr(homelab_cidr) { return svc.invalid(arena, "props.homelab_cidr", "must be an IPv4 address or CIDR (e.g. 10.20.0.0/24)") }
+  for c in clients {
+    eq := find_byte(c, '=')
+    if eq == c.len || !svc.valid_mac(trim_ascii(c[..eq])) || !svc.valid_port_list(trim_ascii(c[eq + 1..])) {
+      return svc.invalid(arena, "props.clients", "entries must be a MAC (aa:bb:cc:11:22:33) mapped to ports or port ranges (1-65535)")
+    }
+  }
+  for f in forwards {
+    arrow := find_sub(f, "->")
+    ok := arrow < f.len
+    if ok {
+      lhs := trim_ascii(f[..arrow])
+      col := find_byte(lhs, ':')
+      ext := lhs
+      if col < lhs.len {
+        proto := trim_ascii(lhs[..col])
+        ok = bytes.equal(proto, "tcp") || bytes.equal(proto, "udp")
+        ext = trim_ascii(lhs[col + 1..])
+      }
+      ok = ok && svc.valid_port_range(ext) && svc.valid_dnat_target(trim_ascii(f[arrow + 2..]))
+    }
+    if !ok {
+      return svc.invalid(arena, "props.forwards", strings.format(arena, "invalid forward '{}': entries must be [tcp|udp:]PORT[-PORT] -> IPv4[:PORT[-PORT]], or name = {{ protocol = tcp|udp, port = PORT[-PORT], to = IPv4, to_port = PORT[-PORT] }}", f))
+    }
+  }
+  for p in allow_egress {
+    if !svc.valid_port_list(trim_ascii(p)) { return svc.invalid(arena, "props.allow_egress_ports", "must be ports or port ranges (1-65535)") }
+  }
+  for p in vpn_ports {
+    if !svc.valid_port_list(trim_ascii(p)) { return svc.invalid(arena, "props.vpn_ports", "must be ports or port ranges (1-65535)") }
+  }
+  return ""
+}
+
+pub struct NftPlan {
+  src: str,
+  error: str,
+}
+
+pub fn plan_nftables(arena: *mem.Arena, props: *const json.Value, house_default: str, lab_default: str) NftPlan {
+  house_if := json_str_or_int(arena, props, "house_iface", house_default)
+  lab_if := json_str_or_int(arena, props, "homelab_iface", lab_default)
+  house_cidr := json_str_or_int(arena, props, "house_cidr", "")
+  lab_cidr := json_str_or_int(arena, props, "homelab_cidr", "10.20.0.0/24")
+  clients := json_clients_list(arena, props, "clients")
+  forwards := json_forwards_list(arena, props, "forwards")
+  egress := json_str_list(arena, props, "allow_egress_ports")
+  vpn_if := json_str_or_int(arena, props, "vpn_iface", "")
+  vpn_ports := json_str_list(arena, props, "vpn_ports")
+  e := check_nftables(arena, house_if, lab_if, house_cidr, lab_cidr, clients, forwards, egress, vpn_if, vpn_ports)
+  if e.len > 0 { return NftPlan{ error: e } }
+  return NftPlan{ src: render_nftables_edge_with_vpn(arena, house_if, lab_if, house_cidr, lab_cidr, clients, forwards, egress, vpn_if, vpn_ports) }
+}
+
+pub struct AgentPlan {
+  name: str,
+  unit: str,
+  unit_src: str,
+  env_src: str,
+  shell_line: str,
+  install_sn: str,
+  /// The token goes to the agent as DESK_TOKEN instead of `--token` (agent_secrets_via_env).
+  secrets_env: bool,
+  error: str,
+}
+
+/// Whether an ssh.desk_agent passes its join token as DESK_TOKEN rather than `--token`: only
+/// when dam installs a known desk release (`desk_version`) new enough to read it, at the
+/// default `desk_bin`. Without `desk_version` dam runs whatever desk the host has, which may
+/// be older and would start without its token.
+pub fn agent_secrets_via_env(arena: *mem.Arena, props: *const json.Value) bool {
+  desk_ver := json_str_or_int(arena, props, "desk_version", "")
+  if desk_ver.len == 0 { desk_ver = "installed" }
+  desk_bin := json_str_or_int(arena, props, "desk_bin", DefaultDeskBin)
+  bin_override := ""
+  if desk_bin.len > 0 && !bytes.equal(desk_bin, DefaultDeskBin) { bin_override = desk_bin }
+  return svc.secrets_via_env("desk", desk_ver, "", bin_override)
+}
+
+const DefaultDeskBin := "/usr/local/bin/desk"
+
+// The ssh.desk_agent node name (`name`, else `fallback`).
+fn agent_name(arena: *mem.Arena, props: *const json.Value, fallback: str) str {
+  return json_str_or_int(arena, props, "name", fallback)
+}
+
+/// The agent's unit name, "desk-agent-<name>" with the name made identifier-safe, or "" when
+/// the name is empty or has control characters.
+pub fn agent_unit(arena: *mem.Arena, name: str) str {
+  if name.len == 0 || svc.has_control(name) { return "" }
+  return strings.format(arena, "desk-agent-{}", svc.sanitize_ident(arena, name))
+}
+
+/// Validates an ssh.desk_agent and builds its unit and launch line. The join token goes to the
+/// 0600 environment file, never to the unit or an ssh argv: as DESK_TOKEN, which desk reads
+/// itself (agent_secrets_via_env), or else as DAM_SECRET_1, referenced from ExecStart as
+/// `--token ${DAM_SECRET_1}`.
+pub fn plan_desk_agent(arena: *mem.Arena, props: *const json.Value, host: str) AgentPlan {
+  name := agent_name(arena, props, "")
+  server := json_str_or_int(arena, props, "server", "")
+  token := json_str_or_int(arena, props, "token", "")
+  if name.len == 0 || server.len == 0 || token.len == 0 {
+    return AgentPlan{ error: "ssh.desk_agent requires props.name, props.server, props.token" }
+  }
+  unit := agent_unit(arena, name)
+  if unit.len == 0 { return AgentPlan{ error: svc.invalid(arena, "props.name", OneLineRule) } }
+  if svc.has_control(server) || !(bytes.starts_with(server, "http://") || bytes.starts_with(server, "https://")) {
+    return AgentPlan{ error: svc.invalid(arena, "props.server", "must be an http:// or https:// URL without control characters") }
+  }
+  if svc.has_control(token) { return AgentPlan{ error: svc.invalid(arena, "props.token", OneLineRule) } }
+  desk_bin := json_str_or_int(arena, props, "desk_bin", DefaultDeskBin)
+  if desk_bin.len == 0 { desk_bin = DefaultDeskBin }
+  if !svc.valid_line(desk_bin) { return AgentPlan{ error: svc.invalid(arena, "props.desk_bin", OneLineRule) } }
+  desk_ver := json_str_or_int(arena, props, "desk_version", "")
+  if desk_ver.len > 0 && !svc.valid_version(desk_ver) {
+    return AgentPlan{ error: svc.invalid(arena, "props.desk_version", "must be a release version matching ^v?[0-9A-Za-z.+-]+$") }
+  }
+  labels := json_labels_csv(arena, props, "labels")
+  if svc.has_control(labels) { return AgentPlan{ error: svc.invalid(arena, "props.labels", OneLineRule) } }
+  cpu := json_str_or_int(arena, props, "cpu", "")
+  if cpu.len > 0 && !svc.valid_uint(cpu) { return AgentPlan{ error: svc.invalid(arena, "props.cpu", "must be a whole number of millicores (e.g. 8000)") } }
+  memory := json_str_or_int(arena, props, "memory", "")
+  if memory.len > 0 && !svc.valid_uint(memory) { return AgentPlan{ error: svc.invalid(arena, "props.memory", "must be a whole number of bytes (e.g. 34359738368)") } }
+  gpus := json_str_or_int(arena, props, "gpus", "")
+  if gpus.len > 0 && !svc.valid_uint(gpus) { return AgentPlan{ error: svc.invalid(arena, "props.gpus", "must be a whole number") } }
+  gpu_model := json_str_or_int(arena, props, "gpu_model", "")
+  if svc.has_control(gpu_model) { return AgentPlan{ error: svc.invalid(arena, "props.gpu_model", OneLineRule) } }
+
+  args := array.make_in<str>(arena)
+  array.push(&args, "agent")
+  array.push(&args, "--server")
+  array.push(&args, server)
+  via_env := agent_secrets_via_env(arena, props)
+  envs := array.make_in<str>(arena)
+  if via_env {
+    array.push(&envs, strings.format(arena, "DESK_TOKEN={}", token))
+  } else {
+    array.push(&args, "--token")
+    array.push(&args, token)
+  }
+  array.push(&args, "--name")
+  array.push(&args, name)
+  array.push(&args, "--address")
+  array.push(&args, host)
+  if labels.len > 0 {
+    array.push(&args, "--labels")
+    array.push(&args, labels)
+  }
+  if cpu.len > 0 {
+    array.push(&args, "--cpu")
+    array.push(&args, cpu)
+  }
+  if memory.len > 0 {
+    array.push(&args, "--memory")
+    array.push(&args, memory)
+  }
+  if gpus.len > 0 {
+    array.push(&args, "--gpus")
+    array.push(&args, gpus)
+  }
+  if gpu_model.len > 0 {
+    array.push(&args, "--gpu-model")
+    array.push(&args, gpu_model)
+  }
+  ex := svc.plan_exec(arena, desk_bin, args.items, envs.items, "props")
+  if ex.error.len > 0 { return AgentPlan{ error: ex.error } }
+  env_src := svc.render_env_file(arena, ex.env_entries)
+  env_file := strings.format(arena, "/etc/dam/env/{}.env", unit)
+  unit_src := render_systemd_unit(arena, unit, strings.format(arena, "Desk worker agent ({})", name), ex.systemd_line, "", "", env_file, "always", "network-online.target")
+  install_sn := ""
+  if desk_ver.len > 0 { install_sn = svc.build_install_snippet(arena, "17robots/desk", desk_ver, "desk") }
+  return AgentPlan{ name: name, unit: unit, unit_src: unit_src, env_src: env_src, shell_line: ex.shell_line, install_sn: install_sn, secrets_env: via_env }
+}
+
+/// Installs the agent as a systemd unit, or on hosts without systemd starts it with nohup,
+/// tracked by a PID file in the private run directory ($RD, see svc.RemoteHelpersSh).
+pub fn agent_apply_script(arena: *mem.Arena, p: *const AgentPlan) str {
+  ufile := svc.sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", p.unit))
+  q_unit := svc.sh_quote(arena, p.unit)
+  envf := strings.format(arena, "\"$ED\"/{}", svc.sh_quote(arena, strings.format(arena, "{}.env", p.unit)))
+  pidf := strings.format(arena, "\"$RD\"/{}", svc.sh_quote(arena, strings.format(arena, "{}.pid", p.unit)))
+  logf := strings.format(arena, "\"$RD\"/{}", svc.sh_quote(arena, strings.format(arena, "{}.log", p.unit)))
+  return strings.format(
+    arena,
+    "set -e\n{}{}dam_dirs\n{}if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '%s' '{}' | base64 -d > {}.tmp && chmod 644 {}.tmp && mv -f {}.tmp {} && systemctl daemon-reload && systemctl enable -- {} && systemctl restart -- {}; else dam_kill_pidfile {}; ( if [ -f {} ]; then set -a; . {}; set +a; fi; exec nohup {} ) >{} 2>&1 </dev/null & echo $! > {}; fi\n",
+    svc.RemoteHelpersSh,
+    p.install_sn,
+    svc.write_private_file_sh(arena, envf, p.env_src),
+    base64.encode(arena, p.unit_src),
+    ufile,
+    ufile,
+    ufile,
+    ufile,
+    q_unit,
+    q_unit,
+    pidf,
+    envf,
+    envf,
+    p.shell_line,
+    logf,
+    pidf,
+  )
+}
+
+/// Exits non-zero unless the agent runs. When it does, prints how the token is passed (never
+/// the token itself): `secrets=legacy` when the agent was set up by dam <= 0.19.x, which put
+/// `--token '<token>'` in the world-readable unit (no environment file, a unit without
+/// EnvironmentFile=, or an inline `--token '`); else `secrets=env` if the environment file
+/// passes it as DESK_TOKEN, or `secrets=flags`.
+pub fn agent_check_script(arena: *mem.Arena, unit: str) str {
+  return agent_check_script_in(arena, unit, "/etc/systemd/system")
+}
+
+/// agent_check_script with the unit file looked up in `unit_dir` (tests use a temp dir).
+pub fn agent_check_script_in(arena: *mem.Arena, unit: str, unit_dir: str) str {
+  return strings.format(
+    arena,
+    "{}dam_paths\nU={}\nE=\"$ED\"/{}\nif systemctl is-active --quiet -- {} 2>/dev/null || dam_pid_alive \"$RD\"/{}; then if [ ! -f \"$E\" ]; then echo secrets=legacy; elif [ -f \"$U\" ] && ! grep -q '^EnvironmentFile=' \"$U\" 2>/dev/null; then echo secrets=legacy; elif [ -f \"$U\" ] && grep -qF -- \"--token '\" \"$U\" 2>/dev/null; then echo secrets=legacy; elif grep -q '^DESK_TOKEN=' \"$E\" 2>/dev/null; then echo secrets=env; else echo secrets=flags; fi; else exit 1; fi\n",
+    svc.RemoteHelpersSh,
+    svc.sh_quote(arena, strings.format(arena, "{}/{}.service", unit_dir, unit)),
+    svc.sh_quote(arena, strings.format(arena, "{}.env", unit)),
+    svc.sh_quote(arena, unit),
+    svc.sh_quote(arena, strings.format(arena, "{}.pid", unit)),
+  )
+}
+
+/// Whether a running agent's check output (agent_check_script) means its unit must be
+/// rewritten: a legacy unit with the token in it, or the token passed as a flag where
+/// `want_env` says DESK_TOKEN (or the reverse).
+pub fn agent_drifted(check_output: str, want_env: bool) bool {
+  if bytes.contains(check_output, "secrets=legacy") { return true }
+  return bytes.contains(check_output, "secrets=env") != want_env
+}
+
+pub fn agent_delete_script(arena: *mem.Arena, unit: str) str {
+  return strings.format(
+    arena,
+    "{}dam_paths\nsystemctl disable --now -- {} 2>/dev/null || true\nif [ -f {} ]; then rm -f -- {}; systemctl daemon-reload 2>/dev/null || true; fi\ndam_kill_pidfile \"$RD\"/{}\nrm -f -- \"$RD\"/{} \"$ED\"/{}\n",
+    svc.RemoteHelpersSh,
+    svc.sh_quote(arena, unit),
+    svc.sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", unit)),
+    svc.sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", unit)),
+    svc.sh_quote(arena, strings.format(arena, "{}.pid", unit)),
+    svc.sh_quote(arena, strings.format(arena, "{}.log", unit)),
+    svc.sh_quote(arena, strings.format(arena, "{}.env", unit)),
+  )
+}

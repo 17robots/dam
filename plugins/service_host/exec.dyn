@@ -1,0 +1,355 @@
+// Command lines, scripts and units: ExecPlan, the shell helpers every remote script starts
+// with, the ssh and local sh runners, the systemd unit and the release install snippet.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+pub struct ExecPlan {
+  /// ExecStart= value: systemd-quoted words, secrets as `${DAM_SECRET_N}`.
+  systemd_line: str,
+  /// The same command as POSIX sh words, secrets as "$DAM_SECRET_N".
+  shell_line: str,
+  /// `KEY=VALUE` lines for the 0600 environment file: `envs` plus every DAM_SECRET_N.
+  env_entries: []str,
+  error: str,
+}
+
+/// Builds the command line for `bin_path args...`. The value after a secret flag (see
+/// is_secret_flag), or in `--flag=value`, never appears in the unit, the script or ssh's argv:
+/// it goes to the environment file and systemd (or the shell) expands it at start.
+pub fn plan_exec(arena: *mem.Arena, bin_path: str, args: []const str, envs: []const str, prop: str) ExecPlan {
+  if bin_path.len == 0 || !valid_line(bin_path) {
+    return ExecPlan{ error: invalid(arena, prop, "binary path must be one line without control characters") }
+  }
+  env_err := check_env_entries(arena, "environment", envs)
+  if env_err.len > 0 { return ExecPlan{ error: env_err } }
+  sd := strings.Builder{ arena: arena }
+  shl := strings.Builder{ arena: arena }
+  entries := array.make_in<str>(arena)
+  for e in envs {
+    if e.len > 0 { array.push(&entries, e) }
+  }
+  strings.push(&sd, systemd_quote_word(arena, bin_path))
+  strings.push(&shl, sh_quote(arena, bin_path))
+  secret_next := false
+  n: usize = 0
+  for a in args {
+    if has_control(a) {
+      return ExecPlan{ error: invalid(arena, prop, "command arguments must not contain newlines or control characters") }
+    }
+    strings.push_byte(&sd, ' ')
+    strings.push_byte(&shl, ' ')
+    eq := a.len
+    if !secret_next && bytes.starts_with(a, "--") {
+      for i in 0..a.len {
+        if a[i] == '=' {
+          eq = i
+          break
+        }
+      }
+    }
+    if secret_next || (eq < a.len && is_secret_flag(a[..eq])) {
+      n += 1
+      name := strings.format(arena, "DAM_SECRET_{}", n)
+      val := a
+      if !secret_next {
+        val = a[eq + 1..]
+        strings.push(&sd, a[..eq + 1])
+        strings.push(&shl, a[..eq + 1])
+      }
+      array.push(&entries, strings.format(arena, "{}={}", name, val))
+      strings.push(&sd, strings.format(arena, "${{{}}}", name))
+      strings.push(&shl, strings.format(arena, "\"${}\"", name))
+      secret_next = false
+      continue
+    }
+    strings.push(&sd, systemd_quote_word(arena, a))
+    strings.push(&shl, sh_quote(arena, a))
+    secret_next = is_secret_flag(a)
+  }
+  return ExecPlan{ systemd_line: strings.bytes(&sd), shell_line: strings.bytes(&shl), env_entries: entries.items }
+}
+
+/// Shell helpers every remote script starts with:
+///   dam_paths  sets RD (pid/log dir) and ED (environment-file dir): /run/dam and /etc/dam/env
+///              as root, ~/.dam/run and ~/.dam/env otherwise — never a shared, writable /tmp;
+///   dam_dirs   dam_paths, then creates both directories mode 0700;
+///   dam_kill_pidfile FILE / dam_pid_alive FILE  read FILE as a PID only when it is all digits
+///              and greater than 1, so a tampered file can never make root signal -1, 0 or init.
+pub const RemoteHelpersSh := "dam_paths() { if [ \"$(id -u)\" -eq 0 ]; then RD=/run/dam; ED=/etc/dam/env; else RD=\"${HOME:?}/.dam/run\"; ED=\"${HOME:?}/.dam/env\"; fi; }; dam_dirs() { dam_paths; mkdir -p \"$RD\" \"$ED\"; chmod 700 \"$RD\" \"$ED\"; }; dam_pid() { [ -f \"$1\" ] || return 1; P=$(cat \"$1\" 2>/dev/null || true); case \"$P\" in ''|*[!0-9]*) return 1;; esac; [ \"${#P}\" -le 9 ] && [ \"$P\" -gt 1 ]; }; dam_kill_pidfile() { if dam_pid \"$1\"; then kill \"$P\" 2>/dev/null || true; fi; rm -f \"$1\"; }; dam_pid_alive() { dam_pid \"$1\" && kill -0 \"$P\" 2>/dev/null; }\n"
+
+/// Script lines that write `content` to the 0600 file at the shell expression `path_expr`
+/// (e.g. "\"$ED/dial.env\"") atomically, or remove the file when `content` is empty.
+pub fn write_private_file_sh(arena: *mem.Arena, path_expr: str, content: str) str {
+  if content.len == 0 { return strings.format(arena, "rm -f {}\n", path_expr) }
+  return strings.format(
+    arena,
+    "(umask 077; printf '%s' '{}' | base64 -d > {}.tmp); chmod 600 {}.tmp; mv -f {}.tmp {}\n",
+    base64.encode(arena, content),
+    path_expr,
+    path_expr,
+    path_expr,
+    path_expr,
+  )
+}
+
+// Writes `{ script } </dev/null` to a fresh private (0600) temp file, reopens it for reading and
+// unlinks it, so the returned File is the only way to the script. The braces make `sh -s` read
+// the whole script before running any of it, so no command can swallow the rest from stdin.
+fn script_stdin(arena: *mem.Arena, script: str) fs.File!io.IoErr {
+  tmp := process.environment_or(arena, "TMPDIR", "/tmp")
+  if tmp.len == 0 { tmp = "/tmp" }
+  body := strings.format(arena, "{{\n{}\n}} </dev/null\n", script)
+  attempt: usize = 0
+  for attempt < 16 {
+    now := time.realtime_now()
+    path := strings.format(arena, "{}/dam-ssh-{}-{}{}-{}.sh", tmp, process.process_id(), now.seconds, now.nanoseconds, attempt)
+    attempt += 1
+    wf := fs.create_private(path) catch { continue }
+    written := true
+    fs.write(&wf, body) catch { written = false }
+    fs.close(&wf)
+    if !written {
+      fs.remove(path) catch {}
+      fail .InvalidInput
+    }
+    rf := fs.open(path) catch {
+      fs.remove(path) catch {}
+      fail .InvalidInput
+    }
+    fs.remove(path) catch {}
+    return rf
+  }
+  fail .AlreadyExists
+}
+
+const RootStdinWrapper := "if [ \"$(id -u)\" -eq 0 ]; then exec sh -s; else exec sudo -n sh -s; fi"
+
+/// Runs `cmd` on `host` over ssh. `--` ends ssh's options so the destination is never read as
+/// one. With `via_stdin` the command travels on ssh's stdin (into `sh -s`, as root via
+/// `sudo -n` when `as_root`), so file contents and secrets stay out of every process's argv;
+/// otherwise it is the ssh argument (`ssh.exec` keeps the login shell this way).
+pub fn ssh_capture(
+  arena: *mem.Arena,
+  ssh_bin: str,
+  host: str,
+  user: str,
+  port: str,
+  key: str,
+  as_root: bool,
+  cmd: str,
+  via_stdin: bool,
+) process.Captured!io.IoErr {
+  if check_ssh_target(arena, host, user, port, key, "port").len > 0 { fail .InvalidInput }
+  args := array.make_in<[]const u8>(arena)
+  array.push(&args, ssh_bin)
+  array.push(&args, "-o")
+  array.push(&args, "BatchMode=yes")
+  array.push(&args, "-o")
+  array.push(&args, "StrictHostKeyChecking=accept-new")
+  array.push(&args, "-o")
+  array.push(&args, "ConnectTimeout=10")
+  // Keep ssh's own notices (known-hosts additions, key-exchange advisories) out of error text.
+  array.push(&args, "-o")
+  array.push(&args, "LogLevel=ERROR")
+  if port.len > 0 {
+    array.push(&args, "-p")
+    array.push(&args, port)
+  }
+  if key.len > 0 {
+    array.push(&args, "-i")
+    array.push(&args, key)
+  }
+  target := host
+  if user.len > 0 { target = strings.format(arena, "{}@{}", user, host) }
+  array.push(&args, "--")
+  array.push(&args, target)
+  limits := process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 }
+  if !via_stdin {
+    remote := cmd
+    if as_root { remote = as_root_cmd(arena, cmd) }
+    array.push(&args, remote)
+    return try process.capture(arena, ssh_bin, args.items, process.Options{ environment: inherit_env(arena), group: true }, limits)
+  }
+  if as_root {
+    array.push(&args, RootStdinWrapper)
+  } else {
+    array.push(&args, "exec sh -s")
+  }
+  env := inherit_env(arena)
+  input := try script_stdin(arena, cmd)
+  defer fs.close(&input)
+  return try process.capture(arena, ssh_bin, args.items, process.Options{ input: process.redirect(input.descriptor), environment: env, group: true }, limits)
+}
+
+pub fn build_exec_line(arena: *mem.Arena, bin_path: str, args: []const str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, sh_quote(arena, bin_path))
+  for a in args {
+    strings.push_byte(&b, ' ')
+    strings.push(&b, sh_quote(arena, a))
+  }
+  return strings.bytes(&b)
+}
+
+/// The systemd unit for a dam service. `desc` must pass valid_line; `exec_start` is a
+/// systemd-quoted line (ExecPlan.systemd_line); `env_file`, when set, is referenced as
+/// EnvironmentFile= so secrets live in that 0600 file instead of the world-readable unit.
+pub fn render_systemd_unit(
+  arena: *mem.Arena,
+  unit_name: str,
+  desc: str,
+  exec_start: str,
+  env_file: str,
+) str {
+  d := desc
+  if d.len == 0 { d = strings.format(arena, "dam managed service ({})", unit_name) }
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "# Managed by dam — do not edit manually\n")
+  strings.push(&b, "[Unit]\n")
+  strings.push(&b, strings.format(arena, "Description={}\n", systemd_escape_specifiers(arena, d)))
+  strings.push(&b, "After=network-online.target\nWants=network-online.target\n\n")
+  strings.push(&b, "[Service]\nType=simple\n")
+  if env_file.len > 0 {
+    strings.push(&b, strings.format(arena, "EnvironmentFile={}\n", env_file))
+  }
+  strings.push(&b, strings.format(arena, "ExecStart={}\n", exec_start))
+  strings.push(&b, "Restart=always\nRestartSec=3\nLimitNOFILE=65536\n\n")
+  strings.push(&b, "[Install]\nWantedBy=multi-user.target\n")
+  return strings.bytes(&b)
+}
+
+/// Shell condition that succeeds when `<q_bin> version` prints exactly version `v`: one of its
+/// words, less a leading "v", equals `v` (so "0.3.0" matches "dial 0.3.0" and "dial v0.3.0"
+/// but not "dial 0.3.0-rc.1" or "dial 10.3.0"). `q_bin` is already shell-quoted; `v` must
+/// pass valid_version.
+pub fn installed_version_check_sh(arena: *mem.Arena, q_bin: str, v: str) str {
+  return strings.format(
+    arena,
+    "{} version 2>/dev/null | awk -v w={} 'BEGIN{{f=0}} {{for(i=1;i<=NF;i++){{t=$i; sub(/^v/,\"\",t); if(t==w)f=1}}}} END{{exit f?0:1}}'",
+    q_bin,
+    sh_quote(arena, v),
+  )
+}
+
+/// Shell snippet that installs `<bin>` v`ver` into /usr/local/bin on a Linux host unless that
+/// exact version is already there (a word of `<bin> version`, less any leading "v", equals
+/// `ver`, so 0.3.0 matches neither 0.3.0-rc.1 nor 10.3.0). The tarball is checked against the release's SHA256SUMS.txt.
+/// Returns "" unless check_install accepts repo, ver and bin_name; every value is also
+/// single-quoted, since this runs as root before the checksum check.
+pub fn build_install_snippet(arena: *mem.Arena, repo: str, ver: str, bin_name: str) str {
+  if check_install(arena, repo, ver, bin_name, "repo", "version", "bin").len > 0 { return "" }
+  v := ver
+  if v[0] == 'v' && v.len > 1 { v = v[1..] }
+  bin_path := sh_quote(arena, strings.format(arena, "/usr/local/bin/{}", bin_name))
+  return strings.format(
+    arena,
+    "if [ ! -x {} ] || ! {}; then ARCH=$(uname -m); [ \"$ARCH\" = \"aarch64\" ] && LBL=linux-aarch64 || LBL=linux-x86_64; A={}\"-$LBL\"; U={}; TMPD=$(mktemp -d); curl -fsSL -o \"$TMPD/a.tgz\" \"$U/$A.tar.gz\"; curl -fsSL -o \"$TMPD/sums\" \"$U/SHA256SUMS.txt\"; WANT=$(awk -v f=\"$A.tar.gz\" '$2==f{{print $1}}' \"$TMPD/sums\"); GOT=$(sha256sum \"$TMPD/a.tgz\" | awk '{{print $1}}'); if [ -z \"$WANT\" ] || [ \"$GOT\" != \"$WANT\" ]; then echo {} >&2; rm -rf \"$TMPD\"; exit 1; fi; tar -xzf \"$TMPD/a.tgz\" -C \"$TMPD\"; install -m 755 \"$TMPD/$A/bin/\"{} {}; rm -rf \"$TMPD\"; fi\n",
+    bin_path,
+    installed_version_check_sh(arena, bin_path, v),
+    sh_quote(arena, strings.format(arena, "{}-{}", bin_name, v)),
+    sh_quote(arena, strings.format(arena, "https://github.com/{}/releases/download/v{}", repo, v)),
+    sh_quote(arena, strings.format(arena, "{} v{}: checksum mismatch", bin_name, v)),
+    sh_quote(arena, bin_name),
+    bin_path,
+  )
+}
+
+fn inherit_env(arena: *mem.Arena) [][]const u8 {
+  list := array.make_in<[]const u8>(arena)
+  keys: [9]str = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "CONTAINER_HOST",
+    "SSL_CERT_FILE",
+  ]
+  for k in keys {
+    val := process.environment(arena, k) catch { continue }
+    array.push(&list, strings.format(arena, "{}={}", k, val))
+  }
+  return list.items
+}
+
+// Runs `script` with /bin/sh -c. `extra_env` (`KEY=VALUE` entries) is added to the inherited
+// environment, so values a launched service needs never appear in the script (sh's argv).
+fn run_local_sh(arena: *mem.Arena, script: str, detached: bool, extra_env: []const str) process.Captured!io.IoErr {
+  argv: [3][]const u8 = ["/bin/sh", "-c", script]
+  env := array.make_in<[]const u8>(arena)
+  for e in inherit_env(arena) { array.push(&env, e) }
+  for e in extra_env {
+    if e.len > 0 { array.push(&env, e) }
+  }
+  return try process.capture(
+    arena,
+    "/bin/sh",
+    argv[..],
+    process.Options{ environment: env.items, group: !detached },
+    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+  )
+}
+
+/// Wraps a remote command so it runs as root: directly when the SSH user is root, otherwise
+/// through passwordless `sudo -n` (which fails fast with "a password is required" instead of
+/// hanging when the user has no NOPASSWD rule).
+pub fn as_root_cmd(arena: *mem.Arena, cmd: str) str {
+  q := sh_quote(arena, cmd)
+  return strings.format(
+    arena,
+    "if [ \"$(id -u)\" -eq 0 ]; then exec sh -c {}; else exec sudo -n sh -c {}; fi",
+    q,
+    q,
+  )
+}
+
+// Runs a dam-generated script as root on the spec's host, sent over ssh's stdin.
+fn run_ssh(
+  arena: *mem.Arena,
+  host: str,
+  user: str,
+  ssh_port: str,
+  key: str,
+  remote_cmd: str,
+) process.Captured!io.IoErr {
+  empty: []u8
+  ssh_bin: str = process.find_executable(arena, "ssh") catch empty
+  if ssh_bin.len == 0 { ssh_bin = "/usr/bin/ssh" }
+  return try ssh_capture(arena, ssh_bin, host, user, ssh_port, key, true, remote_cmd, true)
+}
+
+/// Checks every value of a remote (`host` set) spec that reaches the remote script, the unit or
+/// the install snippet. Returns "" or an error naming the prop.
+pub fn check_remote_spec(arena: *mem.Arena, spec: *const ServiceSpec) str {
+  e := check_ssh_target(arena, spec.host, spec.user, spec.ssh_port, spec.key, "ssh_port")
+  if e.len > 0 { return e }
+  if !valid_unit_name(sanitize_ident(arena, spec.unit_name)) { return invalid(arena, "props.name", "must be a unit name matching [A-Za-z0-9_][A-Za-z0-9._-]*") }
+  if !valid_line(spec.description) { return invalid(arena, "description", "must be one line without control characters") }
+  if spec.bin_override.len > 0 {
+    if !valid_line(spec.bin_override) { return invalid(arena, "props.bin", "must be one line without control characters") }
+  } else {
+    pref := parse_version_pref(spec.tool_version)
+    ver := "0"
+    if pref.pinned.len > 0 { ver = pref.pinned }
+    e = check_install(arena, spec.tool_repo, ver, spec.tool_bin_name, "tool repo", "props.version", "tool binary")
+    if e.len > 0 { return e }
+  }
+  for mp in spec.mkdir_paths {
+    if has_control(mp) { return invalid(arena, "props.state", "paths must not contain newlines or control characters") }
+  }
+  if has_control(spec.upload_remote_path) { return invalid(arena, "props.config", "remote path must not contain control characters") }
+  for ga in spec.gated_args {
+    if has_control(ga) { return invalid(arena, spec.gated_props, "must not contain newlines or control characters") }
+  }
+  return ""
+}

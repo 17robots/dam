@@ -1,0 +1,303 @@
+// POST /create, /update and /delete for the ssh.* kinds: the planned scripts, run over SSH.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/process"
+use svc "../service_host"
+
+fn handle_create(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  try apply_ssh(res, req, app)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  try apply_ssh(res, req, app)
+}
+
+// Sends the result of a dam-generated remote script: 500 with ssh's stderr on failure.
+// Returns true when the script succeeded.
+fn remote_failed(res: *http.Response, arena: *mem.Arena, cap: *const process.Captured) bool!io.IoErr {
+  if cap.exit.finished && cap.exit.code == 0 { return false }
+  err := trim_ascii(cap.errors)
+  if err.len == 0 { err = trim_ascii(cap.output) }
+  try send_json(res, 500, json_err(arena, err))
+  return true
+}
+
+fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
+  props := json.object_get(parsed, "props")
+  host := json_str_or_int(arena, props, "host", "")
+  user := json_str_or_int(arena, props, "user", "")
+  port := json_str_or_int(arena, props, "port", "")
+  key := json_str_or_int(arena, props, "key", "")
+  root := wants_root(kind, json_str_or_int(arena, props, "sudo", ""))
+
+  if host.len == 0 {
+    try send_json(res, 400, json_err(arena, "ssh provider requires props.host"))
+    return
+  }
+  conn_err := check_conn(arena, host, user, port, key)
+  if conn_err.len > 0 {
+    try send_invalid(res, arena, kind, conn_err)
+    return
+  }
+
+  if bytes.equal(kind, "ssh.exec") {
+    cmd := json_str_or_int(arena, props, "create_cmd", "")
+    if cmd.len == 0 {
+      try send_json(res, 400, json_err(arena, "ssh.exec requires props.create_cmd"))
+      return
+    }
+    cap := run_ssh_user_cmd(arena, app.ssh_bin, host, user, port, key, root, cmd) catch {
+      try send_json(res, 500, json_err(arena, "failed to execute ssh"))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
+      return
+    }
+    pid := strings.format(arena, "ssh-exec-{}", host)
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"host\":{},\"stdout\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, host), json.write_string(arena, trim_ascii(cap.output))))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.file") {
+    path := json_str_or_int(arena, props, "path", "")
+    if path.len == 0 {
+      try send_json(res, 400, json_err(arena, "ssh.file requires props.path"))
+      return
+    }
+    fp := plan_file(arena, path, json_str_or_int(arena, props, "mode", "0644"))
+    if fp.error.len > 0 {
+      try send_invalid(res, arena, kind, fp.error)
+      return
+    }
+    content := resolve_file_content(arena, base_dir, props)
+    digest := sha256_hex(arena, content)
+    remote := file_write_script(arena, &fp, content, json_str_or_int(arena, props, "reload_cmd", ""))
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, remote) catch {
+      try send_json(res, 500, json_err(arena, "failed to push ssh.file"))
+      return
+    }
+    if try remote_failed(res, arena, &cap) { return }
+    pid := strings.format(arena, "{}:{}", host, path)
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"host\":{},\"path\":{},\"sha256\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, host), json.write_string(arena, path), json.write_string(arena, digest)))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.systemd_unit") {
+    if json_str_or_int(arena, props, "name", "").len == 0 || json_str_or_int(arena, props, "exec_start", "").len == 0 {
+      try send_json(res, 400, json_err(arena, "ssh.systemd_unit requires props.name and props.exec_start"))
+      return
+    }
+    up := plan_systemd_unit(arena, props, "")
+    if up.error.len > 0 {
+      try send_invalid(res, arena, kind, up.error)
+      return
+    }
+    remote := unit_install_script(arena, up.name, up.unit_src, up.env_src, up.install_sn)
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, remote) catch {
+      try send_json(res, 500, json_err(arena, "failed to configure ssh.systemd_unit"))
+      return
+    }
+    if try remote_failed(res, arena, &cap) { return }
+    pid := strings.format(arena, "{}:{}", host, up.name)
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"host\":{},\"unit\":{},\"active\":true,\"sha256\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, host), json.write_string(arena, up.name), json.write_string(arena, sha256_hex(arena, up.unit_src))))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.nftables_edge") {
+    if json_str_or_int(arena, props, "house_iface", "").len == 0 || json_str_or_int(arena, props, "homelab_iface", "").len == 0 {
+      try send_json(res, 400, json_err(arena, "ssh.nftables_edge requires props.house_iface and props.homelab_iface"))
+      return
+    }
+    np := plan_nftables(arena, props, "", "")
+    if np.error.len > 0 {
+      try send_invalid(res, arena, kind, np.error)
+      return
+    }
+    b64 := base64.encode(arena, np.src)
+    digest := sha256_hex(arena, np.src)
+    dg_s := json_str_or_int(arena, props, "deadman_guard", "true")
+    use_deadman := !bytes.equal(dg_s, "false") && !bytes.equal(dg_s, "0")
+    dm_secs := parse.value<u32>(json_str_or_int(arena, props, "deadman_secs", "20")) catch 20
+    if dm_secs < 5 { dm_secs = 5 }
+    if dm_secs > 120 { dm_secs = 120 }
+
+    // 1. Validate with `nft -c -f` BEFORE touching live tables; if deadman_guard=true, snapshot live ruleset
+    //    and arm an auto-rollback timer so a bad MAC/port rule can NEVER lock out SSH! The snapshot and
+    //    the timer's PID live in the private run directory ($RD), never in a shared /tmp.
+    stage := "set -e\nmkdir -p /etc/nftables.d\n"
+    load := "mv -f /etc/nftables.d/homelab-edge.nft.tmp /etc/nftables.d/homelab-edge.nft\nsysctl -w net.ipv4.ip_forward=1 >/dev/null\nnft delete table inet homelab_edge 2>/dev/null || true\nnft delete table ip homelab_nat 2>/dev/null || true\nnft -f /etc/nftables.d/homelab-edge.nft\n"
+    persist := "grep -q 'homelab-edge.nft' /etc/nftables.conf 2>/dev/null || printf '\\ninclude \"/etc/nftables.d/homelab-edge.nft\"\\n' >> /etc/nftables.conf\n"
+    remote: str = ""
+    if use_deadman {
+      remote = strings.format(
+        arena,
+        "{}{}dam_dirs\nprintf '%s' '{}' | base64 -d > /etc/nftables.d/homelab-edge.nft.tmp\nnft -c -f /etc/nftables.d/homelab-edge.nft.tmp\ndam_kill_pidfile \"$RD/nft-deadman.pid\"\nnft list ruleset > \"$RD/nft-rollback.nft\" 2>/dev/null || true\n(sleep {}; if [ -f \"$RD/nft-rollback.nft\" ]; then nft flush ruleset && nft -f \"$RD/nft-rollback.nft\"; rm -f \"$RD/nft-rollback.nft\"; fi) >/dev/null 2>&1 </dev/null &\necho $! > \"$RD/nft-deadman.pid\"\n{}",
+        stage,
+        svc.RemoteHelpersSh,
+        b64,
+        dm_secs,
+        load,
+      )
+    } else {
+      remote = strings.format(
+        arena,
+        "{}printf '%s' '{}' | base64 -d > /etc/nftables.d/homelab-edge.nft.tmp\nnft -c -f /etc/nftables.d/homelab-edge.nft.tmp\n{}{}",
+        stage,
+        b64,
+        load,
+        persist,
+      )
+    }
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, remote) catch {
+      try send_json(res, 500, json_err(arena, "failed to apply ssh.nftables_edge"))
+      return
+    }
+    if try remote_failed(res, arena, &cap) { return }
+    // 2. If deadman_guard was armed, open a FRESH SSH connection to confirm admin access still works,
+    //    then disarm the rollback timer and persist `/etc/nftables.conf`!
+    if use_deadman {
+      disarm := strings.format(arena, "{}dam_paths\ndam_kill_pidfile \"$RD/nft-deadman.pid\"\nrm -f \"$RD/nft-rollback.nft\"\n{}", svc.RemoteHelpersSh, persist)
+      vcap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, disarm) catch {
+        try send_json(res, 500, json_err(arena, "dead-man guard triggered: fresh SSH verification failed after nftables reload; previous firewall rules will auto-restore"))
+        return
+      }
+      if !vcap.exit.finished || vcap.exit.code != 0 {
+        try send_json(res, 500, json_err(arena, "dead-man guard: SSH verification returned non-zero; previous rules will auto-restore"))
+        return
+      }
+    }
+    pid := strings.format(arena, "nft-edge-{}", host)
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"host\":{},\"sha256\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, host), json.write_string(arena, digest)))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.nfs_export") {
+    path := json_str_or_int(arena, props, "path", "")
+    if path.len == 0 {
+      try send_json(res, 400, json_err(arena, "ssh.nfs_export requires props.path"))
+      return
+    }
+    np := plan_nfs_export(
+      arena,
+      json_str_or_int(arena, props, "name", "share"),
+      path,
+      json_str_or_int(arena, props, "allowed_cidr", "10.20.0.0/24"),
+      json_str_or_int(arena, props, "options", DefaultNfsOptions),
+    )
+    if np.error.len > 0 {
+      try send_invalid(res, arena, kind, np.error)
+      return
+    }
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, nfs_apply_script(arena, &np)) catch {
+      try send_json(res, 500, json_err(arena, "failed to configure ssh.nfs_export"))
+      return
+    }
+    if try remote_failed(res, arena, &cap) { return }
+    pid := strings.format(arena, "{}:{}", host, path)
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"host\":{},\"path\":{},\"allowed_cidr\":{},\"sha256\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, host), json.write_string(arena, path), json.write_string(arena, np.cidr), json.write_string(arena, sha256_hex(arena, np.src))))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.desk_agent") {
+    ap := plan_desk_agent(arena, props, host)
+    if ap.error.len > 0 {
+      try send_invalid(res, arena, kind, ap.error)
+      return
+    }
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, agent_apply_script(arena, &ap)) catch {
+      try send_json(res, 500, json_err(arena, "failed to launch remote desk agent over ssh"))
+      return
+    }
+    if try remote_failed(res, arena, &cap) { return }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"host\":{},\"running\":true}}}}", json.write_string(arena, ap.name), json.write_string(arena, ap.name), json.write_string(arena, host)))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  host := json_str_or_int(arena, props, "host", "")
+  user := json_str_or_int(arena, props, "user", "")
+  port := json_str_or_int(arena, props, "port", "")
+  key := json_str_or_int(arena, props, "key", "")
+  root := wants_root(kind, json_str_or_int(arena, props, "sudo", ""))
+
+  no_cap := process.Captured{}
+  if host.len > 0 {
+    conn_err := check_conn(arena, host, user, port, key)
+    if conn_err.len > 0 {
+      try send_invalid(res, arena, kind, conn_err)
+      return
+    }
+    if bytes.equal(kind, "ssh.exec") {
+      dcmd := json_str_or_int(arena, props, "destroy_cmd", "")
+      if dcmd.len > 0 { _ = run_ssh_user_cmd(arena, app.ssh_bin, host, user, port, key, root, dcmd) catch no_cap }
+    } else if bytes.equal(kind, "ssh.file") {
+      path := json_str_or_int(arena, props, "path", "")
+      if path.len > 0 {
+        fp := plan_file(arena, path, "0644")
+        if fp.error.len > 0 {
+          try send_invalid(res, arena, kind, fp.error)
+          return
+        }
+        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, file_delete_script(arena, &fp)) catch no_cap
+      }
+    } else if bytes.equal(kind, "ssh.systemd_unit") {
+      name := svc.sanitize_ident(arena, json_str_or_int(arena, props, "name", pid))
+      if name.len > 0 {
+        if !svc.valid_unit_name(name) {
+          try send_invalid(res, arena, kind, svc.invalid(arena, "props.name", UnitNameRule))
+          return
+        }
+        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, unit_delete_script(arena, name)) catch no_cap
+      }
+    } else if bytes.equal(kind, "ssh.nftables_edge") {
+      _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, "nft delete table inet homelab_edge 2>/dev/null || true\nnft delete table ip homelab_nat 2>/dev/null || true\nrm -f /etc/nftables.d/homelab-edge.nft\n") catch no_cap
+    } else if bytes.equal(kind, "ssh.nfs_export") {
+      name := svc.sanitize_ident(arena, json_str_or_int(arena, props, "name", pid))
+      if name.len > 0 {
+        if !svc.valid_unit_name(name) {
+          try send_invalid(res, arena, kind, svc.invalid(arena, "props.name", UnitNameRule))
+          return
+        }
+        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, strings.format(arena, "rm -f -- {} && exportfs -ra\n", nfs_file(arena, name))) catch no_cap
+      }
+    } else if bytes.equal(kind, "ssh.desk_agent") {
+      name := agent_name(arena, props, pid)
+      if name.len > 0 {
+        unit := agent_unit(arena, name)
+        if unit.len == 0 {
+          try send_invalid(res, arena, kind, svc.invalid(arena, "props.name", OneLineRule))
+          return
+        }
+        _ = run_ssh(arena, app.ssh_bin, host, user, port, key, root, agent_delete_script(arena, unit)) catch no_cap
+      }
+    }
+  }
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}

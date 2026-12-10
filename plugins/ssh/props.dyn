@@ -1,0 +1,197 @@
+// Byte helpers and readers for request props: strings, lists, labels and file content.
+
+use "core/bytes"
+use "core/crypto/sha256"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+
+fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], data)
+  hex_chars := "0123456789abcdef"
+  out := mem.push_bytes(arena, 64)
+  for i in 0..32 {
+    out[i * 2] = hex_chars[(digest[i] >> 4) & 0x0F]
+    out[i * 2 + 1] = hex_chars[digest[i] & 0x0F]
+  }
+  return out
+}
+
+fn find_byte(s: []const u8, ch: u8) usize {
+  for i in 0..s.len {
+    if s[i] == ch { return i }
+  }
+  return s.len
+}
+
+fn find_sub(hay: []const u8, needle: []const u8) usize {
+  if needle.len == 0 || needle.len > hay.len { return hay.len }
+  lim := hay.len - needle.len + 1
+  for i in 0..lim {
+    if bytes.equal(hay[i..i + needle.len], needle) { return i }
+  }
+  return hay.len
+}
+
+fn json_str_or_int(arena: *mem.Arena, obj: *const json.Value, key: str, fallback: str) str {
+  s := json.get<str>(obj, key) catch ""
+  if s.len > 0 { return s }
+  v := json.object_get(obj, key)
+  if v == nil { return fallback }
+  if json.is_string(v) { return v.text }
+  if json.is_number(v) {
+    n := json.get<i64>(obj, key) catch 0
+    return strings.format(arena, "{}", n)
+  }
+  if json.is_bool(v) {
+    if json.get<bool>(obj, key) catch false { return "true" }
+    return "false"
+  }
+  return fallback
+}
+
+fn json_str_list(arena: *mem.Arena, obj: *const json.Value, key: str) []str {
+  out := array.make_in<str>(arena)
+  v := json.object_get(obj, key)
+  if v == nil { return out.items }
+  if json.is_string(v) && v.text.len > 0 {
+    array.push(&out, v.text)
+    return out.items
+  }
+  if json.is_array(v) {
+    it := v.first
+    for it != nil {
+      if json.is_string(it) && it.text.len > 0 {
+        array.push(&out, it.text)
+      } else if json.is_number(it) && it.text.len > 0 {
+        array.push(&out, it.text)
+      }
+      it = it.next
+    }
+  }
+  if json.is_object(v) {
+    it := v.first
+    for it != nil {
+      if it.key.len > 0 && (json.is_string(it) || json.is_number(it) || json.is_bool(it)) {
+        array.push(&out, strings.format(arena, "{}={}", it.key, it.text))
+      }
+      it = it.next
+    }
+  }
+  return out.items
+}
+
+pub fn json_clients_list(arena: *mem.Arena, obj: *const json.Value, key: str) []str {
+  v := json.object_get(obj, key)
+  if v != nil && json.is_object(v) {
+    out := array.make_in<str>(arena)
+    it := v.first
+    for it != nil {
+      if it.key.len > 0 {
+        if json.is_array(it) {
+          pb := strings.Builder{ arena: arena }
+          n: usize = 0
+          el := it.first
+          for el != nil {
+            if (json.is_string(el) || json.is_number(el)) && el.text.len > 0 {
+              if n > 0 { strings.push(&pb, ",") }
+              strings.push(&pb, trim_ascii(el.text))
+              n += 1
+            }
+            el = el.next
+          }
+          if n > 0 { array.push(&out, strings.format(arena, "{}={}", it.key, strings.bytes(&pb))) }
+        } else if (json.is_string(it) || json.is_number(it)) && it.text.len > 0 {
+          array.push(&out, strings.format(arena, "{}={}", it.key, trim_ascii(it.text)))
+        }
+      }
+      it = it.next
+    }
+    return out.items
+  }
+  return json_str_list(arena, obj, key)
+}
+
+// Text of a string or number member, or "" when it is missing or another type.
+fn json_scalar_text(obj: *const json.Value, key: str) str {
+  m := json.object_get(obj, key)
+  if m != nil && (json.is_string(m) || json.is_number(m)) { return trim_ascii(m.text) }
+  return ""
+}
+
+// Normalizes every accepted `forwards` form to "proto:PORT->TARGET" strings:
+//   list:  ["udp:2456-2457->10.20.0.20:2456-2457"]
+//   map:   { "udp:2456-2457" = "10.20.0.20" }
+//   named: { valheim = { protocol = "udp", port = "2456-2457", to = "10.20.0.20", to_port = "2456-2457" } }
+// A named entry is always emitted, even when incomplete, so validation reports it instead of
+// the forward silently disappearing.
+pub fn json_forwards_list(arena: *mem.Arena, obj: *const json.Value, key: str) []str {
+  v := json.object_get(obj, key)
+  if v != nil && json.is_object(v) {
+    out := array.make_in<str>(arena)
+    it := v.first
+    for it != nil {
+      if it.key.len > 0 && json.is_object(it) {
+        proto := json_scalar_text(it, "protocol")
+        if proto.len == 0 { proto = "tcp" }
+        port := json_scalar_text(it, "port")
+        to := json_scalar_text(it, "to")
+        to_port := json_scalar_text(it, "to_port")
+        if to_port.len > 0 {
+          array.push(&out, strings.format(arena, "{}:{}->{}:{}", proto, port, to, to_port))
+        } else {
+          array.push(&out, strings.format(arena, "{}:{}->{}", proto, port, to))
+        }
+      } else if it.key.len > 0 && json.is_string(it) && it.text.len > 0 {
+        array.push(&out, strings.format(arena, "{}->{}", it.key, trim_ascii(it.text)))
+      }
+      it = it.next
+    }
+    return out.items
+  }
+  return json_str_list(arena, obj, key)
+}
+
+pub fn json_labels_csv(arena: *mem.Arena, obj: *const json.Value, key: str) str {
+  v := json.object_get(obj, key)
+  if v != nil && json.is_object(v) {
+    b := strings.Builder{ arena: arena }
+    n: usize = 0
+    it := v.first
+    for it != nil {
+      if it.key.len > 0 && (json.is_string(it) || json.is_number(it) || json.is_bool(it)) {
+        if n > 0 { strings.push(&b, ",") }
+        strings.push(&b, strings.format(arena, "{}={}", it.key, it.text))
+        n += 1
+      }
+      it = it.next
+    }
+    return strings.bytes(&b)
+  }
+  return json_str_or_int(arena, obj, key, "")
+}
+
+fn resolve_file_content(arena: *mem.Arena, base_dir: str, props: *const json.Value) str {
+  src := json_str_or_int(arena, props, "source", "")
+  if src.len > 0 {
+    full := src
+    if !bytes.starts_with(src, "/") && base_dir.len > 0 {
+      full = strings.format(arena, "{}/{}", base_dir, src)
+    }
+    empty_b: []u8
+    raw := fs.read_all(arena, full, 4 * mem.MiB) catch empty_b
+    return raw
+  }
+  return json_str_or_int(arena, props, "content", "")
+}

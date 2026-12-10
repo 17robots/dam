@@ -1,0 +1,343 @@
+// POST /create, /update and /delete for the door.* kinds.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use json "heap/encoding/json"
+use "heap/strings"
+use "std/net/http"
+use "std/net/http/evented"
+use svc "../service_host"
+
+fn apply_door(res: *http.Response, req: *const http.Request, is_update: bool) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "door.server") {
+    perr := check_door_server_props(arena, props)
+    if perr.len > 0 {
+      try send_json(res, 400, json_err(arena, perr))
+      return
+    }
+    spec := build_door_server_spec(arena, base_dir, props)
+    ar := svc.apply_service(arena, &spec)
+    if !ar.ok {
+      try send_json(res, 500, json_err(arena, ar.error))
+      return
+    }
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{},\"config_sha256\":{}}}}}",
+      json.write_string(arena, ar.provider_id),
+      door_server_outputs(arena, base_dir, props, &spec, ar.mode),
+      json.write_string(arena, ar.config_sha256),
+    ),
+    )
+    return
+  }
+
+  if bytes.equal(kind, "door.target") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    name := svc.prop_str(arena, props, "name", "")
+    addr := svc.prop_str(arena, props, "address", "")
+    if name.len == 0 || addr.len == 0 {
+      try send_json(res, 400, json_err(arena, "door.target requires props.name and props.address"))
+      return
+    }
+    via := via_csv(arena, props)
+    if via.len > 0 {
+      // An older gateway would drop `via` and dial the target itself.
+      gerr := require_connectors(arena, &cl, "door.target props.via")
+      if gerr.len > 0 {
+        try send_json(res, 400, json_err(arena, gerr))
+        return
+      }
+    }
+    proto := svc.prop_str(arena, props, "protocol", "tcp")
+    desc := svc.prop_str(arena, props, "description", "")
+    roles := compile_roles_csv(arena, props)
+    req_app := svc.prop_bool(arena, props, "require_approval", false)
+    rec_sess := svc.prop_bool(arena, props, "record_session", true)
+    max_secs := parse.value<i64>(svc.prop_str(arena, props, "max_session_secs", "3600")) catch 3600
+    ra_s: str = "false"
+    if req_app { ra_s = "true" }
+    rs_s: str = "false"
+    if rec_sess { rs_s = "true" }
+    via_field: str = ""
+    if via.len > 0 { via_field = strings.format(arena, ",\"via\":{}", json.write_string(arena, via)) }
+    body := strings.format(
+      arena,
+      "{{\"name\":{},\"protocol\":{},\"address\":{},\"description\":{},\"allowed_roles\":{},\"require_approval\":{},\"record_session\":{},\"max_session_secs\":{}{}}}",
+      json.write_string(arena, name),
+      json.write_string(arena, proto),
+      json.write_string(arena, addr),
+      json.write_string(arena, desc),
+      json.write_string(arena, roles),
+      ra_s,
+      rs_s,
+      max_secs,
+      via_field,
+    )
+    r := door_http(arena, &cl, "POST", "/v1/targets", body)
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, resp_error(arena, &r)))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), target_outputs(arena, name, proto, addr, via, cl.server)))
+    return
+  }
+
+  if bytes.equal(kind, "door.connector") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    name := svc.prop_str(arena, props, "name", "")
+    if !valid_connector_name(name) {
+      try send_json(res, 400, json_err(arena, "door.connector: props.name must be 1 to 64 letters, digits, '.', '_' and '-'"))
+      return
+    }
+    csp := connector_client_spec(arena, props)
+    if csp.error.len > 0 {
+      try send_json(res, 400, json_err(arena, csp.error))
+      return
+    }
+    if needs_client_tunnels(&csp) {
+      // An older gateway would drop the roles and mint a connector without them.
+      gerr := require_client_tunnels(arena, &cl, name)
+      if gerr.len > 0 {
+        try send_json(res, 400, json_err(arena, gerr))
+        return
+      }
+    }
+    // The connector as the gateway has it now (nil when it does not exist yet).
+    cur: *const json.Value = nil
+    if is_update || csp.max_sessions > 0 {
+      lk := lookup_connector(arena, &cl, name)
+      if lk.err.len > 0 {
+        try send_json(res, 502, json_err(arena, lk.err))
+        return
+      }
+      cur = lk.entry
+    }
+    // Checked before anything changes: door has no API to set it.
+    if csp.max_sessions > 0 {
+      have := DoorDefaultClientSessions
+      if cur != nil { have = connector_max_sessions(cur) }
+      if have != csp.max_sessions {
+        try send_json(res, 400, json_err(arena, max_sessions_error(arena, name, csp.max_sessions, have)))
+        return
+      }
+    }
+    if is_update && connector_live(cur) {
+      // name, server and rotate replace the connector (GET /info), so an update changes its
+      // roles in place (door connector roles: live client sessions they no longer allow are
+      // cut) or only how dam reaches the gateway. The token is not shown again: dam keeps
+      // the one it stored when the connector was created.
+      if csp.has_roles && !roles_match(json.get<str>(cur, "roles") catch "", csp.roles) {
+        rr := door_http(arena, &cl, "POST", strings.format(arena, "/v1/connectors/{}/roles", name), strings.format(arena, "{{\"roles\":{}}}", roles_json(arena, csp.roles)))
+        if !rr.ok {
+          try send_json(res, 500, json_err(arena, strings.format(arena, "door.connector '{}': setting its roles failed: {}", name, resp_error(arena, &rr))))
+          return
+        }
+        lk2 := lookup_connector(arena, &cl, name)
+        if lk2.err.len > 0 {
+          try send_json(res, 502, json_err(arena, lk2.err))
+          return
+        }
+        cur = lk2.entry
+      }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), connector_outputs(arena, name, cl.server, cur)))
+      return
+    }
+    _ = pid
+    roles_field: str = ""
+    if csp.has_roles { roles_field = strings.format(arena, ",\"roles\":{}", roles_json(arena, csp.roles)) }
+    body := strings.format(arena, "{{\"name\":{},\"description\":{}{}}}", json.write_string(arena, name), json.write_string(arena, svc.prop_str(arena, props, "description", "")), roles_field)
+    r := door_http(arena, &cl, "POST", "/v1/connectors", body)
+    if !r.ok {
+      if r.reached && r.status == 404 {
+        try send_json(res, 400, json_err(arena, strings.format(arena, "door.connector needs door {} or newer on the gateway, and the door server at {} has no connectors API (upgrade it)", ConnectorsSince, cl.server)))
+        return
+      }
+      if r.reached && r.status == 409 {
+        try send_json(res, 409, json_err(arena, strings.format(arena, "door connector '{}' already has an active token that dam did not mint, and a token is only shown once; revoke it on the gateway (`door connector revoke {}`) and apply again", name, name)))
+        return
+      }
+      try send_json(res, 500, json_err(arena, resp_error(arena, &r)))
+      return
+    }
+    cr := json.parse(arena, r.body) catch nil
+    tok: str = ""
+    if cr != nil { tok = json.get<str>(cr, "token") catch "" }
+    if !bytes.starts_with(tok, "dcn_") {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "door server at {} created connector '{}' but returned no token", cl.server, name)))
+      return
+    }
+    lk := lookup_connector(arena, &cl, name)
+    // The raw token goes ONLY in ephemeral_outputs: dam keeps it encrypted, never in plain state.
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{},\"token_sha256\":{}}},\"ephemeral_outputs\":{{\"token\":{}}}}}",
+      json.write_string(arena, name),
+      connector_outputs(arena, name, cl.server, lk.entry),
+      json.write_string(arena, sha256_hex_str(arena, tok)),
+      json.write_string(arena, tok),
+    ),
+    )
+    return
+  }
+
+  if bytes.equal(kind, "door.token") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    sp := token_spec(arena, props, json.get<str>(parsed, "address") catch "")
+    if sp.error.len > 0 {
+      try send_json(res, 400, json_err(arena, sp.error))
+      return
+    }
+    if is_update && valid_token_id(pid) {
+      // subject, roles, ttl, no_expiry, server and rotate replace the token (GET /info),
+      // so an update only changes the description or how dam reaches the gateway. The
+      // token is not shown again: dam keeps the one it stored when it was minted.
+      lk := lookup_token(arena, &cl, pid)
+      if lk.err.len > 0 {
+        try send_json(res, 502, json_err(arena, lk.err))
+        return
+      }
+      if token_live(lk.entry, now_secs()) {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, pid), token_outputs(arena, pid, cl.server, &sp, lk.entry)))
+        return
+      }
+    }
+    r := door_http(arena, &cl, "POST", "/v1/tokens", token_create_body(arena, &sp))
+    if !r.ok {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "door.token: {}", resp_error(arena, &r))))
+      return
+    }
+    cr := json.parse(arena, r.body) catch nil
+    tok: str = ""
+    tid: str = ""
+    if cr != nil {
+      tok = json.get<str>(cr, "token") catch ""
+      tid = json.get<str>(cr, "id") catch ""
+    }
+    if tok.len == 0 || !valid_token_id(tid) {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "door server at {} created a token but returned no token or id", cl.server)))
+      return
+    }
+    // The raw token goes ONLY in ephemeral_outputs: dam keeps it encrypted, never in plain state.
+    try send_json(
+      res,
+      200,
+      strings.format(
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{{},\"token_sha256\":{}}},\"ephemeral_outputs\":{{\"token\":{}}}}}",
+      json.write_string(arena, tid),
+      token_outputs(arena, tid, cl.server, &sp, cr),
+      json.write_string(arena, sha256_hex_str(arena, tok)),
+      json.write_string(arena, tok),
+    ),
+    )
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  try apply_door(res, req, false)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  try apply_door(res, req, true)
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
+  props := json.object_get(parsed, "props")
+
+  if bytes.equal(kind, "door.server") {
+    spec := build_door_server_spec(arena, base_dir, props)
+    dr := svc.delete_service(arena, &spec)
+    if !dr.ok {
+      try send_json(res, dr.status, json_err(arena, strings.format(arena, "{}: {}", kind, dr.error)))
+      return
+    }
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+    return
+  }
+
+  if bytes.equal(kind, "door.target") {
+    cl := door_client(arena, base_dir, props)
+    name := svc.prop_str(arena, props, "name", pid)
+    if name.len > 0 && cl.error.len == 0 {
+      _ = door_http(arena, &cl, "POST", "/v1/targets/delete", strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, name)))
+    }
+  }
+
+  if bytes.equal(kind, "door.connector") {
+    // Revoking drops the connector's link at once and cuts every tunnel it carries. Unlike
+    // a target, a connector that may still hold a working token must not leave dam's state
+    // until the gateway confirms it is revoked (or never knew it).
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    name := svc.prop_str(arena, props, "name", pid)
+    if valid_connector_name(name) {
+      r := door_http(arena, &cl, "POST", strings.format(arena, "/v1/connectors/{}/revoke", name), "{}")
+      if !r.ok && !(r.reached && r.status == 404) {
+        try send_json(res, 502, json_err(arena, strings.format(arena, "door.connector '{}': revoke failed: {}", name, resp_error(arena, &r))))
+        return
+      }
+    }
+  }
+
+  if bytes.equal(kind, "door.token") {
+    // Like a connector, a token that may still work must not leave dam's state until the
+    // gateway confirms it is revoked (or never knew it).
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    if valid_token_id(pid) {
+      r := door_http(arena, &cl, "POST", strings.format(arena, "/v1/tokens/{}/revoke", pid), "{}")
+      if !r.ok && !(r.reached && r.status == 404) {
+        try send_json(res, 502, json_err(arena, strings.format(arena, "door.token '{}': revoke failed: {}", pid, resp_error(arena, &r))))
+        return
+      }
+    }
+  }
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}

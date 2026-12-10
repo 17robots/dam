@@ -1,0 +1,182 @@
+// Secret and version-gated flags: how a service's command line depends on the release that
+// runs it.
+//
+// Newer dial, door and desk releases read each secret flag from an environment variable as
+// well (the flag wins when both are set). When the release that will run is known to do
+// that, dam drops the flag and its value from the command and sets the variable instead, so
+// the secret is in neither the unit nor the running process's arguments (`ps`,
+// /proc/<pid>/cmdline). Otherwise the flag stays: an older binary would ignore the variable
+// and start without its secret.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use "std/time"
+
+/// A secret flag and its value, kept apart from ServiceSpec.args so apply_service can pass it
+/// as a flag or as an environment variable (see place_secret_args).
+pub struct SecretArg {
+  flag: str,
+  value: str,
+}
+
+/// First release of `bin` (dial, door, desk) that reads its secret flags from the
+/// environment, or "" for a tool that doesn't.
+pub fn env_secrets_since(bin: str) str {
+  if bytes.equal(bin, "dial") || bytes.equal(bin, "door") { return "0.3.0" }
+  if bytes.equal(bin, "desk") { return "0.19.0" }
+  return ""
+}
+
+/// The environment variable `bin` reads `flag`'s value from, or "" when there is none.
+pub fn secret_env_var(bin: str, flag: str) str {
+  if bytes.equal(bin, "dial") {
+    if bytes.equal(flag, "--root-token") { return "DIAL_ROOT_TOKEN" }
+    if bytes.equal(flag, "--audit-webhook") { return "DIAL_AUDIT_WEBHOOK" }
+  } else if bytes.equal(bin, "door") {
+    if bytes.equal(flag, "--admin-token") { return "DOOR_ADMIN_TOKEN" }
+  } else if bytes.equal(bin, "desk") {
+    if bytes.equal(flag, "--token") { return "DESK_TOKEN" }
+    if bytes.equal(flag, "--pg-url") { return "DESK_PG_URL" }
+    if bytes.equal(flag, "--alert-webhook") { return "DESK_ALERT_WEBHOOK" }
+    if bytes.equal(flag, "--audit-webhook") { return "DESK_AUDIT_WEBHOOK" }
+  }
+  return ""
+}
+
+/// Whether `bin` gets its secrets from the environment rather than from flags. `want` is the
+/// `version` prop, `resolved` the release that will actually run ("" when unknown) and
+/// `bin_override` the `bin` prop. Supported means a pinned version, or the release "latest"
+/// resolved to, at or above env_secrets_since(bin). "installed", a `bin` override and a
+/// "latest" that couldn't be resolved (so an older cached or installed binary may run) keep
+/// the flags.
+pub fn secrets_via_env(bin: str, want: str, resolved: str, bin_override: str) bool {
+  since := env_secrets_since(bin)
+  if since.len == 0 || bin_override.len > 0 { return false }
+  pref := parse_version_pref(want)
+  if pref.installed { return false }
+  ver := pref.pinned
+  if ver.len == 0 { ver = resolved }
+  if ver.len == 0 { return false }
+  return compare_versions(ver, since) >= 0
+}
+
+// --- Version-gated flags ---
+
+/// The release a `<bin> version` output names: its first word that, less a leading "v",
+/// starts with a digit ("door 0.4.0" -> "0.4.0"), or "".
+pub fn parse_version_output(out: str) str {
+  i: usize = 0
+  for i < out.len {
+    for i < out.len && (out[i] == ' ' || out[i] == '\t' || out[i] == '\n' || out[i] == '\r') { i += 1 }
+    j := i
+    for j < out.len && out[j] != ' ' && out[j] != '\t' && out[j] != '\n' && out[j] != '\r' { j += 1 }
+    w := out[i..j]
+    if w.len > 1 && w[0] == 'v' { w = w[1..] }
+    if w.len > 0 && w[0] >= '0' && w[0] <= '9' && valid_version(w) { return w }
+    i = j
+  }
+  return ""
+}
+
+/// "" when `spec.gated_args` may be passed to release `ver` of the tool ("" = unknown),
+/// else why not. A tool that doesn't know a flag may ignore it, so an unknown release is
+/// refused rather than started without, say, TLS.
+pub fn gate_error(arena: *mem.Arena, spec: *const ServiceSpec, ver: str) str {
+  if spec.gated_args.len == 0 || spec.gated_since.len == 0 { return "" }
+  if ver.len == 0 {
+    return strings.format(
+      arena,
+      "{} need {} {} or newer, and dam could not tell which {} release will run (`{} version` printed none); pin props.version to {} or later",
+      spec.gated_props,
+      spec.tool_bin_name,
+      spec.gated_since,
+      spec.tool_bin_name,
+      spec.tool_bin_name,
+      spec.gated_since,
+    )
+  }
+  if compare_versions(ver, spec.gated_since) < 0 {
+    return strings.format(
+      arena,
+      "{} need {} {} or newer, but this server would run {} {}; set props.version to {} or later, or drop {}",
+      spec.gated_props,
+      spec.tool_bin_name,
+      spec.gated_since,
+      spec.tool_bin_name,
+      ver,
+      spec.gated_since,
+      spec.gated_props,
+    )
+  }
+  return ""
+}
+
+// `<bin_path> version` run locally, parsed by parse_version_output ("" when it fails).
+fn local_tool_version(arena: *mem.Arena, bin_path: str) str {
+  argv: [2][]const u8 = [bin_path, "version"]
+  cap := process.capture(
+    arena,
+    bin_path,
+    argv[..],
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 15 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch { return "" }
+  if !cap.exit.finished || cap.exit.code != 0 { return "" }
+  return parse_version_output(cap.output)
+}
+
+// `<bin_path> version` on the spec's host, parsed by parse_version_output ("" when it fails).
+fn remote_tool_version(arena: *mem.Arena, spec: *const ServiceSpec, bin_path: str) str {
+  cmd := strings.format(arena, "{} version 2>/dev/null || true\n", sh_quote(arena, bin_path))
+  cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, cmd) catch { return "" }
+  if !cap.exit.finished || cap.exit.code != 0 { return "" }
+  return parse_version_output(cap.output)
+}
+
+// spec.args plus spec.gated_args.
+fn args_with_gated(arena: *mem.Arena, spec: *const ServiceSpec) []const str {
+  if spec.gated_args.len == 0 { return spec.args }
+  all := array.make_in<str>(arena)
+  for a in spec.args { array.push(&all, a) }
+  for a in spec.gated_args { array.push(&all, a) }
+  return all.items
+}
+
+/// A command's arguments and environment once its secrets are placed.
+pub struct PlacedArgs {
+  args: []str,
+  envs: []str,
+}
+
+/// Appends each secret to `args` as `flag value`, or, when `via_env` and `bin` has a variable
+/// for the flag, to `envs` as `VAR=value`.
+pub fn place_secret_args(
+  arena: *mem.Arena,
+  bin: str,
+  via_env: bool,
+  args: []const str,
+  envs: []const str,
+  secrets: []const SecretArg,
+) PlacedArgs {
+  out_args := array.make_in<str>(arena)
+  out_envs := array.make_in<str>(arena)
+  for a in args { array.push(&out_args, a) }
+  for e in envs { array.push(&out_envs, e) }
+  for s in secrets {
+    if s.value.len == 0 { continue }
+    env_var := ""
+    if via_env { env_var = secret_env_var(bin, s.flag) }
+    if env_var.len > 0 {
+      array.push(&out_envs, strings.format(arena, "{}={}", env_var, s.value))
+    } else {
+      array.push(&out_args, s.flag)
+      array.push(&out_args, s.value)
+    }
+  }
+  return PlacedArgs{ args: out_args.items, envs: out_envs.items }
+}
+
+/// A service command line in both syntaxes, with secret flag values moved out of it.

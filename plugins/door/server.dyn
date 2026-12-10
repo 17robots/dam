@@ -1,0 +1,263 @@
+// door.server: the gateway itself, run through service_host (locally or over SSH), its
+// TLS pin and its outputs.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+use svc "../service_host"
+
+fn door_server_addr_host(arena: *mem.Arena, props: *const json.Value) str {
+  host := svc.prop_str(arena, props, "host", "")
+  if host.len > 0 { return host }
+  bind := svc.prop_str(arena, props, "bind", "127.0.0.1")
+  if bytes.equal(bind, "0.0.0.0") || bytes.equal(bind, "::") { return "127.0.0.1" }
+  return bind
+}
+
+fn door_server_tls(arena: *mem.Arena, props: *const json.Value) bool {
+  return svc.prop_str(arena, props, "tls_cert", "").len > 0 || svc.prop_str(arena, props, "tls_key", "").len > 0
+}
+
+/// "" when door.server's TLS and connector props are consistent, else the error.
+pub fn check_door_server_props(arena: *mem.Arena, props: *const json.Value) str {
+  cert := svc.prop_str(arena, props, "tls_cert", "")
+  key := svc.prop_str(arena, props, "tls_key", "")
+  if (cert.len > 0) != (key.len > 0) {
+    return "door.server: props.tls_cert and props.tls_key go together (the PEM certificate chain and its private key)"
+  }
+  if svc.has_control(cert) || svc.has_control(key) {
+    return "door.server: props.tls_cert and props.tls_key must be paths without newlines or control characters"
+  }
+  cport := svc.prop_str(arena, props, "connector_port", "")
+  if cport.len > 0 && !bytes.equal(cport, "0") && !svc.valid_port(cport) {
+    return "door.server: props.connector_port must be a port number (1-65535), or 0 to turn connectors off"
+  }
+  return ""
+}
+
+fn build_door_server_spec(arena: *mem.Arena, base_dir: str, props: *const json.Value) svc.ServiceSpec {
+  host := svc.prop_str(arena, props, "host", "")
+  is_local := host.len == 0
+  unit := svc.sanitize_ident(arena, svc.prop_str(arena, props, "name", "door"))
+  default_bind: str = "0.0.0.0"
+  if is_local { default_bind = "127.0.0.1" }
+  bind := svc.prop_str(arena, props, "bind", default_bind)
+  port := svc.prop_str(arena, props, "port", "9200")
+  tport := svc.prop_str(arena, props, "tunnel_port", "9202")
+  ui := svc.prop_bool(arena, props, "ui", true)
+  dev := svc.prop_bool(arena, props, "dev", false)
+
+  state_raw := svc.prop_str(arena, props, "state", "")
+  state_path: str = "/var/lib/door/gateway.db"
+  if is_local {
+    if state_raw.len > 0 {
+      state_path = svc.resolve_rel(arena, base_dir, state_raw)
+    } else {
+      state_path = svc.resolve_rel(arena, base_dir, ".door/gateway.db")
+    }
+  } else if state_raw.len > 0 {
+    state_path = state_raw
+  }
+
+  args := array.make_in<str>(arena)
+  array.push(&args, "server")
+  array.push(&args, "--bind")
+  array.push(&args, bind)
+  array.push(&args, "--port")
+  array.push(&args, port)
+  array.push(&args, "--tunnel-port")
+  array.push(&args, tport)
+  array.push(&args, "--state")
+  array.push(&args, state_path)
+  if ui { array.push(&args, "--ui") }
+  if dev { array.push(&args, "--dev") }
+
+  upload_remote: str = ""
+  upload_bytes: []const u8 = ""
+  cfg_prop := svc.prop_str(arena, props, "config", "")
+  if cfg_prop.len > 0 {
+    local_cfg := svc.resolve_rel(arena, base_dir, cfg_prop)
+    if fs.exists(local_cfg) {
+      empty_b: []u8
+      raw_cfg := fs.read_all(arena, local_cfg, 2 * mem.MiB) catch empty_b
+      upload_bytes = raw_cfg
+      if is_local {
+        array.push(&args, "--config")
+        array.push(&args, local_cfg)
+      } else {
+        upload_remote = strings.format(arena, "/etc/door/{}.dcf", unit)
+        array.push(&args, "--config")
+        array.push(&args, upload_remote)
+      }
+    } else {
+      array.push(&args, "--config")
+      array.push(&args, cfg_prop)
+    }
+  }
+
+  dial_addr := svc.prop_str(arena, props, "dial_addr", "")
+  if dial_addr.len > 0 {
+    array.push(&args, "--dial-addr")
+    array.push(&args, dial_addr)
+  }
+  dial_pub := svc.prop_str(arena, props, "dial_ca_pubkey", "")
+  if dial_pub.len > 0 {
+    array.push(&args, "--dial-ca-pubkey")
+    array.push(&args, dial_pub)
+  }
+
+  // door 0.4.0 flags: passed only to a release known to have them (svc.gate_error).
+  gated := array.make_in<str>(arena)
+  gated_names := array.make_in<str>(arena)
+  tls_cert := svc.prop_str(arena, props, "tls_cert", "")
+  tls_key := svc.prop_str(arena, props, "tls_key", "")
+  if tls_cert.len > 0 || tls_key.len > 0 {
+    if is_local {
+      tls_cert = svc.resolve_rel(arena, base_dir, tls_cert)
+      tls_key = svc.resolve_rel(arena, base_dir, tls_key)
+    }
+    array.push(&gated, "--tls-cert")
+    array.push(&gated, tls_cert)
+    array.push(&gated, "--tls-key")
+    array.push(&gated, tls_key)
+    array.push(&gated_names, "props.tls_cert/tls_key")
+  }
+  cport := svc.prop_str(arena, props, "connector_port", "")
+  if cport.len > 0 {
+    array.push(&gated, "--connector-port")
+    array.push(&gated, cport)
+    array.push(&gated_names, "props.connector_port")
+  }
+
+  // Passed as --admin-token or DOOR_ADMIN_TOKEN, per the door version (svc.secrets_via_env).
+  secrets := array.make_borrowing<svc.SecretArg>(arena)
+  admin_tok := svc.prop_str(arena, props, "admin_token", "")
+  if admin_tok.len > 0 {
+    array.push(&secrets, svc.SecretArg{ flag: "--admin-token", value: admin_tok })
+  }
+
+  mkdirs := array.make_in<str>(arena)
+  st_dir := svc.dir_of(state_path)
+  if st_dir.len > 0 { array.push(&mkdirs, st_dir) }
+
+  probe_host := bind
+  if bytes.equal(probe_host, "0.0.0.0") || bytes.equal(probe_host, "::") { probe_host = "127.0.0.1" }
+  hurl: str = ""
+  if is_local {
+    scheme := "http"
+    if tls_cert.len > 0 { scheme = "https" }
+    hurl = strings.format(arena, "{}://{}:{}/v1/health", scheme, probe_host, port)
+  }
+
+  empty_envs: []const str
+  return svc.ServiceSpec{
+    host: host,
+    user: svc.prop_str(arena, props, "user", ""),
+    ssh_port: svc.prop_str(arena, props, "ssh_port", ""),
+    key: svc.prop_str(arena, props, "key", ""),
+    unit_name: unit,
+    description: strings.format(arena, "Door Zero-Trust Access Gateway ({})", unit),
+    tool_repo: "17robots/door",
+    tool_bin_name: "door",
+    tool_version: svc.prop_str(arena, props, "version", ""),
+    bin_override: svc.prop_str(arena, props, "bin", ""),
+    args: args.items,
+    secret_args: secrets.items,
+    envs: empty_envs,
+    gated_args: gated.items,
+    gated_since: ConnectorsSince,
+    gated_props: json_list_csv(arena, gated_names.items),
+    mkdir_paths: mkdirs.items,
+    upload_remote_path: upload_remote,
+    upload_content: upload_bytes,
+    health_url: hurl,
+    health_port: port,
+    health_path: "/v1/health",
+    accept_503: false,
+    base_dir: base_dir,
+  }
+}
+
+const PinMarker: str = "(for --pin / DOOR_PIN): "
+
+/// The last `sha256:<hex>` pin a door server printed in `log`
+/// ("door: TLS certificate public-key pin (for --pin / DOOR_PIN): sha256:..."), or "".
+pub fn pin_from_log(log: str) str {
+  found: str = ""
+  pos: usize = 0
+  for pos < log.len {
+    rel := bytes.find(log[pos..], PinMarker) catch { break }
+    start := pos + rel + PinMarker.len
+    e := start
+    for e < log.len && log[e] != '\n' && log[e] != '\r' && log[e] != ' ' { e += 1 }
+    cand := log[start..e]
+    if bytes.starts_with(cand, "sha256:") && cand.len == 7 + 64 { found = cand }
+    pos = e
+  }
+  return found
+}
+
+// The pin the running server printed at start: its local log, or (over SSH) the journal of
+// the unit's current run, waiting up to ~5 s for the line. "" when TLS is off or unknown.
+fn door_server_pin(arena: *mem.Arena, base_dir: str, props: *const json.Value, spec: *const svc.ServiceSpec) str {
+  if !door_server_tls(arena, props) { return "" }
+  if spec.host.len == 0 {
+    empty_b: []u8
+    for _ in 0..20 {
+      log := fs.read_all(arena, svc.local_log_path(arena, base_dir, spec.unit_name), 1 * mem.MiB) catch empty_b
+      p := pin_from_log(log)
+      if p.len > 0 { return strings.clone(arena, p) }
+      time.sleep(250 * time.Millisecond)
+    }
+    return ""
+  }
+  q_unit := svc.sh_quote(arena, spec.unit_name)
+  cmd := strings.format(
+    arena,
+    "I=$(systemctl show -p InvocationID --value -- {} 2>/dev/null || true)\nfor _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ -n \"$I\" ]; then L=$(journalctl _SYSTEMD_INVOCATION_ID=\"$I\" -o cat --no-pager 2>/dev/null | grep -F 'DOOR_PIN): ' | tail -n 1); if [ -n \"$L\" ]; then printf '%s\\n' \"$L\"; exit 0; fi; fi; sleep 0.25; done\nexit 0\n",
+    q_unit,
+  )
+  empty: []u8
+  ssh_bin: str = process.find_executable(arena, "ssh") catch empty
+  if ssh_bin.len == 0 { ssh_bin = "/usr/bin/ssh" }
+  cap := svc.ssh_capture(arena, ssh_bin, spec.host, spec.user, spec.ssh_port, spec.key, true, cmd, true) catch { return "" }
+  return pin_from_log(cap.output)
+}
+
+// door.server's outputs (without braces): addresses, ports, TLS and the certificate pin.
+fn door_server_outputs(arena: *mem.Arena, base_dir: str, props: *const json.Value, spec: *const svc.ServiceSpec, mode: str) str {
+  ah := door_server_addr_host(arena, props)
+  port := svc.prop_str(arena, props, "port", "9200")
+  tport := svc.prop_str(arena, props, "tunnel_port", "9202")
+  cport := svc.prop_str(arena, props, "connector_port", "9203")
+  tls_on := door_server_tls(arena, props)
+  scheme := "http"
+  tls_s := "false"
+  if tls_on {
+    scheme = "https"
+    tls_s = "true"
+  }
+  addr := strings.format(arena, "{}://{}:{}", scheme, ah, port)
+  connector_addr: str = ""
+  if !bytes.equal(cport, "0") { connector_addr = strings.format(arena, "{}:{}", ah, cport) }
+  return strings.format(
+    arena,
+    "\"addr\":{},\"ui_url\":{},\"tunnel_port\":{},\"host\":{},\"port\":{},\"connector_port\":{},\"connector_addr\":{},\"tls\":{},\"tls_pin\":{},\"mode\":{},\"unit\":{}",
+    json.write_string(arena, addr),
+    json.write_string(arena, strings.format(arena, "{}/ui", addr)),
+    json.write_string(arena, tport),
+    json.write_string(arena, ah),
+    json.write_string(arena, port),
+    json.write_string(arena, cport),
+    json.write_string(arena, connector_addr),
+    tls_s,
+    json.write_string(arena, door_server_pin(arena, base_dir, props, spec)),
+    json.write_string(arena, mode),
+    json.write_string(arena, spec.unit_name),
+  )
+}

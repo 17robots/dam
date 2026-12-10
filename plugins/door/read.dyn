@@ -1,0 +1,165 @@
+// POST /read: each door.* resource against the gateway, with drift judged against the
+// props dam last applied.
+
+use "core/bytes"
+use "core/io"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/net/http/evented"
+use svc "../service_host"
+
+/// would report a change made in the stack (roles, via) as drift on the gateway; the engine
+/// diffs desired against applied itself and plans that as an update.
+pub fn read_baseline(parsed: *const json.Value) *const json.Value {
+  applied := json.object_get(parsed, "applied_props")
+  if json.is_object(applied) { return applied }
+  return json.object_get(parsed, "props")
+}
+
+/// "" when a door.connector on the gateway (`c`) still holds the client props in `baseline`
+/// (read_baseline), else what differs. Props `baseline` does not set are not checked.
+pub fn connector_read_drift(arena: *mem.Arena, baseline: *const json.Value, c: *const json.Value) str {
+  csp := connector_client_spec(arena, baseline)
+  if csp.error.len > 0 { return "" }
+  return connector_client_drift(arena, &csp, c)
+}
+
+/// Whether a door.target's `via` on the gateway (`have_via`) differs from `baseline`'s.
+pub fn target_via_drifted(arena: *mem.Arena, baseline: *const json.Value, have_via: str) bool {
+  return !bytes.equal(via_csv(arena, baseline), have_via)
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
+  props := json.object_get(parsed, "props")
+  baseline := read_baseline(parsed)
+
+  if bytes.equal(kind, "door.server") {
+    spec := build_door_server_spec(arena, base_dir, props)
+    aspec := spec
+    ap: *const svc.ServiceSpec = nil
+    applied := svc.applied_props(parsed)
+    if applied != nil {
+      aspec = build_door_server_spec(arena, base_dir, applied)
+      ap = &aspec
+    }
+    rr := svc.read_service_since(arena, &spec, ap, pid)
+    if !rr.exists {
+      try send_json(res, 200, exists_false(arena, pid))
+      return
+    }
+    drifted_s: str = "false"
+    if rr.drifted { drifted_s = "true" }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{{}}}}}", drifted_s, json.write_string(arena, pid), door_server_outputs(arena, base_dir, props, &spec, rr.mode)))
+    return
+  }
+
+  if bytes.equal(kind, "door.target") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    name := svc.prop_str(arena, props, "name", pid)
+    r := door_http(arena, &cl, "GET", "/v1/targets", "")
+    if !r.ok {
+      if gateway_down(&r) {
+        // Drift, so the apply re-asserts the target once its door.server is back up.
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), target_outputs(arena, name, svc.prop_str(arena, props, "protocol", "tcp"), svc.prop_str(arena, props, "address", ""), via_csv(arena, props), cl.server)))
+        return
+      }
+      // A 401/403/5xx or a failed TLS check is an error, never "the target is gone".
+      if r.reached && r.status == 404 {
+        try send_json(res, 200, exists_false(arena, pid))
+        return
+      }
+      try send_json(res, 502, json_err(arena, resp_error(arena, &r)))
+      return
+    }
+    t := find_named(arena, r.body, "targets", name)
+    if t == nil {
+      try send_json(res, 200, exists_false(arena, pid))
+      return
+    }
+    have_via := json.get<str>(t, "via") catch ""
+    // A target whose `via` changed on the gateway (lost: it would be dialed by the gateway
+    // itself) is drift; a `via` changed in the stack is an update the plan shows.
+    drifted := target_via_drifted(arena, baseline, have_via)
+    ds := "false"
+    if drifted { ds = "true" }
+    proto := json.get<str>(t, "protocol") catch ""
+    addr := json.get<str>(t, "address") catch ""
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{{}}}}}", ds, json.write_string(arena, name), target_outputs(arena, name, proto, addr, have_via, cl.server)))
+    return
+  }
+
+  if bytes.equal(kind, "door.connector") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    name := svc.prop_str(arena, props, "name", pid)
+    lk := lookup_connector(arena, &cl, name)
+    if lk.down {
+      // Drift, so the apply checks the connector again once its door.server is back up
+      // (an update keeps the token dam stored; a revoked connector gets a new one).
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, name), connector_outputs(arena, name, cl.server, nil)))
+      return
+    }
+    if lk.err.len > 0 {
+      try send_json(res, 502, json_err(arena, lk.err))
+      return
+    }
+    // Revoked, or never given a token: dam's token no longer works, so create a new one.
+    if !connector_live(lk.entry) {
+      try send_json(res, 200, exists_false(arena, pid))
+      return
+    }
+    // roles / max_client_sessions changed on the gateway (door connector roles, door.dcf)
+    // since dam applied them are drift; props that were not set are not checked. A change to
+    // them in the stack is not: the plan shows it as an update (`~ roles: ...`).
+    ds := "false"
+    if connector_read_drift(arena, baseline, lk.entry).len > 0 { ds = "true" }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{{}}}}}", ds, json.write_string(arena, name), connector_outputs(arena, name, cl.server, lk.entry)))
+    return
+  }
+
+  if bytes.equal(kind, "door.token") {
+    cl := door_client(arena, base_dir, props)
+    if cl.error.len > 0 {
+      try send_json(res, 400, json_err(arena, cl.error))
+      return
+    }
+    sp := token_spec(arena, props, json.get<str>(parsed, "address") catch "")
+    lk := lookup_token(arena, &cl, pid)
+    if lk.down {
+      // Drift, so the apply checks the token again once its door.server is back up
+      // (an update keeps the token dam stored when it still works).
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":true,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, pid), token_outputs(arena, pid, cl.server, &sp, nil)))
+      return
+    }
+    if lk.err.len > 0 {
+      try send_json(res, 502, json_err(arena, lk.err))
+      return
+    }
+    // Revoked, expired or gone: dam's token no longer works, so a new one is minted.
+    if !token_live(lk.entry, now_secs()) {
+      try send_json(res, 200, exists_false(arena, pid))
+      return
+    }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{{}}}}}", json.write_string(arena, pid), token_outputs(arena, pid, cl.server, &sp, lk.entry)))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}

@@ -1,0 +1,200 @@
+// `dam project validate`, `graph`, `policy` and `cost`: the checks that take
+// the stack references from each stack's `mock_outputs` and read no state.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use core "../core"
+
+fn project_validate(arena: *mem.Arena, args: [][]const u8) i32 {
+  ctx := ProjCtx{}
+  rc := project_load(arena, args, "", &ctx)
+  if rc != 0 { return rc }
+  failed := 0
+  for i in project_run_list(arena, &ctx, false) {
+    project_header(&ctx, i, "validate")
+    r := project_refs(arena, &ctx, i, RefsMock)
+    project_use_refs(&r, RefsMock)
+    one: []str
+    if cmd_validate(arena, project_stack_args(arena, &ctx, i, false, one)) != 0 { failed += 1 }
+    project_clear_refs()
+  }
+  if failed > 0 {
+    console.eprintln("project '{}': {} stack(s) invalid", ctx.project.name, failed)
+    return 1
+  }
+  console.println("valid: project '{}' ({} stack(s); order: {})", ctx.project.name, ctx.project.stacks.len, project_order_text(arena, &ctx))
+  return 0
+}
+
+fn project_order_text(arena: *mem.Arena, ctx: *const ProjCtx) str {
+  b := strings.Builder{ arena: arena }
+  for k in 0..ctx.order.order.len {
+    i := ctx.order.order[k]
+    if k > 0 { strings.push(&b, ", ") }
+    strings.push(&b, ctx.project.stacks[i].key)
+    if !ctx.enabled[i] { strings.push(&b, " (disabled)") }
+  }
+  return strings.bytes(&b)
+}
+
+fn project_graph(arena: *mem.Arena, args: [][]const u8) i32 {
+  ctx := ProjCtx{}
+  rc := project_load(arena, args, "", &ctx)
+  if rc != 0 { return rc }
+  p := &ctx.project
+  if has_flag(args, "--dot") {
+    console.println("digraph \"{}\" {{", p.name)
+    for i in ctx.order.order {
+      console.println("  \"{}\";", p.stacks[i].key)
+      for j in ctx.order.deps[i] { console.println("  \"{}\" -> \"{}\";", p.stacks[j].key, p.stacks[i].key) }
+    }
+    console.println("}}")
+    return 0
+  }
+  console.println("project {} ({})", p.name, p.path)
+  for i in ctx.order.order {
+    line := strings.Builder{ arena: arena }
+    strings.push(&line, strings.format(arena, "  {} ({})", p.stacks[i].key, p.stacks[i].path))
+    if !ctx.enabled[i] { strings.push(&line, strings.format(arena, " [{}]", project_disabled_why(arena, &ctx, i))) }
+    console.println("{}", strings.bytes(&line))
+    for j in ctx.order.deps[i] {
+      reads := strings.Builder{ arena: arena }
+      for r in ctx.refs[i] {
+        sr := core.split_stack_ref(r)
+        if !bytes.equal(sr.stack, p.stacks[j].key) { continue }
+        if strings.bytes(&reads).len > 0 { strings.push(&reads, ", ") }
+        strings.push(&reads, sr.output)
+      }
+      if strings.bytes(&reads).len > 0 {
+        console.println("    after {}: reads {}", p.stacks[j].key, strings.bytes(&reads))
+      } else {
+        console.println("    after {}", p.stacks[j].key)
+      }
+    }
+  }
+  return 0
+}
+
+fn project_policy(arena: *mem.Arena, args: [][]const u8) i32 {
+  ctx := ProjCtx{}
+  rc := project_load(arena, args, "", &ctx)
+  if rc != 0 { return rc }
+  if ctx.project.policy.len == 0 && collect_policy_files(arena, args).len == 0 {
+    console.eprintln("error: project '{}' has no policy files (policy = [...]) and no --policy was given", ctx.project.name)
+    return 2
+  }
+  worst: i32 = 0
+  for i in project_run_list(arena, &ctx, false) {
+    project_header(&ctx, i, "policy check")
+    r := project_refs(arena, &ctx, i, RefsMock)
+    project_use_refs(&r, RefsMock)
+    a := array.make_in<[]const u8>(arena)
+    array.push(&a, "check")
+    one: []str
+    for x in project_stack_args(arena, &ctx, i, true, one) { array.push(&a, x) }
+    rc2 := cmd_policy(arena, a.items)
+    project_clear_refs()
+    if rc2 == 1 || (rc2 != 0 && worst == 0) { worst = rc2 }
+  }
+  return worst
+}
+
+fn project_cost_cmd(arena: *mem.Arena, args: [][]const u8) i32 {
+  ctx := ProjCtx{}
+  rc := project_load(arena, args, "", &ctx)
+  if rc != 0 { return rc }
+  return project_cost(arena, &ctx, false)
+}
+
+// The cost gate over the selected enabled stacks (`all`: every enabled stack,
+// the gate plan and apply run first), with the stack references from
+// `mock_outputs` (prices never depend on IDs).
+fn project_cost(arena: *mem.Arena, ctx: *const ProjCtx, all: bool) i32 {
+  p := &ctx.project
+  prices := find_flag(ctx.args, "--prices", p.prices)
+  if prices.len == 0 {
+    console.eprintln("error: project '{}' has no cost block (cost {{ prices = ..., approved = ... }}) and no --prices was given", p.name)
+    return 2
+  }
+  a := array.make_in<[]const u8>(arena)
+  notes := array.make_borrowing<core.StackRefNote>(arena)
+  priced := array.make_in<str>(arena)
+  skipped := array.make_in<str>(arena)
+  for i in ctx.order.order {
+    if !all && !ctx.selected[i] { continue }
+    if !ctx.enabled[i] {
+      array.push(&skipped, ctx.project.stacks[i].key)
+      continue
+    }
+    array.push(&a, p.stacks[i].file)
+    array.push(&priced, p.stacks[i].key)
+    r := project_refs(arena, ctx, i, RefsMock)
+    for nt in r.notes { array.push(&notes, nt) }
+  }
+  if priced.items.len == 0 {
+    console.eprintln("error: no enabled stack to price")
+    return 1
+  }
+  array.push(&a, "--prices")
+  array.push(&a, prices)
+  ceilings := collect_repeated_flag(arena, ctx.args, "--ceiling")
+  approved := find_flag(ctx.args, "--approved", "")
+  if approved.len == 0 && ceilings.len == 0 { approved = p.approved }
+  if approved.len > 0 {
+    array.push(&a, "--approved")
+    array.push(&a, approved)
+  }
+  // The phase: --phase, else the project's cost.phase (for the approved file
+  // it names; another --approved file is read at its top level).
+  phase := find_flag(ctx.args, "--phase", "")
+  if has_flag(ctx.args, "--phase") {
+    array.push(&a, "--phase")
+    array.push(&a, phase)
+  } else if p.phase.len > 0 && ceilings.len == 0 && bytes.equal(approved, p.approved) {
+    array.push(&a, "--phase")
+    array.push(&a, p.phase)
+  }
+  for c in ceilings {
+    array.push(&a, "--ceiling")
+    array.push(&a, c)
+  }
+  // --max-ceiling can lower the project's max_ceiling for a run, never raise it.
+  maxc := p.max_ceiling
+  cli_max := find_flag(ctx.args, "--max-ceiling", "")
+  if cli_max.len > 0 {
+    a_c: i64 = 0
+    b_c: i64 = 0
+    if maxc.len == 0 || !core.parse_money_text(core.trim_ascii(cli_max), &a_c) || !core.parse_money_text(maxc, &b_c) || a_c < b_c { maxc = cli_max }
+  }
+  if maxc.len > 0 {
+    array.push(&a, "--max-ceiling")
+    array.push(&a, maxc)
+  }
+  for f in ctx.vars_files {
+    array.push(&a, "--vars-file")
+    array.push(&a, f)
+  }
+  // Each stack's --var values, scoped to it by name (dam cost --var STACK:k=v).
+  for i in ctx.order.order {
+    if (!all && !ctx.selected[i]) || !ctx.enabled[i] { continue }
+    for v in ctx.stack_vars[i] {
+      array.push(&a, "--var")
+      array.push(&a, strings.format(arena, "{}:{}={}", ctx.specs[i].name, v.key, v.value))
+    }
+  }
+  if has_flag(ctx.args, "--json") { array.push(&a, "--json") }
+  if !has_flag(ctx.args, "--json") {
+    line := strings.format(arena, "==> cost gate: {}", strings.join(arena, priced.items, ", "))
+    if skipped.items.len > 0 { line = strings.format(arena, "{} (not priced, disabled: {})", line, strings.join(arena, skipped.items, ", ")) }
+    console.println("{}", line)
+    if maxc.len > 0 { console.println("    hard ceiling {} (cost.max_ceiling, or a lower --max-ceiling)", maxc) }
+  }
+  g_project_vars = ProjectVarsOverlay{ base: core.project_mock_table(arena, p) }
+  core.set_stack_ref_notes(notes.items)
+  rc := cmd_cost(arena, a.items)
+  project_clear_refs()
+  return rc
+}

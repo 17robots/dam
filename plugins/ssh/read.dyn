@@ -1,0 +1,227 @@
+// POST /read: whether each ssh.* resource still exists on its host, and whether it drifted.
+
+use "core/bytes"
+use "core/io"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/net/http/evented"
+use svc "../service_host"
+
+fn read_missing(arena: *mem.Arena, pid: str) str {
+  return strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid))
+}
+
+fn read_untracked(arena: *mem.Arena, pid: str) str {
+  return strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid))
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  base_dir := json.get<str>(parsed, "base_dir") catch ""
+  props := json.object_get(parsed, "props")
+  // What the live host is compared with for drift: the props dam last applied (`applied_props`,
+  // dam 0.24.1+), else the desired ones. A change in the stack is then an update the plan
+  // diffs, not drift. Where and how to connect always come from the desired props.
+  baseline := props
+  applied := svc.applied_props(parsed)
+  if applied != nil { baseline = applied }
+  host := json_str_or_int(arena, props, "host", "")
+  user := json_str_or_int(arena, props, "user", "")
+  port := json_str_or_int(arena, props, "port", "")
+  key := json_str_or_int(arena, props, "key", "")
+  root := wants_root(kind, json_str_or_int(arena, props, "sudo", ""))
+  if host.len > 0 {
+    conn_err := check_conn(arena, host, user, port, key)
+    if conn_err.len > 0 {
+      try send_invalid(res, arena, kind, conn_err)
+      return
+    }
+  }
+
+  if bytes.equal(kind, "ssh.exec") {
+    read_cmd := json_str_or_int(arena, props, "read_cmd", "")
+    if read_cmd.len == 0 || host.len == 0 {
+      try send_json(res, 200, read_untracked(arena, pid))
+      return
+    }
+    cap := run_ssh_user_cmd(arena, app.ssh_bin, host, user, port, key, root, read_cmd) catch {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    if cap.exit.finished && cap.exit.code == 0 {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"stdout\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, trim_ascii(cap.output))))
+      return
+    }
+    try send_json(res, 200, read_missing(arena, pid))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.file") {
+    path := json_str_or_int(arena, props, "path", "")
+    if host.len == 0 || path.len == 0 {
+      try send_json(res, 200, read_untracked(arena, pid))
+      return
+    }
+    fp := plan_file(arena, path, json_str_or_int(arena, props, "mode", "0644"))
+    if fp.error.len > 0 {
+      try send_invalid(res, arena, kind, fp.error)
+      return
+    }
+    want := sha256_hex(arena, resolve_file_content(arena, base_dir, baseline))
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, file_hash_script(arena, &fp)) catch {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    got := trim_ascii(cap.output)
+    dstr: str = "false"
+    if !bytes.equal(got, want) { dstr = "true" }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"path\":{},\"sha256\":{}}}}}", dstr, json.write_string(arena, pid), json.write_string(arena, path), json.write_string(arena, got)))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.systemd_unit") {
+    if host.len == 0 {
+      try send_json(res, 200, read_untracked(arena, pid))
+      return
+    }
+    up := plan_systemd_unit(arena, props, pid)
+    if up.error.len > 0 {
+      try send_invalid(res, arena, kind, up.error)
+      return
+    }
+    want := unit_want_hashes(arena, up.unit_src, up.env_src)
+    if applied != nil {
+      aup := plan_systemd_unit(arena, applied, pid)
+      if aup.error.len == 0 && bytes.equal(aup.name, up.name) { want = unit_want_hashes(arena, aup.unit_src, aup.env_src) }
+    }
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, unit_hash_script(arena, up.name)) catch {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    got := trim_ascii(cap.output)
+    unit_hash := got[..find_byte(got, '\n')]
+    dstr: str = "false"
+    if !bytes.equal(got, want) { dstr = "true" }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"unit\":{},\"active\":true,\"sha256\":{}}}}}", dstr, json.write_string(arena, pid), json.write_string(arena, up.name), json.write_string(arena, unit_hash)))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.nftables_edge") {
+    if host.len == 0 {
+      try send_json(res, 200, read_untracked(arena, pid))
+      return
+    }
+    np := plan_nftables(arena, props, "eth0.10", "eth0.20")
+    if np.error.len > 0 {
+      try send_invalid(res, arena, kind, np.error)
+      return
+    }
+    want := sha256_hex(arena, np.src)
+    if applied != nil {
+      anp := plan_nftables(arena, applied, "eth0.10", "eth0.20")
+      if anp.error.len == 0 { want = sha256_hex(arena, anp.src) }
+    }
+    check := "F=/etc/nftables.d/homelab-edge.nft\n[ -f \"$F\" ] || exit 1\nsha256sum < \"$F\" | awk '{print $1}'\n"
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, check) catch {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    got := trim_ascii(cap.output)
+    dstr: str = "false"
+    if !bytes.equal(got, want) { dstr = "true" }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"sha256\":{}}}}}", dstr, json.write_string(arena, pid), json.write_string(arena, got)))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.nfs_export") {
+    if host.len == 0 {
+      try send_json(res, 200, read_untracked(arena, pid))
+      return
+    }
+    np := plan_nfs_export(
+      arena,
+      json_str_or_int(arena, props, "name", pid),
+      json_str_or_int(arena, props, "path", ""),
+      json_str_or_int(arena, props, "allowed_cidr", "10.20.0.0/24"),
+      json_str_or_int(arena, props, "options", DefaultNfsOptions),
+    )
+    if np.error.len > 0 {
+      try send_invalid(res, arena, kind, np.error)
+      return
+    }
+    want := sha256_hex(arena, np.src)
+    if applied != nil {
+      anp := plan_nfs_export(
+        arena,
+        json_str_or_int(arena, applied, "name", pid),
+        json_str_or_int(arena, applied, "path", ""),
+        json_str_or_int(arena, applied, "allowed_cidr", "10.20.0.0/24"),
+        json_str_or_int(arena, applied, "options", DefaultNfsOptions),
+      )
+      if anp.error.len == 0 && bytes.equal(anp.name, np.name) { want = sha256_hex(arena, anp.src) }
+    }
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, nfs_hash_script(arena, np.name)) catch {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    got := trim_ascii(cap.output)
+    dstr: str = "false"
+    if !bytes.equal(got, want) { dstr = "true" }
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"path\":{},\"allowed_cidr\":{},\"sha256\":{}}}}}", dstr, json.write_string(arena, pid), json.write_string(arena, np.path), json.write_string(arena, np.cidr), json.write_string(arena, got)))
+    return
+  }
+
+  if bytes.equal(kind, "ssh.desk_agent") {
+    name := agent_name(arena, props, pid)
+    if host.len == 0 || name.len == 0 {
+      try send_json(res, 200, read_untracked(arena, pid))
+      return
+    }
+    unit := agent_unit(arena, name)
+    if unit.len == 0 {
+      try send_invalid(res, arena, kind, svc.invalid(arena, "props.name", OneLineRule))
+      return
+    }
+    cap := run_ssh(arena, app.ssh_bin, host, user, port, key, root, agent_check_script(arena, unit)) catch {
+      try send_json(res, 200, read_missing(arena, pid))
+      return
+    }
+    if cap.exit.finished && cap.exit.code == 0 {
+      // A unit from dam <= 0.19.x (token inline), or a token still passed as --token where
+      // desk_version now reads DESK_TOKEN (or the reverse), is drift once; the update
+      // rewrites the unit and environment file.
+      dstr: str = "false"
+      if agent_drifted(cap.output, agent_secrets_via_env(arena, baseline)) { dstr = "true" }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"name\":{},\"host\":{},\"running\":true}}}}", dstr, json.write_string(arena, pid), json.write_string(arena, name), json.write_string(arena, host)))
+      return
+    }
+    try send_json(res, 200, read_missing(arena, pid))
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}

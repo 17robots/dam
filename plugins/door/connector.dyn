@@ -1,0 +1,286 @@
+// door.target and door.connector: their outputs, gateway lookups and the connector's
+// client-tunnel props (roles, max_client_sessions).
+
+use "core/bytes"
+use "core/crypto/sha256"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use svc "../service_host"
+
+// --- door.target ---
+
+fn compile_roles_csv(arena: *mem.Arena, props: *const json.Value) str {
+  items := svc.prop_str_list(arena, props, "allowed_roles")
+  if items.len == 0 { return "admin" }
+  return json_list_csv(arena, items)
+}
+
+// The target named `name` in a GET /v1/targets body, or nil.
+fn find_named(arena: *mem.Arena, body: str, list_key: str, name: str) *const json.Value {
+  parsed := json.parse(arena, body) catch { return nil }
+  list := json.object_get(parsed, list_key)
+  if list == nil || !json.is_array(list) { return nil }
+  it := list.first
+  for it != nil {
+    n := json.get<str>(it, "name") catch ""
+    if bytes.equal(n, name) { return it }
+    it = it.next
+  }
+  return nil
+}
+
+fn target_outputs(arena: *mem.Arena, name: str, proto: str, addr: str, via: str, srv: str) str {
+  return strings.format(
+    arena,
+    "\"name\":{},\"protocol\":{},\"address\":{},\"via\":{},\"server\":{}",
+    json.write_string(arena, name),
+    json.write_string(arena, proto),
+    json.write_string(arena, addr),
+    json.write_string(arena, via),
+    json.write_string(arena, srv),
+  )
+}
+
+// --- door.connector ---
+
+fn connector_outputs(arena: *mem.Arena, name: str, srv: str, c: *const json.Value) str {
+  status: str = "unknown"
+  connected := false
+  last_seen: i64 = 0
+  version: str = ""
+  remote: str = ""
+  roles: str = ""
+  max_sessions: i64 = 0
+  if c != nil {
+    status = json.get<str>(c, "status") catch "unknown"
+    connected = json.get<bool>(c, "connected") catch false
+    last_seen = json.get<i64>(c, "last_seen") catch 0
+    version = json.get<str>(c, "version") catch ""
+    remote = json.get<str>(c, "remote_addr") catch ""
+    roles = json.get<str>(c, "roles") catch ""
+    max_sessions = connector_max_sessions(c)
+  }
+  cs := "false"
+  if connected { cs = "true" }
+  return strings.format(
+    arena,
+    "\"name\":{},\"server\":{},\"status\":{},\"connected\":{},\"last_seen\":{},\"version\":{},\"remote_addr\":{},\"roles\":{},\"max_client_sessions\":{}",
+    json.write_string(arena, name),
+    json.write_string(arena, srv),
+    json.write_string(arena, status),
+    cs,
+    last_seen,
+    json.write_string(arena, version),
+    json.write_string(arena, remote),
+    json.write_string(arena, roles),
+    max_sessions,
+  )
+}
+
+// GET /v1/connectors, and the entry for `name` (nil when absent). `err` is set when the
+// gateway could not be asked.
+struct ConnectorLookup {
+  entry: *const json.Value,
+  err: str,
+  // The gateway did not answer at all (see gateway_down).
+  down: bool,
+}
+
+fn lookup_connector(arena: *mem.Arena, cl: *const DoorClient, name: str) ConnectorLookup {
+  r := door_http(arena, cl, "GET", "/v1/connectors", "")
+  if !r.ok {
+    if gateway_down(&r) { return ConnectorLookup{ err: r.error, down: true } }
+    if r.reached && r.status == 404 {
+      return ConnectorLookup{ err: strings.format(arena, "door.connector needs door {} or newer on the gateway, and the door server at {} has no connectors API (upgrade it)", ConnectorsSince, cl.server) }
+    }
+    return ConnectorLookup{ err: resp_error(arena, &r) }
+  }
+  return ConnectorLookup{ entry: find_named(arena, r.body, "connectors", name) }
+}
+
+// A connector whose token works: listed, not revoked, with a token.
+fn connector_live(c: *const json.Value) bool {
+  if c == nil { return false }
+  revoked := json.get<bool>(c, "revoked") catch false
+  has_tok := json.get<bool>(c, "has_token") catch false
+  return has_tok && !revoked
+}
+
+// --- door.connector client tunnels (door 0.6.0+) ---
+
+// The client-tunnel props of a door.connector. An absent prop is left alone on the gateway
+// (door.dcf may set it), so a stack without them works against any door.
+pub struct ConnectorClientSpec {
+  // props.roles is set (`[]` included): dam manages the connector's roles.
+  has_roles: bool,
+  roles: []str,
+  // props.max_client_sessions, or 0 when unset.
+  max_sessions: i64,
+  error: str,
+}
+
+// Whether `r` is a role door gives a connector: 1-64 printable characters without spaces or
+// commas, and not the catch-all `admin` or `*` (door refuses those for connectors).
+fn connector_role_error(arena: *mem.Arena, r: str) str {
+  if bytes.equal(r, "admin") || bytes.equal(r, "*") {
+    return strings.format(arena, "door.connector: props.roles cannot hold '{}' (door refuses it for a connector); grant a role that the targets list in allowed_roles", r)
+  }
+  if r.len == 0 || r.len > 64 { return "door.connector: each of props.roles must be a role name of 1 to 64 characters" }
+  for c in r {
+    if c == ',' || c < 33 || c > 126 {
+      return strings.format(arena, "door.connector: role '{}' in props.roles contains a space, comma or control character", r)
+    }
+  }
+  return ""
+}
+
+/// Validates door.connector's `roles` and `max_client_sessions` props.
+pub fn connector_client_spec(arena: *mem.Arena, props: *const json.Value) ConnectorClientSpec {
+  sp := ConnectorClientSpec{}
+  rv := json.object_get(props, "roles")
+  if !json.is_missing(rv) && !json.is_null(rv) {
+    if !json.is_array(rv) {
+      sp.error = "door.connector: props.roles must be a list of role names (e.g. roles = [\"siem-shipper\"]; [] removes every role)"
+      return sp
+    }
+    sp.has_roles = true
+    out := array.make_in<str>(arena)
+    it := rv.first
+    for it != nil {
+      if !json.is_string(it) {
+        sp.error = "door.connector: each of props.roles must be a string"
+        return sp
+      }
+      r := svc.trim_ascii(it.text)
+      e := connector_role_error(arena, r)
+      if e.len > 0 {
+        sp.error = e
+        return sp
+      }
+      array.push(&out, r)
+      it = it.next
+    }
+    sp.roles = out.items
+  }
+  mv := json.object_get(props, "max_client_sessions")
+  if !json.is_missing(mv) && !json.is_null(mv) {
+    n := parse.value<i64>(svc.trim_ascii(svc.prop_str(arena, props, "max_client_sessions", ""))) catch 0
+    if n < 1 || n > DoorMaxClientSessions {
+      sp.error = strings.format(arena, "door.connector: props.max_client_sessions must be a whole number from 1 to {}", DoorMaxClientSessions)
+      return sp
+    }
+    sp.max_sessions = n
+  }
+  return sp
+}
+
+/// Whether the props need a gateway with client tunnels. `roles = []` does not: a gateway
+/// without client tunnels gives no connector a role.
+pub fn needs_client_tunnels(sp: *const ConnectorClientSpec) bool {
+  return (sp.has_roles && sp.roles.len > 0) || sp.max_sessions > 0
+}
+
+/// The JSON list body for door's `roles` fields.
+pub fn roles_json(arena: *mem.Arena, roles: []const str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "[")
+  for i in 0..roles.len {
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, json.write_string(arena, roles[i]))
+  }
+  strings.push(&b, "]")
+  return strings.bytes(&b)
+}
+
+fn csv_has(csv: str, want: str) bool {
+  pos: usize = 0
+  for pos < csv.len {
+    e := pos
+    for e < csv.len && csv[e] != ',' { e += 1 }
+    if bytes.equal(svc.trim_ascii(csv[pos..e]), want) { return true }
+    pos = e + 1
+  }
+  return false
+}
+
+/// Whether door's comma-separated `have` holds the same roles as `want`, in any order.
+pub fn roles_match(have: str, want: []const str) bool {
+  for w in want {
+    if !csv_has(have, w) { return false }
+  }
+  pos: usize = 0
+  for pos < have.len {
+    e := pos
+    for e < have.len && have[e] != ',' { e += 1 }
+    h := svc.trim_ascii(have[pos..e])
+    if h.len > 0 {
+      found := false
+      for w in want {
+        if bytes.equal(w, h) { found = true }
+      }
+      if !found { return false }
+    }
+    pos = e + 1
+  }
+  return true
+}
+
+// The connector's max_client_sessions as a GET /v1/connectors entry reports it; 0 when the
+// gateway does not report it (older than door 0.6.0).
+fn connector_max_sessions(c: *const json.Value) i64 {
+  if c == nil { return 0 }
+  return json.get<i64>(c, "max_client_sessions") catch 0
+}
+
+/// "" when the connector on the gateway (`c`, nil when not created yet) matches the client
+/// props, else what differs. A connector created over door's API gets door's default limit.
+pub fn connector_client_drift(arena: *mem.Arena, sp: *const ConnectorClientSpec, c: *const json.Value) str {
+  if sp.has_roles {
+    have: str = ""
+    if c != nil { have = json.get<str>(c, "roles") catch "" }
+    if !roles_match(have, sp.roles) { return strings.format(arena, "roles '{}' on the gateway", have) }
+  }
+  if sp.max_sessions > 0 {
+    have := DoorDefaultClientSessions
+    if c != nil { have = connector_max_sessions(c) }
+    if have != sp.max_sessions { return strings.format(arena, "max_client_sessions {} on the gateway", have) }
+  }
+  return ""
+}
+
+/// The error when a connector's max_client_sessions on the gateway is not the declared one:
+/// door sets it only from door.dcf, never over its API, so dam cannot change it.
+pub fn max_sessions_error(arena: *mem.Arena, name: str, want: i64, have: i64) str {
+  return strings.format(
+    arena,
+    "door.connector '{}': props.max_client_sessions is {} but the gateway has {}, and door sets it only from door.dcf, not over its API; declare it in the gateway's config (connectors {{ \"{}\" {{ max_client_sessions = {} }} }}, door.server's `config`) or change the prop to {}",
+    name,
+    want,
+    have,
+    name,
+    want,
+    have,
+  )
+}
+
+// "" when the gateway serves client tunnels (door 0.6.0+), else why not. Probes
+// POST /v1/connectors/:name/roles with no `roles`: door 0.6.0 refuses the body (400) and
+// changes nothing, an older door has no such route (404).
+fn require_client_tunnels(arena: *mem.Arena, cl: *const DoorClient, name: str) str {
+  r := door_http(arena, cl, "POST", strings.format(arena, "/v1/connectors/{}/roles", name), "{}")
+  if !r.reached { return r.error }
+  if r.status == 400 { return "" }
+  if r.status == 404 {
+    return strings.format(arena, "door.connector props.roles and props.max_client_sessions need door {} or newer on the gateway (client tunnels), and the door server at {} does not have them (upgrade it, or drop the props)", ClientTunnelsSince, cl.server)
+  }
+  return resp_error(arena, &r)
+}
+
+fn sha256_hex_str(arena: *mem.Arena, data: str) str {
+  d: [32]u8
+  _ = sha256.sum(d[..], data)
+  return hex_lower(arena, d[..])
+}

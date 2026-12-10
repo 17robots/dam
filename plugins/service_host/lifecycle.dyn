@@ -1,0 +1,487 @@
+// apply_service, read_service and delete_service: start, check and stop a service, locally
+// (PID and log files under <base_dir>/.dam/services) or over SSH as a systemd unit.
+
+use "core/bytes"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/time"
+
+fn local_svc_dir(arena: *mem.Arena, base_dir: str) str {
+  if base_dir.len > 0 && !bytes.equal(base_dir, ".") {
+    return strings.format(arena, "{}/.dam/services", base_dir)
+  }
+  return ".dam/services"
+}
+
+fn local_pid_file(arena: *mem.Arena, base_dir: str, unit_name: str) str {
+  return strings.format(arena, "{}/{}.pid", local_svc_dir(arena, base_dir), sanitize_ident(arena, unit_name))
+}
+
+fn local_log_file(arena: *mem.Arena, base_dir: str, unit_name: str) str {
+  return strings.format(arena, "{}/{}.log", local_svc_dir(arena, base_dir), sanitize_ident(arena, unit_name))
+}
+
+/// The log file a local-mode service writes (its stdout and stderr since its last start).
+pub fn local_log_path(arena: *mem.Arena, base_dir: str, unit_name: str) str {
+  return local_log_file(arena, base_dir, unit_name)
+}
+
+fn probe_http_health(url: str, accept_503: bool) bool {
+  if url.len == 0 { return true }
+  req_arena := mem.arena_alloc(0)
+  defer mem.arena_release(req_arena)
+  pool := http.ClientPool{ tls_insecure_skip_verify: true, timeout_ns: 2 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [0]http.Header
+  r := http.client_fetch(req_arena, &pool, strings.clone(req_arena, url), "GET", hdrs[..], "", 2) catch {
+    return false
+  }
+  if r.status >= 200 && r.status < 300 { return true }
+  if accept_503 && r.status == 503 { return true }
+  return false
+}
+
+// Whether the PID in `pid_file` runs. The same guard as the remote dam_pid_alive: the file
+// must hold only digits (at most 9) and a PID above 1, so `-1`, `0` or `1` (which `kill -0`
+// would accept for every process, the process group or init) never count as alive.
+fn local_pid_alive(arena: *mem.Arena, pid_file: str) bool {
+  if !fs.exists(pid_file) { return false }
+  cmd := strings.format(arena, "{}dam_pid_alive {}", RemoteHelpersSh, sh_quote(arena, pid_file))
+  no_env: []const str
+  cap := run_local_sh(arena, cmd, false, no_env) catch { return false }
+  return cap.exit.finished && cap.exit.code == 0
+}
+
+// provider_id format: "<mode>|<unit>|<cfg_hash>|<version>|<secrets>" (secrets: "env" or "");
+// returns field n (0-based) or "". Older provider_ids lack the trailing fields.
+pub fn pid_field(pid: str, n: usize) str {
+  idx: usize = 0
+  start: usize = 0
+  for i in 0..pid.len + 1 {
+    if i == pid.len || pid[i] == '|' {
+      if idx == n { return pid[start..i] }
+      idx += 1
+      start = i + 1
+    }
+  }
+  return ""
+}
+
+fn extract_cfg_hash(pid: str) str {
+  return pid_field(pid, 2)
+}
+
+// The release version this service should run: `bin` override and "installed" pin nothing.
+fn desired_version(arena: *mem.Arena, spec: *const ServiceSpec) str {
+  if spec.bin_override.len > 0 { return "" }
+  if spec.host.len == 0 {
+    pref := parse_version_pref(spec.tool_version)
+    if pref.installed { return "" }
+    if pref.pinned.len > 0 { return pref.pinned }
+    latest := lookup_latest_version(arena, spec.tool_repo, spec.tool_bin_name)
+    if latest.len > 0 { return latest }
+    return newest_cached(arena, spec.tool_bin_name)
+  }
+  return resolve_remote_version(arena, spec.tool_repo, spec.tool_bin_name, spec.tool_version)
+}
+
+// provider_id field 4: "env" when the service got its secrets from the environment
+// (secrets_via_env), "" when they were passed as flags (and in provider_ids of older dam).
+fn secrets_mode(via_env: bool) str {
+  if via_env { return "env" }
+  return ""
+}
+
+// Whether a remote service's unit may hold secrets in plain text: dam <= 0.19.x wrote secret
+// flags into ExecStart= and `envs` as Environment= lines of the world-readable (0644) unit,
+// and recorded a provider_id without the secrets field (fewer than 5 fields). Such a service
+// drifts once, whatever its version, so the next apply rewrites the unit (secrets only as
+// ${DAM_SECRET_N} / variables from the 0600 environment file) and records the 5-field id.
+pub fn legacy_secret_unit(spec: *const ServiceSpec, prev_pid: str) bool {
+  if spec.host.len == 0 || prev_pid.len == 0 { return false }
+  bars: usize = 0
+  for c in prev_pid {
+    if c == '|' { bars += 1 }
+  }
+  if bars >= 4 { return false }
+  if spec.secret_args.len > 0 || spec.envs.len > 0 { return true }
+  for a in spec.args {
+    eq := index_of(a, '=')
+    if is_secret_flag(a) || is_secret_flag(a[..eq]) { return true }
+  }
+  return false
+}
+
+// Drift when a known desired version differs from the one recorded at apply time, or when
+// that version moves the secrets between flags and environment (a one-time update after
+// upgrading dam or the tool: the next apply records the new mode), or when the unit was
+// written by a dam that kept secrets in it (legacy_secret_unit). A provider_id without a
+// version field (made by older dam) never drifts on version.
+fn version_drifted(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) bool {
+  if legacy_secret_unit(spec, prev_pid) { return true }
+  want := desired_version(arena, spec)
+  if want.len == 0 { return false }
+  bars: usize = 0
+  for c in prev_pid {
+    if c == '|' { bars += 1 }
+  }
+  if bars >= 3 && !bytes.equal(want, pid_field(prev_pid, 3)) { return true }
+  if spec.secret_args.len == 0 { return false }
+  via_env := secrets_via_env(spec.tool_bin_name, spec.tool_version, want, spec.bin_override)
+  return !bytes.equal(secrets_mode(via_env), pid_field(prev_pid, 4))
+}
+
+// Shell function `dam_stop PID`: TERM the service, and when it leads its own
+// session (local launches use setsid) everything it spawned in that session,
+// e.g. desk agent workloads. Mirrors systemd's KillMode=control-group so a
+// local stop leaves no orphans. Escalates to KILL after ~2s.
+const StopFnSh := "dam_stop() { P=\"$1\"; case \"$P\" in ''|*[!0-9]*) return 0;; esac; [ \"${#P}\" -le 9 ] && [ \"$P\" -gt 1 ] || return 0; S=$(ps -o sid= -p \"$P\" 2>/dev/null | tr -d ' '); G=0; [ \"$S\" = \"$P\" ] && command -v pkill >/dev/null 2>&1 && G=1; kill \"$P\" 2>/dev/null || true; [ $G = 1 ] && pkill -TERM -s \"$P\" 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ $G = 1 ]; then pgrep -s \"$P\" >/dev/null 2>&1 || break; else kill -0 \"$P\" 2>/dev/null || break; fi; sleep 0.1; done; kill -9 \"$P\" 2>/dev/null || true; [ $G = 1 ] && pkill -KILL -s \"$P\" 2>/dev/null; return 0; }; "
+
+pub fn apply_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceApplyResult {
+  unit := sanitize_ident(arena, spec.unit_name)
+  cfg_hash: str = ""
+  if spec.upload_content.len > 0 {
+    cfg_hash = sha256_hex(arena, spec.upload_content)
+  }
+
+  // --- LOCAL MODE ---
+  if spec.host.len == 0 {
+    bin_path := spec.bin_override
+    run_ver: str = ""
+    if bin_path.len == 0 {
+      tb := resolve_tool(arena, spec.tool_repo, spec.tool_bin_name, spec.tool_version)
+      if !tb.ok {
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}': {}", unit, tb.error), mode: "local" }
+      }
+      bin_path = tb.path
+      run_ver = tb.version
+    }
+    if spec.gated_args.len > 0 {
+      // The release that runs: the pinned or resolved one, else what the binary reports
+      // ("installed", a `bin` override, or a "latest" that fell back to an older binary).
+      gver := run_ver
+      if spec.bin_override.len > 0 || gver.len == 0 { gver = local_tool_version(arena, bin_path) }
+      gerr := gate_error(arena, spec, gver)
+      if gerr.len > 0 {
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}': {}", unit, gerr), mode: "local" }
+      }
+    }
+    via_env := secrets_via_env(spec.tool_bin_name, spec.tool_version, run_ver, spec.bin_override)
+    placed := place_secret_args(arena, spec.tool_bin_name, via_env, args_with_gated(arena, spec), spec.envs, spec.secret_args)
+
+    sdir := local_svc_dir(arena, spec.base_dir)
+    fs.make_directory_all(sdir) catch {}
+    for mp in spec.mkdir_paths {
+      if mp.len > 0 {
+        fs.make_directory_all(mp) catch {}
+      }
+    }
+
+    pid_file := local_pid_file(arena, spec.base_dir, unit)
+    log_file := local_log_file(arena, spec.base_dir, unit)
+
+    // The service's environment (envs and, with secrets_via_env, its secrets) is passed to
+    // the launching shell's environment, which the service inherits, never in the script.
+    exec_cmd := build_exec_line(arena, bin_path, placed.args)
+    q_pid := sh_quote(arena, pid_file)
+    q_log := sh_quote(arena, log_file)
+
+    // Stop any previous PID cleanly, then launch detached with setsid (Linux) / nohup (macOS).
+    script := strings.format(
+      arena,
+      "{}if [ -f {} ]; then OP=$(cat {} 2>/dev/null || true); if [ -n \"$OP\" ]; then dam_stop \"$OP\"; fi; rm -f {}; fi; : > {}; if command -v setsid >/dev/null 2>&1; then setsid {} >>{} 2>&1 </dev/null & else nohup {} >>{} 2>&1 </dev/null & fi; echo $! > {}",
+      StopFnSh,
+      q_pid,
+      q_pid,
+      q_pid,
+      q_log,
+      exec_cmd,
+      q_log,
+      exec_cmd,
+      q_log,
+      q_pid,
+    )
+
+    cap := run_local_sh(arena, script, true, placed.envs) catch {
+      return ServiceApplyResult{ ok: false, error: strings.format(arena, "failed to launch local service '{}'", unit), mode: "local" }
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      err := trim_ascii(cap.errors)
+      if err.len == 0 { err = trim_ascii(cap.output) }
+      return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}' failed to start: {}", unit, err), mode: "local" }
+    }
+
+    // Poll health or verify process stays alive
+    if spec.health_url.len > 0 {
+      deadline := time.deadline_after(10 * time.Second)
+      healthy := false
+      for !time.deadline_expired(&deadline) {
+        if probe_http_health(spec.health_url, spec.accept_503) {
+          healthy = true
+          break
+        }
+        if !local_pid_alive(arena, pid_file) { break }
+        time.sleep(100 * time.Millisecond)
+      }
+      if !healthy {
+        empty_b: []u8
+        log_tail := trim_ascii(fs.read_all(arena, log_file, 4096) catch empty_b)
+        if log_tail.len > 0 {
+          return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}' failed health check ({}): {}", unit, spec.health_url, log_tail), mode: "local" }
+        }
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}' did not become healthy at {}", unit, spec.health_url), mode: "local" }
+      }
+    } else {
+      time.sleep(250 * time.Millisecond)
+      if !local_pid_alive(arena, pid_file) {
+        empty_b: []u8
+        log_tail := trim_ascii(fs.read_all(arena, log_file, 4096) catch empty_b)
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "local service '{}' exited immediately: {}", unit, log_tail), mode: "local" }
+      }
+    }
+
+    pid := strings.format(arena, "local|{}|{}|{}|{}", unit, cfg_hash, run_ver, secrets_mode(via_env))
+    return ServiceApplyResult{ ok: true, mode: "local", provider_id: pid, config_sha256: cfg_hash }
+  }
+
+  // --- REMOTE SSH SYSTEMD MODE ---
+  spec_err := check_remote_spec(arena, spec)
+  if spec_err.len > 0 {
+    return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, spec_err), mode: "ssh" }
+  }
+  bin_path := spec.bin_override
+  if bin_path.len == 0 {
+    bin_path = strings.format(arena, "/usr/local/bin/{}", spec.tool_bin_name)
+  }
+
+  install_sn := ""
+  remote_ver: str = ""
+  if spec.bin_override.len == 0 {
+    remote_ver = resolve_remote_version(arena, spec.tool_repo, spec.tool_bin_name, spec.tool_version)
+    pref := parse_version_pref(spec.tool_version)
+    if remote_ver.len == 0 && pref.pinned.len > 0 { remote_ver = pref.pinned }
+    if remote_ver.len > 0 {
+      if !valid_version(remote_ver) {
+        return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, invalid(arena, "props.version", "must be a release version matching ^v?[0-9A-Za-z.+-]+$")), mode: "ssh" }
+      }
+      install_sn = build_install_snippet(arena, spec.tool_repo, remote_ver, spec.tool_bin_name)
+    }
+  }
+
+  mkdir_sn := strings.Builder{ arena: arena }
+  for mp in spec.mkdir_paths {
+    if mp.len > 0 {
+      strings.push(&mkdir_sn, strings.format(arena, "mkdir -p -- {}\n", sh_quote(arena, mp)))
+    }
+  }
+
+  upload_sn := ""
+  if spec.upload_remote_path.len > 0 && spec.upload_content.len > 0 {
+    up_dir := dir_of(spec.upload_remote_path)
+    ub64 := base64.encode(arena, spec.upload_content)
+    q_up := sh_quote(arena, spec.upload_remote_path)
+    if up_dir.len > 0 {
+      upload_sn = strings.format(arena, "mkdir -p -- {}\nprintf '%s' '{}' | base64 -d > {}\n", sh_quote(arena, up_dir), ub64, q_up)
+    } else {
+      upload_sn = strings.format(arena, "printf '%s' '{}' | base64 -d > {}\n", ub64, q_up)
+    }
+  }
+
+  // Secrets go to /etc/dam/env/<unit>.env (0600, root) with all envs — never into the
+  // world-readable unit, `systemctl show`, or ssh's argv (the script travels on stdin). With
+  // secrets_via_env they are plain variables the tool reads, so they are not in its argv
+  // either; otherwise plan_exec references them from ExecStart as ${DAM_SECRET_N}.
+  if spec.gated_args.len > 0 {
+    // A pinned or resolved release is what the host installs; otherwise ask the binary there.
+    gver := remote_ver
+    if spec.bin_override.len > 0 || gver.len == 0 { gver = remote_tool_version(arena, spec, bin_path) }
+    gerr := gate_error(arena, spec, gver)
+    if gerr.len > 0 {
+      return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, gerr), mode: "ssh" }
+    }
+  }
+  via_env := secrets_via_env(spec.tool_bin_name, spec.tool_version, remote_ver, spec.bin_override)
+  placed := place_secret_args(arena, spec.tool_bin_name, via_env, args_with_gated(arena, spec), spec.envs, spec.secret_args)
+  plan := plan_exec(arena, bin_path, placed.args, placed.envs, "props")
+  if plan.error.len > 0 {
+    return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}': {}", unit, plan.error), mode: "ssh" }
+  }
+  env_src := ""
+  env_file := ""
+  if plan.env_entries.len > 0 {
+    env_src = render_env_file(arena, plan.env_entries)
+    env_file = strings.format(arena, "/etc/dam/env/{}.env", unit)
+  }
+  unit_src := render_systemd_unit(arena, unit, spec.description, plan.systemd_line, env_file)
+  unit_b64 := base64.encode(arena, unit_src)
+  q_unit := sh_quote(arena, unit)
+  envf := strings.format(arena, "\"$ED\"/{}", sh_quote(arena, strings.format(arena, "{}.env", unit)))
+  pidf := strings.format(arena, "\"$RD\"/{}", sh_quote(arena, strings.format(arena, "{}.pid", unit)))
+  logf := strings.format(arena, "\"$RD\"/{}", sh_quote(arena, strings.format(arena, "{}.log", unit)))
+  ufile := sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", unit))
+
+  remote_cmd := strings.format(
+    arena,
+    "set -e\n{}{}{}{}dam_dirs\n{}if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '%s' '{}' | base64 -d > {}.tmp && chmod 644 {}.tmp && mv -f {}.tmp {} && systemctl daemon-reload && systemctl enable -- {} && systemctl restart -- {}; else dam_kill_pidfile {}; ( if [ -f {} ]; then set -a; . {}; set +a; fi; exec setsid {} ) >{} 2>&1 </dev/null & echo $! > {}; fi\n",
+    RemoteHelpersSh,
+    install_sn,
+    strings.bytes(&mkdir_sn),
+    upload_sn,
+    write_private_file_sh(arena, envf, env_src),
+    unit_b64,
+    ufile,
+    ufile,
+    ufile,
+    ufile,
+    q_unit,
+    q_unit,
+    pidf,
+    envf,
+    envf,
+    plan.shell_line,
+    logf,
+    pidf,
+  )
+
+  cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, remote_cmd) catch {
+    return ServiceApplyResult{ ok: false, error: strings.format(arena, "failed to provision remote service '{}' on {}", unit, spec.host), mode: "ssh" }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = trim_ascii(cap.output) }
+    return ServiceApplyResult{ ok: false, error: strings.format(arena, "remote service '{}' on {} failed: {}", unit, spec.host, err), mode: "ssh" }
+  }
+
+  pid := strings.format(arena, "ssh:{}|{}|{}|{}|{}", spec.host, unit, cfg_hash, remote_ver, secrets_mode(via_env))
+  return ServiceApplyResult{ ok: true, mode: "ssh", provider_id: pid, config_sha256: cfg_hash }
+}
+
+// Whether the service applied as `prev_pid` differs from `spec`: its uploaded config, its
+// release, or how it gets its secrets.
+fn service_drifted(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) bool {
+  if spec.upload_content.len > 0 && !bytes.equal(sha256_hex(arena, spec.upload_content), extract_cfg_hash(prev_pid)) { return true }
+  return version_drifted(arena, spec, prev_pid)
+}
+
+/// The props dam last applied, from a provider `/read` body (`applied_props`, sent by dam
+/// 0.24.1+), or nil.
+pub fn applied_props(parsed: *const json.Value) *const json.Value {
+  a := json.object_get(parsed, "applied_props")
+  if json.is_object(a) { return a }
+  return nil
+}
+
+/// read_service, with drift judged against `applied` (the spec of the props dam last applied,
+/// see applied_props) instead of `spec` (the desired props): a release or config changed in
+/// the stack is an update the plan diffs, not drift. Whether the service runs is still checked
+/// with `spec`. A nil `applied` (an older dam) judges drift against `spec`.
+pub fn read_service_since(arena: *mem.Arena, spec: *const ServiceSpec, applied: *const ServiceSpec, prev_pid: str) ServiceReadResult {
+  if applied == nil { return read_service_against(arena, spec, spec, prev_pid) }
+  return read_service_against(arena, spec, applied, prev_pid)
+}
+
+pub fn read_service(arena: *mem.Arena, spec: *const ServiceSpec, prev_pid: str) ServiceReadResult {
+  return read_service_against(arena, spec, spec, prev_pid)
+}
+
+// Whether the service of `spec` runs, and whether it drifted from `drift_spec`.
+fn read_service_against(arena: *mem.Arena, spec: *const ServiceSpec, drift_spec: *const ServiceSpec, prev_pid: str) ServiceReadResult {
+  unit := sanitize_ident(arena, spec.unit_name)
+
+  if spec.host.len == 0 {
+    pid_file := local_pid_file(arena, spec.base_dir, unit)
+    alive := local_pid_alive(arena, pid_file)
+    if !alive { return ServiceReadResult{ exists: false, drifted: true, mode: "local" } }
+    if spec.health_url.len > 0 && !probe_http_health(spec.health_url, spec.accept_503) {
+      return ServiceReadResult{ exists: false, drifted: true, mode: "local" }
+    }
+    return ServiceReadResult{ exists: true, drifted: service_drifted(arena, drift_spec, prev_pid), mode: "local" }
+  }
+
+  if check_remote_spec(arena, spec).len > 0 {
+    return ServiceReadResult{ exists: false, drifted: true, mode: "ssh" }
+  }
+  chk := strings.format(
+    arena,
+    "{}dam_paths\nif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl is-active --quiet -- {}; else dam_pid_alive \"$RD\"/{}; fi\n",
+    RemoteHelpersSh,
+    sh_quote(arena, unit),
+    sh_quote(arena, strings.format(arena, "{}.pid", unit)),
+  )
+  cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, chk) catch {
+    return ServiceReadResult{ exists: false, drifted: true, mode: "ssh" }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    return ServiceReadResult{ exists: false, drifted: true, mode: "ssh" }
+  }
+  return ServiceReadResult{ exists: true, drifted: service_drifted(arena, drift_spec, prev_pid), mode: "ssh" }
+}
+
+/// Outcome of delete_service. When !ok, `status` is the HTTP status the provider returns:
+/// 400 for props that fail validation, 502 when the host couldn't be reached or the stop
+/// script failed. Either way the service may still run, so the resource must stay in state.
+pub struct ServiceDeleteResult {
+  ok: bool,
+  status: u16,
+  error: str,
+}
+
+pub fn delete_service(arena: *mem.Arena, spec: *const ServiceSpec) ServiceDeleteResult {
+  unit := sanitize_ident(arena, spec.unit_name)
+  no_cap := process.Captured{}
+
+  if spec.host.len == 0 {
+    pid_file := local_pid_file(arena, spec.base_dir, unit)
+    log_file := local_log_file(arena, spec.base_dir, unit)
+    q_pid := sh_quote(arena, pid_file)
+    q_log := sh_quote(arena, log_file)
+    cmd := strings.format(
+      arena,
+      "{}if [ -f {} ]; then P=$(cat {} 2>/dev/null || true); if [ -n \"$P\" ]; then dam_stop \"$P\"; fi; rm -f {}; fi; rm -f {}",
+      StopFnSh,
+      q_pid,
+      q_pid,
+      q_pid,
+      q_log,
+    )
+    no_env: []const str
+    _ = run_local_sh(arena, cmd, false, no_env) catch no_cap
+    return ServiceDeleteResult{ ok: true, status: 200 }
+  }
+
+  target_err := check_ssh_target(arena, spec.host, spec.user, spec.ssh_port, spec.key, "ssh_port")
+  if target_err.len > 0 {
+    return ServiceDeleteResult{ ok: false, status: 400, error: strings.format(arena, "remote service '{}': {}", unit, target_err) }
+  }
+  if !valid_unit_name(unit) {
+    return ServiceDeleteResult{ ok: false, status: 400, error: strings.format(arena, "remote service '{}': {}", unit, invalid(arena, "props.name", "must be a unit name matching [A-Za-z0-9_][A-Za-z0-9._-]*")) }
+  }
+  q_unit := sh_quote(arena, unit)
+  stop_cmd := strings.format(
+    arena,
+    "{}dam_paths\nif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl disable --now -- {} 2>/dev/null || true; rm -f {} && systemctl daemon-reload 2>/dev/null || true; fi; dam_kill_pidfile \"$RD\"/{}; rm -f \"$RD\"/{} \"$ED\"/{}\n",
+    RemoteHelpersSh,
+    q_unit,
+    sh_quote(arena, strings.format(arena, "/etc/systemd/system/{}.service", unit)),
+    sh_quote(arena, strings.format(arena, "{}.pid", unit)),
+    sh_quote(arena, strings.format(arena, "{}.log", unit)),
+    sh_quote(arena, strings.format(arena, "{}.env", unit)),
+  )
+  // Every step of the stop script tolerates a unit, PID file or env file that isn't there,
+  // so a non-zero exit means ssh or sudo failed and the service may still run.
+  cap := run_ssh(arena, spec.host, spec.user, spec.ssh_port, spec.key, stop_cmd) catch {
+    return ServiceDeleteResult{ ok: false, status: 502, error: strings.format(arena, "failed to run ssh to stop remote service '{}' on {}", unit, spec.host) }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = trim_ascii(cap.output) }
+    if err.len == 0 { err = "ssh failed" }
+    return ServiceDeleteResult{ ok: false, status: 502, error: strings.format(arena, "stopping remote service '{}' on {} failed: {}", unit, spec.host, err) }
+  }
+  return ServiceDeleteResult{ ok: true, status: 200 }
+}

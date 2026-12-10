@@ -1,0 +1,227 @@
+// Pure renderers for systemd units, NFS exports and the nftables edge ruleset (tested
+// directly in ssh_test.dyn).
+
+use "heap/mem"
+use "heap/strings"
+use svc "../service_host"
+
+/// Renders a unit from values already checked by plan_systemd_unit / plan_desk_agent (one line,
+/// no control characters). `exec_start` is systemd syntax and used as written; Description=
+/// and WorkingDirectory= get `%` escaped; `env_file`, when set, becomes EnvironmentFile= so
+/// environment values (and secrets) stay out of this world-readable file.
+pub fn render_systemd_unit(
+  arena: *mem.Arena,
+  name: str,
+  desc: str,
+  exec_start: str,
+  working_dir: str,
+  service_user: str,
+  env_file: str,
+  restart: str,
+  after: str,
+) str {
+  d := desc
+  if d.len == 0 { d = strings.format(arena, "dam managed service ({})", name) }
+  r := restart
+  if r.len == 0 { r = "always" }
+  a := after
+  if a.len == 0 { a = "network-online.target" }
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "# Managed by dam (ssh.systemd_unit) — do not edit manually\n")
+  strings.push(&b, "[Unit]\n")
+  strings.push(&b, strings.format(arena, "Description={}\n", svc.systemd_escape_specifiers(arena, d)))
+  strings.push(&b, strings.format(arena, "After={}\nWants={}\n\n", a, a))
+  strings.push(&b, "[Service]\nType=simple\n")
+  if service_user.len > 0 {
+    strings.push(&b, strings.format(arena, "User={}\n", service_user))
+  }
+  if working_dir.len > 0 {
+    strings.push(&b, strings.format(arena, "WorkingDirectory={}\n", svc.systemd_escape_specifiers(arena, working_dir)))
+  }
+  if env_file.len > 0 {
+    strings.push(&b, strings.format(arena, "EnvironmentFile={}\n", env_file))
+  }
+  strings.push(&b, strings.format(arena, "ExecStart={}\n", exec_start))
+  strings.push(&b, strings.format(arena, "Restart={}\nRestartSec=3\nLimitNOFILE=65536\n\n", r))
+  strings.push(&b, "[Install]\nWantedBy=multi-user.target\n")
+  return strings.bytes(&b)
+}
+
+/// Exports-file line; callers validate every value first (plan_nfs_export).
+pub fn render_nfs_export(arena: *mem.Arena, path: str, allowed_cidr: str, options: str) str {
+  opts := options
+  if opts.len == 0 { opts = DefaultNfsOptions }
+  return strings.format(arena, "# Managed by dam (ssh.nfs_export)\n{} {}({})\n", path, allowed_cidr, opts)
+}
+
+// Renders a default-DROP nftables edge firewall for a dual-homed Root Node PC:
+//   - house_iface   : outer NIC on House LAN (sees real client MAC addresses!)
+//   - homelab_iface : inner NIC on isolated Homelab VLAN (e.g. 10.20.0.0/24)
+//   - clients       : ["aa:bb:cc:11:22:33=443,7443,8200,9200,9202,25565", ...]
+//   - forwards      : ["tcp:25565->10.20.0.21:25565", "udp:19132->10.20.0.21:19132"]
+//   - allow_egress  : ["80", "443"] (optional controlled outbound WAN ports from homelab VLAN)
+pub fn render_nftables_edge_with_vpn(
+  arena: *mem.Arena,
+  house_iface: str,
+  homelab_iface: str,
+  house_cidr: str,
+  homelab_cidr: str,
+  clients: []const str,
+  forwards: []const str,
+  allow_egress: []const str,
+  vpn_iface: str,
+  vpn_ports: []const str,
+) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "# Managed by dam (ssh.nftables_edge) — validated with `nft -c -f` before apply\n")
+  strings.push(&b, "table inet homelab_edge {\n")
+
+  // INPUT chain: default DROP; only registered client MACs on their exact allowed ports (+ optional Tailscale/VPN iface)
+  strings.push(&b, "  chain input {\n")
+  strings.push(&b, "    type filter hook input priority 0; policy drop;\n")
+  strings.push(&b, "    iifname \"lo\" accept\n")
+  strings.push(&b, "    ct state established,related accept\n")
+  strings.push(&b, "    icmp type echo-request limit rate 5/second accept\n")
+
+  for c in clients {
+    eq := find_byte(c, '=')
+    if eq == 0 || eq + 1 >= c.len { continue }
+    mac := trim_ascii(c[..eq])
+    ports := trim_ascii(c[eq + 1..])
+    if mac.len == 0 || ports.len == 0 { continue }
+    strings.push(
+      &b,
+      strings.format(arena, "    iifname \"{}\" ether saddr {} tcp dport {{ {} }} accept\n", house_iface, mac, ports),
+    )
+    strings.push(
+      &b,
+      strings.format(arena, "    iifname \"{}\" ether saddr {} udp dport {{ {} }} accept\n", house_iface, mac, ports),
+    )
+  }
+
+  // Optional VPN/Tailscale interface ingress (WireGuard-authenticated L3 tunnel)
+  if vpn_iface.len > 0 && vpn_ports.len > 0 {
+    vb := strings.Builder{ arena: arena }
+    for i in 0..vpn_ports.len {
+      if i > 0 { strings.push(&vb, ", ") }
+      strings.push(&vb, trim_ascii(vpn_ports[i]))
+    }
+    vp := strings.bytes(&vb)
+    strings.push(&b, strings.format(arena, "    iifname \"{}\" tcp dport {{ {} }} accept\n", vpn_iface, vp))
+    strings.push(&b, strings.format(arena, "    iifname \"{}\" udp dport {{ {} }} accept\n", vpn_iface, vp))
+  }
+
+  // Allow homelab VLAN nodes talking to Root Node services (metrics, health, DNS, proxy)
+  strings.push(&b, strings.format(arena, "    iifname \"{}\" ip saddr {} accept\n", homelab_iface, homelab_cidr))
+  strings.push(&b, "  }\n\n")
+
+  // FORWARD chain: default DROP; hard-block homelab -> house LAN; allow registered MAC forwards + optional VPN + optional WAN egress
+  strings.push(&b, "  chain forward {\n")
+  strings.push(&b, "    type filter hook forward priority 0; policy drop;\n")
+  strings.push(&b, "    ct state established,related accept\n")
+
+  // Allow MAC-registered clients to reach explicitly forwarded VLAN 20 ports (e.g. Minecraft 25565, Valheim 2456-2458)
+  for c in clients {
+    eq := find_byte(c, '=')
+    if eq == 0 || eq + 1 >= c.len { continue }
+    mac := trim_ascii(c[..eq])
+    ports := trim_ascii(c[eq + 1..])
+    if mac.len == 0 || ports.len == 0 { continue }
+    if forwards.len > 0 {
+      strings.push(
+        &b,
+        strings.format(arena, "    iifname \"{}\" oifname \"{}\" ether saddr {} tcp dport {{ {} }} accept\n", house_iface, homelab_iface, mac, ports),
+      )
+      strings.push(
+        &b,
+        strings.format(arena, "    iifname \"{}\" oifname \"{}\" ether saddr {} udp dport {{ {} }} accept\n", house_iface, homelab_iface, mac, ports),
+      )
+    }
+  }
+  if vpn_iface.len > 0 && vpn_ports.len > 0 && forwards.len > 0 {
+    vb2 := strings.Builder{ arena: arena }
+    for i in 0..vpn_ports.len {
+      if i > 0 { strings.push(&vb2, ", ") }
+      strings.push(&vb2, trim_ascii(vpn_ports[i]))
+    }
+    vp2 := strings.bytes(&vb2)
+    strings.push(&b, strings.format(arena, "    iifname \"{}\" oifname \"{}\" tcp dport {{ {} }} accept\n", vpn_iface, homelab_iface, vp2))
+    strings.push(&b, strings.format(arena, "    iifname \"{}\" oifname \"{}\" udp dport {{ {} }} accept\n", vpn_iface, homelab_iface, vp2))
+  }
+
+  // NEVER allow homelab VLAN to initiate connections into House LAN!
+  if house_cidr.len > 0 {
+    strings.push(
+      &b,
+      strings.format(arena, "    iifname \"{}\" oifname \"{}\" ip daddr {} drop\n", homelab_iface, house_iface, house_cidr),
+    )
+  }
+  if allow_egress.len > 0 {
+    eb := strings.Builder{ arena: arena }
+    for i in 0..allow_egress.len {
+      if i > 0 { strings.push(&eb, ", ") }
+      strings.push(&eb, trim_ascii(allow_egress[i]))
+    }
+    strings.push(
+      &b,
+      strings.format(arena, "    iifname \"{}\" oifname \"{}\" ip saddr {} tcp dport {{ {} }} accept\n", homelab_iface, house_iface, homelab_cidr, strings.bytes(&eb)),
+    )
+    strings.push(
+      &b,
+      strings.format(arena, "    iifname \"{}\" oifname \"{}\" ip saddr {} udp dport {{ 53, 123 }} accept\n", homelab_iface, house_iface, homelab_cidr),
+    )
+  }
+  strings.push(&b, "  }\n")
+  strings.push(&b, "}\n")
+
+  // Optional IPv4 NAT table for L4 forwards (e.g. Minecraft, Valheim) and controlled WAN egress masquerade
+  if forwards.len > 0 || allow_egress.len > 0 {
+    strings.push(&b, "\ntable ip homelab_nat {\n")
+    strings.push(&b, "  chain prerouting {\n")
+    strings.push(&b, "    type nat hook prerouting priority -100; policy accept;\n")
+    for f in forwards {
+      arrow := find_sub(f, "->")
+      if arrow == f.len || arrow + 2 >= f.len { continue }
+      lhs := trim_ascii(f[..arrow])
+      rhs := trim_ascii(f[arrow + 2..])
+      col := find_byte(lhs, ':')
+      proto: str = "tcp"
+      ext_port := lhs
+      if col < lhs.len {
+        proto = trim_ascii(lhs[..col])
+        ext_port = trim_ascii(lhs[col + 1..])
+      }
+      if ext_port.len == 0 || rhs.len == 0 { continue }
+      strings.push(&b, strings.format(arena, "    iifname \"{}\" {} dport {} dnat to {}\n", house_iface, proto, ext_port, rhs))
+      if vpn_iface.len > 0 {
+        strings.push(&b, strings.format(arena, "    iifname \"{}\" {} dport {} dnat to {}\n", vpn_iface, proto, ext_port, rhs))
+      }
+    }
+    strings.push(&b, "  }\n")
+    strings.push(&b, "  chain postrouting {\n")
+    strings.push(&b, "    type nat hook postrouting priority 100; policy accept;\n")
+    if allow_egress.len > 0 {
+      strings.push(&b, strings.format(arena, "    oifname \"{}\" ip saddr {} masquerade\n", house_iface, homelab_cidr))
+    }
+    if forwards.len > 0 {
+      strings.push(&b, strings.format(arena, "    oifname \"{}\" masquerade\n", homelab_iface))
+    }
+    strings.push(&b, "  }\n")
+    strings.push(&b, "}\n")
+  }
+  return strings.bytes(&b)
+}
+
+pub fn render_nftables_edge(
+  arena: *mem.Arena,
+  house_iface: str,
+  homelab_iface: str,
+  house_cidr: str,
+  homelab_cidr: str,
+  clients: []const str,
+  forwards: []const str,
+  allow_egress: []const str,
+) str {
+  empty_v: []const str
+  return render_nftables_edge_with_vpn(arena, house_iface, homelab_iface, house_cidr, homelab_cidr, clients, forwards, allow_egress, "", empty_v)
+}

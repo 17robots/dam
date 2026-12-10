@@ -126,6 +126,10 @@ smoke-tools: build
 smoke-door: build
     ./scripts/smoke_door_connectors.sh ./build/dam
 
+# PostgreSQL remote state (--pg-url, a percent-encoded password) against a throwaway postgres:16 podman container
+smoke-pg: build
+    ./scripts/smoke_pg.sh ./build/dam
+
 # Remote SSH/systemd smoke against a throwaway systemd+sshd podman container
 smoke-ssh: build
     ./scripts/smoke_ssh.sh ./build/dam

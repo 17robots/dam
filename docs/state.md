@@ -52,6 +52,8 @@ state {
 dam apply infra/prod.dcf --pg-url "$DAM_PG_URL"
 ```
 
+The URL is `postgres://[user[:password]@]host[:port][/database][?sslmode=MODE]`. As with libpq, the user, password, database and query values are percent-decoded, so write a reserved character in them as `%XX`: a password `p@ss/w%rd` is `p%40ss%2Fw%25rd`. A malformed escape (`%4`, `%zz`) or `%00` is an error that names the part, never its text.
+
 Dam acquires an exclusive lock, pulls the latest state snapshot, runs the plan/apply/destroy, pushes the updated state atomically, and releases the lock.
 
 - The state is pushed after every apply and destroy that reached the providers, **including ones that failed part-way**: whatever was already created, changed or deleted is in the pushed state, so the next run does not duplicate or orphan it.

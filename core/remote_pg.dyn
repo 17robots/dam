@@ -5,6 +5,7 @@ use "core/bytes"
 use "core/parse"
 use "heap/encoding/base64"
 use "heap/mem"
+use urlenc "heap/net/url"
 use "heap/strings"
 use "std/console"
 use pgdb "std/db/postgres"
@@ -214,9 +215,29 @@ struct ParsedPgUrl {
   database: str,
   sslmode: str,
   ok: bool,
+  // Why ok is false, naming the part but never its text (it may be the password).
+  why: str,
 }
 
-fn parse_pg_query_param(query: str, key: str) str {
+// One URL component with its %XX escapes decoded (RFC 3986, as libpq does; '+' stays
+// literal). A malformed escape, or %00 (the startup message is NUL-terminated), is false.
+fn pg_url_decode(arena: *mem.Arena, text: str, out: *str) bool {
+  decoded := urlenc.percent_decode(arena, text) catch { return false }
+  for b in decoded {
+    if b == 0 { return false }
+  }
+  out.* = decoded
+  return true
+}
+
+fn pg_url_error(why: str) ParsedPgUrl {
+  return ParsedPgUrl{ ok: false, why: why }
+}
+
+// The decoded value of query parameter key ("" when absent). Every key and value is
+// decoded, so a malformed escape anywhere in the query is false, as in libpq.
+fn parse_pg_query_param(arena: *mem.Arena, query: str, key: str, out: *str) bool {
+  out.* = ""
   pos: usize = 0
   for pos < query.len {
     amp := pos
@@ -229,20 +250,26 @@ fn parse_pg_query_param(query: str, key: str) str {
         break
       }
     }
-    if eq < pair.len && bytes.equal(pair[..eq], key) { return pair[eq + 1..] }
+    k: str = ""
+    v: str = ""
+    if !pg_url_decode(arena, pair[..eq], &k) { return false }
+    if eq < pair.len && !pg_url_decode(arena, pair[eq + 1..], &v) { return false }
+    if eq < pair.len && bytes.equal(k, key) { out.* = v }
     pos = amp + 1
   }
-  return ""
+  return true
 }
 
-fn parse_dam_pg_url(url: str) ParsedPgUrl {
+// Splits a postgres:// URL. The user, password, database and query parameters are
+// percent-decoded, so a password holding '/', '?', '#' or '%' is written %2F, %3F, %23, %25.
+fn parse_dam_pg_url(arena: *mem.Arena, url: str) ParsedPgUrl {
   rest: str = ""
   if bytes.starts_with(url, "postgres://") {
     rest = url[11..]
   } else if bytes.starts_with(url, "postgresql://") {
     rest = url[13..]
   } else {
-    return ParsedPgUrl{ ok: false }
+    return pg_url_error("the scheme must be postgres:// or postgresql://")
   }
   q := rest.len
   for i in 0..rest.len {
@@ -253,7 +280,9 @@ fn parse_dam_pg_url(url: str) ParsedPgUrl {
   }
   sslmode: str = ""
   if q + 1 < rest.len {
-    sslmode = parse_pg_query_param(rest[q + 1..], "sslmode")
+    if !parse_pg_query_param(arena, rest[q + 1..], "sslmode", &sslmode) {
+      return pg_url_error("a malformed percent-escape in the query parameters (want %XX, two hex digits, not %00)")
+    }
   }
   rest = rest[..q]
   // The user info ends at the last '@' before the path, so a password may hold an '@'.
@@ -281,8 +310,12 @@ fn parse_dam_pg_url(url: str) ParsedPgUrl {
         break
       }
     }
-    user = ui[..c]
-    if c + 1 <= ui.len { pass = ui[c + 1..] }
+    if !pg_url_decode(arena, ui[..c], &user) {
+      return pg_url_error("a malformed percent-escape in the user name (want %XX, two hex digits, not %00)")
+    }
+    if c + 1 <= ui.len && !pg_url_decode(arena, ui[c + 1..], &pass) {
+      return pg_url_error("a malformed percent-escape in the password (want %XX, two hex digits, not %00)")
+    }
   }
   slash := host_part.len
   for i in 0..host_part.len {
@@ -293,7 +326,9 @@ fn parse_dam_pg_url(url: str) ParsedPgUrl {
   }
   auth := host_part[..slash]
   db: str = "postgres"
-  if slash + 1 < host_part.len { db = host_part[slash + 1..] }
+  if slash + 1 < host_part.len && !pg_url_decode(arena, host_part[slash + 1..], &db) {
+    return pg_url_error("a malformed percent-escape in the database name (want %XX, two hex digits, not %00)")
+  }
   col := auth.len
   for i in 0..auth.len {
     if auth[i] == ':' {
@@ -307,7 +342,7 @@ fn parse_dam_pg_url(url: str) ParsedPgUrl {
   if sni_host.len == 0 { sni_host = "localhost" }
   port: u16 = 5432
   if col + 1 < auth.len {
-    port = parse.value<u16>(auth[col + 1..]) catch { return ParsedPgUrl{ ok: false } }
+    port = parse.value<u16>(auth[col + 1..]) catch { return pg_url_error("the port must be a number from 0 to 65535") }
   }
   return ParsedPgUrl{ user: user, password: pass, host: host, sni_host: sni_host, port: port, database: db, sslmode: sslmode, ok: true }
 }
@@ -333,10 +368,10 @@ pub fn remote_pg_pull(
   out_conn.* = PgRemoteConn{ enabled: false }
   if pg_url.len == 0 { return true }
 
-  parsed := parse_dam_pg_url(pg_url)
+  parsed := parse_dam_pg_url(arena, pg_url)
   if !parsed.ok {
     // Not the URL itself: it holds the password.
-    console.eprintln("error: invalid --pg-url: want postgres://[user[:password]@]host[:port][/database][?sslmode=MODE]")
+    console.eprintln("error: invalid --pg-url: {}; want postgres://[user[:password]@]host[:port][/database][?sslmode=MODE], with reserved characters percent-encoded", parsed.why)
     return false
   }
   addr := strings.format(arena, "{}:{}", parsed.host, parsed.port)

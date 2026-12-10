@@ -33,6 +33,10 @@ sees them.
 | `--events-file PATH` | Append the events to `PATH` instead (implies `--events jsonl`). `/dev/fd/N` names a descriptor the caller passed down. stdout then follows `--output`. |
 | `--vars-json JSON` | Inputs as a JSON object: inline, `@FILE`, or `-` for stdin. Strings, numbers, booleans, lists and objects map to DCF values; `null` leaves an input unset. It sits over every `--vars-file` and under `--var`. |
 
+Under `--output json`, text a command would print to stdout goes to stderr; that
+includes data some commands print there (`dam output --dcf`, `dam convert` without
+`--out`, `state pull --out -`), so give those a file.
+
 `--var k=v`, `--vars-file F`, `--state PATH`, `--target ADDR` and the rest work as
 in [the CLI reference](cli.md). The workspace comes from `DAM_WORKSPACE` (else
 `.dam/workspace`, else `default`).
@@ -85,6 +89,7 @@ output.
 | --- | --- |
 | 0 | Done. |
 | 1 | An error: the stack, a provider, the state, a failed test or cost gate. |
+| 1 | Also: a flag the command does not take (`error: dam plan: unknown flag '--bogus'`), and `--flag=value` for a flag that takes its value apart (`--var k=v`, not `--var=k=v`); only `--refresh=false` and the flags above take `=`. |
 | 2 | A usage error (a missing argument, a bad flag value), or, with `ok: true`, changes: `plan --detailed-exitcode` and `project plan --detailed-exitcode` found changes, `drift` found drift. |
 | 3 | A policy rule denied (`policy check`, `plan`/`apply`/`destroy --policy`, `project policy`). |
 

@@ -15,6 +15,8 @@
 #   7. policy and cost: their reports in the result and as events
 #   8. dam test and dam project plan results; the legacy --json fields remain
 #   9. the checker refuses output that breaks the schemas
+#  10. a saved plan applies whatever its name; unknown flags are refused (exit 1);
+#      `dam output --stack` of a stack the state lacks is an error
 #
 # Usage: scripts/smoke_api.sh [path/to/dam]   (needs python3)
 set -euo pipefail
@@ -99,7 +101,7 @@ api 0 state list
 api 0 drift stack.dcf --var msg=hi
 api 2 drift stack.dcf --var msg=changed
 [[ "$(field 'r["ok"], r["drifted"], r["update"]')" == "(True, True, 1)" ]] || fail "drift: $RESULT"
-api 0 refresh stack.dcf --var msg=hi
+api 0 refresh stack.dcf
 [[ "$(field 'r["checked"]')" == 2 ]] || fail "refresh: $RESULT"
 api 1 plan missing.dcf
 [[ "$(field 'r["ok"], r["diagnostics"][0]["severity"]')" == "(False, 'error')" ]] || fail "an error's diagnostic: $RESULT"
@@ -193,6 +195,22 @@ bad '{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,"dam_ver
 bad '{"schema":"dam.result/v1","command":"apply","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[]}'
 bad '{"schema":"dam.event/v1","seq":1,"time":"2026-01-01T00:00:00Z","elapsed_ms":0,"type":"resource_op_end","stack":"s","address":"a","kind":"k","op":"create","ok":true}'
 bad 'not json'
+
+echo "== 10. saved plans by content, unknown flags, unknown stacks"
+api 0 plan stack.dcf --var msg=saved --out saved.plan
+api 0 apply saved.plan
+[[ "$(field 'r["plan_file"], r["updated"]')" == "('saved.plan', 1)" ]] || fail "apply of saved.plan: $RESULT"
+grep -q '^saved 1' out/f.txt || fail "the saved plan was not applied"
+for cmd in "plan stack.dcf --no-such-flag" "plan stack.dcf --bogus x" "apply stack.dcf --dot" "state list --frob" "output --refresh=false" "test --nope"; do
+  # shellcheck disable=SC2086
+  api 1 $cmd
+  [[ "$(field 'r["diagnostics"][0]["message"]')" == "dam "*": unknown flag '--"* ]] || fail "dam $cmd: $RESULT"
+done
+api 1 plan stack.dcf --var=msg=x
+[[ "$(field 'r["diagnostics"][0]["message"]')" == "dam plan: write '--var msg=x', not '--var=msg=x'" ]] || fail "--var=: $RESULT"
+api 1 output --stack nope
+[[ "$(field 'r["diagnostics"][0]["message"]')" == "no stack 'nope' in this state" ]] || fail "output --stack nope: $RESULT"
+api 0 output --stack api
 
 api 0 destroy stack.dcf --var msg=hi
 [[ -z "$(ls out)" ]] || fail "destroy left files"

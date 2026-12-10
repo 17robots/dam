@@ -481,6 +481,13 @@ Dam validates the dependency graph at plan time, rejects cycles, applies in topo
 
 All relative paths in `local.dir`, `local.file`, `local.template_dcf`, `local.exec` (`workdir`), and HTTP provider plugins (via the `base_dir` RPC field) resolve relative to the directory containing the `.dcf` stack file — so `dam apply infra/dev.dcf`, `cd infra && dam apply dev.dcf`, and `desk apply deploy/dev.dcf --with-infra` behave identically.
 
+The objects land in the same place either way, but the path a `local.*` resource records
+(its `path` output, its id) is the stack's directory as you named it joined with the
+relative path: `./out.txt` after `cd infra && dam apply dev.dcf`, `infra/out.txt` after
+`dam apply infra/dev.dcf`, and an absolute path when you named the stack by an absolute
+path. Name a stack the same way every time (from its directory, as CI jobs and the
+[SDKs](automation.md#the-sdks) do by default) when something reads those outputs.
+
 ## Cloud-init User Data
 
 A prop whose value is a table with a `cloud_config` key (and, optionally, `max_bytes` and

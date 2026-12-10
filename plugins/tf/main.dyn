@@ -1,8 +1,27 @@
-// dam-provider-tf: Pure-Dyn Terraform / OpenTofu Provider Bridge for `dam`.
-// Unlocks the 4,000+ Terraform/OpenTofu Registry providers natively inside `dam`'s DCF DAG!
-// Any resource with `kind = tf.<terraform_resource_type>` (e.g. `tf.random_pet`, `tf.azurerm_resource_group`,
-// `tf.datadog_monitor`, `tf.snowflake_database`) is reconciled via isolated `.dam/tf/<id>/main.tf.json`
-// workspaces using `tofu` or `terraform` (`DAM_TF_BIN` override).
+// dam-provider-tf: the Terraform / OpenTofu provider bridge for `dam`.
+//
+// Any resource or data source with `kind = tf.<type>` (tf.random_pet, tf.tls_private_key,
+// tf.datadog_monitor, ...) is run by `tofu` or `terraform` (DAM_TF_BIN overrides the
+// search) in a work directory of its own under .dam/tf: one `main.tf.json` with the
+// object as `<type>.managed` (a data source: `data.<type>.this`), its provider
+// requirements and configuration. Each request writes that directory from the request,
+// so it is only a cache:
+//
+//   - create runs `apply` in a new directory and answers the object's tofu state as
+//     `private`, which dam keeps encrypted and sends back with every read, update and
+//     delete; another machine (remote dam state) gets the same object, never a new one;
+//   - read plans the desired props (`plan` + `show -json`): an object the refresh no
+//     longer finds is gone, drift is the refresh's change of the applied object, and
+//     the props whose change tofu would apply by replacing the object are `replace_keys`,
+//     so dam plans a replacement (-/+) as tofu would make it. An id that is not one of
+//     the bridge's (`dam import`) is imported with `tofu import`;
+//   - update applies in the object's directory; delete destroys it and removes the
+//     directory.
+//
+// Attributes tofu marks sensitive are answered as `ephemeral_outputs` (kept encrypted by
+// dam, masked in plans), the others as `outputs`. String values are escaped for tofu's
+// JSON syntax, so a literal `${` stays literal. Provider plugins are shared through
+// TF_PLUGIN_CACHE_DIR (default .dam/tf/plugin-cache).
 
 use "core/bytes"
 use "core/crypto/sha256"
@@ -18,12 +37,19 @@ use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
 use "std/process"
+use "std/sync"
 use "std/thread/posix"
 use "std/time"
 
 struct TfApp {
   tf_bin: str,
+  // Absolute.
   work_root: str,
+  // The environment tofu runs with.
+  env: [][]const u8,
+  timeout_secs: i64,
+  // `tofu init` writes the shared plugin cache: one at a time.
+  init_lock: *sync.Mutex,
 }
 
 const TfProviderSchema: str = "// Terraform / OpenTofu Bridge Provider Schema for dam.\n\ntype TfResource = {\n  /// Any Terraform/OpenTofu resource type prefixed with `tf.` (e.g. tf.random_pet, tf.datadog_monitor).\n  kind: string min 4\n  /// Terraform Registry provider source (e.g. \"hashicorp/random\", \"DataDog/datadog\").\n  provider_source?: string min 1\n  /// Optional Terraform provider version constraint (e.g. \"~> 3.6\").\n  provider_version?: string min 1\n  /// Optional provider configuration block (forwarded to `provider.<name>`).\n  provider_config?: map { any }\n  /// Resource attributes forwarded directly to the Terraform resource.\n  ...: any\n}\n"
@@ -45,49 +71,17 @@ fn trim_ascii(s: []const u8) []const u8 {
   return s[a..b]
 }
 
-fn hex_short(arena: *mem.Arena, data: []const u8) str {
+fn hex_of(arena: *mem.Arena, data: []const u8, n: usize) str {
   d: [32]u8
   _ = sha256.sum(d[..], data)
   digits := "0123456789abcdef"
-  buf := mem.push_bytes(arena, 16)
-  for i in 0..8 {
+  buf := mem.push_bytes(arena, n * 2)
+  for i in 0..n {
     b := d[i]
     buf[i * 2] = digits[(b >> 4) & 15]
     buf[i * 2 + 1] = digits[b & 15]
   }
   return buf
-}
-
-fn inherit_env(arena: *mem.Arena) [][]const u8 {
-  list := array.make_in<[]const u8>(arena)
-  keys: [20]str = [
-    "PATH",
-    "HOME",
-    "USER",
-    "TMPDIR",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_PROJECT",
-    "ARM_CLIENT_ID",
-    "ARM_CLIENT_SECRET",
-    "ARM_SUBSCRIPTION_ID",
-    "ARM_TENANT_ID",
-    "GITHUB_TOKEN",
-  ]
-  for k in keys {
-    val := process.environment(arena, k) catch { continue }
-    array.push(&list, strings.format(arena, "{}={}", k, val))
-  }
-  array.push(&list, "TF_IN_AUTOMATION=1")
-  return list.items
 }
 
 fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
@@ -111,8 +105,8 @@ fn find_tf_binary(arena: *mem.Arena) str {
   return tf
 }
 
+// The provider's local name: the type's prefix ("aws_s3_bucket" -> "aws").
 fn extract_tf_provider_name(tf_type: str) str {
-  // e.g. "aws_s3_bucket" -> "aws", "random_pet" -> "random"
   for i in 0..tf_type.len {
     if tf_type[i] == '_' { return tf_type[..i] }
   }
@@ -123,20 +117,143 @@ fn is_meta_prop(key: str) bool {
   return bytes.equal(key, "provider_source") || bytes.equal(key, "provider_version") || bytes.equal(key, "provider_config") || bytes.equal(key, "tf_dir")
 }
 
-// Serializes any parsed JSON value back to valid JSON string.
-fn render_json_value(arena: *mem.Arena, v: *const json.Value, b: *strings.Builder) {
-  if v == nil {
-    strings.push(b, "null")
-    return
+fn env_entry_name(entry: []const u8) []const u8 {
+  for i in 0..entry.len {
+    if entry[i] == '=' { return entry[..i] }
   }
-  if json.is_null(v) {
+  return entry
+}
+
+fn valid_env_name(name: []const u8) bool {
+  if name.len == 0 { return false }
+  for i in 0..name.len {
+    c := name[i]
+    ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+    if !ok { return false }
+  }
+  return true
+}
+
+// This process's environment (dam already chose what a plugin sees) as NAME=value
+// entries: /proc/self/environ on Linux; elsewhere the names `env` prints, each read
+// back with getenv.
+fn own_environ(arena: *mem.Arena) array.Array<[]const u8> {
+  list := array.make_in<[]const u8>(arena)
+  empty: []u8
+  raw := fs.read_all(arena, "/proc/self/environ", 4 * mem.MiB) catch empty
+  if raw.len > 0 {
+    start: usize = 0
+    for i in 0..raw.len + 1 {
+      if i == raw.len || raw[i] == 0 {
+        if i > start { array.push(&list, raw[start..i]) }
+        start = i + 1
+      }
+    }
+    return #take(&list)
+  }
+  env_bin := process.find_executable(arena, "env") catch empty
+  if env_bin.len == 0 { return #take(&list) }
+  argv: [1][]const u8 = [env_bin]
+  cap := process.capture(
+    arena,
+    env_bin,
+    argv[..],
+    process.Options{ group: true },
+    process.CaptureOptions{ timeout: 2 * time.Second, output_limit: 4 * mem.MiB, error_limit: 16 * 1024 },
+  ) catch { return #take(&list) }
+  out := cap.output
+  start: usize = 0
+  for i in 0..out.len + 1 {
+    if i == out.len || out[i] == '\n' {
+      line := out[start..i]
+      start = i + 1
+      eq := bytes.find_byte(line, '=') catch line.len
+      if eq == line.len || !valid_env_name(line[..eq]) { continue }
+      val := process.environment(arena, line[..eq]) catch { continue }
+      array.push(&list, strings.format(arena, "{}={}", line[..eq], val))
+    }
+  }
+  return #take(&list)
+}
+
+fn env_has(list: []const []const u8, name: str) bool {
+  for e in list {
+    if bytes.equal(env_entry_name(e), name) { return true }
+  }
+  return false
+}
+
+// The environment tofu runs with: this process's, plus TF_IN_AUTOMATION, no prompts,
+// no update checks, and a plugin cache shared by every work directory.
+fn tf_environment(arena: *mem.Arena, work_root: str) [][]const u8 {
+  list := own_environ(arena)
+  if !env_has(list.items, "TF_PLUGIN_CACHE_DIR") {
+    cache := strings.format(arena, "{}/plugin-cache", work_root)
+    fs.make_directory_all(cache) catch {}
+    array.push(&list, strings.format(arena, "TF_PLUGIN_CACHE_DIR={}", cache))
+  }
+  if !env_has(list.items, "TF_IN_AUTOMATION") { array.push(&list, "TF_IN_AUTOMATION=1") }
+  if !env_has(list.items, "TF_INPUT") { array.push(&list, "TF_INPUT=0") }
+  if !env_has(list.items, "CHECKPOINT_DISABLE") { array.push(&list, "CHECKPOINT_DISABLE=1") }
+  return list.items
+}
+
+// A string escaped for tofu's JSON syntax, where every string is a template: `${` and
+// `%{` are written `$${` and `%%{` so they stay literal.
+fn tf_escape(arena: *mem.Arena, s: str) str {
+  if !bytes.contains(s, "${") && !bytes.contains(s, "%{") { return s }
+  b := strings.Builder{ arena: arena }
+  for i in 0..s.len {
+    c := s[i]
+    if (c == '$' || c == '%') && i + 1 < s.len && s[i + 1] == '{' { strings.push_byte(&b, c) }
+    strings.push_byte(&b, c)
+  }
+  return strings.bytes(&b)
+}
+
+// The relative path from directory `from` to directory `to` (both absolute).
+fn relative_dir(arena: *mem.Arena, from: str, to: str) str {
+  f := strings.split(arena, from, "/")
+  t := strings.split(arena, to, "/")
+  fp := array.make_in<str>(arena)
+  tp := array.make_in<str>(arena)
+  for x in f {
+    if x.len > 0 && !bytes.equal(x, ".") { array.push(&fp, x) }
+  }
+  for x in t {
+    if x.len > 0 && !bytes.equal(x, ".") { array.push(&tp, x) }
+  }
+  common: usize = 0
+  for common < fp.items.len && common < tp.items.len && bytes.equal(fp.items[common], tp.items[common]) { common += 1 }
+  parts := array.make_in<str>(arena)
+  for _ in common..fp.items.len { array.push(&parts, "..") }
+  for i in common..tp.items.len { array.push(&parts, tp.items[i]) }
+  if parts.items.len == 0 { return "." }
+  return strings.join(arena, parts.items, "/")
+}
+
+// A path written relative to the stack ("./x", "../x") as tofu, which runs in the
+// work directory, must see it: relative to the work directory (`rel` is the path from
+// there to the stack's directory). Relative, so the state stays the same for a
+// checkout in another place.
+fn stack_path(arena: *mem.Arena, rel: str, s: str) str {
+  if rel.len == 0 { return s }
+  if bytes.starts_with(s, "./") { return strings.format(arena, "{}/{}", rel, s[2..]) }
+  if bytes.starts_with(s, "../") { return strings.format(arena, "{}/{}", rel, s) }
+  return s
+}
+
+// A JSON value as tofu's JSON configuration takes it (strings escaped, paths
+// relative to the stack rebased; `rel` as for stack_path).
+fn render_tf_value(arena: *mem.Arena, v: *const json.Value, b: *strings.Builder, rel: str) {
+  if v == nil || json.is_null(v) || json.is_missing(v) {
     strings.push(b, "null")
   } else if json.is_bool(v) {
     if v.boolean { strings.push(b, "true") } else { strings.push(b, "false") }
   } else if json.is_number(v) {
     strings.push(b, v.text)
   } else if json.is_string(v) {
-    strings.push(b, json.write_string(arena, v.text))
+    strings.push(b, json.write_string(arena, tf_escape(arena, stack_path(arena, rel, v.text))))
   } else if json.is_array(v) {
     strings.push(b, "[")
     it := v.first
@@ -144,96 +261,394 @@ fn render_json_value(arena: *mem.Arena, v: *const json.Value, b: *strings.Builde
     for it != nil {
       if !first { strings.push(b, ",") }
       first = false
-      render_json_value(arena, it, b)
+      render_tf_value(arena, it, b, rel)
       it = it.next
     }
     strings.push(b, "]")
-  } else if json.is_object(v) {
+  } else {
     strings.push(b, "{")
     it := v.first
     first := true
     for it != nil {
       if !first { strings.push(b, ",") }
       first = false
-      strings.push(b, json.write_string(arena, it.key))
+      strings.push(b, json.write_string(arena, tf_escape(arena, it.key)))
       strings.push(b, ":")
-      render_json_value(arena, it, b)
+      render_tf_value(arena, it, b, rel)
       it = it.next
     }
     strings.push(b, "}")
-  } else {
-    strings.push(b, "null")
   }
 }
 
-fn build_tf_main_json(arena: *mem.Arena, tf_type: str, props: *const json.Value) str {
-  prov_name := extract_tf_provider_name(tf_type)
+// The `terraform` block (provider requirements), or "" when the props name none.
+fn tf_requirements(arena: *mem.Arena, tf_type: str, props: *const json.Value) str {
   prov_src := json.get<str>(props, "provider_source") catch ""
   prov_ver := json.get<str>(props, "provider_version") catch ""
-  prov_cfg := json.object_get(props, "provider_config")
+  if prov_src.len == 0 && prov_ver.len == 0 { return "" }
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"required_providers\":{")
+  strings.push(&b, json.write_string(arena, extract_tf_provider_name(tf_type)))
+  strings.push(&b, ":{")
+  if prov_src.len > 0 { strings.push(&b, strings.format(arena, "\"source\":{}", json.write_string(arena, prov_src))) }
+  if prov_ver.len > 0 {
+    if prov_src.len > 0 { strings.push(&b, ",") }
+    strings.push(&b, strings.format(arena, "\"version\":{}", json.write_string(arena, prov_ver)))
+  }
+  strings.push(&b, "}}}")
+  return strings.bytes(&b)
+}
 
+// The tf address of the bridged object.
+fn tf_address(arena: *mem.Arena, tf_type: str, is_data: bool) str {
+  if is_data { return strings.format(arena, "data.{}.this", tf_type) }
+  return strings.format(arena, "{}.managed", tf_type)
+}
+
+// main.tf.json for one object of `tf_type` with `props`.
+fn build_tf_main_json(arena: *mem.Arena, tf_type: str, is_data: bool, props: *const json.Value, rel: str) str {
   b := strings.Builder{ arena: arena }
   strings.push(&b, "{")
-
-  if prov_src.len > 0 || prov_ver.len > 0 {
-    strings.push(&b, "\"terraform\":{\"required_providers\":{")
-    strings.push(&b, json.write_string(arena, prov_name))
-    strings.push(&b, ":{")
-    wrote := false
-    if prov_src.len > 0 {
-      strings.push(&b, strings.format(arena, "\"source\":{}", json.write_string(arena, prov_src)))
-      wrote = true
-    }
-    if prov_ver.len > 0 {
-      if wrote { strings.push(&b, ",") }
-      strings.push(&b, strings.format(arena, "\"version\":{}", json.write_string(arena, prov_ver)))
-    }
-    strings.push(&b, "}}},")
+  req := tf_requirements(arena, tf_type, props)
+  if req.len > 0 {
+    strings.push(&b, "\"terraform\":")
+    strings.push(&b, req)
+    strings.push(&b, ",")
   }
-
+  prov_cfg := json.object_get(props, "provider_config")
   if json.is_object(prov_cfg) {
     strings.push(&b, "\"provider\":{")
-    strings.push(&b, json.write_string(arena, prov_name))
+    strings.push(&b, json.write_string(arena, extract_tf_provider_name(tf_type)))
     strings.push(&b, ":")
-    render_json_value(arena, prov_cfg, &b)
+    render_tf_value(arena, prov_cfg, &b, rel)
     strings.push(&b, "},")
   }
-
-  strings.push(&b, "\"resource\":{")
+  if is_data {
+    strings.push(&b, "\"data\":{")
+  } else {
+    strings.push(&b, "\"resource\":{")
+  }
   strings.push(&b, json.write_string(arena, tf_type))
-  strings.push(&b, ":{\"managed\":{")
-  it := props.first
+  if is_data {
+    strings.push(&b, ":{\"this\":{")
+  } else {
+    strings.push(&b, ":{\"managed\":{")
+  }
   first := true
+  it: *const json.Value = nil
+  if json.is_object(props) { it = props.first }
   for it != nil {
     if it.key.len > 0 && !is_meta_prop(it.key) {
       if !first { strings.push(&b, ",") }
       first = false
       strings.push(&b, json.write_string(arena, it.key))
       strings.push(&b, ":")
-      render_json_value(arena, it, &b)
+      render_tf_value(arena, it, &b, rel)
     }
     it = it.next
   }
-  strings.push(&b, "}}},")
-  strings.push(
-    &b,
-    strings.format(arena, "\"output\":{{\"attrs\":{{\"value\":\"${{{}.managed}}\"}}}}}}", tf_type),
-  )
+  strings.push(&b, "}}}}")
   return strings.bytes(&b)
 }
 
-fn run_tf_cmd(arena: *mem.Arena, tf_bin: str, workdir: str, subargs: []const str) process.Captured!io.IoErr {
+struct TfRun {
+  ok: bool,
+  output: str,
+  error: str,
+}
+
+fn run_tf(arena: *mem.Arena, app: *const TfApp, workdir: str, subargs: []const str) TfRun {
   argv := array.make_in<[]const u8>(arena)
-  array.push(&argv, tf_bin)
+  array.push(&argv, app.tf_bin)
   array.push(&argv, strings.format(arena, "-chdir={}", workdir))
   for a in subargs { array.push(&argv, a) }
-  return try process.capture(
+  cap := process.capture(
     arena,
-    tf_bin,
+    app.tf_bin,
     argv.items,
-    process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 300 * time.Second, output_limit: 4 * mem.MiB, error_limit: 512 * 1024 },
-  )
+    process.Options{ environment: app.env, group: true },
+    process.CaptureOptions{ timeout: app.timeout_secs * time.Second, output_limit: 32 * mem.MiB, error_limit: 1 * mem.MiB },
+  ) catch {
+    return TfRun{ ok: false, error: strings.format(arena, "cannot run {}", app.tf_bin) }
+  }
+  if cap.timed_out {
+    return TfRun{ ok: false, output: cap.output, error: strings.format(arena, "{} {} timed out after {}s (DAM_TF_TIMEOUT)", app.tf_bin, subargs[0], app.timeout_secs) }
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    msg := trim_ascii(cap.errors)
+    if msg.len == 0 { msg = trim_ascii(cap.output) }
+    if msg.len > 8192 { msg = msg[msg.len - 8192..] }
+    return TfRun{ ok: false, output: cap.output, error: strings.format(arena, "{} {} failed: {}", app.tf_bin, subargs[0], msg) }
+  }
+  return TfRun{ ok: true, output: cap.output }
+}
+
+// `tofu init` when the directory has none yet, or its provider requirements changed
+// since (then with -upgrade). "" or the error.
+fn ensure_init(arena: *mem.Arena, app: *const TfApp, workdir: str, tf_type: str, props: *const json.Value) str {
+  stamp_path := strings.format(arena, "{}/.dam-init", workdir)
+  want := tf_requirements(arena, tf_type, props)
+  dot := strings.format(arena, "{}/.terraform", workdir)
+  has_dot := fs.exists(dot)
+  if has_dot {
+    empty: []u8
+    have := fs.read_all(arena, stamp_path, 64 * 1024) catch empty
+    if bytes.equal(have, want) && fs.exists(strings.format(arena, "{}/.terraform.lock.hcl", workdir)) { return "" }
+  }
+  sync.lock(app.init_lock)
+  defer sync.unlock(app.init_lock)
+  r: TfRun
+  if has_dot {
+    a: [4]str = ["init", "-input=false", "-no-color", "-upgrade"]
+    r = run_tf(arena, app, workdir, a[..])
+  } else {
+    a: [3]str = ["init", "-input=false", "-no-color"]
+    r = run_tf(arena, app, workdir, a[..])
+  }
+  if !r.ok { return r.error }
+  fs.write_all(stamp_path, want) catch {}
+  return ""
+}
+
+// Writes the work directory: main.tf.json for props and, when given, the object's
+// state. "" or the error.
+fn prepare(arena: *mem.Arena, app: *const TfApp, workdir: str, r: *const TfReq, is_data: bool, props: *const json.Value, private: str) str {
+  tf_type := r.tf_type
+  rel := ""
+  if r.base_dir.len > 0 && r.base_dir[0] == '/' { rel = relative_dir(arena, workdir, r.base_dir) }
+  fs.make_directory_all(workdir) catch { return strings.format(arena, "cannot create the work directory '{}'", workdir) }
+  main_path := strings.format(arena, "{}/main.tf.json", workdir)
+  fs.write_all(main_path, build_tf_main_json(arena, tf_type, is_data, props, rel)) catch {
+    return strings.format(arena, "cannot write '{}'", main_path)
+  }
+  if private.len > 0 {
+    state_path := strings.format(arena, "{}/terraform.tfstate", workdir)
+    fs.write_all(state_path, private) catch { return strings.format(arena, "cannot write '{}'", state_path) }
+  }
+  return ensure_init(arena, app, workdir, tf_type, props)
+}
+
+fn state_path_of(arena: *mem.Arena, workdir: str) str {
+  return strings.format(arena, "{}/terraform.tfstate", workdir)
+}
+
+// The object's tofu state (the private data dam keeps), "" when there is none.
+fn read_private(arena: *mem.Arena, workdir: str) str {
+  empty: []u8
+  return fs.read_all(arena, state_path_of(arena, workdir), 64 * mem.MiB) catch empty
+}
+
+// The resource at `addr` in a `show -json` module ("values" or "prior_state.values"), or nil.
+fn find_module_resource(module_root: *const json.Value, addr: str) *const json.Value {
+  rm := json.object_get(module_root, "root_module")
+  list := json.object_get(rm, "resources")
+  if !json.is_array(list) { return nil }
+  it := list.first
+  for it != nil {
+    a := json.get<str>(it, "address") catch ""
+    if bytes.equal(a, addr) { return it }
+    it = it.next
+  }
+  return nil
+}
+
+// Whether a `sensitive_values` entry marks anything inside as sensitive.
+fn any_sensitive(v: *const json.Value) bool {
+  if v == nil { return false }
+  if json.is_bool(v) { return v.boolean }
+  if json.is_array(v) || json.is_object(v) {
+    it := v.first
+    for it != nil {
+      if any_sensitive(it) { return true }
+      it = it.next
+    }
+  }
+  return false
+}
+
+struct TfOutputs {
+  outputs: str,
+  ephemeral: str,
+}
+
+// The object's attributes as dam outputs: what tofu marks sensitive (in part or
+// whole) as ephemeral outputs, the rest as outputs.
+fn split_outputs(arena: *mem.Arena, res: *const json.Value) TfOutputs {
+  values := json.object_get(res, "values")
+  sens := json.object_get(res, "sensitive_values")
+  o := strings.Builder{ arena: arena }
+  e := strings.Builder{ arena: arena }
+  strings.push(&o, "{")
+  strings.push(&e, "{")
+  of := true
+  ef := true
+  it: *const json.Value = nil
+  if json.is_object(values) { it = values.first }
+  for it != nil {
+    secret := any_sensitive(json.object_get(sens, it.key))
+    b := &o
+    if secret { b = &e }
+    if (secret && !ef) || (!secret && !of) { strings.push(b, ",") }
+    if secret { ef = false } else { of = false }
+    strings.push(b, json.write_string(arena, it.key))
+    strings.push(b, ":")
+    strings.push(b, json.encode(arena, it))
+    it = it.next
+  }
+  strings.push(&o, "}")
+  strings.push(&e, "}")
+  return TfOutputs{ outputs: strings.bytes(&o), ephemeral: strings.bytes(&e) }
+}
+
+struct TfReq {
+  address: str,
+  tf_type: str,
+  is_data: bool,
+  id: str,
+  props: *const json.Value,
+  applied: *const json.Value,
+  private: str,
+  // The stack's directory (absolute): where relative paths start.
+  base_dir: str,
+}
+
+fn parse_req(arena: *mem.Arena, body: str, out: *TfReq) str {
+  parsed := json.parse(arena, body) catch { return "invalid JSON" }
+  address := json.get<str>(parsed, "address") catch "res"
+  k := json.get<str>(parsed, "kind") catch ""
+  if bytes.starts_with(k, "tf.") { k = k[3..] }
+  if k.len == 0 { k = json.get<str>(parsed, "type") catch "" }
+  if k.len == 0 { return "missing 'kind'" }
+  for c in k {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+    if !ok { return strings.format(arena, "invalid tf type '{}'", k) }
+  }
+  id := json.get<str>(parsed, "provider_id") catch ""
+  if id.len == 0 { id = json.get<str>(parsed, "id") catch "" }
+  applied := json.object_get(parsed, "applied_props")
+  if !json.is_object(applied) { applied = nil }
+  out.* = TfReq{
+    address: address,
+    tf_type: k,
+    is_data: bytes.starts_with(address, "data."),
+    id: id,
+    props: json.object_get(parsed, "props"),
+    applied: applied,
+    private: json.get<str>(parsed, "private") catch "",
+    base_dir: json.get<str>(parsed, "base_dir") catch "",
+  }
+  return ""
+}
+
+// The bridge's own provider ids: "tf:<work directory name>".
+fn is_bridge_id(id: str) bool {
+  if !bytes.starts_with(id, "tf:") { return false }
+  rest := id[3..]
+  return rest.len > 0 && !bytes.contains(rest, "..") && !bytes.contains(rest, "/") && !bytes.contains(rest, "\\")
+}
+
+fn workdir_of_id(arena: *mem.Arena, app: *const TfApp, id: str) str {
+  return strings.format(arena, "{}/{}", app.work_root, id[3..])
+}
+
+// The directory of a pre-0.30 object (named after its address alone).
+fn legacy_workdir(arena: *mem.Arena, app: *const TfApp, tf_type: str, address: str) str {
+  return strings.format(arena, "{}/{}-{}", app.work_root, tf_type, hex_of(arena, strings.format(arena, "{}:{}", tf_type, address), 8))
+}
+
+// A new directory for a new object: never one an object (of this or another
+// workspace, or the old object of a create_before_destroy replacement) still uses.
+fn new_workdir(arena: *mem.Arena, app: *const TfApp, tf_type: str, address: str) str {
+  seed := strings.format(arena, "{}:{}:{}:{}", tf_type, address, time.monotonic_ns(), process.process_id())
+  for n in 0..1000 {
+    base := strings.format(arena, "{}-{}-{}", tf_type, hex_of(arena, strings.format(arena, "{}:{}", tf_type, address), 6), hex_of(arena, strings.format(arena, "{}:{}", seed, n), 4))
+    dir := strings.format(arena, "{}/{}", app.work_root, base)
+    if !fs.exists(dir) { return dir }
+  }
+  return strings.format(arena, "{}/{}-{}", app.work_root, tf_type, hex_of(arena, seed, 12))
+}
+
+fn data_workdir(arena: *mem.Arena, app: *const TfApp, tf_type: str, address: str) str {
+  return strings.format(arena, "{}/data-{}-{}", app.work_root, tf_type, hex_of(arena, strings.format(arena, "{}:{}", tf_type, address), 8))
+}
+
+fn id_of_workdir(arena: *mem.Arena, app: *const TfApp, workdir: str) str {
+  base := workdir
+  if bytes.starts_with(workdir, app.work_root) && workdir.len > app.work_root.len + 1 {
+    base = workdir[app.work_root.len + 1..]
+  }
+  return strings.format(arena, "tf:{}", base)
+}
+
+// Whether a value holds a placeholder for something dam does not know yet.
+fn has_unknown(v: *const json.Value) bool {
+  if v == nil { return false }
+  if json.is_string(v) { return bytes.contains(v.text, "<known after apply") || bytes.contains(v.text, "<unknown") }
+  if json.is_array(v) || json.is_object(v) {
+    it := v.first
+    for it != nil {
+      if has_unknown(it) { return true }
+      it = it.next
+    }
+  }
+  return false
+}
+
+fn same_json(arena: *mem.Arena, a: *const json.Value, b: *const json.Value) bool {
+  return bytes.equal(json.encode(arena, a), json.encode(arena, b))
+}
+
+fn push_unique(list: *array.Array<str>, s: str) {
+  for e in list.items {
+    if bytes.equal(e, s) { return }
+  }
+  array.push(list, s)
+}
+
+// The top-level attributes that differ between two objects.
+fn changed_keys(arena: *mem.Arena, before: *const json.Value, after: *const json.Value) []str {
+  out := array.make_in<str>(arena)
+  it: *const json.Value = nil
+  if json.is_object(after) { it = after.first }
+  for it != nil {
+    if !same_json(arena, json.object_get(before, it.key), it) { push_unique(&out, it.key) }
+    it = it.next
+  }
+  it = nil
+  if json.is_object(before) { it = before.first }
+  for it != nil {
+    if json.is_missing(json.object_get(after, it.key)) { push_unique(&out, it.key) }
+    it = it.next
+  }
+  return out.items
+}
+
+fn actions_have(change: *const json.Value, action: str) bool {
+  acts := json.object_get(json.object_get(change, "change"), "actions")
+  it: *const json.Value = nil
+  if json.is_array(acts) { it = acts.first }
+  for it != nil {
+    if json.is_string(it) && bytes.equal(it.text, action) { return true }
+    it = it.next
+  }
+  return false
+}
+
+fn find_change(list: *const json.Value, addr: str) *const json.Value {
+  if !json.is_array(list) { return nil }
+  it := list.first
+  for it != nil {
+    a := json.get<str>(it, "address") catch ""
+    if bytes.equal(a, addr) { return it }
+    it = it.next
+  }
+  return nil
+}
+
+fn json_str_list(arena: *mem.Arena, items: []const str) str {
+  parts := array.make_in<str>(arena)
+  for s in items { array.push(&parts, json.write_string(arena, s)) }
+  return strings.format(arena, "[{}]", strings.join(arena, parts.items, ","))
 }
 
 fn handle_health(res: *http.Response, _req: *const http.Request, app: *TfApp) !io.IoErr {
@@ -251,194 +666,331 @@ fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *TfApp)
   try send_json(res, 404, json_err(arena, "not found"))
 }
 
-fn resolve_workdir(arena: *mem.Arena, app: *const TfApp, address: str, res_type: str, id_hint: str) str {
-  if id_hint.len > 0 && bytes.starts_with(id_hint, "tf:") {
-    rest := id_hint[3..]
-    // Reject path traversal characters in provider IDs
-    safe := rest.len > 0 && !bytes.contains(rest, "..") && !bytes.contains(rest, "/") && !bytes.contains(rest, "\\")
-    if safe { return strings.format(arena, "{}/{}", app.work_root, rest) }
-  }
-  key := strings.format(arena, "{}:{}", res_type, address)
-  slug := hex_short(arena, key)
-  return strings.format(arena, "{}/{}-{}", app.work_root, res_type, slug)
+fn no_binary_error() str {
+  return "neither `tofu` nor `terraform` found on PATH (set DAM_TF_BIN, or install OpenTofu or Terraform)"
 }
 
-fn extract_tf_outputs(arena: *mem.Arena, app: *const TfApp, workdir: str) str {
-  oargs: [3]str = ["output", "-json", "attrs"]
-  cap := run_tf_cmd(arena, app.tf_bin, workdir, oargs[..]) catch { return "{}" }
-  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 { return "{}" }
-  trimmed := trim_ascii(cap.output)
-  if trimmed.len == 0 { return "{}" }
-  // Validate JSON
-  parsed := json.parse(arena, trimmed) catch { return "{}" }
-  if !json.is_object(parsed) { return "{}" }
-  return trimmed
+// The answer to a create, update or import: the object as `show -json` reads it.
+fn object_response(arena: *mem.Arena, app: *const TfApp, workdir: str, r: *const TfReq, out: *str) str {
+  sargs: [2]str = ["show", "-json"]
+  sr := run_tf(arena, app, workdir, sargs[..])
+  if !sr.ok { return sr.error }
+  shown := json.parse(arena, trim_ascii(sr.output)) catch { return "cannot parse `show -json`" }
+  obj := find_module_resource(json.object_get(shown, "values"), tf_address(arena, r.tf_type, r.is_data))
+  if obj == nil { return strings.format(arena, "{} is not in the state after the apply", tf_address(arena, r.tf_type, r.is_data)) }
+  outs := split_outputs(arena, obj)
+  private := ""
+  if !r.is_data { private = read_private(arena, workdir) }
+  pid := id_of_workdir(arena, app, workdir)
+  if r.is_data { pid = r.address }
+  out.* = strings.format(
+    arena,
+    "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{},\"ephemeral_outputs\":{},\"private\":{}}}",
+    json.write_string(arena, pid),
+    outs.outputs,
+    outs.ephemeral,
+    json.write_string(arena, private),
+  )
+  return ""
 }
 
-struct TfApplyOutcome {
-  ok: bool,
-  id: str,
-  outputs_json: str,
-  error: str,
-}
-
-fn reconcile_tf_resource(arena: *mem.Arena, app: *const TfApp, address: str, res_type: str, id_hint: str, props: *const json.Value) TfApplyOutcome {
-  if app.tf_bin.len == 0 {
-    return TfApplyOutcome{ ok: false, error: "neither `tofu` nor `terraform` binary found in PATH (set DAM_TF_BIN or install OpenTofu/Terraform)" }
-  }
-  workdir := resolve_workdir(arena, app, address, res_type, id_hint)
-  fs.make_directory_all(workdir) catch {
-    return TfApplyOutcome{ ok: false, error: strings.format(arena, "cannot create tf workdir '{}'", workdir) }
-  }
-  tf_json := build_tf_main_json(arena, res_type, props)
-  main_path := strings.format(arena, "{}/main.tf.json", workdir)
-  fs.write_all(main_path, tf_json) catch {
-    return TfApplyOutcome{ ok: false, error: "failed to write main.tf.json" }
-  }
-
-  // Run `init` if `.terraform` not yet initialized
-  tf_dot := strings.format(arena, "{}/.terraform", workdir)
-  if !fs.exists(tf_dot) {
-    iargs: [3]str = ["init", "-input=false", "-no-color"]
-    icap := run_tf_cmd(arena, app.tf_bin, workdir, iargs[..]) catch {
-      return TfApplyOutcome{ ok: false, error: "failed to run tf init" }
-    }
-    if icap.timed_out || !icap.exit.finished || icap.exit.code != 0 {
-      return TfApplyOutcome{ ok: false, error: strings.format(arena, "tf init failed: {}", trim_ascii(icap.errors)) }
-    }
-  }
-
+// Applies props in workdir (with the object's state when private is set).
+fn apply_object(arena: *mem.Arena, app: *const TfApp, workdir: str, r: *const TfReq, private: str, out: *str) str {
+  perr := prepare(arena, app, workdir, r, r.is_data, r.props, private)
+  if perr.len > 0 { return perr }
   aargs: [4]str = ["apply", "-auto-approve", "-input=false", "-no-color"]
-  acap := run_tf_cmd(arena, app.tf_bin, workdir, aargs[..]) catch {
-    return TfApplyOutcome{ ok: false, error: "failed to run tf apply" }
-  }
-  if acap.timed_out || !acap.exit.finished || acap.exit.code != 0 {
-    err := trim_ascii(acap.errors)
-    if err.len == 0 { err = trim_ascii(acap.output) }
-    return TfApplyOutcome{ ok: false, error: strings.format(arena, "tf apply failed: {}", err) }
-  }
-
-  outputs := extract_tf_outputs(arena, app, workdir)
-  // Derive stable provider_id encoding workdir basename
-  base := workdir
-  if bytes.starts_with(workdir, app.work_root) && workdir.len > app.work_root.len + 1 {
-    base = workdir[app.work_root.len + 1..]
-  }
-  return TfApplyOutcome{
-    ok: true,
-    id: strings.format(arena, "tf:{}", base),
-    outputs_json: outputs,
-  }
-}
-
-fn parse_tf_res_type(parsed: *const json.Value) str {
-  k := json.get<str>(parsed, "kind") catch ""
-  if bytes.starts_with(k, "tf.") { return k[3..] }
-  if k.len > 0 { return k }
-  return json.get<str>(parsed, "type") catch ""
+  ar := run_tf(arena, app, workdir, aargs[..])
+  if !ar.ok { return ar.error }
+  return object_response(arena, app, workdir, r, out)
 }
 
 fn handle_create(res: *http.Response, req: *const http.Request, app: *TfApp) !io.IoErr {
   arena := evented.arena(res)
-  parsed := json.parse(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
+  r := TfReq{}
+  why := parse_req(arena, req.body, &r)
+  if why.len == 0 && !json.is_object(r.props) { why = "missing 'props' object" }
+  if why.len > 0 {
+    try send_json(res, 400, json_err(arena, why))
     return
   }
-  address := json.get<str>(parsed, "address") catch "res"
-  res_type := parse_tf_res_type(parsed)
-  props := json.object_get(parsed, "props")
-  if res_type.len == 0 || !json.is_object(props) {
-    try send_json(res, 400, json_err(arena, "missing 'kind' or 'props' object"))
+  if app.tf_bin.len == 0 {
+    try send_json(res, 500, json_err(arena, no_binary_error()))
     return
   }
-  out := reconcile_tf_resource(arena, app, address, res_type, "", props)
-  if !out.ok {
-    try send_json(res, 500, json_err(arena, out.error))
+  workdir := new_workdir(arena, app, r.tf_type, r.address)
+  out: str = ""
+  err := apply_object(arena, app, workdir, &r, "", &out)
+  if err.len > 0 {
+    // Nothing is recorded for a failed create: destroy what it left behind.
+    if read_private(arena, workdir).len > 0 {
+      dargs: [4]str = ["destroy", "-auto-approve", "-input=false", "-no-color"]
+      dr := run_tf(arena, app, workdir, dargs[..])
+      if !dr.ok {
+        err = strings.format(arena, "{}; destroying what it left behind failed too ({}): its state is in {}", err, dr.error, workdir)
+        try send_json(res, 500, json_err(arena, err))
+        return
+      }
+    }
+    fs.remove_tree_in(arena, workdir) catch {}
+    try send_json(res, 500, json_err(arena, err))
     return
   }
-  resp := strings.format(arena, "{{\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, out.id), out.outputs_json)
-  try send_json(res, 200, resp)
+  try send_json(res, 200, out)
+}
+
+// The work directory of an existing object: its id's, or (pre-0.30 ids, none) the
+// directory named after the address.
+fn object_workdir(arena: *mem.Arena, app: *const TfApp, r: *const TfReq) str {
+  if is_bridge_id(r.id) { return workdir_of_id(arena, app, r.id) }
+  return legacy_workdir(arena, app, r.tf_type, r.address)
 }
 
 fn handle_update(res: *http.Response, req: *const http.Request, app: *TfApp) !io.IoErr {
   arena := evented.arena(res)
-  parsed := json.parse(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
+  r := TfReq{}
+  why := parse_req(arena, req.body, &r)
+  if why.len == 0 && !json.is_object(r.props) { why = "missing 'props' object" }
+  if why.len > 0 {
+    try send_json(res, 400, json_err(arena, why))
     return
   }
-  address := json.get<str>(parsed, "address") catch "res"
-  res_type := parse_tf_res_type(parsed)
-  id := json.get<str>(parsed, "provider_id") catch ""
-  if id.len == 0 { id = json.get<str>(parsed, "id") catch "" }
-  props := json.object_get(parsed, "props")
-  if res_type.len == 0 || !json.is_object(props) {
-    try send_json(res, 400, json_err(arena, "missing 'kind' or 'props' object"))
+  if app.tf_bin.len == 0 {
+    try send_json(res, 500, json_err(arena, no_binary_error()))
     return
   }
-  out := reconcile_tf_resource(arena, app, address, res_type, id, props)
-  if !out.ok {
-    try send_json(res, 500, json_err(arena, out.error))
+  workdir := object_workdir(arena, app, &r)
+  out: str = ""
+  err := apply_object(arena, app, workdir, &r, r.private, &out)
+  if err.len > 0 {
+    try send_json(res, 500, json_err(arena, err))
     return
   }
-  resp := strings.format(arena, "{{\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, out.id), out.outputs_json)
-  try send_json(res, 200, resp)
-}
-
-fn handle_read(res: *http.Response, req: *const http.Request, app: *TfApp) !io.IoErr {
-  arena := evented.arena(res)
-  parsed := json.parse(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  address := json.get<str>(parsed, "address") catch "res"
-  res_type := parse_tf_res_type(parsed)
-  id := json.get<str>(parsed, "provider_id") catch ""
-  if id.len == 0 { id = json.get<str>(parsed, "id") catch "" }
-  workdir := resolve_workdir(arena, app, address, res_type, id)
-  state_file := strings.format(arena, "{}/terraform.tfstate", workdir)
-  if !fs.exists(state_file) {
-    try send_json(res, 200, "{\"exists\":false,\"drifted\":true,\"outputs\":{}}")
-    return
-  }
-  if app.tf_bin.len > 0 {
-    rargs: [3]str = ["apply", "-refresh-only", "-auto-approve"]
-    no_cap := process.Captured{}
-    _ = run_tf_cmd(arena, app.tf_bin, workdir, rargs[..]) catch no_cap
-  }
-  outputs := extract_tf_outputs(arena, app, workdir)
-  resp := strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, id), outputs)
-  try send_json(res, 200, resp)
+  try send_json(res, 200, out)
 }
 
 fn handle_delete(res: *http.Response, req: *const http.Request, app: *TfApp) !io.IoErr {
   arena := evented.arena(res)
-  parsed := json.parse(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
+  r := TfReq{}
+  why := parse_req(arena, req.body, &r)
+  if why.len > 0 {
+    try send_json(res, 400, json_err(arena, why))
     return
   }
-  address := json.get<str>(parsed, "address") catch "res"
-  res_type := parse_tf_res_type(parsed)
-  id := json.get<str>(parsed, "provider_id") catch ""
-  if id.len == 0 { id = json.get<str>(parsed, "id") catch "" }
-  workdir := resolve_workdir(arena, app, address, res_type, id)
-  if fs.exists(workdir) && app.tf_bin.len > 0 {
-    dargs: [4]str = ["destroy", "-auto-approve", "-input=false", "-no-color"]
-    dcap := run_tf_cmd(arena, app.tf_bin, workdir, dargs[..]) catch {
-      try send_json(res, 500, json_err(arena, "failed to run tf destroy"))
-      return
-    }
-    if dcap.timed_out || !dcap.exit.finished || dcap.exit.code != 0 {
-      try send_json(res, 500, json_err(arena, strings.format(arena, "tf destroy failed: {}", trim_ascii(dcap.errors))))
+  workdir := object_workdir(arena, app, &r)
+  if r.private.len == 0 && !fs.exists(state_path_of(arena, workdir)) {
+    // Nothing the bridge knows of: already gone.
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+    return
+  }
+  if app.tf_bin.len == 0 {
+    try send_json(res, 500, json_err(arena, no_binary_error()))
+    return
+  }
+  props := r.props
+  if !json.is_object(props) || props.first == nil {
+    // An old request without props: the configuration the directory has.
+    empty: []u8
+    text := fs.read_all(arena, strings.format(arena, "{}/main.tf.json", workdir), 16 * mem.MiB) catch empty
+    if text.len > 0 {
+      if !fs.exists(strings.format(arena, "{}/.terraform", workdir)) {
+        // Cannot happen for a directory that applied: it was initialized then.
+        try send_json(res, 500, json_err(arena, strings.format(arena, "the work directory '{}' was never initialized", workdir)))
+        return
+      }
+      dargs: [4]str = ["destroy", "-auto-approve", "-input=false", "-no-color"]
+      dr := run_tf(arena, app, workdir, dargs[..])
+      if !dr.ok {
+        try send_json(res, 500, json_err(arena, dr.error))
+        return
+      }
+      fs.remove_tree_in(arena, workdir) catch {}
+      try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
       return
     }
   }
-  try send_json(res, 200, "{\"ok\":true}")
+  perr := prepare(arena, app, workdir, &r, false, props, r.private)
+  if perr.len > 0 {
+    try send_json(res, 500, json_err(arena, perr))
+    return
+  }
+  dargs: [4]str = ["destroy", "-auto-approve", "-input=false", "-no-color"]
+  dr := run_tf(arena, app, workdir, dargs[..])
+  if !dr.ok {
+    try send_json(res, 500, json_err(arena, dr.error))
+    return
+  }
+  fs.remove_tree_in(arena, workdir) catch {}
+  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+}
+
+// A data source: read in its own directory, whose state is dropped afterwards.
+fn read_data(arena: *mem.Arena, app: *const TfApp, r: *const TfReq, out: *str) str {
+  if !json.is_object(r.props) { return "missing 'props' object" }
+  workdir := data_workdir(arena, app, r.tf_type, r.address)
+  err := read_data_in(arena, app, workdir, r, out)
+  // The values may be sensitive: dam keeps them, the directory does not.
+  fs.remove(state_path_of(arena, workdir)) catch {}
+  fs.remove(strings.format(arena, "{}/terraform.tfstate.backup", workdir)) catch {}
+  return err
+}
+
+fn read_data_in(arena: *mem.Arena, app: *const TfApp, workdir: str, r: *const TfReq, out: *str) str {
+  perr := prepare(arena, app, workdir, r, true, r.props, "")
+  if perr.len > 0 { return perr }
+  aargs: [4]str = ["apply", "-auto-approve", "-input=false", "-no-color"]
+  ar := run_tf(arena, app, workdir, aargs[..])
+  if !ar.ok { return ar.error }
+  return object_response(arena, app, workdir, r, out)
+}
+
+// `dam import`: the id is the tf import id. The object is imported into a new
+// directory, with nothing changed.
+fn import_object(arena: *mem.Arena, app: *const TfApp, r: *const TfReq, out: *str) str {
+  if !json.is_object(r.props) { return "missing 'props' object" }
+  workdir := new_workdir(arena, app, r.tf_type, r.address)
+  perr := prepare(arena, app, workdir, r, false, r.props, "")
+  if perr.len > 0 {
+    fs.remove_tree_in(arena, workdir) catch {}
+    return perr
+  }
+  iargs: [5]str = ["import", "-input=false", "-no-color", tf_address(arena, r.tf_type, false), r.id]
+  ir := run_tf(arena, app, workdir, iargs[..])
+  if !ir.ok {
+    fs.remove_tree_in(arena, workdir) catch {}
+    if bytes.contains(ir.error, "non-existent remote object") || bytes.contains(ir.error, "Cannot import non-existent") {
+      out.* = "{\"exists\":false,\"outputs\":{}}"
+      return ""
+    }
+    return ir.error
+  }
+  return object_response(arena, app, workdir, r, out)
+}
+
+// An object in state: plans the desired props against it (refreshing it first).
+fn read_object(arena: *mem.Arena, app: *const TfApp, r: *const TfReq, out: *str) str {
+  workdir := object_workdir(arena, app, r)
+  if r.private.len == 0 && !fs.exists(state_path_of(arena, workdir)) {
+    out.* = "{\"exists\":false,\"outputs\":{}}"
+    return ""
+  }
+  // The desired props when they are all known, else the applied ones.
+  config := r.props
+  if !json.is_object(config) || has_unknown(config) {
+    config = r.applied
+  }
+  if config == nil || !json.is_object(config) { config = r.props }
+  if !json.is_object(config) { return "missing 'props' object" }
+  // Without applied props (an import, an older dam), the desired ones are what the
+  // object should match.
+  config_is_applied := r.applied == nil || same_json(arena, config, r.applied)
+  perr := prepare(arena, app, workdir, r, false, config, r.private)
+  if perr.len > 0 { return perr }
+  plan_file := ".dam-read.tfplan"
+  plan_path := strings.format(arena, "{}/{}", workdir, plan_file)
+  pargs: [5]str = ["plan", "-input=false", "-no-color", "-lock=false", strings.format(arena, "-out={}", plan_file)]
+  pr := run_tf(arena, app, workdir, pargs[..])
+  if !pr.ok {
+    fs.remove(plan_path) catch {}
+    return pr.error
+  }
+  sargs: [3]str = ["show", "-json", plan_file]
+  sr := run_tf(arena, app, workdir, sargs[..])
+  fs.remove(plan_path) catch {}
+  if !sr.ok { return sr.error }
+  shown := json.parse(arena, trim_ascii(sr.output)) catch { return "cannot parse `show -json` of the plan" }
+  addr := tf_address(arena, r.tf_type, false)
+  obj := find_module_resource(json.object_get(json.object_get(shown, "prior_state"), "values"), addr)
+  if obj == nil {
+    // The refresh found the object gone: dam creates a new one (in a directory of
+    // its own), and this one has nothing left to manage.
+    fs.remove_tree_in(arena, workdir) catch {}
+    out.* = "{\"exists\":false,\"outputs\":{}}"
+    return ""
+  }
+  drifted := false
+  dkeys := array.make_in<str>(arena)
+  dr := find_change(json.object_get(shown, "resource_drift"), addr)
+  if dr != nil && !actions_have(dr, "no-op") {
+    drifted = true
+    ch := json.object_get(dr, "change")
+    for k in changed_keys(arena, json.object_get(ch, "before"), json.object_get(ch, "after")) { push_unique(&dkeys, k) }
+  }
+  rkeys := array.make_in<str>(arena)
+  rc := find_change(json.object_get(shown, "resource_changes"), addr)
+  if rc != nil && !actions_have(rc, "no-op") {
+    if config_is_applied {
+      // The object no longer matches the props it was applied with: drift.
+      drifted = true
+      ch := json.object_get(rc, "change")
+      for k in changed_keys(arena, json.object_get(ch, "before"), json.object_get(ch, "after")) {
+        if !json.is_missing(json.object_get(config, k)) { push_unique(&dkeys, k) }
+      }
+    }
+    if actions_have(rc, "delete") && actions_have(rc, "create") {
+      paths := json.object_get(json.object_get(rc, "change"), "replace_paths")
+      it: *const json.Value = nil
+      if json.is_array(paths) { it = paths.first }
+      for it != nil {
+        if json.is_array(it) && it.first != nil && json.is_string(it.first) { push_unique(&rkeys, it.first.text) }
+        it = it.next
+      }
+      if rkeys.items.len == 0 && r.applied != nil {
+        for k in changed_keys(arena, r.applied, config) {
+          if !is_meta_prop(k) { push_unique(&rkeys, k) }
+        }
+      }
+      if rkeys.items.len == 0 { push_unique(&rkeys, "*") }
+    }
+  }
+  outs := split_outputs(arena, obj)
+  pid := r.id
+  if !is_bridge_id(pid) { pid = id_of_workdir(arena, app, workdir) }
+  dflag := "false"
+  if drifted { dflag = "true" }
+  out.* = strings.format(
+    arena,
+    "{{\"exists\":true,\"drifted\":{},\"drifted_keys\":{},\"replace_keys\":{},\"provider_id\":{},\"outputs\":{},\"ephemeral_outputs\":{}}}",
+    dflag,
+    json_str_list(arena, dkeys.items),
+    json_str_list(arena, rkeys.items),
+    json.write_string(arena, pid),
+    outs.outputs,
+    outs.ephemeral,
+  )
+  return ""
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, app: *TfApp) !io.IoErr {
+  arena := evented.arena(res)
+  r := TfReq{}
+  why := parse_req(arena, req.body, &r)
+  if why.len > 0 {
+    try send_json(res, 400, json_err(arena, why))
+    return
+  }
+  if app.tf_bin.len == 0 {
+    try send_json(res, 500, json_err(arena, no_binary_error()))
+    return
+  }
+  out: str = ""
+  err: str = ""
+  if r.is_data {
+    err = read_data(arena, app, &r, &out)
+  } else if r.id.len > 0 && !is_bridge_id(r.id) && r.private.len == 0 {
+    err = import_object(arena, app, &r, &out)
+  } else {
+    err = read_object(arena, app, &r, &out)
+  }
+  if err.len > 0 {
+    try send_json(res, 500, json_err(arena, err))
+    return
+  }
+  try send_json(res, 200, out)
 }
 
 fn dispatch(res: *http.Response, req: *const http.Request, table: *http.Router<TfApp>) !io.IoErr {
   try http.dispatch(table, res, req)
 }
-
 
 // Requests over the 1 MiB body limit (plus head room) get a JSON error dam
 // can show, instead of a bare 413.
@@ -473,10 +1025,26 @@ fn main() i32 {
     }
     i += 1
   }
+  if work_root.len == 0 || work_root[0] != '/' {
+    empty: []u8
+    cwd := process.current_directory(arena) catch empty
+    if cwd.len > 0 { work_root = strings.format(arena, "{}/{}", cwd, work_root) }
+  }
+  fs.make_directory_all(work_root) catch {}
+  timeout: i64 = 3600
+  empty_t: []u8
+  ts := trim_ascii(process.environment(arena, "DAM_TF_TIMEOUT") catch empty_t)
+  if ts.len > 0 { timeout = parse.value<i64>(ts) catch 3600 }
+  if timeout <= 0 { timeout = 3600 }
+  lock := mem.push<sync.Mutex>(arena)
+  lock.* = sync.mutex()
 
   app := TfApp{
     tf_bin: find_tf_binary(arena),
     work_root: work_root,
+    env: tf_environment(arena, work_root),
+    timeout_secs: timeout,
+    init_lock: lock,
   }
   spawner := posix.spawner()
   router := http.router(tf_routes[..], &app)
@@ -492,7 +1060,7 @@ fn main() i32 {
   // receive buffer hands bigger ones to an upload block.
   config.upload_size = 1 * mem.MiB + 64 * mem.KiB
   config.upload_count = 2
-  config.request_arena_size = 16 * mem.MiB
+  config.request_arena_size = 64 * mem.MiB
   config.on_too_large = handle_too_large
 
   workers: [1]evented.Worker

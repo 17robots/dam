@@ -52,6 +52,7 @@ When dam starts a plugin itself, the plugin gets a small common environment (`PA
 | `dam-provider-aws` | `AWS_*` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | `access_key`, `secret_key`, `session_token`, `region` |
 | `dam-provider-gcp` | `GOOGLE_*`, `GCLOUD_*`, `CLOUDSDK_*`, `GCP_*` | `GOOGLE_OAUTH_ACCESS_TOKEN` | `access_token` |
 | `dam-provider-cloudflare` | `CLOUDFLARE_*` | `CLOUDFLARE_API_TOKEN` | `api_token` |
+| `dam-provider-tf` | `TF_*`, `DAM_TF_*` | none of its own: a bridged provider's variables go in the provider's `env` | `provider_config` |
 
 The prefixes follow the plugin binary's name, so a provider declared under another name (`providers { mydo { kind = plugin, binary = "dam-provider-do" } }`) gets the same variables. Any other plugin gets only the common environment, unless the stack names extra variables for it:
 
@@ -629,6 +630,108 @@ resources {
 > cat ~/.dam/schemas/providers/ssh.schema.dcf
 > ```
 
+## Terraform / OpenTofu providers (`dam-provider-tf`)
+
+`dam-provider-tf` runs any Terraform or OpenTofu Registry provider for resources and data
+sources of kind `tf.<type>`. It needs `tofu` (or `terraform`) on `PATH`, or its path in
+`DAM_TF_BIN`. Name the provider with `provider_source` (and pin it with
+`provider_version`); `provider_config` is the provider's configuration block.
+
+```dcf
+inputs {
+  pet_length = 2
+}
+
+resources {
+  pet {
+    kind = tf.random_pet
+    provider_source = "hashicorp/random"
+    provider_version = "~> 3.6"
+    length = "${input.pet_length}"
+  }
+  key {
+    kind = tf.tls_private_key
+    provider_source = "hashicorp/tls"
+    provider_config {
+      proxy { from_env = false }
+    }
+    algorithm = ED25519
+  }
+  cert {
+    kind = tf.tls_self_signed_cert
+    provider_source = "hashicorp/tls"
+    private_key_pem = "${ref.key.private_key_pem}"
+    validity_period_hours = 24
+    allowed_uses = [digital_signature, server_auth]
+    subject {
+      common_name = example.test
+    }
+  }
+  marker {
+    kind = tf.null_resource
+    // `triggers` (like `count`, `when`, `lifecycle`) is a dam key: the props block
+    // passes it to the provider.
+    props {
+      provider_source = "hashicorp/null"
+      triggers { pet = "${ref.pet.id}" }
+    }
+  }
+}
+
+data {
+  ca {
+    kind = tf.local_file
+    provider_source = "hashicorp/local"
+    filename = "./ca.pem"
+  }
+}
+
+outputs {
+  pet = "${ref.pet.id}"
+  cert = "${ref.cert.cert_pem}"
+}
+```
+
+Props are the resource's arguments, written as DCF: nested blocks are tables (`subject { ... }`;
+a list of tables for a repeated block), lists and sets are lists, maps are tables. Outputs
+are every attribute of the object, as `tofu show -json` has it.
+
+How the bridge maps the lifecycle:
+
+- **Plan.** dam's read of an object plans the desired props with tofu (`tofu plan` with a
+  refresh). An object the refresh does not find is gone, and dam plans a new one. A change
+  the refresh found is drift (`drifted_keys` names the attributes). A change tofu can only
+  make by replacing the object is a replacement in dam's plan: `-/+ pet: replace
+  tf.random_pet (length forces replacement)`, so `prevent_destroy`, `create_before_destroy`
+  and change policies see it. Anything else is an in-place update. A value dam only knows
+  during apply is checked again then.
+- **State.** Each object gets a work directory under `.dam/tf` (relative to where dam runs),
+  but it is only a cache: the object's tofu state travels in dam's state, encrypted (the
+  provider protocol's `private` data), so a plan on another machine (S3 or PostgreSQL
+  state) finds the same objects. A destroy removes the directory.
+- **Sensitive values.** Attributes the provider marks sensitive (`random_password.result`,
+  `tls_private_key.private_key_pem`) are ephemeral outputs: kept encrypted, masked in plans
+  and outputs, never in the plain state. The same goes for a data source's (`local_sensitive_file.content`).
+  The work directories hold tofu's state in plaintext, as `.dam/master.key` sits beside the
+  state; keep `.dam` private.
+- **Import.** `dam import stack.dcf <address> <id>` takes the provider's import id
+  (`tofu import`'s) and adopts the object without changing it.
+- **Paths.** A string prop that starts with `./` or `../` is relative to the stack's
+  directory (tofu sees it rebased onto its work directory). A literal `${` (written `$${`
+  in DCF) stays literal for tofu.
+- **Providers.** Registry downloads are shared through `TF_PLUGIN_CACHE_DIR` (default
+  `.dam/tf/plugin-cache`). The plugin gets dam's `TF_*` and `DAM_TF_*` variables (such as
+  `TF_CLI_CONFIG_FILE`, `TF_TOKEN_*`, `DAM_TF_TIMEOUT`, the seconds one tofu command may take,
+  default 3600); list a provider's own credentials in `providers { tf { env = [DATADOG_API_KEY] } }`.
+
+Limits: a data source can't read a resource's outputs before that resource exists (dam
+reads data sources before it applies), and attributes named after dam keys (`kind`,
+`depends_on`, `triggers`, `lifecycle`, `sensitive`, `count`, `for_each`, `when`, `props`)
+go inside `props { }`. `dam tf-schema <provider>` turns a provider's schema into typed DCF
+for `dcf lsp` (see [Migrating](migrating.md#terraform-providers-dam-has-no-plugin-for)).
+`scripts/smoke_tf.sh` (`just smoke-tf`; CI runs it) runs all of this against the random,
+null, tls, local and time providers.
+
 ## Writing Custom Plugins (`dam plugin init`)
 
 Scaffold a ready-to-compile pure-Dyn HTTP provider plugin for any API or internal service:
@@ -650,8 +753,9 @@ Every provider plugin listens on `--port <PORT>` and implements these JSON endpo
 
 - `GET /health` → `{"status":"ok","provider":"...","resources":[...]}`
 - `GET /info` (optional) → the props whose change needs a new object, per kind: `{"replace_on":{"x.vm":["image",{"key":"ipv6","from":true,"to":false,"default":false}]}}`. dam asks every HTTP provider when it starts the stack's providers and plans such changes as [replacements](#replacements). A string names a top-level prop (`"*"`: every prop). A table narrows it: `default` is the value of an unset prop, `from`/`to` limit it to a change from/to that value, `set_only = true` ignores adding or removing the prop, and `unordered = true` compares a list as a set. Without `/info` (any non-2xx answer), every change stays an update. The same answer may list credential props per kind (`"*"`: every kind of the provider): `{"credentials":{"x.vm":["token"],"*":["api_key"]}}`. dam leaves them out of the props hash and the diff, so rotating one plans nothing, and still sends the current value (see [Credentials in props](#credentials-in-props)). It may also cap the size of a string prop per kind: `{"limits":{"do.droplet":{"user_data":{"max_bytes":65536}}}}`. dam then fails a plan or apply whose resolved value is bigger (`resource 'web' (do.droplet): user_data is 70123 bytes; the digitalocean provider accepts at most 65536 bytes`), before anything is sent; a value that waits on an unknown `${ref.*}` is checked at apply. And it may take some props as arbitrary bytes: `{"binary":{"aws.ec2_instance":["user_data"]}}`. Only such a prop may be a [cloud-config](stacks.md#cloud-init-user-data) with `compress = gzip`; dam then sends the base64 of the gzip bytes and names the prop in the request's `"binary_props":["user_data"]`, and the plugin must decode it rather than treat it as text. A request without `binary_props` carries text, as before; dam refuses `compress` on a prop the provider doesn't declare binary.
-- `POST /read` → receives `{"address","kind","provider_id","base_dir","props"}` and returns `{"exists","drifted","provider_id","outputs"}`, optionally with `"drifted_keys":["prop",...]` so `lifecycle.ignore_changes` can ignore drift in just those props. For a resource in state, dam (0.24.1+) also sends `"applied_props"`: the props as it last applied them. `drifted` means the live object no longer matches **those**: compare with `applied_props` when it is there, and with `props` (the desired props) only when it is not (an import, an older dam, or a body that would be over the 1 MiB limit with both). A prop changed in the stack is not drift: dam diffs the desired props against the applied ones itself and plans an update (`~ roles: [a] -> []`), or a replacement. Comparing with `props` would show such a change as `! x: repair drift (modified externally)` with no diff. `props` still says where and how to reach the object
+- `POST /read` → receives `{"address","kind","provider_id","base_dir","props"}` and returns `{"exists","drifted","provider_id","outputs"}`, optionally with `"drifted_keys":["prop",...]` so `lifecycle.ignore_changes` can ignore drift in just those props, and `"replace_keys":["prop",...]`: the props whose change from the applied value (or drift) needs a new object, for a provider that only knows that per change (the tf bridge asks tofu); dam plans a replacement for them as for the `GET /info` rules. For a resource in state, dam (0.24.1+) also sends `"applied_props"`: the props as it last applied them. `drifted` means the live object no longer matches **those**: compare with `applied_props` when it is there, and with `props` (the desired props) only when it is not (an import, an older dam, or a body that would be over the 1 MiB limit with both). A prop changed in the stack is not drift: dam diffs the desired props against the applied ones itself and plans an update (`~ roles: [a] -> []`), or a replacement. Comparing with `props` would show such a change as `! x: repair drift (modified externally)` with no diff. `props` still says where and how to reach the object
 - `POST /create` / `POST /update` → returns `{"exists":true,"drifted":false,"provider_id","outputs"}`
+- Any answer may carry `"private":"..."`, the provider's own data for the object (the tf bridge's tofu state). dam keeps it encrypted with the state's secrets (never in plans, outputs or redacted snapshots) and sends it back as `"private"` in every later `/read`, `/update` and `/delete` of that object: a create's replaces it, an update that has none keeps it. It is how a provider stays stateless across machines.
 - `POST /delete` → returns `{"exists":false,"outputs":{}}`
 
 Errors and "not found" must be kept apart:

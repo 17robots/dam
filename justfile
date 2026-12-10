@@ -130,6 +130,10 @@ smoke-door: build
 smoke-pg: build
     ./scripts/smoke_pg.sh ./build/dam
 
+# The tf bridge (dam-provider-tf) with real registry providers (random, null, tls, local, time) run by OpenTofu
+smoke-tf: build
+    ./scripts/smoke_tf.sh ./build/dam
+
 # Remote SSH/systemd smoke against a throwaway systemd+sshd podman container
 smoke-ssh: build
     ./scripts/smoke_ssh.sh ./build/dam

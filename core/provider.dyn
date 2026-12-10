@@ -27,6 +27,14 @@ pub struct ProviderResult {
   // Optional (read only): the prop keys whose live value differs from the
   // desired one. Lets `lifecycle.ignore_changes` skip drift on ignored keys only.
   drifted_keys: []str,
+  // Optional (read only): props whose change from the applied value needs a new
+  // object, as the provider found when it planned the change itself (the tf
+  // bridge). Joins the GET /info rules for this one resource.
+  replace_keys: []str,
+  // Optional: the provider's private data for the object (the tf bridge's
+  // per-object tofu state). dam keeps it encrypted and sends it back as
+  // `private` with every read, update and delete of the object.
+  private: str,
   ok: bool,
   error: str,
 }
@@ -61,7 +69,7 @@ pub fn provider_read(
   desired := wire_props(arena, desired_props, binary, true)
   applied := applied_props
   if applied != nil { applied = wire_props(arena, applied_props, binary, true) }
-  return http_provider_call_binary(arena, prov, "/read", stack.base_dir, state.address, state.kind, state.provider_id, desired, applied, binary)
+  return http_provider_call_binary(arena, prov, "/read", stack.base_dir, state.address, state.kind, state.provider_id, desired, applied, binary, state.private)
 }
 
 // Dispatches a provider Create.
@@ -79,7 +87,7 @@ pub fn provider_create(
   if prov == nil || !bytes.equal(prov.kind, "http") {
     return ProviderResult{ ok: false, error: strings.format(arena, "unknown provider '{}'", spec.provider_name) }
   }
-  return http_provider_call_binary(arena, prov, "/create", stack.base_dir, spec.address, spec.kind, "", wire_props(arena, props, binary, true), nil, binary)
+  return http_provider_call_binary(arena, prov, "/create", stack.base_dir, spec.address, spec.kind, "", wire_props(arena, props, binary, true), nil, binary, "")
 }
 
 // Dispatches a provider Update.
@@ -89,6 +97,7 @@ pub fn provider_update(
   spec: *const ResourceSpec,
   provider_id: str,
   props: *const dcf.Value,
+  private: str,
 ) ProviderResult {
   binary := compressed_props(arena, spec.props)
   if bytes.equal(spec.provider_name, "local") {
@@ -98,7 +107,7 @@ pub fn provider_update(
   if prov == nil || !bytes.equal(prov.kind, "http") {
     return ProviderResult{ ok: false, error: strings.format(arena, "unknown provider '{}'", spec.provider_name) }
   }
-  return http_provider_call_binary(arena, prov, "/update", stack.base_dir, spec.address, spec.kind, provider_id, wire_props(arena, props, binary, true), nil, binary)
+  return http_provider_call_binary(arena, prov, "/update", stack.base_dir, spec.address, spec.kind, provider_id, wire_props(arena, props, binary, true), nil, binary, private)
 }
 
 // Dispatches a provider Delete.
@@ -113,7 +122,7 @@ pub fn provider_delete(
     return ProviderResult{ ok: false, error: strings.format(arena, "unknown provider '{}'", state.provider) }
   }
   props := parse_stored_dcf(arena, state.props_dcf)
-  return http_provider_call(arena, prov, "/delete", stack.base_dir, state.address, state.kind, state.provider_id, props)
+  return http_provider_call_binary(arena, prov, "/delete", stack.base_dir, state.address, state.kind, state.provider_id, props, nil, [], state.private)
 }
 
 pub fn parse_stored_dcf(arena: *mem.Arena, text: str) *const dcf.Value {
@@ -559,10 +568,18 @@ fn http_provider_call_applied(
   props: *const dcf.Value,
   applied: *const dcf.Value,
 ) ProviderResult {
-  return http_provider_call_binary(arena, prov, verb_path, base_dir, address, kind, provider_id, props, applied, [])
+  return http_provider_call_binary(arena, prov, verb_path, base_dir, address, kind, provider_id, props, applied, [], "")
 }
 
-// http_provider_call_applied naming the props sent as base64 bytes.
+// The request body with the object's private data (ProviderResult.private) as
+// `private`; the body itself when there is none.
+pub fn with_private(arena: *mem.Arena, body: str, private: str) str {
+  if private.len == 0 || body.len == 0 { return body }
+  return strings.format(arena, "{},\"private\":{}}}", body[..body.len - 1], json.write_string(arena, private))
+}
+
+// http_provider_call_applied naming the props sent as base64 bytes, and with the
+// object's private data.
 fn http_provider_call_binary(
   arena: *mem.Arena,
   prov: *const ProviderSpec,
@@ -574,6 +591,7 @@ fn http_provider_call_binary(
   props: *const dcf.Value,
   applied: *const dcf.Value,
   binary: []const str,
+  private: str,
 ) ProviderResult {
   ep := parse_http_endpoint(prov.endpoint)
   if !ep.ok {
@@ -590,6 +608,13 @@ fn http_provider_call_binary(
     }
   }
   body := provider_request_body_binary(arena, base_dir, address, kind, provider_id, props, applied, binary)
+  if private.len > 0 {
+    body = with_private(arena, body, private)
+    if body.len > MaxProviderRequestBody && applied != nil {
+      // The applied props are optional; the private data is not.
+      body = with_private(arena, provider_request_body_binary(arena, base_dir, address, kind, provider_id, props, nil, binary), private)
+    }
+  }
   target := strings.format(arena, "{}{}", ep.prefix, verb_path)
   if body.len > MaxProviderRequestBody {
     return ProviderResult{
@@ -614,11 +639,21 @@ fn http_provider_call_binary(
   if resp.status < 200 || resp.status >= 300 {
     return ProviderResult{
       ok: false,
-      error: strings.format(arena, "provider '{}' returned HTTP {}: {}", prov.name, resp.status, trim_ascii(resp.body)),
+      error: strings.format(arena, "provider '{}' returned HTTP {}: {}", prov.name, resp.status, provider_error_text(arena, resp.body)),
     }
   }
 
   return parse_provider_response(arena, prov.name, verb_path, provider_id, resp.body)
+}
+
+// The message of an error answer: its JSON `error` string (multi-line text, such as
+// a tofu diagnostic, stays readable), else the body as it is.
+pub fn provider_error_text(arena: *mem.Arena, body: str) str {
+  t := trim_ascii(body)
+  parsed := json.parse(arena, t) catch { return t }
+  ev := json.object_get(parsed, "error")
+  if json.is_string(ev) && ev.text.len > 0 { return trim_ascii(ev.text) }
+  return t
 }
 
 fn malformed_response(arena: *mem.Arena, prov_name: str, verb_path: str, why: str) ProviderResult {
@@ -699,6 +734,19 @@ pub fn parse_provider_response(arena: *mem.Arena, prov_name: str, verb_path: str
     }
   }
 
+  rkeys := array.make_in<str>(arena)
+  rk_v := json.object_get(parsed, "replace_keys")
+  if json.is_array(rk_v) {
+    it := rk_v.first
+    for it != nil {
+      if json.is_string(it) && it.text.len > 0 { array.push(&rkeys, it.text) }
+      it = it.next
+    }
+  }
+  private: str = ""
+  pv := json.object_get(parsed, "private")
+  if json.is_string(pv) { private = pv.text }
+
   return ProviderResult{
     exists: exists,
     drifted: drifted,
@@ -706,6 +754,8 @@ pub fn parse_provider_response(arena: *mem.Arena, prov_name: str, verb_path: str
     outputs: outs_val,
     ephemeral_outputs: eph_val,
     drifted_keys: dkeys.items,
+    replace_keys: rkeys.items,
+    private: private,
     ok: true,
   }
 }

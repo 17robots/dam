@@ -3,11 +3,11 @@
 // Supports TLS 1.2 + TLS 1.3 and all ECDHE groups (X25519, prime256v1, secp384r1)
 // for full compatibility with PostgreSQL 14–17, AWS RDS, Neon, Supabase, and Cloud SQL.
 
+use "core/bytes"
 use "core/io"
 use "heap/mem"
 use "std/net"
 use "std/net/tls"
-use "std/process"
 
 extern fn c_dam_ssl_ctx_load_verify "SSL_CTX_load_verify_locations"(ctx: rawptr, ca_file: *const u8, ca_path: *const u8) i32
 extern fn c_dam_ssl_ctx_set_verify "SSL_CTX_set_verify"(ctx: rawptr, mode: i32, cb: rawptr)
@@ -15,6 +15,8 @@ extern fn c_dam_ssl_connect "SSL_connect"(ssl: rawptr) i32
 extern fn c_dam_ssl_get0_param "SSL_get0_param"(ssl: rawptr) rawptr
 extern fn c_dam_x509_set1_host "X509_VERIFY_PARAM_set1_host"(param: rawptr, name: *const u8, namelen: usize) i32
 extern fn c_dam_x509_set1_ip_asc "X509_VERIFY_PARAM_set1_ip_asc"(param: rawptr, ipasc: *const u8) i32
+extern fn c_dam_x509_store_new "X509_STORE_new"() rawptr
+extern fn c_dam_ssl_ctx_set_cert_store "SSL_CTX_set_cert_store"(ctx: rawptr, store: rawptr)
 
 struct PgTlsSession {
   arena: *mem.Arena,
@@ -43,7 +45,11 @@ fn dam_is_ipv4_literal(s: str) bool {
   return dots == 3
 }
 
-fn pg_tls_connect(conn: *net.Connection, sni_host: str, verify_cert: bool) *PgTlsSession!io.IoErr {
+// Sends SSLRequest and runs the handshake. verify picks the certificate check; a CA
+// file in root_cert (not "" or "system") is then the only trust anchor. Fails with
+// Unsupported when the server declines TLS and PermissionDenied when the
+// certificate does not verify.
+fn pg_tls_connect(conn: *net.Connection, sni_host: str, verify: PgTlsVerify, root_cert: str) *PgTlsSession!io.IoErr {
   w := net.connection_writer(conn)
   r := net.connection_reader(conn)
   try io.write(w, PgSslRequestMsg[..])
@@ -56,11 +62,20 @@ fn pg_tls_connect(conn: *net.Connection, sni_host: str, verify_cert: bool) *PgTl
     mem.arena_release(arena)
     fail .System(0)
   }
-  if verify_cert {
-    empty_e: []u8
-    ca_file := process.environment(arena, "PGSSLROOTCERT") catch empty_e
-    if ca_file.len > 0 {
-      _ = c_dam_ssl_ctx_load_verify(ctx, dam_c_z(arena, ca_file), nil)
+  if verify != .None {
+    if root_cert.len > 0 && !bytes.equal(root_cert, "system") {
+      // Only the CA file: the context starts with the system roots.
+      store := c_dam_x509_store_new()
+      loaded := store != nil
+      if loaded {
+        c_dam_ssl_ctx_set_cert_store(ctx, store)
+        loaded = c_dam_ssl_ctx_load_verify(ctx, dam_c_z(arena, root_cert), nil) == 1
+      }
+      if !loaded {
+        tls.config_release(&ctx)
+        mem.arena_release(arena)
+        fail .PermissionDenied
+      }
     }
     c_dam_ssl_ctx_set_verify(ctx, 1, nil)
   } else {
@@ -69,17 +84,31 @@ fn pg_tls_connect(conn: *net.Connection, sni_host: str, verify_cert: bool) *PgTl
 
   host_arg := sni_host
   if host_arg.len == 0 { host_arg = "localhost" }
+  // SNI is always sent; the connection also checks host_arg against the certificate.
   tconn := tls.client_connection_alloc(arena, ctx, #cast(i32, conn.descriptor), host_arg) catch {
     tls.config_release(&ctx)
     mem.arena_release(arena)
     fail .System(0)
   }
-  if verify_cert {
-    if dam_is_ipv4_literal(host_arg) {
-      vpm := c_dam_ssl_get0_param(tconn)
-      if vpm != nil {
-        _ = c_dam_x509_set1_host(vpm, nil, 0)
-        _ = c_dam_x509_set1_ip_asc(vpm, dam_c_z(arena, host_arg))
+  if verify != .None {
+    vpm := c_dam_ssl_get0_param(tconn)
+    if vpm == nil {
+      tls.connection_release(&tconn)
+      tls.config_release(&ctx)
+      mem.arena_release(arena)
+      fail .System(0)
+    }
+    if verify == .Chain {
+      // verify-ca: the chain only.
+      _ = c_dam_x509_set1_host(vpm, nil, 0)
+    } else if dam_is_ipv4_literal(host_arg) {
+      // verify-full on an IP address: its IP SAN, not a DNS name.
+      _ = c_dam_x509_set1_host(vpm, nil, 0)
+      if c_dam_x509_set1_ip_asc(vpm, dam_c_z(arena, host_arg)) != 1 {
+        tls.connection_release(&tconn)
+        tls.config_release(&ctx)
+        mem.arena_release(arena)
+        fail .System(0)
       }
     }
     _ = tls.handshake(tconn) catch {

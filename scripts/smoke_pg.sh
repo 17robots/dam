@@ -1,19 +1,35 @@
 #!/usr/bin/env bash
-# dam PostgreSQL remote state (--pg-url) against a throwaway postgres:16 container:
+# dam PostgreSQL remote state (--pg-url) against throwaway postgres:16 containers:
 #
 #   1. a password holding '@', ':', '/' and '%' (percent-encoded in the URL, as for
 #      libpq) and an encoded database name connect: apply pushes the state, a plan
 #      with no local copy pulls it (no changes), `dam state pull` reads it back;
-#   2. the same password unencoded, a wrong password and a malformed escape fail,
-#      and no error prints the password.
+#   2. the same password unencoded, a wrong password, a malformed escape and an
+#      unknown sslmode fail, and no error prints the password;
+#   3. sslmode against a second server that takes TLS connections only (hostssl), with
+#      a certificate for "localhost" from a private CA: disable (and no sslmode) is
+#      refused; prefer and require connect without checking the certificate, require
+#      checks the chain once PGSSLROOTCERT names a CA file; verify-ca checks the chain
+#      but not the host name; verify-full checks both (against PGSSLROOTCERT or the
+#      system roots); and against the first, plaintext-only server, prefer falls back
+#      to plaintext while require fails.
 #
 # Needs podman and the postgres:16 image (DAM_PG_IMAGE overrides it; pulled if
-# missing). Publishes the container on a free loopback port.
+# missing), and openssl for section 3. Without them it skips, unless DAM_PG_REQUIRE=1
+# (CI), when it fails. Publishes the containers on free loopback ports.
 #
 # Usage: scripts/smoke_pg.sh [path/to/dam]
 set -euo pipefail
 
-command -v podman >/dev/null 2>&1 || { echo "skipped: podman not found"; exit 0; }
+missing() {
+  if [[ "${DAM_PG_REQUIRE:-0}" == 1 ]]; then
+    echo "FAIL: $1 not found (DAM_PG_REQUIRE=1)" >&2
+    exit 1
+  fi
+  echo "skipped: $1 not found"
+  exit 0
+}
+command -v podman >/dev/null 2>&1 || missing podman
 . "$(dirname "$0")/lib/common.sh"
 smoke_init pg "${1:-}"
 IMG="${DAM_PG_IMAGE:-docker.io/library/postgres:16}"
@@ -25,18 +41,23 @@ DB='dam/state'
 DB_ENC='dam%2Fstate'
 URL="postgres://dam:$PASS_ENC@127.0.0.1:$PORT/$DB_ENC"
 
+# wait_pg CTR PORT: until the server the image keeps (after its init scripts) answers on TCP.
+wait_pg() {
+  local i
+  for i in $(seq 1 120); do
+    if podman exec "$1" pg_isready -h 127.0.0.1 -U dam -d "$DB" >/dev/null 2>&1 \
+      && podman logs "$1" 2>&1 | grep -q 'PostgreSQL init process complete'; then break; fi
+    [[ $i -lt 120 ]] || { podman logs "$1" >&2; fail "postgres in $1 did not start"; }
+    sleep 0.5
+  done
+  wait_tcp "$2"
+}
+
 on_exit 'podman rm -f "$CTR"'
 podman run -d --name "$CTR" -p "127.0.0.1:$PORT:5432" \
   -e POSTGRES_USER=dam -e POSTGRES_PASSWORD="$PASS" -e POSTGRES_DB="$DB" \
   "$IMG" >/dev/null || fail "cannot start $IMG"
-# The image restarts the server after its init scripts: wait for the final one, on TCP.
-for i in $(seq 1 120); do
-  if podman exec "$CTR" pg_isready -h 127.0.0.1 -U dam -d "$DB" >/dev/null 2>&1 \
-    && podman logs "$CTR" 2>&1 | grep -q 'PostgreSQL init process complete'; then break; fi
-  [[ $i -lt 120 ]] || { podman logs "$CTR" >&2; fail "postgres did not start"; }
-  sleep 0.5
-done
-wait_tcp "$PORT"
+wait_pg "$CTR" "$PORT"
 
 mkdir -p "$TMP/w"
 cat >"$TMP/w/infra.dcf" <<EOF
@@ -60,15 +81,83 @@ expect_ok '0 create, 0 update, 0 drift, 0 destroy, 1 unchanged' w plan infra.dcf
 w state pull infra.dcf --pg-url "$URL" --out pulled.db >/dev/null 2>&1 || fail "state pull over --pg-url failed"
 [[ -s "$TMP/w/pulled.db" ]] || fail "state pull wrote nothing"
 
-echo "==> 2. unencoded, wrong and malformed: errors that never print the password"
+echo "==> 2. unencoded, wrong, malformed, unknown sslmode: errors that never print the password"
 for bad in "postgres://dam:$PASS@127.0.0.1:$PORT/$DB_ENC" \
   "postgres://dam:wrong-s3cret@127.0.0.1:$PORT/$DB_ENC" \
   "postgres://dam:p%4s3cret@127.0.0.1:$PORT/$DB_ENC" \
-  "postgres://dam:p%zzs3cret@127.0.0.1:$PORT/$DB_ENC"; do
+  "postgres://dam:p%zzs3cret@127.0.0.1:$PORT/$DB_ENC" \
+  "$URL?sslmode=requir" \
+  "$URL?sslmode=allow"; do
   expect_fail 'error:' w plan infra.dcf --pg-url "$bad"
   expect_no 's3cret' w plan infra.dcf --pg-url "$bad"
 done
 expect_fail 'invalid --pg-url: a malformed percent-escape in the password' w plan infra.dcf --pg-url "postgres://dam:p%4s3cret@127.0.0.1:$PORT/$DB_ENC"
 expect_fail 'PostgreSQL authentication failed' w plan infra.dcf --pg-url "postgres://dam:wrong-s3cret@127.0.0.1:$PORT/$DB_ENC"
+expect_fail 'invalid --pg-url: sslmode must be disable, prefer, require, verify-ca or verify-full' w plan infra.dcf --pg-url "$URL?sslmode=requir"
+expect_fail 'invalid --pg-url: sslmode=allow is not supported' w plan infra.dcf --pg-url "$URL?sslmode=allow"
+
+echo "==> 3. sslmode: what each mode checks, against a TLS-only server"
+command -v openssl >/dev/null 2>&1 || missing openssl
+T="$TMP/tls"
+mkdir -p "$T"
+ca() { # NAME: a self-signed CA in $T/NAME.pem and $T/NAME.key
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+    -keyout "$T/$1.key" -out "$T/$1.pem" -subj "/CN=dam smoke $1" \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
+}
+ca ca
+ca other
+# The server's certificate names localhost only: 127.0.0.1 is a host name mismatch.
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$T/server.key" -out "$T/server.csr" -subj /CN=localhost 2>/dev/null
+printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n' >"$T/server.ext"
+openssl x509 -req -in "$T/server.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial -days 2 \
+  -extfile "$T/server.ext" -out "$T/server.pem" 2>/dev/null
+printf 'local all all trust\nhostssl all all all scram-sha-256\nhostnossl all all all reject\n' >"$T/pg_hba.conf"
+chmod 600 "$T/server.key"
+CTR2="$CTR-tls"
+PORT2="$(free_port)"
+on_exit 'podman rm -f "$CTR2"'
+# The key must belong to the postgres user inside the container: copy it in first.
+podman run -d --name "$CTR2" -p "127.0.0.1:$PORT2:5432" \
+  -e POSTGRES_USER=dam -e POSTGRES_PASSWORD="$PASS" -e POSTGRES_DB="$DB" \
+  -v "$T:/tls-src:ro" --entrypoint sh "$IMG" -c '
+    install -d -o postgres -m 700 /tls &&
+    install -o postgres -m 600 /tls-src/server.pem /tls-src/server.key /tls-src/pg_hba.conf /tls/ &&
+    exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/server.pem \
+      -c ssl_key_file=/tls/server.key -c hba_file=/tls/pg_hba.conf' >/dev/null || fail "cannot start $IMG with TLS"
+wait_pg "$CTR2" "$PORT2"
+BY_NAME="postgres://dam:$PASS_ENC@localhost:$PORT2/$DB_ENC"
+BY_IP="postgres://dam:$PASS_ENC@127.0.0.1:$PORT2/$DB_ENC"
+# rc ROOTCERT CMD...: CMD with PGSSLROOTCERT set to ROOTCERT ("" for none).
+rc() { (if [[ -n "$1" ]]; then export PGSSLROOTCERT="$1"; else unset PGSSLROOTCERT; fi; "${@:2}"); }
+ok() { expect_ok 'Plan: ' rc "$1" w plan infra.dcf --pg-url "$2"; }
+no() { expect_fail "$1" rc "$2" w plan infra.dcf --pg-url "$3"; }
+# hostnossl reject: a plaintext connection is refused, so each success below used TLS.
+no 'PostgreSQL authentication failed' "" "$BY_NAME"
+no 'PostgreSQL authentication failed' "" "$BY_NAME?sslmode=disable"
+ok "" "$BY_NAME?sslmode=prefer"
+ok "$T/other.pem" "$BY_NAME?sslmode=prefer"
+# require: encryption only (the private CA is in no trust store), unless a CA file is named.
+ok "" "$BY_IP?sslmode=require"
+ok "$T/ca.pem" "$BY_IP?sslmode=require"
+no 'the server certificate did not verify' "$T/other.pem" "$BY_NAME?sslmode=require"
+no 'PGSSLROOTCERT=system needs sslmode=verify-full' system "$BY_NAME?sslmode=require"
+# verify-ca: the chain against the CA file alone, not the name.
+ok "$T/ca.pem" "$BY_IP?sslmode=verify-ca"
+no 'the server certificate did not verify' "$T/other.pem" "$BY_NAME?sslmode=verify-ca"
+no 'sslmode=verify-ca needs PGSSLROOTCERT' "" "$BY_NAME?sslmode=verify-ca"
+no 'PGSSLROOTCERT=system needs sslmode=verify-full' system "$BY_NAME?sslmode=verify-ca"
+# verify-full: the chain and the name.
+ok "$T/ca.pem" "$BY_NAME?sslmode=verify-full"
+no 'the server certificate did not verify' "$T/ca.pem" "$BY_IP?sslmode=verify-full"
+no 'the server certificate did not verify' "$T/other.pem" "$BY_NAME?sslmode=verify-full"
+no 'the server certificate did not verify' "" "$BY_NAME?sslmode=verify-full"
+no 'the server certificate did not verify' system "$BY_NAME?sslmode=verify-full"
+no "cannot read PGSSLROOTCERT '$T/missing.pem'" "$T/missing.pem" "$BY_NAME?sslmode=verify-full"
+# The plaintext-only server: prefer falls back, require does not.
+ok "" "$URL?sslmode=prefer"
+no 'the server does not offer TLS' "" "$URL?sslmode=require"
+no 'the server does not offer TLS' "$T/ca.pem" "$URL?sslmode=verify-full"
 
 echo "smoke_pg: all checks passed"

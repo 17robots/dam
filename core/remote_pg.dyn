@@ -234,10 +234,12 @@ fn pg_url_error(why: str) ParsedPgUrl {
   return ParsedPgUrl{ ok: false, why: why }
 }
 
-// The decoded value of query parameter key ("" when absent). Every key and value is
-// decoded, so a malformed escape anywhere in the query is false, as in libpq.
-fn parse_pg_query_param(arena: *mem.Arena, query: str, key: str, out: *str) bool {
+// The decoded value of query parameter key (the last one; found says whether there is
+// one). Every key and value is decoded, so a malformed escape anywhere in the query is
+// false, as in libpq.
+fn parse_pg_query_param(arena: *mem.Arena, query: str, key: str, out: *str, found: *bool) bool {
   out.* = ""
+  found.* = false
   pos: usize = 0
   for pos < query.len {
     amp := pos
@@ -254,7 +256,10 @@ fn parse_pg_query_param(arena: *mem.Arena, query: str, key: str, out: *str) bool
     v: str = ""
     if !pg_url_decode(arena, pair[..eq], &k) { return false }
     if eq < pair.len && !pg_url_decode(arena, pair[eq + 1..], &v) { return false }
-    if eq < pair.len && bytes.equal(k, key) { out.* = v }
+    if eq < pair.len && bytes.equal(k, key) {
+      out.* = v
+      found.* = true
+    }
     pos = amp + 1
   }
   return true
@@ -279,10 +284,17 @@ fn parse_dam_pg_url(arena: *mem.Arena, url: str) ParsedPgUrl {
     }
   }
   sslmode: str = ""
+  has_sslmode := false
   if q + 1 < rest.len {
-    if !parse_pg_query_param(arena, rest[q + 1..], "sslmode", &sslmode) {
+    if !parse_pg_query_param(arena, rest[q + 1..], "sslmode", &sslmode, &has_sslmode) {
       return pg_url_error("a malformed percent-escape in the query parameters (want %XX, two hex digits, not %00)")
     }
+  }
+  if bytes.equal(sslmode, "allow") {
+    return pg_url_error("sslmode=allow is not supported (dam cannot retry with TLS); use disable, prefer, require, verify-ca or verify-full")
+  }
+  if !pg_sslmode_supported(sslmode) || (has_sslmode && sslmode.len == 0) {
+    return pg_url_error("sslmode must be disable, prefer, require, verify-ca or verify-full")
   }
   rest = rest[..q]
   // The user info ends at the last '@' before the path, so a password may hold an '@'.
@@ -347,12 +359,69 @@ fn parse_dam_pg_url(arena: *mem.Arena, url: str) ParsedPgUrl {
   return ParsedPgUrl{ user: user, password: pass, host: host, sni_host: sni_host, port: port, database: db, sslmode: sslmode, ok: true }
 }
 
-fn pg_wants_tls(sslmode: str) bool {
-  return bytes.equal(sslmode, "require") || bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full") || bytes.equal(sslmode, "prefer")
+// The sslmode values dam honours, as libpq does; none (the default) is disable.
+// allow (plaintext, then TLS if the server insists) is not one of them.
+fn pg_sslmode_supported(sslmode: str) bool {
+  return sslmode.len == 0 || bytes.equal(sslmode, "disable") || pg_wants_tls(sslmode)
 }
 
-fn pg_verify_tls_cert(sslmode: str) bool {
-  return bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full")
+fn pg_wants_tls(sslmode: str) bool {
+  return bytes.equal(sslmode, "prefer") || bytes.equal(sslmode, "require") || bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full")
+}
+
+// How the server's TLS certificate is checked.
+enum PgTlsVerify {
+  // Encrypt only: prefer, and require without a CA file.
+  None,
+  // The chain against the CA file alone, not the host name: verify-ca, and require
+  // with a CA file (as libpq does when a root certificate is present).
+  Chain,
+  // The chain (against the CA file, or the system roots) and the host name: verify-full.
+  ChainAndHost,
+}
+
+// The check for sslmode, given PGSSLROOTCERT (root_cert: a CA file, "system" or "").
+// Writes it to out and returns "", or returns why the combination is refused.
+fn pg_tls_verify_mode(sslmode: str, root_cert: str, out: *PgTlsVerify) str {
+  out.* = .None
+  ca_file := root_cert.len > 0 && !bytes.equal(root_cert, "system")
+  if bytes.equal(sslmode, "verify-full") {
+    out.* = .ChainAndHost
+    return ""
+  }
+  if bytes.equal(root_cert, "system") && (bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "require")) {
+    // Any publicly trusted certificate would pass without the host name check.
+    return "PGSSLROOTCERT=system needs sslmode=verify-full"
+  }
+  if bytes.equal(sslmode, "verify-ca") {
+    if !ca_file { return "sslmode=verify-ca needs PGSSLROOTCERT, the CA file to check the server certificate against" }
+    out.* = .Chain
+    return ""
+  }
+  if bytes.equal(sslmode, "require") && ca_file { out.* = .Chain }
+  return ""
+}
+
+// A TCP connection to the server, or false with the error printed.
+fn pg_dial(arena: *mem.Arena, parsed: *const ParsedPgUrl, out: *net.Connection) bool {
+  addr := strings.format(arena, "{}:{}", parsed.host, parsed.port)
+  sa := socket.parse_ipv4(addr) catch {
+    ips := dns.lookup_ipv4(arena, parsed.host, 5 * time.Second) catch {
+      console.eprintln("error: cannot resolve Postgres host '{}'", parsed.host)
+      return false
+    }
+    if ips.len == 0 {
+      console.eprintln("error: DNS lookup returned no IPv4 address for '{}'", parsed.host)
+      return false
+    }
+    ip := ips[0]
+    break socket.ipv4(ip.a, ip.b, ip.c, ip.d, parsed.port)
+  }
+  out.* = net.connect_tcp_ipv4(&sa) catch {
+    console.eprintln("error: cannot connect to Postgres at {}", addr)
+    return false
+  }
+  return true
 }
 
 // Connects to PostgreSQL, acquires exclusive stack advisory lock (if write_lock=true),
@@ -374,35 +443,51 @@ pub fn remote_pg_pull(
     console.eprintln("error: invalid --pg-url: {}; want postgres://[user[:password]@]host[:port][/database][?sslmode=MODE], with reserved characters percent-encoded", parsed.why)
     return false
   }
-  addr := strings.format(arena, "{}:{}", parsed.host, parsed.port)
-  sa := socket.parse_ipv4(addr) catch {
-    ips := dns.lookup_ipv4(arena, parsed.host, 5 * time.Second) catch {
-      console.eprintln("error: cannot resolve Postgres host '{}'", parsed.host)
+  verify := PgTlsVerify.None
+  empty_root: []u8
+  root_cert := process.environment(arena, "PGSSLROOTCERT") catch empty_root
+  if pg_wants_tls(parsed.sslmode) {
+    why := pg_tls_verify_mode(parsed.sslmode, root_cert, &verify)
+    if why.len > 0 {
+      console.eprintln("error: {}", why)
       return false
     }
-    if ips.len == 0 {
-      console.eprintln("error: DNS lookup returned no IPv4 address for '{}'", parsed.host)
-      return false
+    if verify != .None && root_cert.len > 0 && !bytes.equal(root_cert, "system") {
+      _ = fs.read_all(arena, root_cert, 2 * mem.MiB) catch {
+        console.eprintln("error: cannot read PGSSLROOTCERT '{}'", root_cert)
+        return false
+      }
     }
-    ip := ips[0]
-    break socket.ipv4(ip.a, ip.b, ip.c, ip.d, parsed.port)
   }
-  conn := net.connect_tcp_ipv4(&sa) catch {
-    console.eprintln("error: cannot connect to Postgres at {}", addr)
-    return false
-  }
+  conn: net.Connection
+  if !pg_dial(arena, &parsed, &conn) { return false }
   out_conn.enabled = true
   out_conn.stack_key = stack_key
   out_conn.conn = conn
   out_conn.tls_sess = nil
-  if pg_wants_tls(parsed.sslmode) {
-    sess := pg_tls_connect(&out_conn.conn, parsed.sni_host, pg_verify_tls_cert(parsed.sslmode)) catch {
+  use_tls := pg_wants_tls(parsed.sslmode)
+  if use_tls {
+    sess := pg_tls_connect(&out_conn.conn, parsed.sni_host, verify, root_cert) catch err {
       net.connection_close(&out_conn.conn)
-      console.eprintln("error: PostgreSQL TLS upgrade (sslmode={}) failed", parsed.sslmode)
+      if bytes.equal(parsed.sslmode, "prefer") {
+        // As libpq: TLS if it works, else a new plaintext connection.
+        if !pg_dial(arena, &parsed, &out_conn.conn) { return false }
+        break nil
+      }
+      if err == .Unsupported {
+        console.eprintln("error: PostgreSQL TLS (sslmode={}): the server does not offer TLS", parsed.sslmode)
+      } else if err == .PermissionDenied {
+        console.eprintln("error: PostgreSQL TLS (sslmode={}): the server certificate did not verify", parsed.sslmode)
+      } else {
+        console.eprintln("error: PostgreSQL TLS upgrade (sslmode={}) failed", parsed.sslmode)
+      }
       return false
     }
+    use_tls = sess != nil
     out_conn.tls_sess = sess
-    out_conn.client = pgdb.client(pg_tls_reader(sess), pg_tls_writer(sess))
+  }
+  if use_tls {
+    out_conn.client = pgdb.client(pg_tls_reader(out_conn.tls_sess), pg_tls_writer(out_conn.tls_sess))
   } else {
     out_conn.client = pgdb.client(net.connection_reader(&out_conn.conn), net.connection_writer(&out_conn.conn))
   }

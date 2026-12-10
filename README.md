@@ -93,5 +93,5 @@ mocks in `tests/` unless noted. Each takes the dam binary as its first argument 
 | `smoke_podman_and_desk.sh` | Real Podman resources handed off to desk (`just verify`). |
 | `smoke_tools.sh` | dial, door, desk and draw resources and tool versions (`just smoke-tools`; downloads releases). |
 | `smoke_door_connectors.sh` | door connectors and TLS against a real door (`just smoke-door`). |
-| `smoke_pg.sh` | PostgreSQL remote state (`--pg-url`, a percent-encoded password) in a throwaway postgres:16 podman container (`just smoke-pg`). |
+| `smoke_pg.sh` | PostgreSQL remote state (`--pg-url`: a percent-encoded password, each `sslmode` against a TLS-only server with a private CA) in throwaway postgres:16 podman containers (`just smoke-pg`; CI runs it). Needs podman and openssl. |
 | `smoke_ssh.sh` | Remote SSH/systemd hosts in a throwaway podman container (`just smoke-ssh`). |

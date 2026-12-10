@@ -7,12 +7,17 @@
 #   2. the same password unencoded, a wrong password, a malformed escape and an
 #      unknown sslmode fail, and no error prints the password;
 #   3. sslmode against a second server that takes TLS connections only (hostssl), with
-#      a certificate for "localhost" from a private CA: disable (and no sslmode) is
-#      refused; prefer and require connect without checking the certificate, require
-#      checks the chain once PGSSLROOTCERT names a CA file; verify-ca checks the chain
-#      but not the host name; verify-full checks both (against PGSSLROOTCERT or the
-#      system roots); and against the first, plaintext-only server, prefer falls back
-#      to plaintext while require fails.
+#      a certificate for "localhost" from a private CA: disable (in the URL or in
+#      PGSSLMODE) is refused; no sslmode is prefer, as in libpq; prefer and require
+#      connect without checking the certificate, require checks the chain once there
+#      is a CA file; verify-ca checks the chain but not the host name; verify-full
+#      checks both (against the CA file or the system roots); and against the first,
+#      plaintext-only server, prefer (and no sslmode) falls back to plaintext while
+#      require fails;
+#   4. the CA file, as libpq finds it: PGSSLROOTCERT, else ~/.postgresql/root.crt.
+#
+# dam runs with HOME set to a directory of the suite's (so a ~/.postgresql/root.crt
+# of your own does not count); podman keeps the real one.
 #
 # Needs podman and the postgres:16 image (DAM_PG_IMAGE overrides it; pulled if
 # missing), and openssl for section 3. Without them it skips, unless DAM_PG_REQUIRE=1
@@ -70,7 +75,10 @@ resources {
   }
 }
 EOF
-w() { (cd "$TMP/w" && "$DAM" "$@"); }
+# The HOME dam sees (section 4 points it at directories holding a root.crt).
+H="$TMP/home"
+mkdir -p "$H"
+w() { (cd "$TMP/w" && HOME="$H" "$DAM" "$@"); }
 
 echo "==> 1. a password with '@', ':', '/' and '%' connects, percent-encoded"
 expect_ok 'applied run 1 \(created 1' w apply infra.dcf --pg-url "$URL"
@@ -134,8 +142,12 @@ rc() { (if [[ -n "$1" ]]; then export PGSSLROOTCERT="$1"; else unset PGSSLROOTCE
 ok() { expect_ok 'Plan: ' rc "$1" w plan infra.dcf --pg-url "$2"; }
 no() { expect_fail "$1" rc "$2" w plan infra.dcf --pg-url "$3"; }
 # hostnossl reject: a plaintext connection is refused, so each success below used TLS.
-no 'PostgreSQL authentication failed' "" "$BY_NAME"
 no 'PostgreSQL authentication failed' "" "$BY_NAME?sslmode=disable"
+PGSSLMODE=disable no 'PostgreSQL authentication failed' "" "$BY_NAME"
+PGSSLMODE=require no 'PostgreSQL authentication failed' "" "$BY_NAME?sslmode=disable"
+PGSSLMODE=allow no 'PGSSLMODE=allow is not supported' "" "$BY_NAME"
+# No sslmode is prefer: TLS here.
+ok "" "$BY_NAME"
 ok "" "$BY_NAME?sslmode=prefer"
 ok "$T/other.pem" "$BY_NAME?sslmode=prefer"
 # require: encryption only (the private CA is in no trust store), unless a CA file is named.
@@ -146,7 +158,7 @@ no 'PGSSLROOTCERT=system needs sslmode=verify-full' system "$BY_NAME?sslmode=req
 # verify-ca: the chain against the CA file alone, not the name.
 ok "$T/ca.pem" "$BY_IP?sslmode=verify-ca"
 no 'the server certificate did not verify' "$T/other.pem" "$BY_NAME?sslmode=verify-ca"
-no 'sslmode=verify-ca needs PGSSLROOTCERT' "" "$BY_NAME?sslmode=verify-ca"
+no 'sslmode=verify-ca needs a CA file' "" "$BY_NAME?sslmode=verify-ca"
 no 'PGSSLROOTCERT=system needs sslmode=verify-full' system "$BY_NAME?sslmode=verify-ca"
 # verify-full: the chain and the name.
 ok "$T/ca.pem" "$BY_NAME?sslmode=verify-full"
@@ -155,9 +167,35 @@ no 'the server certificate did not verify' "$T/other.pem" "$BY_NAME?sslmode=veri
 no 'the server certificate did not verify' "" "$BY_NAME?sslmode=verify-full"
 no 'the server certificate did not verify' system "$BY_NAME?sslmode=verify-full"
 no "cannot read PGSSLROOTCERT '$T/missing.pem'" "$T/missing.pem" "$BY_NAME?sslmode=verify-full"
-# The plaintext-only server: prefer falls back, require does not.
+# The plaintext-only server: prefer (the default too) falls back, require does not.
 ok "" "$URL?sslmode=prefer"
+ok "" "$URL"
 no 'the server does not offer TLS' "" "$URL?sslmode=require"
 no 'the server does not offer TLS' "$T/ca.pem" "$URL?sslmode=verify-full"
+
+echo "==> 4. the CA file: PGSSLROOTCERT, else ~/.postgresql/root.crt"
+# home NAME [PEM]: a HOME with PEM as its .postgresql/root.crt (none without PEM).
+home() {
+  mkdir -p "$T/$1/.postgresql"
+  [[ -z "${2:-}" ]] || cp "$T/$2.pem" "$T/$1/.postgresql/root.crt"
+}
+home h-ca ca
+home h-other other
+home h-dir
+mkdir "$T/h-dir/.postgresql/root.crt"
+# rh HOME_DIR CMD...: CMD with dam's HOME set to HOME_DIR and no PGSSLROOTCERT.
+rh() { (H="$T/$1"; unset PGSSLROOTCERT; "${@:2}"); }
+rh h-ca expect_ok 'Plan: ' w plan infra.dcf --pg-url "$BY_NAME?sslmode=verify-full"
+rh h-ca expect_ok 'Plan: ' w plan infra.dcf --pg-url "$BY_IP?sslmode=verify-ca"
+rh h-ca expect_fail 'the server certificate did not verify' w plan infra.dcf --pg-url "$BY_IP?sslmode=verify-full"
+rh h-other expect_fail 'the server certificate did not verify' w plan infra.dcf --pg-url "$BY_NAME?sslmode=verify-full"
+rh h-other expect_fail 'the server certificate did not verify' w plan infra.dcf --pg-url "$BY_NAME?sslmode=verify-ca"
+# require checks the chain once root.crt exists, as in libpq; prefer never does.
+rh h-other expect_fail 'the server certificate did not verify' w plan infra.dcf --pg-url "$BY_NAME?sslmode=require"
+rh h-other expect_ok 'Plan: ' w plan infra.dcf --pg-url "$BY_NAME"
+rh h-dir expect_fail "cannot read the root certificate '$T/h-dir/.postgresql/root.crt'" w plan infra.dcf --pg-url "$BY_NAME?sslmode=verify-full"
+# PGSSLROOTCERT wins over root.crt.
+H="$T/h-other" PGSSLROOTCERT="$T/ca.pem" expect_ok 'Plan: ' w plan infra.dcf --pg-url "$BY_NAME?sslmode=verify-full"
+H="$T/h-ca" PGSSLROOTCERT="$T/other.pem" expect_fail 'the server certificate did not verify' w plan infra.dcf --pg-url "$BY_NAME?sslmode=verify-full"
 
 echo "smoke_pg: all checks passed"

@@ -359,14 +359,48 @@ fn parse_dam_pg_url(arena: *mem.Arena, url: str) ParsedPgUrl {
   return ParsedPgUrl{ user: user, password: pass, host: host, sni_host: sni_host, port: port, database: db, sslmode: sslmode, ok: true }
 }
 
-// The sslmode values dam honours, as libpq does; none (the default) is disable.
-// allow (plaintext, then TLS if the server insists) is not one of them.
+// The sslmode values dam honours, as libpq does; none means the default (see
+// pg_effective_sslmode). allow (plaintext, then TLS if the server insists) is not one of them.
 fn pg_sslmode_supported(sslmode: str) bool {
   return sslmode.len == 0 || bytes.equal(sslmode, "disable") || pg_wants_tls(sslmode)
 }
 
 fn pg_wants_tls(sslmode: str) bool {
   return bytes.equal(sslmode, "prefer") || bytes.equal(sslmode, "require") || bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full")
+}
+
+// The sslmode to connect with, as libpq picks it: the URL's, else PGSSLMODE (env_mode),
+// else prefer. Writes it to out and returns "", or returns why PGSSLMODE is refused.
+fn pg_effective_sslmode(url_mode: str, env_mode: str, out: *str) str {
+  out.* = url_mode
+  if url_mode.len > 0 { return "" }
+  if env_mode.len == 0 {
+    out.* = "prefer"
+    return ""
+  }
+  if bytes.equal(env_mode, "allow") {
+    return "PGSSLMODE=allow is not supported (dam cannot retry with TLS); use disable, prefer, require, verify-ca or verify-full"
+  }
+  if !pg_sslmode_supported(env_mode) {
+    return "PGSSLMODE must be disable, prefer, require, verify-ca or verify-full"
+  }
+  out.* = env_mode
+  return ""
+}
+
+// The CA file for the certificate check, as libpq finds it: PGSSLROOTCERT (env_root:
+// a file, or "system") when it is set, else the default file (~/.postgresql/root.crt)
+// when it exists, else "".
+fn pg_root_cert(env_root: str, default_path: str, default_exists: bool) str {
+  if env_root.len > 0 { return env_root }
+  if default_path.len > 0 && default_exists { return default_path }
+  return ""
+}
+
+// ~/.postgresql/root.crt, or "" without a HOME.
+fn pg_default_root_cert(arena: *mem.Arena, home: str) str {
+  if home.len == 0 { return "" }
+  return strings.format(arena, "{}/.postgresql/root.crt", home)
 }
 
 // How the server's TLS certificate is checked.
@@ -394,7 +428,7 @@ fn pg_tls_verify_mode(sslmode: str, root_cert: str, out: *PgTlsVerify) str {
     return "PGSSLROOTCERT=system needs sslmode=verify-full"
   }
   if bytes.equal(sslmode, "verify-ca") {
-    if !ca_file { return "sslmode=verify-ca needs PGSSLROOTCERT, the CA file to check the server certificate against" }
+    if !ca_file { return "sslmode=verify-ca needs a CA file to check the server certificate against: PGSSLROOTCERT, or ~/.postgresql/root.crt" }
     out.* = .Chain
     return ""
   }
@@ -443,9 +477,16 @@ pub fn remote_pg_pull(
     console.eprintln("error: invalid --pg-url: {}; want postgres://[user[:password]@]host[:port][/database][?sslmode=MODE], with reserved characters percent-encoded", parsed.why)
     return false
   }
+  empty_env: []u8
+  mode_why := pg_effective_sslmode(parsed.sslmode, process.environment(arena, "PGSSLMODE") catch empty_env, &parsed.sslmode)
+  if mode_why.len > 0 {
+    console.eprintln("error: {}", mode_why)
+    return false
+  }
   verify := PgTlsVerify.None
-  empty_root: []u8
-  root_cert := process.environment(arena, "PGSSLROOTCERT") catch empty_root
+  env_root := process.environment(arena, "PGSSLROOTCERT") catch empty_env
+  default_root := pg_default_root_cert(arena, process.environment(arena, "HOME") catch empty_env)
+  root_cert := pg_root_cert(env_root, default_root, default_root.len > 0 && fs.exists(default_root))
   if pg_wants_tls(parsed.sslmode) {
     why := pg_tls_verify_mode(parsed.sslmode, root_cert, &verify)
     if why.len > 0 {
@@ -454,7 +495,11 @@ pub fn remote_pg_pull(
     }
     if verify != .None && root_cert.len > 0 && !bytes.equal(root_cert, "system") {
       _ = fs.read_all(arena, root_cert, 2 * mem.MiB) catch {
-        console.eprintln("error: cannot read PGSSLROOTCERT '{}'", root_cert)
+        if env_root.len > 0 {
+          console.eprintln("error: cannot read PGSSLROOTCERT '{}'", root_cert)
+        } else {
+          console.eprintln("error: cannot read the root certificate '{}'", root_cert)
+        }
         return false
       }
     }

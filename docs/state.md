@@ -54,17 +54,17 @@ dam apply infra/prod.dcf --pg-url "$DAM_PG_URL"
 
 The URL is `postgres://[user[:password]@]host[:port][/database][?sslmode=MODE]`. As with libpq, the user, password, database and query values are percent-decoded, so write a reserved character in them as `%XX`: a password `p@ss/w%rd` is `p%40ss%2Fw%25rd`. A malformed escape (`%4`, `%zz`) or `%00` is an error that names the part, never its text.
 
-`sslmode` takes the libpq values dam honours; anything else, including `allow`, is an error:
+`sslmode` takes the libpq values dam honours; anything else, including `allow`, is an error. Without one in the URL, dam uses `PGSSLMODE`, and without that `prefer`, as libpq does: TLS when the server offers it, else plaintext. Add `?sslmode=disable` to connect in plaintext only, or `?sslmode=require` (or stricter) to refuse plaintext.
 
 | `sslmode` | Connection | Certificate check |
 | --- | --- | --- |
-| none, `disable` | plaintext | none |
-| `prefer` | TLS when the server takes it, else plaintext | none |
-| `require` | TLS | none; with `PGSSLROOTCERT` set to a CA file, the chain (as `verify-ca`) |
-| `verify-ca` | TLS | the chain against the CA file in `PGSSLROOTCERT` (required), not the host name |
-| `verify-full` | TLS | the chain and the host name, against the CA file in `PGSSLROOTCERT`, or the system roots when it is unset or `system` |
+| `disable` | plaintext | none |
+| `prefer` (the default) | TLS when the server takes it, else plaintext | none |
+| `require` | TLS | none; with a CA file, the chain (as `verify-ca`) |
+| `verify-ca` | TLS | the chain against the CA file (required), not the host name |
+| `verify-full` | TLS | the chain and the host name, against the CA file, or the system roots when there is none or `PGSSLROOTCERT=system` |
 
-A CA file in `PGSSLROOTCERT` is the only trust anchor, and `PGSSLROOTCERT=system` is accepted with `verify-full` only (without the host name check any publicly trusted certificate would pass). Unlike libpq, dam does not read `~/.postgresql/root.crt`. On macOS (TLS 1.3 only), `verify-ca` sends no SNI.
+The CA file is found as libpq finds it: `PGSSLROOTCERT` when it is set, else `~/.postgresql/root.crt` when that file exists. It is then the only trust anchor. Like libpq, `require` checks the chain whenever there is a CA file, `~/.postgresql/root.crt` included; `prefer` never checks the certificate. `PGSSLROOTCERT=system` is accepted with `verify-full` only (without the host name check any publicly trusted certificate would pass). Unlike libpq, `verify-full` without a CA file checks against the system roots instead of failing. On macOS (TLS 1.3 only), `verify-ca` sends no SNI, and `prefer` falls back to plaintext against a server that offers only TLS 1.2.
 
 Dam acquires an exclusive lock, pulls the latest state snapshot, runs the plan/apply/destroy, pushes the updated state atomically, and releases the lock.
 

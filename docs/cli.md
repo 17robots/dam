@@ -58,7 +58,7 @@ to work on a subset, `--project FILE` (default `project.dcf`), `--var [KEY:]name
 
 - `--state PATH` — Override state SQLite database path.
 - `--state-file SNAPSHOT` — `dam plan` and `dam output` only: read a redacted snapshot (`dam state pull --redact`) instead of state, with no backend access. Every other command refuses it.
-- `--pg-url URL` — Sync state to PostgreSQL with exclusive advisory locking.
+- `--pg-url URL` — Sync state to PostgreSQL with exclusive advisory locking. TLS follows libpq: `sslmode` defaults to `PGSSLMODE`, else `prefer`, and the CA file is `PGSSLROOTCERT`, else `~/.postgresql/root.crt` (see [State](state.md#team-remote-state--locking-s3---pg-url--workspaces)).
 - `--var key=val` — Override a typed stack input (repeatable). `--var stack.KEY.OUTPUT=val` sets a stack reference (`${stack.KEY.OUTPUT}`, see [Projects](projects.md)). Lists and maps use DCF syntax: `--var 'zones=[a, b]'`, `--var 'tags={ team = web }'`. `--var STACK:key=val` applies only to the stack named `STACK` (other stacks ignore it). With several stacks, `dam cost` gives an unscoped `--var` to each stack that declares that input, and fails when none does.
 - `--vars-file path.dcf` — Load input overrides from a DCF file (repeatable: a key in a later file overrides the same key in an earlier one; `--var` overrides both). Keys a stack does not declare are ignored.
 - `--target ADDR` / `--replace ADDR` — Scope plan/apply/destroy or force replacement (repeatable). Unknown addresses are errors.

@@ -337,7 +337,7 @@ snapshots as an artifact; the pull request workflow downloads the latest one and
 ```
 
 The plan shows the serial it was made from; if `main` applied since, the snapshot is stale and
-the plan says so only through that serial. `scripts/smoke_state.sh` (section 5) runs the
+the plan says so only through that serial. `scripts/smoke_project.sh` (section 6) runs the
 whole flow against `tests/mock_s3.py`: it greps the snapshot for every known secret, plans with
 `env -i` (no credentials, `DIAL_ADDR` pointed at the mock so a lookup would be counted), and checks
 that no S3, dial or provider request was made.

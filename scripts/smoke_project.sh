@@ -13,8 +13,12 @@
 #      outputs are errors where a stack reads them
 #   5. saved plans (plan --out, apply --plans) apply while the upstream outputs they
 #      read are unchanged, and are refused once an upstream was applied since
-#   6. `state pull --redact` writes snapshots and redacted vars; `plan --state-dir`
-#      plans every stack from them with no credentials, S3, dial or provider access
+#   6. redacted snapshots, of one stack (`state pull --redact`, `plan --state-file`)
+#      and of the project (`project state pull --redact`, redacted vars,
+#      `project plan --state-dir`): no secret in them; plans from them with no
+#      credentials, S3, dial or provider access (no diff when unchanged, the right
+#      diff for a change, upstream outputs through `output --state-file` and
+#      `${stack.*}`); apply/push refuse them, and a snapshot is checked
 #   7. `output --dcf` is a vars file for single-stack commands; the S3 lock test
 #   8. destroy runs in reverse order, refuses to strand a dependent stack, and the
 #      policy's change rules can deny it
@@ -257,28 +261,150 @@ expect_fail "saved plans already record their --var" lab project apply app --pla
 expect_ok "==> app: applied" lab project apply
 expect_ok "==> app: no changes" lab project plan
 
-echo "==> 6. redacted snapshots; snapshot plans with no credentials"
+echo "==> 6. redacted snapshots of a stack and of the project; plans with no credentials"
+# One stack (up) and one that reads its outputs (down), outside the project. Their
+# state keys are proj/up.db and proj/dn.db: section 9 checks that no key holds "own".
+O="$TMP/one"
+mkdir -p "$O"
+cat >"$O/up.dcf" <<EOF
+name = fixes-snap
+$(state up)
+inputs {
+  db_password { default = "pw-s3cret-input", sensitive = true }
+  svc_token = "svc-tok3n-literal1"
+}
+resources {
+  vm {
+    kind = cloud.vm
+    size = small
+    token = "\${secret.vm_token}"
+    admin_password = "literal-adm1n-s3cret"
+  }
+  key {
+    kind = cloud.secret
+    name = k
+  }
+  app {
+    kind = cloud.vm
+    size = small
+    conn = "Bearer \${ref.key.token}"
+    host = "\${ref.vm.id}"
+  }
+  svc {
+    kind = cloud.svc
+    api_token = "\${input.svc_token}"
+  }
+  db {
+    kind = cloud.db
+    name = main
+    password = "\${input.db_password}"
+  }
+}
+outputs {
+  vm_id = "\${ref.vm.id}"
+  api_token = "\${input.svc_token}"
+  db_pw = "\${input.db_password}"
+}
+EOF
+cat >"$O/down.dcf" <<EOF
+name = fixes-snap-down
+$(state dn)
+inputs {
+  vm_id { type = string }
+  api_token { type = string, sensitive = true }
+}
+resources {
+  peer {
+    kind = cloud.vm
+    upstream = "\${input.vm_id}"
+    auth = "\${input.api_token}"
+  }
+}
+EOF
+SNAP_SECRETS="$SECRETS|vm-tok3n-s3cret|literal-adm1n-s3cret|svc-tok3n-literal1|pw-s3cret-input|eph-s3cret-"
+state_env() { env DAM_SECRET_STATE_AK=AK-PROJ-TRUSTED DAM_SECRET_STATE_SK=sk-proj-s3cret DAM_SECRET_STATE_ENC=enc-proj-s3cret "$@"; }
+# The trusted job: state credentials, the state key and the stacks' secrets.
+one() { (cd "$O" && state_env DAM_SECRET_VM_TOKEN=vm-tok3n-s3cret "$DAM" "$@"); }
+one apply up.dcf >/dev/null || fail "trusted apply of up.dcf failed"
+one output --dcf --stack fixes-snap --state .dam/up.db >"$O/up-real.dcf"
+one apply down.dcf --vars-file up-real.dcf >/dev/null || fail "trusted apply of down.dcf failed"
+(cd "$O" && expect_ok 'wrote redacted snapshot of s3://st/proj/up.db .*serial 1.* -> up.snap.json' state_env "$DAM" state pull up.dcf --redact --out up.snap.json)
+one state pull down.dcf --redact --out - >"$O/down.snap.json" 2>/dev/null || fail "pull --redact --out - failed"
+if curl -s -f -o /dev/null "$S3EP/_has/st/proj/up.db.lock"; then fail "state pull --redact left the lock behind"; fi
+grep -q '"credential":true' "$O/up.snap.json" || fail "the snapshot did not record the provider's credential props"
+expect_fail 'redacted state snapshot.*can.t be pushed' one state push up.dcf up.snap.json
+expect_fail '--redact needs --out' one state pull up.dcf --redact
 expect_ok "wrote 2 snapshot\(s\) and the redacted vars" lab project state pull --redact --out snaps
 expect_ok "==> extra: skipped" lab project state pull --redact --out snaps
-for f in "$W"/snaps/*; do
-  if grep -a -E "$SECRETS" "$f"; then fail "a secret value is in $f"; fi
+for f in "$O/up.snap.json" "$O/down.snap.json" "$W"/snaps/*; do
+  if grep -a -E "$SNAP_SECRETS" "$f"; then fail "a secret value is in $f"; fi
+done
+for f in "$O/up.snap.json" "$O/down.snap.json"; do
+  grep -q '<redacted>' "$f" || fail "$f redacts nothing"
 done
 grep -q '^db_password = "<redacted>"' "$W/snaps/vars.dcf" || { cat "$W/snaps/vars.dcf" >&2; fail "db_password is not redacted in vars.dcf"; }
 grep -q '^tier = silver' "$W/snaps/vars.dcf" || fail "vars.dcf lacks tier"
 [[ -f "$W/snaps/net.snapshot.json" && -f "$W/snaps/app.snapshot.json" && ! -e "$W/snaps/extra.snapshot.json" ]] || fail "snapshot files"
-# The pull request job: a fresh checkout and the snapshots; nothing else.
+
+# The pull request job: a fresh checkout and the snapshots; no credentials, state or secrets.
+# DIAL_ADDR points at the mock S3, so a dial lookup would show in its count.
+# The stacks outside the project get a checkout of their own (no project.dcf above them).
 PR="$TMP/pr"
-mkdir -p "$PR/home"
+PR1="$TMP/pr-one"
+mkdir -p "$PR/home" "$PR1"
 cp -r "$W/stacks" "$W/policy" "$W/project.dcf" "$W/snaps" "$PR/"
-pr() { (cd "$PR" && env -i PATH="$PATH" HOME="$PR/home" DIAL_ADDR="$S3EP" DIAL_TOKEN=pr-token "$DAM" "$@"); }
+cp "$O/up.dcf" "$O/down.dcf" "$O/up.snap.json" "$O/down.snap.json" "$PR1/"
+untrusted() { (cd "$1" && env -i PATH="$PATH" HOME="$PR/home" DIAL_ADDR="$S3EP" DIAL_TOKEN=pr-token "$DAM" "${@:2}"); }
+pr() { untrusted "$PR" "$@"; }
+pr1() { untrusted "$PR1" "$@"; }
+prov_ops() { prov_log | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'; }
 s3_before="$(curl -sS "$S3EP/_count")"
 gets_before="$(curl -sS "http://127.0.0.1:$P_PROV/_gets")"
-ops_before="$(prov_log | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
-out="$(pr project plan --state-dir snaps 2>&1)" || { echo "$out" >&2; fail "snapshot plan failed"; }
+ops_before="$(prov_ops)"
+
+# One stack: plan --state-file.
+out="$(pr1 plan up.dcf --state-file up.snap.json --refresh=false 2>&1)" || { echo "$out" >&2; fail "snapshot plan failed"; }
+grep -E "Snapshot plan: against a redacted state snapshot \(stack 'fixes-snap', workspace 'default', serial 1, taken " <<<"$out" >/dev/null || { echo "$out" >&2; fail "the plan does not say it is a snapshot plan from serial 1"; }
+grep -E 'Plan: 0 create, 0 update, 0 drift, 0 destroy, 5 unchanged' <<<"$out" >/dev/null || { echo "$out" >&2; fail "an unchanged stack shows a diff against its snapshot"; }
+grep -E 'snapshot plan from serial 1 .*Plan in a trusted job before applying' <<<"$out" >/dev/null || fail "the snapshot note is missing"
+rc=0
+pr1 plan up.dcf --state-file up.snap.json --detailed-exitcode >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 0 ]] || fail "--detailed-exitcode on an unchanged snapshot plan: exit $rc, want 0"
+# A config change shows as its diff; a changed literal the snapshot redacted shows through the props hash.
+sed '0,/^    size = small$/s//    size = large/' "$PR1/up.dcf" >"$PR1/up-big.dcf"
+out="$(pr1 plan up-big.dcf --state-file up.snap.json 2>&1)" || { echo "$out" >&2; fail "snapshot plan of a changed stack failed"; }
+{ grep -E '~ vm: update cloud.vm' <<<"$out" >/dev/null && grep -E '~ size: small -> large' <<<"$out" >/dev/null; } || { echo "$out" >&2; fail "the size change is not shown"; }
+grep -E 'Plan: 0 create, 1 update, 0 drift, 0 destroy, 4 unchanged' <<<"$out" >/dev/null || { echo "$out" >&2; fail "snapshot plan of one change"; }
+if grep -a -E "$SNAP_SECRETS" <<<"$out"; then fail "a secret value is in the snapshot plan output"; fi
+sed 's/svc-tok3n-literal1/svc-tok3n-rotated2/' "$PR1/up.dcf" >"$PR1/up-rot.dcf"
+expect_ok '~ api_token: <redacted> -> \(changed; the snapshot redacts the old value\)' pr1 plan up-rot.dcf --state-file up.snap.json
+# A saved snapshot plan is for review only.
+expect_ok 'saved snapshot plan -> plan.json' pr1 plan up-big.dcf --state-file up.snap.json --out plan.json
+grep -q '"format":"dam-plan/v2+snapshot"' "$PR1/plan.json" || fail "the saved plan is not marked as a snapshot plan"
+expect_ok '"update":1,.*"refreshed":false,"snapshot":true,"snapshot_serial":1' pr1 plan up-big.dcf --state-file up.snap.json --json
+# Cross-stack: the upstream snapshot's outputs feed the downstream plan.
+pr1 output --dcf --stack fixes-snap --state-file up.snap.json >"$PR1/up-out.dcf" 2>/dev/null || fail "dam output --state-file failed"
+grep -q '^api_token = "<redacted>"' "$PR1/up-out.dcf" || { cat "$PR1/up-out.dcf" >&2; fail "the snapshot's api_token output is not redacted"; }
+grep -q '^vm_id = ' "$PR1/up-out.dcf" || fail "the snapshot's vm_id output is missing"
+expect_ok 'Plan: 0 create, 0 update, 0 drift, 0 destroy, 1 unchanged' pr1 plan down.dcf --state-file down.snap.json --vars-file up-out.dcf
+# Apply refuses a snapshot plan, a snapshot, and --state-file.
+expect_fail 'made with --state-file, against a redacted state snapshot \(serial 1\), and can.t be applied' pr1 apply plan.json
+expect_fail 'is a redacted state snapshot .* can.t be applied' pr1 apply up.snap.json
+expect_fail '--state-file .* is only for `dam plan` and `dam output`' pr1 apply up.dcf --state-file up.snap.json
+expect_fail '--state-file .* is only for' pr1 destroy up.dcf --state-file up.snap.json
+# A snapshot is checked: the right stack, an intact digest, no live refresh, no backend.
+expect_fail "was pulled for stack 'fixes-snap', not 'fixes-snap-down'" pr1 plan down.dcf --state-file up.snap.json --vars-file up-out.dcf
+sed 's/"serial":1/"serial":2/' "$PR1/up.snap.json" >"$PR1/tampered.json"
+expect_fail 'digest mismatch' pr1 plan up.dcf --state-file tampered.json
+expect_fail 'can.t be combined with --refresh=true' pr1 plan up.dcf --state-file up.snap.json --refresh=true
+expect_fail '--state-file plans without the state backend; --backend-config does not apply' pr1 plan up.dcf --state-file up.snap.json --backend-config bucket=st
+
+# The project: project plan --state-dir, upstream outputs through ${stack.*}.
+out="$(pr project plan --state-dir snaps 2>&1)" || { echo "$out" >&2; fail "project snapshot plan failed"; }
 for want in '^==> net: no changes$' '^==> app: no changes$' '^==> extra: skipped \(disabled: extra_on is false\)$' "Snapshot plan: against a redacted state snapshot \(stack 'proj-app'"; do
-  grep -E "$want" <<<"$out" >/dev/null || { echo "$out" >&2; fail "snapshot plan lacks /$want/"; }
+  grep -E "$want" <<<"$out" >/dev/null || { echo "$out" >&2; fail "project snapshot plan lacks /$want/"; }
 done
-if grep -a -E "$SECRETS" <<<"$out"; then fail "a secret value is in the snapshot plan output"; fi
+if grep -a -E "$SNAP_SECRETS" <<<"$out"; then fail "a secret value is in the project snapshot plan output"; fi
 sed -i 's/^    tier = "\${stack.net.tier}"$/    tier = "\${stack.net.tier}-2"/' "$PR/stacks/app.dcf"
 expect_rc 2 "==> app: changes" pr project plan --state-dir snaps --detailed-exitcode
 expect_ok "~ tier: silver -> silver-2" pr project plan --state-dir snaps
@@ -287,10 +413,12 @@ expect_fail "--state-dir plans from redacted snapshots without the state backend
 mkdir -p "$PR/half" && cp "$PR/snaps/app.snapshot.json" "$PR/snaps/vars.dcf" "$PR/half/"
 expect_ok "==> app: skipped \(no snapshot of net, whose outputs it reads\)" pr project plan --state-dir half
 expect_fail "--state-dir is for dam project plan" pr project apply --state-dir snaps
-[[ "$(curl -sS "$S3EP/_count")" == "$s3_before" ]] || fail "a snapshot plan reached S3 or dial"
-[[ "$(curl -sS "http://127.0.0.1:$P_PROV/_gets")" == "$gets_before" ]] || fail "a snapshot plan contacted the provider"
-[[ "$(prov_log | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" == "$ops_before" ]] || fail "a snapshot plan called the provider"
-[[ ! -e "$PR/.dam" ]] || fail "a snapshot plan created local state"
+
+# Nothing outside the process was contacted: no S3 (state or dial), no provider, no local state.
+[[ "$(curl -sS "$S3EP/_count")" == "$s3_before" ]] || fail "a snapshot plan reached S3 or dial ($s3_before -> $(curl -sS "$S3EP/_count") requests)"
+[[ "$(curl -sS "http://127.0.0.1:$P_PROV/_gets")" == "$gets_before" ]] || fail "a snapshot plan contacted the provider (/info or /health)"
+[[ "$(prov_ops)" == "$ops_before" ]] || fail "a snapshot plan called the provider"
+[[ ! -e "$PR/.dam" && ! -e "$PR1/.dam" ]] || fail "a snapshot plan created local state"
 
 echo "==> 7. output --dcf as a vars file; the S3 lock test"
 lab project output --dcf >"$W/refs.dcf" 2>/dev/null || fail "project output --dcf"

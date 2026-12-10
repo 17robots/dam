@@ -85,9 +85,9 @@ mocks in `tests/` unless noted. Each takes the dam binary as its first argument 
 | --- | --- |
 | `smoke.sh` | The core lifecycle: validate, graph, secrets, plan/apply/drift/destroy, outputs, cloud-init user data. Needs only dam and python3; release builds run it. |
 | `smoke_engine.sh` | Engine behaviour: provider read failures, replacements and deposed objects, orphans, saved plans, `moved`, import, ephemeral outputs, nested references, `when`, `??`, conditionals, input validation, `--refresh=false`. |
-| `smoke_state.sh` | Workspaces, the S3 backend (push/pull, locking, `lock-test`, `--backend-config`), redacted snapshots and `plan --state-file`. |
+| `smoke_state.sh` | Workspaces, the S3 backend (push/pull, locking, `lock-test`, `--backend-config`). |
 | `smoke_policy.sh` | Policy rules, change rules and the cost gate. |
-| `smoke_project.sh` | Projects: order, stack references, cost, saved plans, snapshots, shared state, named types, phases. |
+| `smoke_project.sh` | Projects: order, stack references, cost, saved plans, shared state, named types, phases; redacted snapshots of a stack and of a project (`state pull --redact`, `plan --state-file`, `project plan --state-dir`). |
 | `smoke_providers.sh` | The plugin contract (API errors, not-found, deletes, secrets out of curl's argv) and the schemas for `dcf` (`dam schemas`, `dcf check`, `dcf lsp`). Needs dcf. |
 | `smoke_aws.sh`, `smoke_digitalocean.sh` | `dam-provider-aws` and `dam-provider-do` against stateful API mocks. |
 | `smoke_podman_and_desk.sh` | Real Podman resources handed off to desk (`just verify`). |

@@ -9,6 +9,7 @@ use "std/process"
 use "std/sync"
 use "std/thread"
 use "std/thread/posix"
+use "std/time"
 use dcf "../deps/dcf"
 
 struct ApplyTask {
@@ -33,6 +34,8 @@ struct ApplyTask {
   res: ProviderResult,
   // create_before_destroy: the old object's delete error (the new one exists).
   deposed_err: str,
+  // Set (under ready_lock) when the operation has finished.
+  done: bool,
 }
 
 fn run_apply_task(t: *ApplyTask) {
@@ -78,7 +81,97 @@ fn run_apply_task(t: *ApplyTask) {
   sync.lock(t.ready_lock)
   t.res = r
   t.deposed_err = dep_err
+  t.done = true
   sync.unlock(t.ready_lock)
+}
+
+fn apply_task_done(t: *ApplyTask) bool {
+  sync.lock(t.ready_lock)
+  d := t.done
+  sync.unlock(t.ready_lock)
+  return d
+}
+
+// Writes a finished task's result to state: its record, encrypted props and
+// private data, and its outputs for the resources after it. Returns the error
+// for the layer ("" when it went in).
+fn commit_apply_task(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  t: *ApplyTask,
+  stack_name: str,
+  live_outs: *array.Array<ResourceOutputsEntry>,
+  created: *usize,
+  updated: *usize,
+) str {
+  mem.arena_transfer(t.worker_arena)
+  if !t.res.ok {
+    verb := "update"
+    if t.is_create { verb = "create" }
+    if t.is_replace { verb = "replace" }
+    e := strings.format(arena, "{} '{}': {}", verb, t.address, t.res.error)
+    mem.arena_release(t.worker_arena)
+    return e
+  }
+  dep_err: str = ""
+  if t.deposed_err.len > 0 { dep_err = strings.clone(arena, t.deposed_err) }
+  pid_copy := strings.format(arena, "{}", t.res.provider_id)
+  // Persisted state gets ONLY non-ephemeral outputs (zero plaintext secrets in `.dam/state.db`).
+  outs_dcf := dcf.format_value(arena, t.res.outputs)
+  outs_copy := parse_stored_dcf(arena, outs_dcf)
+  eph_copy: *const dcf.Value = nil
+  eph_dcf := ephemeral_for_commit(arena, store, t.address, !t.is_create && !t.is_replace, t.res.ephemeral_outputs)
+  private_new := private_for_commit(arena, store, t.address, !t.is_create && !t.is_replace, strings.clone(arena, t.res.private))
+  if eph_dcf.len > 0 { eph_copy = parse_stored_dcf(arena, eph_dcf) }
+  mem.arena_release(t.worker_arena)
+
+  // Record the old object before the new record overwrites its encrypted props.
+  deposed_at: str = ""
+  if dep_err.len > 0 && t.prev_raw != nil {
+    deposed_at = keep_deposed(arena, store, t, stack_name)
+  }
+
+  rec := ResourceState{
+    address: t.address,
+    kind: t.spec.kind,
+    provider: t.spec.provider_name,
+    provider_id: pid_copy,
+    props_dcf: t.props_for_state_dcf,
+    props_hash: t.desired_hash,
+    outputs_dcf: outs_dcf,
+    status: "ready",
+    updated_at: now_unix_secs(),
+    depends_on: t.depends_on,
+    stack: stack_name,
+  }
+  put_resource(store, &rec) catch {
+    return strings.format(arena, "failed to save state for '{}'", t.address)
+  }
+  if !save_internal_secret(arena, store, "ephemeral", t.address, eph_dcf) || !save_internal_secret(arena, store, "props", t.address, t.full_props_dcf) || !save_internal_secret(arena, store, "private", t.address, private_new) {
+    return strings.format(arena, "failed to save encrypted secrets for '{}'", t.address)
+  }
+  upsert_live_output_with_ephemeral(live_outs, t.address, outs_copy, eph_copy)
+  if t.is_create {
+    created.* += 1
+  } else {
+    updated.* += 1
+  }
+  if dep_err.len > 0 {
+    kept := "it could not be recorded in state; delete it by hand"
+    if deposed_at.len > 0 {
+      kept = strings.format(arena, "kept in state as '{}' so the next apply or `dam destroy` retries the delete", deposed_at)
+    }
+    return strings.format(
+      arena,
+      "replace '{}': created the new object '{}', but deleting the old one '{}' failed: {}; {}",
+      t.address,
+      pid_copy,
+      t.prev_raw.provider_id,
+      dep_err,
+      kept,
+    )
+  }
+  return ""
 }
 
 fn plan_marks_replace(plan: *const StackPlan, addr: str) bool {
@@ -151,6 +244,14 @@ struct DestroyTask {
   worker_arena: *mem.Arena,
   ready_lock: *sync.Mutex,
   res: ProviderResult,
+  done: bool,
+}
+
+fn destroy_task_done(t: *DestroyTask) bool {
+  sync.lock(t.ready_lock)
+  d := t.done
+  sync.unlock(t.ready_lock)
+  return d
 }
 
 fn run_destroy_task(t: *DestroyTask) {
@@ -162,6 +263,7 @@ fn run_destroy_task(t: *DestroyTask) {
   api_op_end(t.worker_arena, t.stack.name, t.state.address, t.state.kind, "delete", op_started, r.ok, r.error, t.state.provider_id)
   sync.lock(t.ready_lock)
   t.res = r
+  t.done = true
   sync.unlock(t.ready_lock)
 }
 
@@ -224,10 +326,8 @@ pub fn apply_stack_opts(
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
 ) ApplyResult {
-  holder := strings.format(arena, "dam-pid-{}", process.process_id())
-  acquire_lock(store, holder) catch {
-    return ApplyResult{ ok: false, error: "state is locked by another dam process" }
-  }
+  lock_err := take_state_lock(arena, store)
+  if lock_err.len > 0 { return ApplyResult{ ok: false, error: lock_err } }
   defer release_lock(store)
 
   plan := plan_stack_opts(arena, store, stack_in, cli_vars, vars_file, opts)
@@ -305,6 +405,10 @@ pub fn apply_stack_opts(
   for layer in graph.apply_layers {
     tasks := array.make_borrowing<ApplyTask>(arena)
     for addr in layer {
+      if run_stopping() {
+        for i in 0..tasks.items.len { mem.arena_release(tasks.items[i].worker_arena) }
+        return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
+      }
       if opts.targets.len > 0 && !targeted(opts.targets, addr) { continue }
       spec := find_resource_spec(stack, addr)
       if spec == nil { continue }
@@ -427,10 +531,16 @@ pub fn apply_stack_opts(
       }
     }
 
+    // After a signal, no operation of this wave starts.
+    if run_stopping() {
+      for i in 0..tasks.items.len { mem.arena_release(tasks.items[i].worker_arena) }
+      return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
+    }
+    threads := mem.push_array<*posix.Thread>(arena, tasks.items.len)
     if tasks.items.len == 1 {
+      threads[0] = nil
       run_apply_task(&tasks.items[0])
     } else if tasks.items.len > 1 {
-      threads := mem.push_array<*posix.Thread>(arena, tasks.items.len)
       for i in 0..tasks.items.len {
         sync.lock(tasks.items[i].ready_lock)
         no_t: *posix.Thread = nil
@@ -441,97 +551,35 @@ pub fn apply_stack_opts(
           run_apply_task(&tasks.items[i])
         }
       }
-      for th in threads {
-        if th != nil {
-          posix.join(th) catch {}
-        }
-      }
     }
 
-    // Commit completed layer results to SQLite & live outputs on main thread in one WAL transaction.
+    // Each result is written to state (on this thread, one transaction per
+    // resource) as soon as its operation finishes, so an interrupted wave
+    // keeps every object it made.
     layer_err: str = ""
-    if tasks.items.len > 1 { store_begin(store) }
-    for i in 0..tasks.items.len {
-      t := &tasks.items[i]
-      sync.lock(t.ready_lock)
-      sync.unlock(t.ready_lock)
-      mem.arena_transfer(t.worker_arena)
-      if !t.res.ok {
-        if layer_err.len == 0 {
-          verb := "update"
-          if t.is_create { verb = "create" }
-          if t.is_replace { verb = "replace" }
-          layer_err = strings.format(arena, "{} '{}': {}", verb, t.address, t.res.error)
+    committed := mem.push_array<bool>(arena, tasks.items.len)
+    for i in 0..tasks.items.len { committed[i] = false }
+    remaining := tasks.items.len
+    for remaining > 0 {
+      progressed := false
+      for i in 0..tasks.items.len {
+        if committed[i] || !apply_task_done(&tasks.items[i]) { continue }
+        if threads[i] != nil {
+          posix.join(threads[i]) catch {}
         }
-        mem.arena_release(t.worker_arena)
-        continue
+        committed[i] = true
+        remaining -= 1
+        progressed = true
+        state_write_begin()
+        store_begin(store)
+        e := commit_apply_task(arena, store, &tasks.items[i], stack_in.name, &live_outs, &created, &updated)
+        store_commit(store)
+        state_write_end()
+        if e.len > 0 && layer_err.len == 0 { layer_err = e }
       }
-      dep_err: str = ""
-      if t.deposed_err.len > 0 { dep_err = strings.clone(arena, t.deposed_err) }
-      pid_copy := strings.format(arena, "{}", t.res.provider_id)
-      // Persisted state gets ONLY non-ephemeral outputs (zero plaintext secrets in `.dam/state.db`).
-      outs_dcf := dcf.format_value(arena, t.res.outputs)
-      outs_copy := parse_stored_dcf(arena, outs_dcf)
-      eph_copy: *const dcf.Value = nil
-      eph_dcf := ephemeral_for_commit(arena, store, t.address, !t.is_create && !t.is_replace, t.res.ephemeral_outputs)
-      private_new := private_for_commit(arena, store, t.address, !t.is_create && !t.is_replace, strings.clone(arena, t.res.private))
-      if eph_dcf.len > 0 { eph_copy = parse_stored_dcf(arena, eph_dcf) }
-      mem.arena_release(t.worker_arena)
-
-      // Record the old object before the new record overwrites its encrypted props.
-      deposed_at: str = ""
-      if dep_err.len > 0 && t.prev_raw != nil {
-        deposed_at = keep_deposed(arena, store, t, stack_in.name)
-      }
-
-      rec := ResourceState{
-        address: t.address,
-        kind: t.spec.kind,
-        provider: t.spec.provider_name,
-        provider_id: pid_copy,
-        props_dcf: t.props_for_state_dcf,
-        props_hash: t.desired_hash,
-        outputs_dcf: outs_dcf,
-        status: "ready",
-        updated_at: now_unix_secs(),
-        depends_on: t.depends_on,
-        stack: stack_in.name,
-      }
-      put_resource(store, &rec) catch {
-        if layer_err.len == 0 {
-          layer_err = strings.format(arena, "failed to save state for '{}'", t.address)
-        }
-        continue
-      }
-      if !save_internal_secret(arena, store, "ephemeral", t.address, eph_dcf) || !save_internal_secret(arena, store, "props", t.address, t.full_props_dcf) || !save_internal_secret(arena, store, "private", t.address, private_new) {
-        if layer_err.len == 0 {
-          layer_err = strings.format(arena, "failed to save encrypted secrets for '{}'", t.address)
-        }
-        continue
-      }
-      upsert_live_output_with_ephemeral(&live_outs, t.address, outs_copy, eph_copy)
-      if t.is_create {
-        created += 1
-      } else {
-        updated += 1
-      }
-      if dep_err.len > 0 && layer_err.len == 0 {
-        kept := "it could not be recorded in state; delete it by hand"
-        if deposed_at.len > 0 {
-          kept = strings.format(arena, "kept in state as '{}' so the next apply or `dam destroy` retries the delete", deposed_at)
-        }
-        layer_err = strings.format(
-          arena,
-          "replace '{}': created the new object '{}', but deleting the old one '{}' failed: {}; {}",
-          t.address,
-          pid_copy,
-          t.prev_raw.provider_id,
-          dep_err,
-          kept,
-        )
-      }
+      if !progressed { time.sleep(5 * time.Millisecond) }
     }
-    if tasks.items.len > 1 { store_commit(store) }
+    state_checkpoint(arena, store)
     if layer_err.len > 0 {
       return ApplyResult{
         plan: plan,
@@ -571,6 +619,9 @@ pub fn apply_stack_opts(
   no_edges: []GraphEdge
   for layer in destroy_layers_for(arena, osel.items, no_edges) {
     for oi in layer {
+      if run_stopping() {
+        return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
+      }
       st := &osel.items[oi]
       op_started := api_op_start(arena, stack.name, st.address, st.kind, "delete")
       del := provider_delete(arena, stack, state_for_delete(arena, store, st))
@@ -585,9 +636,12 @@ pub fn apply_stack_opts(
           error: strings.format(arena, "destroy orphan '{}': {}", st.address, del.error),
         }
       }
+      state_write_begin()
       delete_resource(store, st.address) catch {}
+      state_write_end()
       destroyed += 1
     }
+    state_checkpoint(arena, store)
   }
 
   // 3. Evaluate & persist this stack's outputs (other stacks sharing the file keep theirs),

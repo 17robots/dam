@@ -1,0 +1,219 @@
+// The state lock's owner and lease (lockowner.dyn, statelock.dyn): when a run
+// may take over a lock, and that the SQLite lock row is taken over by exactly
+// one run, released only by its own, and renewed only while it is its own.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use "std/testing"
+use sq "vendor/sqlite"
+
+const DeadPid: i64 = 999999999
+
+fn owner_on(arena: *mem.Arena, me: *const HostId, pid: i64, started: str, lease_until: i64) LockOwner {
+  return LockOwner{
+    holder: strings.format(arena, "dam-pid-{}", pid),
+    host: me.host,
+    boot: me.boot,
+    pidns: me.pidns,
+    pid: pid,
+    started: started,
+    token: "tok-old",
+    acquired_at: 1000,
+    lease_until: lease_until,
+  }
+}
+
+fn test_judge_lock_rules() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  me := HostId{ host: "h1", boot: "b1", pidns: "pid:[1]" }
+  now: i64 = 10000
+
+  // An older release's lock: no owner, never taken over.
+  legacy := LockOwner{ holder: "dam-pid-4242", acquired_at: 1 }
+  none := PidProbe{}
+  j := judge_lock(arena, &legacy, &me, &none, now)
+  testing.expect(j.verdict == .Held, "a lock with no owner is held")
+
+  // Same machine: the process decides, whatever the lease.
+  o := owner_on(arena, &me, 4242, "100", now - 50)
+  testing.expect(same_machine(&o, &me), "same host, boot and pid namespace")
+  gone := PidProbe{ checked: true, alive: false }
+  j = judge_lock(arena, &o, &me, &gone, now)
+  testing.expect(j.verdict == .Dead && j.same_host, "a gone process's lock is dead")
+  reused := PidProbe{ checked: true, alive: true, started: "999" }
+  j = judge_lock(arena, &o, &me, &reused, now)
+  testing.expect(j.verdict == .Dead, "a PID now started at another time is dead")
+  live := PidProbe{ checked: true, alive: true, started: "100" }
+  j = judge_lock(arena, &o, &me, &live, now)
+  testing.expect(j.verdict == .Held, "a live owner keeps its lock even after its lease ran out")
+  unknown_start := PidProbe{ checked: true, alive: true }
+  j = judge_lock(arena, &o, &me, &unknown_start, now)
+  testing.expect(j.verdict == .Held, "a live PID whose start time is unknown is held")
+
+  // Another machine (or a reboot, or another PID namespace): only the lease.
+  other := HostId{ host: "h1", boot: "b2", pidns: "pid:[1]" }
+  testing.expect(!same_machine(&o, &other), "another boot is another machine")
+  other_ns := HostId{ host: "h1", boot: "b1", pidns: "pid:[2]" }
+  testing.expect(!same_machine(&o, &other_ns), "another PID namespace is another machine")
+  j = judge_lock(arena, &o, &other, &none, now)
+  testing.expect(j.verdict == .Expired, "an expired lease from another machine may be taken over")
+  fresh := owner_on(arena, &me, 4242, "100", now + 60)
+  j = judge_lock(arena, &fresh, &other, &none, now)
+  testing.expect(j.verdict == .Held && bytes.contains(j.why, "lease runs until"), j.why)
+  j = judge_lock(arena, &fresh, &other, &none, now + 60)
+  testing.expect(j.verdict == .Expired, "the lease ends at lease_until")
+  no_lease := owner_on(arena, &me, 4242, "100", 0)
+  j = judge_lock(arena, &no_lease, &other, &none, now)
+  testing.expect(j.verdict == .Held, "a lock without a lease is never expired")
+
+  // An unknown boot never proves the same machine.
+  blank := HostId{ host: "h1" }
+  nb := owner_on(arena, &blank, 4242, "", now + 60)
+  testing.expect(!same_machine(&nb, &blank), "an unknown boot is not the same machine")
+}
+
+fn test_lock_owner_json_round_trip() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  me := this_host(arena)
+  o := new_lock_owner(arena, 120)
+  testing.expect(o.token.len == 32 && o.lease_until == o.acquired_at + 120, o.token)
+  testing.expect(o.pid == process.process_id(), "the owner is this process")
+  back := lock_owner_from_json(arena, lock_owner_json(arena, &o))
+  testing.expect(bytes.equal(back.token, o.token) && bytes.equal(back.host, o.host) && back.pid == o.pid && back.lease_until == o.lease_until && bytes.equal(back.started, o.started), lock_owner_json(arena, &o))
+  // Our own lock: same machine and live.
+  probe := probe_lock_owner(arena, &back, &me)
+  j := judge_lock(arena, &back, &me, &probe, o.lease_until + 1000)
+  testing.expect(j.verdict == .Held, j.why)
+
+  old := lock_owner_from_json(arena, "{\"holder\":\"dam-pid-4242\",\"ts\":1}")
+  testing.expect(bytes.equal(old.holder, "dam-pid-4242") && old.acquired_at == 1 && old.token.len == 0, "an older release's lock object")
+  odd := lock_owner_from_json(arena, "someone-else")
+  testing.expect(bytes.equal(odd.holder, "someone-else"), odd.holder)
+  testing.expect(bytes.contains(describe_lock_owner(arena, &old), "dam-pid-4242 since 1970-01-01T00:00:01Z"), describe_lock_owner(arena, &old))
+}
+
+fn test_dead_process_probe() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  me := this_host(arena)
+  if me.boot.len == 0 { return }
+  o := new_lock_owner(arena, 120)
+  o.pid = DeadPid
+  probe := probe_lock_owner(arena, &o, &me)
+  testing.expect(probe.checked && !probe.alive, "a PID that does not exist is not running")
+  j := judge_lock(arena, &o, &me, &probe, 0)
+  testing.expect(j.verdict == .Dead, j.why)
+}
+
+fn put_lock_row(store: *const StateStore, o: *const LockOwner) {
+  buf: [64]u8
+  sq.execute(store.db, "DELETE FROM state_lock;", buf[..]) catch {}
+  testing.expect(insert_lock_row(store, o) == 1, "insert a lock row")
+}
+
+fn row_token(arena: *mem.Arena, store: *const StateStore) str {
+  cur := LockOwner{}
+  if !read_state_lock(arena, store, &cur) { return "" }
+  return cur.token
+}
+
+fn test_state_lock_takeover_and_lease() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  path := tmp_path(arena, "/tmp/dam-lock/state.db")
+  store := open_sqlite_store(arena, path) catch {
+    testing.expect(false, "open the state")
+    return
+  }
+  defer close_store(&store)
+  me := this_host(arena)
+  now := now_unix_secs()
+
+  // Free: taken, and renewed only while it is this run's.
+  testing.expect(take_state_lock(arena, &store).len == 0, "a free lock is taken")
+  mine := strings.clone(arena, held_lock_token(&store))
+  testing.expect(mine.len == 32 && bytes.equal(row_token(arena, &store), mine), "the row names this run's token")
+  testing.expect(renew_state_lock_at(arena, path, mine, now + 500) == 1, "renewed")
+  cur := LockOwner{}
+  _ = read_state_lock(arena, &store, &cur)
+  testing.expect(cur.lease_until == now + 500, "the lease moved")
+  // A second take in this live process is refused, naming it.
+  second := open_sqlite_store(arena, path) catch {
+    testing.expect(false, "open the state again")
+    return
+  }
+  defer close_store(&second)
+  e := take_state_lock(arena, &second)
+  testing.expect(bytes.contains(e, "state is locked by another dam process") && bytes.contains(e, "is still running on this host"), e)
+  release_lock(&store)
+  testing.expect(row_token(arena, &store).len == 0, "released")
+  testing.expect(renew_state_lock_at(arena, path, mine, now + 600) == 0, "a released lock is not renewed")
+
+  if me.boot.len > 0 {
+    // A dead process's lock on this machine: taken over, even with lease left.
+    dead := owner_on(arena, &me, DeadPid, "1", now + 3600)
+    put_lock_row(&store, &dead)
+    testing.expect(take_state_lock(arena, &store).len == 0, "a dead process's lock is taken over")
+    taken := held_lock_token(&store)
+    testing.expect(!bytes.equal(taken, "tok-old") && bytes.equal(row_token(arena, &store), taken), "the row is this run's now")
+    // The loser of a race for the same stale row changes nothing.
+    rival := new_lock_owner(arena, 120)
+    testing.expect(!take_over_lock_row(&second, &dead, &rival), "a takeover of a row already taken over fails")
+    testing.expect(bytes.equal(row_token(arena, &store), taken), "the winner keeps it")
+    release_lock(&store)
+  }
+
+  // Another machine with lease left: held, and the message says why.
+  far := HostId{ host: "elsewhere", boot: "x", pidns: "" }
+  held := owner_on(arena, &far, 77, "1", now + 3600)
+  put_lock_row(&store, &held)
+  e = take_state_lock(arena, &store)
+  testing.expect(bytes.contains(e, "dam-pid-77 on host elsewhere") && bytes.contains(e, "lease runs until") && bytes.contains(e, "lease expires"), e)
+  // Its lease ran out: taken over.
+  expired := owner_on(arena, &far, 77, "1", now - 1)
+  put_lock_row(&store, &expired)
+  testing.expect(take_state_lock(arena, &store).len == 0, "an expired lease from another machine is taken over")
+  // The old owner's release (by its token) leaves the new owner's lock alone.
+  release_state_lock_at(arena, path, "tok-old")
+  testing.expect(bytes.equal(row_token(arena, &store), held_lock_token(&store)), "another run's release does not remove this lock")
+  release_lock(&store)
+
+  // An older release's lock: never taken over; force-unlock clears it.
+  buf: [128]u8
+  sq.execute(store.db, "INSERT INTO state_lock (id, holder, acquired_at) VALUES (1, 'dam-pid-4242', 1);", buf[..]) catch {}
+  e = take_state_lock(arena, &store)
+  testing.expect(bytes.contains(e, "dam-pid-4242") && bytes.contains(e, "force-unlock"), e)
+  force_release_lock(&store)
+  testing.expect(take_state_lock(arena, &store).len == 0, "free after force-unlock")
+  release_lock(&store)
+}
+
+fn test_snapshot_store_is_consistent() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  path := tmp_path(arena, "/tmp/dam-snap/state.db")
+  store := open_sqlite_store(arena, path) catch {
+    testing.expect(false, "open the state")
+    return
+  }
+  defer close_store(&store)
+  rec := ResourceState{ address: "a", kind: "local.file", provider: "local", provider_id: "p", props_dcf: "", props_hash: "h", outputs_dcf: "", status: "ready", updated_at: 1 }
+  put_resource(&store, &rec) catch {}
+  copy := tmp_path(arena, "/tmp/dam-snap/copy.db")
+  testing.expect(snapshot_store(arena, &store, copy), "snapshot written")
+  other := open_sqlite_store(arena, copy) catch {
+    testing.expect(false, "open the snapshot")
+    return
+  }
+  defer close_store(&other)
+  got := list_resources(arena, &other) catch []
+  testing.expect(got.len == 1 && bytes.equal(got[0].address, "a"), "the snapshot holds the committed row (from the WAL too)")
+}

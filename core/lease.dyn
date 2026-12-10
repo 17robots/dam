@@ -1,0 +1,292 @@
+// The locks a dam command holds, kept alive while it runs.
+//
+// cli.run enables this for the long commands. Each lock a run takes (the SQLite
+// state file's row, the S3 lock object, the PostgreSQL lock row) is tracked
+// here, and a heartbeat thread renews their leases every quarter lease. A
+// renewal that finds the lock gone (another run took it over after this run's
+// lease ran out, say while the machine slept) stops the run: lock_lost.
+//
+// With a remote backend the run's state lives in a local copy until the end.
+// state_checkpoint pushes a consistent snapshot after each wave of changes, so
+// a run that dies without warning loses at most the wave it was in, and
+// lease_release_all_for_exit (the signal watcher's forced stop) pushes one last
+// snapshot before it releases the locks.
+//
+// Lock order: commit_mu (a resource's result being written to state; the final
+// push) before mu (this registry, and any use of the PostgreSQL connection
+// while it is tracked).
+
+use "core/bytes"
+use atomic "core/sync/atomic"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/sync"
+use "std/thread"
+use "std/thread/posix"
+use "std/time"
+
+struct LeaseLocal {
+  db_path: str,
+  token: str,
+  active: bool,
+}
+
+struct LeaseState {
+  enabled: bool,
+  arena: *mem.Arena,
+  mu: *sync.Mutex,
+  commit_mu: *sync.Mutex,
+  lease_secs: i64,
+  locals: [16]LeaseLocal,
+  s3: S3StateConn,
+  s3_db: str,
+  s3_active: bool,
+  pg: *PgRemoteConn,
+  pg_db: str,
+  pg_active: bool,
+  lost_why: str,
+}
+
+g_lease := LeaseState{}
+g_lock_lost: atomic.AtomicU32
+
+// Tracks locks from now on and starts the heartbeat. Call on the main thread,
+// after interrupt_install and before any lock is taken.
+pub fn lease_enable() {
+  if g_lease.enabled { return }
+  arena := mem.arena_alloc(0)
+  mem.arena_label(arena, "lease")
+  mem.arena_lives_for_program(arena)
+  g_lease.arena = arena
+  g_lease.mu = mem.push<sync.Mutex>(arena)
+  g_lease.mu.* = sync.mutex()
+  g_lease.commit_mu = mem.push<sync.Mutex>(arena)
+  g_lease.commit_mu.* = sync.mutex()
+  g_lease.lease_secs = lock_lease_secs()
+  g_lease.enabled = true
+  no_t: *posix.Thread = nil
+  _ = posix.spawn<LeaseState>(arena, lease_heartbeat, &g_lease, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+}
+
+// Whether a heartbeat found one of this run's locks taken over.
+pub fn lock_lost() bool {
+  return atomic.load_u32(&g_lock_lost, atomic.SeqCst) != 0
+}
+
+pub fn lock_lost_reason() str {
+  if !lock_lost() { return "" }
+  return g_lease.lost_why
+}
+
+fn note_lock_lost(why: str) {
+  if lock_lost() { return }
+  g_lease.lost_why = strings.clone(g_lease.arena, why)
+  atomic.store_u32(&g_lock_lost, 1, atomic.SeqCst)
+  errln("error: {}; stopping: no new resource operations start", why)
+}
+
+// A resource's result, or the final push, is being written to state: a
+// forced stop waits for it (statelock.dyn's rows are each one transaction,
+// but a resource's record is several).
+pub fn state_write_begin() {
+  if g_lease.enabled { sync.lock(g_lease.commit_mu) }
+}
+
+pub fn state_write_end() {
+  if g_lease.enabled { sync.unlock(g_lease.commit_mu) }
+}
+
+fn reg_lock() {
+  if g_lease.enabled { sync.lock(g_lease.mu) }
+}
+
+fn reg_unlock() {
+  if g_lease.enabled { sync.unlock(g_lease.mu) }
+}
+
+pub fn lease_track_local(db_path: str, token: str) {
+  if !g_lease.enabled || bytes.equal(db_path, ":memory:") { return }
+  sync.lock(g_lease.mu)
+  for i in 0..g_lease.locals.len {
+    if !g_lease.locals[i].active {
+      g_lease.locals[i] = LeaseLocal{ db_path: strings.clone(g_lease.arena, db_path), token: strings.clone(g_lease.arena, token), active: true }
+      break
+    }
+  }
+  sync.unlock(g_lease.mu)
+}
+
+pub fn lease_untrack_local(token: str) {
+  if !g_lease.enabled { return }
+  sync.lock(g_lease.mu)
+  for i in 0..g_lease.locals.len {
+    if g_lease.locals[i].active && bytes.equal(g_lease.locals[i].token, token) {
+      g_lease.locals[i].active = false
+    }
+  }
+  sync.unlock(g_lease.mu)
+}
+
+pub fn lease_track_s3(conn: *const S3StateConn, db_path: str) {
+  if !g_lease.enabled { return }
+  sync.lock(g_lease.mu)
+  a := g_lease.arena
+  c := conn.*
+  c.bucket = strings.clone(a, conn.bucket)
+  c.key = strings.clone(a, conn.key)
+  c.lock_key = strings.clone(a, conn.lock_key)
+  c.region = strings.clone(a, conn.region)
+  c.endpoint = strings.clone(a, conn.endpoint)
+  c.access_key = strings.clone(a, conn.access_key)
+  c.secret_key = strings.clone(a, conn.secret_key)
+  c.token = strings.clone(a, conn.token)
+  c.etag = strings.clone(a, conn.etag)
+  c.owner_json = ""
+  g_lease.s3 = c
+  g_lease.s3_db = strings.clone(a, db_path)
+  g_lease.s3_active = true
+  sync.unlock(g_lease.mu)
+}
+
+pub fn lease_untrack_s3() {
+  if !g_lease.enabled { return }
+  sync.lock(g_lease.mu)
+  g_lease.s3_active = false
+  sync.unlock(g_lease.mu)
+}
+
+pub fn lease_track_pg(conn: *PgRemoteConn, db_path: str) {
+  if !g_lease.enabled { return }
+  sync.lock(g_lease.mu)
+  g_lease.pg = conn
+  g_lease.pg_db = strings.clone(g_lease.arena, db_path)
+  g_lease.pg_active = true
+  sync.unlock(g_lease.mu)
+}
+
+pub fn lease_untrack_pg(conn: *const PgRemoteConn) {
+  if !g_lease.enabled { return }
+  sync.lock(g_lease.mu)
+  if g_lease.pg_active && g_lease.pg == conn { g_lease.pg_active = false }
+  sync.unlock(g_lease.mu)
+}
+
+// Runs f-free sections that use the PostgreSQL connection while the heartbeat
+// may: remote_pg_push and remote_pg_close take this.
+pub fn pg_io_begin() {
+  reg_lock()
+}
+
+pub fn pg_io_end() {
+  reg_unlock()
+}
+
+fn lease_heartbeat(st: *LeaseState) {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  interval := st.lease_secs * time.Second / 4
+  for true {
+    time.sleep(interval)
+    mark := mem.arena_mark(arena)
+    lease_renew_all(arena)
+    mem.arena_rewind(arena, mark)
+  }
+}
+
+fn lease_renew_all(arena: *mem.Arena) {
+  sync.lock(g_lease.mu)
+  defer sync.unlock(g_lease.mu)
+  until := now_unix_secs() + g_lease.lease_secs
+  for i in 0..g_lease.locals.len {
+    l := &g_lease.locals[i]
+    if !l.active { continue }
+    if renew_state_lock_at(arena, l.db_path, l.token, until) == 0 {
+      l.active = false
+      note_lock_lost(strings.format(arena, "the state lock in {} was taken over by another run", l.db_path))
+    }
+  }
+  if g_lease.s3_active {
+    if s3_renew_lock(arena, &g_lease.s3, until) == 0 {
+      g_lease.s3_active = false
+      note_lock_lost(strings.format(arena, "the S3 state lock s3://{}/{} was taken over by another run", g_lease.s3.bucket, g_lease.s3.lock_key))
+    }
+  }
+  if g_lease.pg_active {
+    if pg_renew_lock_locked(arena, g_lease.pg, until) == 0 {
+      g_lease.pg_active = false
+      note_lock_lost("the PostgreSQL state lock was taken over by another run")
+    }
+  }
+}
+
+// After a wave of changes was written to the store: pushes a snapshot of it to
+// the remote backend it came from, if any.
+pub fn state_checkpoint(arena: *mem.Arena, store: *const StateStore) {
+  if !g_lease.enabled || lock_lost() { return }
+  sync.lock(g_lease.mu)
+  defer sync.unlock(g_lease.mu)
+  s3_here := g_lease.s3_active && bytes.equal(g_lease.s3_db, store.db_path)
+  pg_here := g_lease.pg_active && bytes.equal(g_lease.pg_db, store.db_path)
+  if !s3_here && !pg_here { return }
+  tmp := strings.format(arena, "{}.checkpoint-{}", store.db_path, process.process_id())
+  if !snapshot_store(arena, store, tmp) { return }
+  defer fs.remove(tmp) catch {}
+  if s3_here { _ = s3_push_state_file(arena, &g_lease.s3, tmp) }
+  if pg_here { _ = pg_push_file_locked(arena, g_lease.pg, tmp) }
+}
+
+// Waits up to `secs` seconds for m; true when it was taken.
+fn lock_within(m: *sync.Mutex, secs: i64) bool {
+  deadline := time.monotonic_ns() + secs * time.Second
+  for true {
+    if sync.try_lock(m) { return true }
+    if time.monotonic_ns() >= deadline { return false }
+    time.sleep(20 * time.Millisecond)
+  }
+  return false
+}
+
+// The forced stop (a second signal, or the grace period ran out): waits a
+// little for a state write in progress, pushes what the state records to the
+// remote backend, then releases every lock. The process exits right after,
+// with the locks it could not take still held (they are never released).
+pub fn lease_release_all_for_exit(arena: *mem.Arena) {
+  if !g_lease.enabled { return }
+  _ = lock_within(g_lease.commit_mu, 10)
+  if !lock_within(g_lease.mu, 10) { return }
+  if g_lease.s3_active {
+    g_lease.s3_active = false
+    tmp := strings.format(arena, "{}.final-{}", g_lease.s3_db, process.process_id())
+    if !lock_lost() && snapshot_state_file(arena, g_lease.s3_db, tmp) {
+      if !s3_push_state_file(arena, &g_lease.s3, tmp) {
+        errln("error: could not push the state to s3://{}/{}; the local copy is {}", g_lease.s3.bucket, g_lease.s3.key, g_lease.s3_db)
+      }
+      fs.remove(tmp) catch {}
+    }
+    _ = s3_release_own_lock(arena, &g_lease.s3)
+  }
+  if g_lease.pg_active {
+    g_lease.pg_active = false
+    tmp := strings.format(arena, "{}.final-{}", g_lease.pg_db, process.process_id())
+    if !lock_lost() && snapshot_state_file(arena, g_lease.pg_db, tmp) {
+      if !pg_push_file_locked(arena, g_lease.pg, tmp) {
+        errln("error: could not push the state to PostgreSQL; the local copy is {}", g_lease.pg_db)
+      }
+      fs.remove(tmp) catch {}
+    }
+    pg_release_and_close_locked(g_lease.pg)
+  }
+  for i in 0..g_lease.locals.len {
+    l := &g_lease.locals[i]
+    if l.active {
+      l.active = false
+      release_state_lock_at(arena, l.db_path, l.token)
+    }
+  }
+}
+
+pub fn lease_enabled() bool {
+  return g_lease.enabled
+}

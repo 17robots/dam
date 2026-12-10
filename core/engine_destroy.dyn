@@ -8,16 +8,15 @@ use "std/process"
 use "std/sync"
 use "std/thread"
 use "std/thread/posix"
+use "std/time"
 use dcf "../deps/dcf"
 
 // Queries every tracked resource's provider in parallel and refreshes its live state / drift status.
 // Holds the state lock, sends providers the real (unredacted) props, and only
 // updates the status/outputs columns of rows that still track the object it read.
 pub fn refresh_stack(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec) RefreshResult {
-  holder := strings.format(arena, "dam-pid-{}", process.process_id())
-  acquire_lock(store, holder) catch {
-    return RefreshResult{ ok: false, error: "state is locked by another dam process" }
-  }
+  lock_err := take_state_lock(arena, store)
+  if lock_err.len > 0 { return RefreshResult{ ok: false, error: lock_err } }
   defer release_lock(store)
 
   all_states := list_resources(arena, store) catch []
@@ -43,6 +42,7 @@ pub fn refresh_stack(arena: *mem.Arena, store: *const StateStore, stack: *const 
     }
   }
   run_parallel_reads(arena, tasks)
+  if run_stopping() { return RefreshResult{ ok: false, error: stop_reason(arena) } }
 
   if tracked.len > 1 { store_begin(store) }
   for i in 0..tracked.len {
@@ -97,10 +97,8 @@ pub fn destroy_stack_full(
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
 ) DestroyResult {
-  holder := strings.format(arena, "dam-pid-{}", process.process_id())
-  acquire_lock(store, holder) catch {
-    return DestroyResult{ ok: false, error: "state is locked by another dam process" }
-  }
+  lock_err := take_state_lock(arena, store)
+  if lock_err.len > 0 { return DestroyResult{ ok: false, error: lock_err } }
   defer release_lock(store)
 
   all_states := list_resources(arena, store) catch []
@@ -180,6 +178,10 @@ pub fn destroy_stack_full(
 
   destroyed: usize = 0
   for layer in destroy_layers_for(arena, victims, edges.items) {
+    // After a signal, no delete of this wave starts.
+    if run_stopping() {
+      return DestroyResult{ destroyed: destroyed, ok: false, error: stop_reason(arena), policy: pol_rep, policy_checked: pol_checked }
+    }
     tasks := array.make_borrowing<DestroyTask>(arena)
     for vi in layer {
       array.push(&tasks, DestroyTask{
@@ -189,10 +191,11 @@ pub fn destroy_stack_full(
         ready_lock: new_ready_lock(arena),
       })
     }
+    threads := mem.push_array<*posix.Thread>(arena, tasks.items.len)
     if tasks.items.len == 1 {
+      threads[0] = nil
       run_destroy_task(&tasks.items[0])
     } else if tasks.items.len > 1 {
-      threads := mem.push_array<*posix.Thread>(arena, tasks.items.len)
       for i in 0..tasks.items.len {
         sync.lock(tasks.items[i].ready_lock)
         no_t: *posix.Thread = nil
@@ -203,31 +206,40 @@ pub fn destroy_stack_full(
           run_destroy_task(&tasks.items[i])
         }
       }
-      for th in threads {
-        if th != nil {
-          posix.join(th) catch {}
-        }
-      }
     }
+    // Each delete is written to state as soon as it finishes.
     layer_err: str = ""
-    if tasks.items.len > 1 { store_begin(store) }
-    for i in 0..tasks.items.len {
-      t := &tasks.items[i]
-      sync.lock(t.ready_lock)
-      sync.unlock(t.ready_lock)
-      mem.arena_transfer(t.worker_arena)
-      if !t.res.ok {
-        if layer_err.len == 0 {
-          layer_err = strings.format(arena, "destroy '{}': {}", t.state.address, t.res.error)
+    committed := mem.push_array<bool>(arena, tasks.items.len)
+    for i in 0..tasks.items.len { committed[i] = false }
+    remaining := tasks.items.len
+    for remaining > 0 {
+      progressed := false
+      for i in 0..tasks.items.len {
+        if committed[i] || !destroy_task_done(&tasks.items[i]) { continue }
+        if threads[i] != nil {
+          posix.join(threads[i]) catch {}
+        }
+        committed[i] = true
+        remaining -= 1
+        progressed = true
+        t := &tasks.items[i]
+        mem.arena_transfer(t.worker_arena)
+        if !t.res.ok {
+          if layer_err.len == 0 {
+            layer_err = strings.format(arena, "destroy '{}': {}", t.state.address, t.res.error)
+          }
+          mem.arena_release(t.worker_arena)
+          continue
         }
         mem.arena_release(t.worker_arena)
-        continue
+        state_write_begin()
+        delete_resource(store, t.state.address) catch {}
+        state_write_end()
+        destroyed += 1
       }
-      mem.arena_release(t.worker_arena)
-      delete_resource(store, t.state.address) catch {}
-      destroyed += 1
+      if !progressed { time.sleep(5 * time.Millisecond) }
     }
-    if tasks.items.len > 1 { store_commit(store) }
+    state_checkpoint(arena, store)
     if layer_err.len > 0 {
       return DestroyResult{
         destroyed: destroyed,

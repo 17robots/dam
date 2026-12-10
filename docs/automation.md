@@ -55,6 +55,7 @@ One object, on one line, always last on stdout, also when the command failed ear
 | `dam_version` | The dam that answered. |
 | `duration_ms` | How long the command ran. |
 | `diagnostics` | `[{severity, message, address?}]`: every message dam wrote to stderr, `severity` `error`, `warning` or `info`. `address` is the resource a message names, when it names one. |
+| `interrupted` | Only when a signal stopped the command: `{signal, forced}`, `signal` `SIGINT` or `SIGTERM`, `forced` true when a second signal or the end of the grace period cut running operations off (see [Cancelling](#cancelling)). |
 
 and, when it ran, the command's own fields:
 
@@ -92,6 +93,7 @@ output.
 | 1 | Also: a flag the command does not take (`error: dam plan: unknown flag '--bogus'`), and `--flag=value` for a flag that takes its value apart (`--var k=v`, not `--var=k=v`); only `--refresh=false` and the flags above take `=`. |
 | 2 | A usage error (a missing argument, a bad flag value), or, with `ok: true`, changes: `plan --detailed-exitcode` and `project plan --detailed-exitcode` found changes, `drift` found drift. |
 | 3 | A policy rule denied (`policy check`, `plan`/`apply`/`destroy --policy`, `project policy`). |
+| 130, 143 | Stopped by `SIGINT` (130) or `SIGTERM` (143), as a shell reports it: see [Cancelling](#cancelling). |
 
 These are the codes dam has always used; `ok` tells the two meanings of 2 apart.
 
@@ -106,7 +108,7 @@ order written), `time` (UTC, seconds), `elapsed_ms` (since the command started) 
 | `run_start` | `command`, `dam_version` | First. |
 | `resource_planned` | `stack`, `address`, `kind`, `action`, `summary`, `unknown_values`, `sensitive`, `diffs` | Per resource, once a plan is made (`plan`, `drift`, and `apply` before it changes anything). |
 | `check_warning` | `stack`, `message` | A failing `checks` assertion. |
-| `summary` | `stack`, `phase` and counts | After a plan (`phase` `plan`, `drift`, `apply`: `create`, `update`, `move`, `drift`, `destroy`, `unchanged`, `has_changes`), after an apply (`applied`: `run_id`, `created`, `updated`, `destroyed`), `refresh` (`checked`, `drifted`, `missing`) and `destroy` (`destroyed`). |
+| `summary` | `stack`, `phase` and counts | After a plan (`phase` `plan`, `drift`, `apply`: `create`, `update`, `move`, `drift`, `destroy`, `unchanged`, `has_changes`), after an apply (`applied`: `run_id`, `created`, `updated`, `destroyed`; `interrupted`: the same counts without `run_id`, when a signal stopped it), `refresh` (`checked`, `drifted`, `missing`) and `destroy` (`destroyed`). |
 | `resource_op_start` | `stack`, `address`, `kind`, `op` | A provider call begins: `op` is `create`, `update`, `replace` or `delete`. Operations on independent resources run in parallel, so their events interleave. |
 | `resource_op_progress` | `stack`, `address`, `kind`, `op`, `message` | Reserved for providers that report progress; none do yet. |
 | `resource_op_end` | `stack`, `address`, `kind`, `op`, `ok`, `duration_ms`, `provider_id`?, `error`? | The call returned. |
@@ -115,6 +117,7 @@ order written), `time` (UTC, seconds), `elapsed_ms` (since the command started) 
 | `cost_result` | `report` | `dam cost` priced the stacks. |
 | `outputs` | `stack`, `outputs` | After an apply. |
 | `test_result` | `file`, `ok`, `run`?, `command`?, `failures`?, `error`? | Per run of a test file, and for a file that failed as a whole. |
+| `run_interrupted` | `signal`, `stage`, `grace_ms`? | A signal arrived: `stage` `stopping` for the first (no new operation starts; the running ones get `grace_ms`), `forced` for a second one or when the grace ran out. |
 | `run_end` | `command`, `ok`, `exit_code`, `duration_ms` | Last, just before the result. |
 
 A `dam test` run also streams the events of the plans and applies its runs make.
@@ -150,11 +153,34 @@ dam plan infra.dcf --output json --events jsonl | python3 scripts/lib/api_check.
 
 ## Cancelling
 
-Send dam `SIGINT` (or `SIGTERM`). dam stops where it is: it has no handler, so an
-operation in flight is cut off, and the state records what finished before. State
-backends with a lock (S3, PostgreSQL) keep it until it expires or `dam state
-force-unlock`. The SDKs send `SIGINT` on cancellation or timeout, then `SIGKILL`
-after a grace period.
+Send dam `SIGINT` or `SIGTERM` (what CI runners send on a cancel or timeout) to stop
+a `plan`, `apply`, `destroy`, `refresh`, `import`, `drift`, `test` or `project`
+command. On the first signal dam:
+
+1. emits `run_interrupted` (`stage` `stopping`) and starts no new resource operation;
+2. lets the operations in flight finish, for up to `DAM_INTERRUPT_GRACE` seconds
+   (default 20; `0` stops at once);
+3. records what finished in the state and pushes it to the remote backend, releases
+   the state lock, and ends with `run_end` and a result with `ok: false`, the
+   `interrupted` field and the counts so far (an `apply` result has `stack`,
+   `created`, `updated`, `destroyed`), exiting 130 (`SIGINT`) or 143 (`SIGTERM`).
+
+A second signal, or the grace running out, emits `run_interrupted` (`stage`
+`forced`) and stops at once, with `interrupted.forced` true: dam still pushes what
+finished and releases the lock, but the provider calls still running are abandoned.
+The next `plan` shows only what is left to do.
+
+Only `SIGKILL` (or a crash) leaves the lock behind. Each operation is committed to
+the state as it finishes, and S3 and PostgreSQL state is pushed after every wave, so
+little is lost; the next run takes the lock over (at once on the same machine, after
+its lease elsewhere): see [the lock](state.md#the-lock-who-holds-it-stale-locks-cancelling).
+`dam state force-unlock` is needed only for a lock an older dam release left.
+
+The SDKs cancel this way: on cancellation or timeout they send `SIGINT`, wait a
+grace period (10 seconds by default) for the clean result above, and only then send
+`SIGKILL`. Keep `DAM_INTERRUPT_GRACE` below the SDK's grace (or a runner's) so dam
+has time to push and unlock; the SDKs set it to their grace minus 2 seconds when it
+is not set.
 
 ## The SDKs
 

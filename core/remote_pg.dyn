@@ -105,10 +105,8 @@ pub fn import_existing_resource(
   }
 
   // Import writes state, so it takes the same lock as apply/destroy/refresh.
-  holder := strings.format(arena, "dam-pid-{}", process.process_id())
-  acquire_lock(store, holder) catch {
-    return ImportResult{ ok: false, error: "state is locked by another dam process" }
-  }
+  lock_err := take_state_lock(arena, store)
+  if lock_err.len > 0 { return ImportResult{ ok: false, error: lock_err } }
   defer release_lock(store)
 
   in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
@@ -207,6 +205,8 @@ pub struct PgRemoteConn {
   conn: net.Connection,
   client: pgdb.Client,
   tls_sess: *PgTlsSession,
+  // The dam_state_locks row this run wrote ("" when it holds no lock).
+  token: str,
 }
 
 struct ParsedPgUrl {
@@ -560,22 +560,11 @@ pub fn remote_pg_pull(
   }
 
   if write_lock {
-    lock_id := pg_stack_lock_id(stack_key)
-    lres := pgdb.query(&out_conn.client, arena, strings.format(arena, "SELECT pg_try_advisory_lock({})", lock_id)) catch {
+    if !pg_take_lock(arena, out_conn, stack_key) {
       remote_pg_close(out_conn)
       return false
     }
-    if lres.has_error || lres.rows.len == 0 || lres.rows[0].fields.len == 0 {
-      remote_pg_close(out_conn)
-      return false
-    }
-    got := lres.rows[0].fields[0].value
-    if !bytes.equal(got, "t") && !bytes.equal(got, "true") && !bytes.equal(got, "1") {
-      errln("error: remote PostgreSQL state is locked by another dam run")
-      remote_pg_close(out_conn)
-      return false
-    }
-    out_conn.locked = true
+    lease_track_pg(out_conn, local_db_path)
   }
 
   params: [1][]const u8 = [stack_key]
@@ -613,6 +602,15 @@ pub fn remote_pg_pull(
 // Uploads the local SQLite state snapshot back to PostgreSQL after a mutating operation.
 pub fn remote_pg_push(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: str) bool {
   if !rconn.enabled || !rconn.connected { return true }
+  pg_io_begin()
+  ok := pg_push_file_locked(arena, rconn, local_db_path)
+  pg_io_end()
+  return ok
+}
+
+// remote_pg_push, for callers that already hold pg_io_begin (lease.dyn).
+pub fn pg_push_file_locked(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: str) bool {
+  if !rconn.enabled || !rconn.connected { return true }
   raw := fs.read_all(arena, local_db_path, 32 * mem.MiB) catch {
     errln("error: failed to read local state '{}' for remote push", local_db_path)
     return false
@@ -635,7 +633,180 @@ pub fn remote_pg_push(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: st
   return true
 }
 
-pub fn remote_pg_close(rconn: *PgRemoteConn) {
+// --- The lock: a session advisory lock, and a dam_state_locks row naming its owner ---
+//
+// The advisory lock is what excludes: PostgreSQL releases it when the holder's
+// session ends, which a killed dam's does at once. The row says who holds it
+// (for messages) and carries the lease the heartbeat renews; with the lease
+// enabled the session also sets idle_session_timeout (PostgreSQL 14+) to the
+// lease, so the server itself ends a session whose dam stopped beating. A run
+// that finds the advisory lock held by a session whose owner is provably gone,
+// or whose lease expired, ends that session (pg_terminate_backend, which needs
+// the same role or pg_signal_backend) and takes the lock.
+
+// backend_pid is the owner's session (pg_backend_pid()): a run ends the session
+// holding the advisory lock only when it is the one the row names, so a run
+// that just took the lock and has not written its row yet is never ended.
+const PgLockTableSql: str = "CREATE TABLE IF NOT EXISTS dam_state_locks (stack_key TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, boot TEXT NOT NULL, pidns TEXT NOT NULL, pid BIGINT NOT NULL, started TEXT NOT NULL, token TEXT NOT NULL, acquired_at BIGINT NOT NULL, lease_until BIGINT NOT NULL, dam_version TEXT NOT NULL, backend_pid BIGINT NOT NULL DEFAULT 0)"
+
+fn pg_exec(arena: *mem.Arena, rconn: *PgRemoteConn, sql: str) bool {
+  res := pgdb.query(&rconn.client, arena, sql) catch { return false }
+  return !res.has_error
+}
+
+fn pg_exec_params(arena: *mem.Arena, rconn: *PgRemoteConn, sql: str, params: []const []const u8) bool {
+  res := pgdb.query_params(&rconn.client, arena, sql, params) catch { return false }
+  return !res.has_error
+}
+
+fn pg_try_lock(arena: *mem.Arena, rconn: *PgRemoteConn, lock_id: i64) i32 {
+  lres := pgdb.query(&rconn.client, arena, strings.format(arena, "SELECT pg_try_advisory_lock({})", lock_id)) catch { return -1 }
+  if lres.has_error || lres.rows.len == 0 || lres.rows[0].fields.len == 0 { return -1 }
+  got := lres.rows[0].fields[0].value
+  if bytes.equal(got, "t") || bytes.equal(got, "true") || bytes.equal(got, "1") { return 1 }
+  return 0
+}
+
+fn pg_read_owner(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str, out: *LockOwner, backend: *i64) bool {
+  params: [1][]const u8 = [stack_key]
+  res := pgdb.query_params(&rconn.client, arena, "SELECT holder, host, boot, pidns, pid::text, started, token, acquired_at::text, lease_until::text, dam_version, backend_pid::text FROM dam_state_locks WHERE stack_key = $1", params[..]) catch { return false }
+  if res.has_error || res.rows.len == 0 || res.rows[0].fields.len < 11 { return false }
+  f := res.rows[0].fields
+  backend.* = parse.value<i64>(f[10].value) catch 0
+  out.* = LockOwner{
+    holder: f[0].value,
+    host: f[1].value,
+    boot: f[2].value,
+    pidns: f[3].value,
+    pid: parse.value<i64>(f[4].value) catch 0,
+    started: f[5].value,
+    token: f[6].value,
+    acquired_at: parse.value<i64>(f[7].value) catch 0,
+    lease_until: parse.value<i64>(f[8].value) catch 0,
+    version: f[9].value,
+  }
+  return true
+}
+
+fn pg_write_owner(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str, o: *const LockOwner) bool {
+  params: [11][]const u8 = [
+    stack_key,
+    o.holder,
+    o.host,
+    o.boot,
+    o.pidns,
+    strings.format(arena, "{}", o.pid),
+    o.started,
+    o.token,
+    strings.format(arena, "{}", o.acquired_at),
+    strings.format(arena, "{}", o.lease_until),
+    o.version,
+  ]
+  res := pgdb.query_params(
+    &rconn.client,
+    arena,
+    "INSERT INTO dam_state_locks (stack_key, holder, host, boot, pidns, pid, started, token, acquired_at, lease_until, dam_version, backend_pid) VALUES ($1, $2, $3, $4, $5, $6::bigint, $7, $8, $9::bigint, $10::bigint, $11, pg_backend_pid()) ON CONFLICT (stack_key) DO UPDATE SET holder = EXCLUDED.holder, host = EXCLUDED.host, boot = EXCLUDED.boot, pidns = EXCLUDED.pidns, pid = EXCLUDED.pid, started = EXCLUDED.started, token = EXCLUDED.token, acquired_at = EXCLUDED.acquired_at, lease_until = EXCLUDED.lease_until, dam_version = EXCLUDED.dam_version, backend_pid = EXCLUDED.backend_pid",
+    params[..],
+  ) catch { return false }
+  return !res.has_error
+}
+
+// The backend PID of the session holding advisory lock lock_id (0 if none).
+fn pg_lock_holder_backend(arena: *mem.Arena, rconn: *PgRemoteConn, lock_id: i64) i64 {
+  sql := strings.format(arena, "SELECT pid::text FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = {} LIMIT 1", lock_id)
+  res := pgdb.query(&rconn.client, arena, sql) catch { return 0 }
+  if res.has_error || res.rows.len == 0 || res.rows[0].fields.len == 0 { return 0 }
+  return parse.value<i64>(res.rows[0].fields[0].value) catch 0
+}
+
+// What to do about a PostgreSQL lock dam may not take over. `dam state
+// force-unlock` has nothing to clear here: the lock is the holder's session.
+fn pg_lock_wait_hint(j: *const LockJudgement) str {
+  if j.same_host { return "a later run takes it over once that process has ended" }
+  return "a later run takes it over once its lease expires (the holder renews it while it runs); a PostgreSQL superuser can end a stuck holder's session with pg_terminate_backend"
+}
+
+fn pg_take_lock(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str) bool {
+  if !pg_exec(arena, rconn, PgLockTableSql) { return false }
+  _ = pg_exec(arena, rconn, "ALTER TABLE dam_state_locks ADD COLUMN IF NOT EXISTS backend_pid BIGINT NOT NULL DEFAULT 0")
+  lock_id := pg_stack_lock_id(stack_key)
+  got := pg_try_lock(arena, rconn, lock_id)
+  if got < 0 { return false }
+  cur := LockOwner{}
+  row_backend: i64 = 0
+  had_row := pg_read_owner(arena, rconn, stack_key, &cur, &row_backend)
+  if got == 0 {
+    if !had_row {
+      errln("error: remote PostgreSQL state is locked by another dam run")
+      return false
+    }
+    host := this_host(arena)
+    probe := probe_lock_owner(arena, &cur, &host)
+    j := judge_lock(arena, &cur, &host, &probe, now_unix_secs())
+    if !lock_takeover_allowed(&j) {
+      errln("error: remote PostgreSQL state is locked by another dam run: {} ({}); {}", describe_lock_owner(arena, &cur), j.why, pg_lock_wait_hint(&j))
+      return false
+    }
+    backend := pg_lock_holder_backend(arena, rconn, lock_id)
+    if backend > 0 && backend != row_backend {
+      // The session holding the lock is not the one the row names: another run
+      // took the lock a moment ago and is about to record itself.
+      errln("error: remote PostgreSQL state is locked by another dam run (it is just starting)")
+      return false
+    }
+    if backend > 0 {
+      _ = pg_exec(arena, rconn, strings.format(arena, "SELECT pg_terminate_backend({})", backend))
+    }
+    for i in 0..20 {
+      _ = i
+      got = pg_try_lock(arena, rconn, lock_id)
+      if got != 0 { break }
+      time.sleep(250 * time.Millisecond)
+    }
+    if got != 1 {
+      errln("error: remote PostgreSQL state is locked by {} ({}), but its session (backend {}) could not be ended; a PostgreSQL superuser can end it with pg_terminate_backend", describe_lock_owner(arena, &cur), j.why, backend)
+      return false
+    }
+    errln("note: took over the PostgreSQL state lock of {}: {}", describe_lock_owner(arena, &cur), j.why)
+  } else if had_row {
+    // The advisory lock was free, so that run's session has ended.
+    errln("note: took over the PostgreSQL state lock of {}: its session has ended", describe_lock_owner(arena, &cur))
+  }
+  me := new_lock_owner(arena, lock_lease_secs())
+  if !pg_write_owner(arena, rconn, stack_key, &me) {
+    errln("error: cannot record the PostgreSQL state lock's owner (dam_state_locks)")
+    return false
+  }
+  if lease_enabled() {
+    // The server ends this session if dam stops renewing; older servers lack the setting.
+    _ = pg_exec(arena, rconn, strings.format(arena, "SET idle_session_timeout = {}", lock_lease_secs() * 1000))
+  }
+  rconn.token = strings.clone(arena, me.token)
+  rconn.locked = true
+  return true
+}
+
+// Extends the lease in this run's lock row (callers hold pg_io_begin).
+// 1 renewed, 0 the row is no longer this run's, -1 the query failed.
+pub fn pg_renew_lock_locked(arena: *mem.Arena, rconn: *PgRemoteConn, lease_until: i64) i32 {
+  if !rconn.connected || rconn.token.len == 0 { return 1 }
+  params: [3][]const u8 = [strings.format(arena, "{}", lease_until), rconn.stack_key, rconn.token]
+  res := pgdb.query_params(&rconn.client, arena, "UPDATE dam_state_locks SET lease_until = $1::bigint WHERE stack_key = $2 AND token = $3", params[..]) catch { return -1 }
+  if res.has_error { return -1 }
+  if bytes.equal(res.command_tag, "UPDATE 0") { return 0 }
+  return 1
+}
+
+// Deletes this run's lock row and ends the session (which releases the
+// advisory lock). Callers hold pg_io_begin.
+pub fn pg_release_and_close_locked(rconn: *PgRemoteConn) {
+  if rconn.connected && rconn.token.len > 0 {
+    scratch := mem.arena_alloc(0)
+    params: [2][]const u8 = [rconn.stack_key, rconn.token]
+    _ = pg_exec_params(scratch, rconn, "DELETE FROM dam_state_locks WHERE stack_key = $1 AND token = $2", params[..])
+    mem.arena_release(scratch)
+  }
+  rconn.token = ""
   if rconn.connected {
     pgdb.terminate(&rconn.client) catch {}
     if rconn.tls_sess != nil {
@@ -646,4 +817,12 @@ pub fn remote_pg_close(rconn: *PgRemoteConn) {
     rconn.connected = false
     rconn.locked = false
   }
+}
+
+pub fn remote_pg_close(rconn: *PgRemoteConn) {
+  if !rconn.connected { return }
+  lease_untrack_pg(rconn)
+  pg_io_begin()
+  pg_release_and_close_locked(rconn)
+  pg_io_end()
 }

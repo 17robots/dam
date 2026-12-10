@@ -1,0 +1,165 @@
+// SIGINT and SIGTERM for the long commands (plan, apply, destroy, refresh,
+// import, drift, project *, test).
+//
+// cli.run calls interrupt_install on the main thread before any other thread
+// starts, so every thread inherits the blocked signals and a watcher thread
+// reads them (std/process/signal); no code runs in a signal handler.
+//
+// The first signal sets a flag. The engines check it (run_stopping) before
+// they start a resource operation, so no new one starts; the ones running
+// finish and are written to state, the command releases its lock the usual
+// way, and the CLI exits 130 (SIGINT) or 143 (SIGTERM). The watcher gives
+// that DAM_INTERRUPT_GRACE seconds (default 20). A second signal, or the end
+// of the grace period, stops at once: the watcher pushes what the state
+// records to a remote backend, releases the locks (lease.dyn), prints the
+// result and exits; provider calls still running are abandoned.
+
+use atomic "core/sync/atomic"
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use "std/process/signal"
+use "std/thread"
+use "std/thread/posix"
+use "std/time"
+
+pub const DefaultInterruptGraceSecs: i64 = 20
+
+struct InterruptState {
+  watch: signal.Watch,
+  grace_secs: i64,
+  forced: bool,
+}
+
+g_int := InterruptState{}
+// 0, or the number of the first signal (2 SIGINT, 15 SIGTERM).
+g_int_signal: atomic.AtomicU32
+// While above zero, run_stopping ignores the signal (dam test's cleanup).
+g_int_hold: atomic.AtomicU32
+g_int_forced: atomic.AtomicU32
+
+// Watches SIGINT and SIGTERM from now on. Call on the main thread before any
+// other thread starts.
+pub fn interrupt_install() {
+  w := signal.watch(signal.Set{ interrupt: true, terminate: true }) catch { return }
+  g_int.watch = w
+  g_int.grace_secs = interrupt_grace_secs()
+  arena := mem.arena_alloc(0)
+  mem.arena_label(arena, "interrupt")
+  mem.arena_lives_for_program(arena)
+  no_t: *posix.Thread = nil
+  _ = posix.spawn<InterruptState>(arena, interrupt_watcher, &g_int, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+}
+
+// DAM_INTERRUPT_GRACE: whole seconds, 0 to stop at once.
+pub fn interrupt_grace_secs() i64 {
+  scratch := mem.arena_alloc(256)
+  defer mem.arena_release(scratch)
+  empty: []u8
+  raw := trim_ascii(process.environment(scratch, "DAM_INTERRUPT_GRACE") catch empty)
+  if raw.len == 0 { return DefaultInterruptGraceSecs }
+  v: i64 = 0
+  for c in raw {
+    if c < '0' || c > '9' { return DefaultInterruptGraceSecs }
+    v = v * 10 + (c - '0')
+    if v > 86400 { return 86400 }
+  }
+  return v
+}
+
+// 0, or the first signal's number.
+pub fn interrupt_signal() u32 {
+  return atomic.load_u32(&g_int_signal, atomic.SeqCst)
+}
+
+pub fn interrupted() bool {
+  return interrupt_signal() != 0
+}
+
+pub fn interrupt_signal_name(sig: u32) str {
+  if sig == 15 { return "SIGTERM" }
+  return "SIGINT"
+}
+
+// 130 after SIGINT, 143 after SIGTERM, 0 when no signal came.
+pub fn interrupt_exit_code() i32 {
+  sig := interrupt_signal()
+  if sig == 0 { return 0 }
+  return 128 + #cast(i32, sig)
+}
+
+// Whether the engines must not start another resource operation: a signal
+// came (outside interrupt_hold), or a heartbeat found the lock taken over.
+pub fn run_stopping() bool {
+  if lock_lost() { return true }
+  if atomic.load_u32(&g_int_hold, atomic.SeqCst) > 0 { return false }
+  return interrupted()
+}
+
+// Why run_stopping is true, for the error the engine returns.
+pub fn stop_reason(arena: *mem.Arena) str {
+  if lock_lost() { return lock_lost_reason() }
+  return strings.format(arena, "interrupted by {}: no new resource operations were started", interrupt_signal_name(interrupt_signal()))
+}
+
+// Lets the engines run on after a signal (cleanup that must finish, such as
+// dam test destroying what its runs made); a second signal still stops at once.
+pub fn interrupt_hold() {
+  _ = atomic.fetch_add_u32(&g_int_hold, 1, atomic.SeqCst)
+}
+
+pub fn interrupt_release() {
+  _ = atomic.fetch_add_u32(&g_int_hold, 4294967295, atomic.SeqCst)
+}
+
+// `"interrupted":{...}` for the result object ("" when no signal came).
+pub fn interrupt_result_field(arena: *mem.Arena) str {
+  sig := interrupt_signal()
+  if sig == 0 { return "" }
+  forced := atomic.load_u32(&g_int_forced, atomic.SeqCst) != 0
+  return strings.format(arena, ",\"interrupted\":{{\"signal\":\"{}\",\"forced\":{}}}", interrupt_signal_name(sig), forced)
+}
+
+fn signal_number(kind: signal.Kind) u32 {
+  if kind == .Terminate { return 15 }
+  return 2
+}
+
+fn interrupt_watcher(st: *InterruptState) {
+  arena := mem.arena_alloc(0)
+  first := signal.Kind.None
+  for first != .Interrupt && first != .Terminate {
+    first = signal.wait(&st.watch) catch { return }
+  }
+  sig := signal_number(first)
+  atomic.store_u32(&g_int_signal, sig, atomic.SeqCst)
+  name := interrupt_signal_name(sig)
+  grace := st.grace_secs
+  if grace > 0 {
+    errln("note: {}: stopping; no new resource operations start, and the running ones get up to {}s to finish (send {} again to stop at once)", name, grace, name)
+  }
+  api_emit(arena, "run_interrupted", strings.format(arena, ",\"signal\":\"{}\",\"stage\":\"stopping\",\"grace_ms\":{}", name, grace * 1000))
+  deadline := time.monotonic_ns() + grace * time.Second
+  second := signal.Kind.None
+  for time.monotonic_ns() < deadline {
+    k := signal.poll(&st.watch) catch signal.Kind.None
+    if k == .Interrupt || k == .Terminate {
+      second = k
+      break
+    }
+    time.sleep(50 * time.Millisecond)
+  }
+  why: str = strings.format(arena, "the {}s grace period ran out", grace)
+  if second != .None {
+    why = strings.format(arena, "{} again", interrupt_signal_name(signal_number(second)))
+  } else if grace == 0 {
+    why = "DAM_INTERRUPT_GRACE=0"
+  }
+  atomic.store_u32(&g_int_forced, 1, atomic.SeqCst)
+  errln("error: {}: stopping at once ({}); provider calls still running are abandoned, and what they did is not in state", name, why)
+  api_emit(arena, "run_interrupted", strings.format(arena, ",\"signal\":\"{}\",\"stage\":\"forced\"", name))
+  lease_release_all_for_exit(arena)
+  code := 128 + #cast(i32, sig)
+  api_finish(arena, code)
+  process.exit(code)
+}

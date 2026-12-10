@@ -1,0 +1,254 @@
+// The SQLite state file's lock: one state_lock row, carrying its owner and
+// lease (lockowner.dyn). A run takes the lock by inserting the row; when a row
+// is there, it takes it over only from an owner that is provably gone or whose
+// lease expired, with an UPDATE that matches the old row's token, so of two
+// runs racing for the same stale lock exactly one wins.
+
+use "core/bytes"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use sq "vendor/sqlite"
+
+pub struct StoreLock {
+  token: [64]u8,
+  token_len: usize,
+}
+
+struct LockColumn {
+  name: str,
+  decl: str,
+}
+
+const StateLockOwnerColumns: [8]LockColumn = [
+  LockColumn{ name: "host", decl: "TEXT NOT NULL DEFAULT ''" },
+  LockColumn{ name: "boot", decl: "TEXT NOT NULL DEFAULT ''" },
+  LockColumn{ name: "pidns", decl: "TEXT NOT NULL DEFAULT ''" },
+  LockColumn{ name: "pid", decl: "INTEGER NOT NULL DEFAULT 0" },
+  LockColumn{ name: "started", decl: "TEXT NOT NULL DEFAULT ''" },
+  LockColumn{ name: "token", decl: "TEXT NOT NULL DEFAULT ''" },
+  LockColumn{ name: "lease_until", decl: "INTEGER NOT NULL DEFAULT 0" },
+  LockColumn{ name: "dam_version", decl: "TEXT NOT NULL DEFAULT ''" },
+]
+
+const LockSelectSql: str = "SELECT holder, acquired_at, host, boot, pidns, pid, started, token, lease_until, dam_version FROM state_lock WHERE id = 1"
+
+// The token of the lock this store holds ("" when it holds none).
+pub fn held_lock_token(store: *const StateStore) str {
+  if store.lock == nil { return "" }
+  return store.lock.token[..store.lock.token_len]
+}
+
+fn set_held_token(store: *const StateStore, token: str) {
+  if store.lock == nil { return }
+  n := token.len
+  if n > 64 { n = 64 }
+  for i in 0..n { store.lock.token[i] = token[i] }
+  store.lock.token_len = n
+}
+
+// Takes the state lock for this process. Returns "" or why it is not free
+// (naming the holder). Taking over a dead or expired lock prints a note.
+pub fn take_state_lock(arena: *mem.Arena, store: *const StateStore) str {
+  me := new_lock_owner(arena, lock_lease_secs())
+  host := this_host(arena)
+  for attempt in 0..4 {
+    _ = attempt
+    ins := insert_lock_row(store, &me)
+    if ins == 1 {
+      set_held_token(store, me.token)
+      lease_track_local(store.db_path, me.token)
+      return ""
+    }
+    if ins < 0 { return "cannot write the state lock (the state file is busy or read-only)" }
+    cur := LockOwner{}
+    found := read_state_lock(arena, store, &cur)
+    if !found { continue }
+    probe := probe_lock_owner(arena, &cur, &host)
+    j := judge_lock(arena, &cur, &host, &probe, now_unix_secs())
+    if !lock_takeover_allowed(&j) { return state_locked_message(arena, &cur, &j) }
+    if take_over_lock_row(store, &cur, &me) {
+      set_held_token(store, me.token)
+      lease_track_local(store.db_path, me.token)
+      errln("note: took over the state lock of {}: {}", describe_lock_owner(arena, &cur), j.why)
+      return ""
+    }
+    // Another run took it first, or its owner released it: look again.
+  }
+  return "state is locked by another dam process"
+}
+
+pub fn state_locked_message(arena: *mem.Arena, cur: *const LockOwner, j: *const LockJudgement) str {
+  return strings.format(arena, "state is locked by another dam process: {} ({}); {}", describe_lock_owner(arena, cur), j.why, lock_wait_hint(cur, j))
+}
+
+// When a held lock becomes free to take over, and what to do meanwhile.
+pub fn lock_wait_hint(cur: *const LockOwner, j: *const LockJudgement) str {
+  if cur.token.len == 0 && cur.host.len == 0 {
+    return "if no dam run is active, `dam state force-unlock` clears it"
+  }
+  if j.same_host { return "a later run takes it over once that process has ended" }
+  return "a later run takes it over once its lease expires (the holder renews it while it runs); if no dam run is active, `dam state force-unlock` clears it"
+}
+
+// 1 inserted, 0 a lock row is there, -1 another failure.
+fn insert_lock_row(store: *const StateStore, o: *const LockOwner) i32 {
+  prep := sq.prepare(store.db, "INSERT INTO state_lock (id, holder, acquired_at, host, boot, pidns, pid, started, token, lease_until, dam_version) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)") catch { return -1 }
+  defer sq.finalize(&prep.statement)
+  if !bind_owner(&prep.statement, o) { return -1 }
+  ok := true
+  conflict := false
+  _ = sq.step(&prep.statement) catch err {
+    ok = false
+    conflict = sq.constraint(err)
+    break .Done
+  }
+  if ok { return 1 }
+  if conflict { return 0 }
+  return -1
+}
+
+fn bind_owner(st: *sq.Statement, o: *const LockOwner) bool {
+  sq.bind_text(st, 1, o.holder) catch { return false }
+  sq.bind_i64(st, 2, o.acquired_at) catch { return false }
+  sq.bind_text(st, 3, o.host) catch { return false }
+  sq.bind_text(st, 4, o.boot) catch { return false }
+  sq.bind_text(st, 5, o.pidns) catch { return false }
+  sq.bind_i64(st, 6, o.pid) catch { return false }
+  sq.bind_text(st, 7, o.started) catch { return false }
+  sq.bind_text(st, 8, o.token) catch { return false }
+  sq.bind_i64(st, 9, o.lease_until) catch { return false }
+  sq.bind_text(st, 10, o.version) catch { return false }
+  return true
+}
+
+// Replaces the lock row of `old` (matched by its token) with `me`.
+fn take_over_lock_row(store: *const StateStore, old: *const LockOwner, me: *const LockOwner) bool {
+  if old.token.len == 0 { return false }
+  prep := sq.prepare(store.db, "UPDATE state_lock SET holder = ?, acquired_at = ?, host = ?, boot = ?, pidns = ?, pid = ?, started = ?, token = ?, lease_until = ?, dam_version = ? WHERE id = 1 AND token = ?") catch { return false }
+  defer sq.finalize(&prep.statement)
+  if !bind_owner(&prep.statement, me) { return false }
+  sq.bind_text(&prep.statement, 11, old.token) catch { return false }
+  _ = sq.step(&prep.statement) catch { return false }
+  return sq.changes(store.db) == 1
+}
+
+// The current lock row, if there is one.
+pub fn read_state_lock(arena: *mem.Arena, store: *const StateStore, out: *LockOwner) bool {
+  return read_lock_from(arena, store.db, out)
+}
+
+fn read_lock_from(arena: *mem.Arena, db: sq.Database, out: *LockOwner) bool {
+  prep := sq.prepare(db, LockSelectSql) catch { return false }
+  defer sq.finalize(&prep.statement)
+  st := &prep.statement
+  has := sq.next(st) catch false
+  if !has { return false }
+  out.* = LockOwner{
+    holder: sq.text(arena, st, 0),
+    acquired_at: sq.integer(st, 1),
+    host: sq.text(arena, st, 2),
+    boot: sq.text(arena, st, 3),
+    pidns: sq.text(arena, st, 4),
+    pid: sq.integer(st, 5),
+    started: sq.text(arena, st, 6),
+    token: sq.text(arena, st, 7),
+    lease_until: sq.integer(st, 8),
+    version: sq.text(arena, st, 9),
+  }
+  return true
+}
+
+// Takes the state lock; fails with WouldBlock when another run holds it.
+// (take_state_lock says who.)
+pub fn acquire_lock(store: *const StateStore, holder: str) !io.IoErr {
+  _ = holder
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  if take_state_lock(scratch, store).len > 0 { fail .WouldBlock }
+}
+
+// Releases the lock this store holds; a lock another run holds (one that took
+// this run's over after its lease expired) stays.
+pub fn release_lock(store: *const StateStore) {
+  token := held_lock_token(store)
+  if token.len == 0 { return }
+  lease_untrack_local(token)
+  prep := sq.prepare(store.db, "DELETE FROM state_lock WHERE id = 1 AND token = ?") catch {
+    set_held_token(store, "")
+    return
+  }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, token) catch {}
+  _ = sq.step(&prep.statement) catch .Done
+  set_held_token(store, "")
+}
+
+// `dam state force-unlock`: removes whatever lock row is there.
+pub fn force_release_lock(store: *const StateStore) {
+  prep := sq.prepare(store.db, "DELETE FROM state_lock WHERE id = 1") catch { return }
+  defer sq.finalize(&prep.statement)
+  _ = sq.step(&prep.statement) catch .Done
+  set_held_token(store, "")
+}
+
+// Opens the state file at db_path on its own connection (the heartbeat and
+// the signal watcher use one, never the run's).
+fn open_lock_conn(arena: *mem.Arena, db_path: str, db: *sq.Database) bool {
+  if db_path.len == 0 || bytes.equal(db_path, ":memory:") { return false }
+  path_buf := mem.push_bytes(arena, db_path.len + 1)
+  d := sq.open(db_path, path_buf) catch { return false }
+  sq.busy_timeout(d, 5000) catch {}
+  db.* = d
+  return true
+}
+
+// Extends the lease of lock `token` in the state file at db_path. 1 renewed,
+// 0 the lock is no longer this run's, -1 the file could not be written.
+pub fn renew_state_lock_at(arena: *mem.Arena, db_path: str, token: str, lease_until: i64) i32 {
+  db: sq.Database
+  if !open_lock_conn(arena, db_path, &db) { return -1 }
+  defer sq.close(db)
+  prep := sq.prepare(db, "UPDATE state_lock SET lease_until = ? WHERE id = 1 AND token = ?") catch { return -1 }
+  defer sq.finalize(&prep.statement)
+  sq.bind_i64(&prep.statement, 1, lease_until) catch { return -1 }
+  sq.bind_text(&prep.statement, 2, token) catch { return -1 }
+  _ = sq.step(&prep.statement) catch { return -1 }
+  if sq.changes(db) == 1 { return 1 }
+  return 0
+}
+
+// Deletes lock `token` from the state file at db_path, on its own connection.
+pub fn release_state_lock_at(arena: *mem.Arena, db_path: str, token: str) {
+  db: sq.Database
+  if !open_lock_conn(arena, db_path, &db) { return }
+  defer sq.close(db)
+  prep := sq.prepare(db, "DELETE FROM state_lock WHERE id = 1 AND token = ?") catch { return }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, token) catch { return }
+  _ = sq.step(&prep.statement) catch .Done
+}
+
+// A consistent copy of the state file at db_path (VACUUM INTO, which sees only
+// committed transactions, the WAL's included) at out_path.
+pub fn snapshot_state_file(arena: *mem.Arena, db_path: str, out_path: str) bool {
+  db: sq.Database
+  if !open_lock_conn(arena, db_path, &db) { return false }
+  defer sq.close(db)
+  return vacuum_into(arena, db, out_path)
+}
+
+// The same through an open store.
+pub fn snapshot_store(arena: *mem.Arena, store: *const StateStore, out_path: str) bool {
+  return vacuum_into(arena, store.db, out_path)
+}
+
+fn vacuum_into(arena: *mem.Arena, db: sq.Database, out_path: str) bool {
+  fs.remove(out_path) catch {}
+  prep := sq.prepare(db, "VACUUM INTO ?") catch { return false }
+  defer sq.finalize(&prep.statement)
+  sq.bind_text(&prep.statement, 1, out_path) catch { return false }
+  _ = sq.step(&prep.statement) catch { return false }
+  return true
+}

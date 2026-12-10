@@ -69,7 +69,7 @@ The CA file is found as libpq finds it: `PGSSLROOTCERT` when it is set, else `~/
 Dam acquires an exclusive lock, pulls the latest state snapshot, runs the plan/apply/destroy, pushes the updated state atomically, and releases the lock.
 
 - The state is pushed after every apply and destroy that reached the providers, **including ones that failed part-way**: whatever was already created, changed or deleted is in the pushed state, so the next run does not duplicate or orphan it.
-- **S3 permissions**: the minimum IAM policy is `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the state key and its `.lock` object (`arn:aws:s3:::BUCKET/KEY` and `arn:aws:s3:::BUCKET/KEY.lock`, plus the workspace keys if you use workspaces). `s3:ListBucket` on the bucket is optional. The lock is the conditional `PUT` of `KEY.lock` with `If-None-Match: *`, which fails when another run holds it; the `GET` before it only names the holder. Without `s3:ListBucket`, S3 answers `403` instead of `404` for a missing object, so a `403` on the lock check is not an error. The state object is different: without `s3:ListBucket`, dam cannot tell a missing state object from a denied one, so the first run against a new key needs `s3:ListBucket` (or an existing state object). After that, `GetObject`/`PutObject`/`DeleteObject` are enough.
+- **S3 permissions**: the minimum IAM policy is `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the state key and its `.lock` object (`arn:aws:s3:::BUCKET/KEY` and `arn:aws:s3:::BUCKET/KEY.lock`, plus the workspace keys if you use workspaces). `s3:ListBucket` on the bucket is optional. The lock is the conditional `PUT` of `KEY.lock` with `If-None-Match: *`, which fails when another run holds it; the `GET` before it names the holder, and taking over a stale lock is a `PUT` with `If-Match` on its ETag (see [the lock](#the-lock-who-holds-it-stale-locks-cancelling)). Without `s3:ListBucket`, S3 answers `403` instead of `404` for a missing object, so a `403` on the lock check is not an error. The state object is different: without `s3:ListBucket`, dam cannot tell a missing state object from a denied one, so the first run against a new key needs `s3:ListBucket` (or an existing state object). After that, `GetObject`/`PutObject`/`DeleteObject` are enough.
 - Only a definite "no state yet" starts from an empty state: an S3 `404`. Any other answer to the state GET (`403`, `5xx`, a network error), or a failing PostgreSQL query, stops the command instead of planning every resource as new.
 
 ### Backend settings from outside the stack
@@ -162,9 +162,31 @@ resolved only when the backend opens; `dam state lock-test`, `dam state pull --r
 `dam plan --state-file` work as for any S3 stack. A project-level `key` or `path` must contain
 `${stack.key}` or `${stack.name}`; a fixed one goes in `stacks.<key>.state`.
 
+### The lock: who holds it, stale locks, cancelling
+
+Every backend keeps one lock per stack (and workspace): local state a row in the state file's `state_lock` table, S3 the `KEY.lock` object, PostgreSQL a session advisory lock plus a row in `dam_state_locks`. `apply`, `destroy`, `refresh`, `import` and `state pull|push` take it; `plan` reads without it. The lock names its **owner**: the host name, the boot ID and PID namespace (Linux) or boot time (macOS), the process ID and its start time, a random token, when it was taken and a **lease** (`lease_until`, a Unix time). A run renews its lease every quarter of it while it works, and a run that finds its lock gone or taken (its lease lapsed and another run took it over) stops starting new operations, pushes nothing over the newer owner's state, and fails.
+
+A run that finds the lock held decides from the owner, and never breaks a live lock:
+
+| The owner | Then |
+| --- | --- |
+| On this machine (same host, boot and PID namespace), its process gone or its PID reused (another start time) | Taken over at once: `note: took over the state lock of dam-pid-4242 on host ci-7 since ...: process 4242 on this host is no longer running`. |
+| On this machine, still running | Refused, whatever its lease says: `state is locked by another dam process: dam-pid-4242 on host ci-7 since ... (process 4242 is still running on this host); a later run takes it over once that process has ended`. |
+| Elsewhere (or this machine cannot be proven), lease expired | Taken over: `... its lease expired at ...`. |
+| Elsewhere, lease running | Refused, with the time the lease runs until. |
+| A lock an older dam release took (no owner recorded) | Refused: `dam state force-unlock` clears it once no run is active. |
+
+The takeover itself is safe against two runs racing for it: on local state it replaces the row only if it still holds the token it judged (`UPDATE ... WHERE token = ?`); on S3 it is a `PUT` of the lock with `If-Match` on the ETag it read, so the second run gets `412`; on PostgreSQL it ends the stale session (`pg_terminate_backend`, only when that session is the one the row names) and takes the advisory lock. Exactly one run wins and the others report the lock as held.
+
+`DAM_LOCK_LEASE` sets the lease in seconds (default 120, at least 10). Keep it well above the longest pause a run may see (a suspended laptop, a stopped container): a run whose lease lapsed can be taken over from another host. On PostgreSQL the session also carries `idle_session_timeout` set to the lease, so the server ends the session (and frees the lock) of a run that stops renewing; the lock of a run that died ends with its session anyway, and the next run takes over the row it left (`note: took over the PostgreSQL state lock of ...: its session has ended`). `dam state force-unlock` still clears a local or S3 lock by hand.
+
+**Cancelling a run** (`SIGINT`, `SIGTERM`, Ctrl-C) is graceful. The first signal stops dam starting new resource operations; the ones in flight get `DAM_INTERRUPT_GRACE` seconds (default 20; `0` stops at once) to finish. dam then records what finished in the state, pushes it to the remote backend, releases the lock and exits 130 (`SIGINT`) or 143 (`SIGTERM`): `apply interrupted by SIGINT: created 2, updated 0, destroyed 0 before stopping; the state records them and the lock is released; run dam apply again to finish`. The next plan shows only what is left. A second signal (or the grace running out) stops at once: dam still records what finished, pushes and releases the lock, but the operations still running are abandoned, and an object one of them was creating may exist without being in the state (`dam import` adopts it). See [automation.md](automation.md#cancelling) for the events and result.
+
+**After `SIGKILL` or a crash**, dam cannot clean up, but loses little: it commits each operation to the state as it finishes, and pushes the state to S3 or PostgreSQL after each wave of operations. The lock stays until the next run takes it over: at once on the same machine, after the lease elsewhere.
+
 ### Checking the lock: `dam state lock-test`
 
-The lock is only as good as the endpoint's support for conditional writes. AWS S3 and Cloudflare R2 answer a conditional `PUT` of an existing key with `412 Precondition Failed`; some S3-compatible servers ignore `If-None-Match` and overwrite, so two runs would both "hold" the lock. Check an endpoint before you trust it:
+The lock is only as good as the endpoint's support for conditional writes. AWS S3 and Cloudflare R2 answer a conditional `PUT` of an existing key with `412 Precondition Failed`; some S3-compatible servers ignore `If-None-Match` (or `If-Match`) and overwrite, so two runs would both "hold" the lock, or both take over a stale one. Check an endpoint before you trust it:
 
 ```bash
 $ dam state lock-test infra/prod.dcf
@@ -172,13 +194,14 @@ lock test on https://s3.us-east-1.amazonaws.com (prod/state.db.locktest-4242-176
   conditional PUT of a new object: HTTP 200 (created)
   conditional PUT of the existing object: HTTP 412 (refused, as a lock needs)
   read back: the object is unchanged
+  conditional PUT with a stale If-Match: HTTP 412 (refused, as taking over a stale lock needs)
   deleted the temporary object: HTTP 204
-lock test PASSED: the endpoint honours If-None-Match: *, so dam's S3 state lock works
+lock test PASSED: the endpoint honours If-None-Match: * and If-Match, so dam's S3 state lock and its takeover of stale locks work
 ```
 
 The backend is resolved exactly as for `plan` and `apply`: `--backend-config` and the `DAM_STATE_S3_*` variables override the stack's `endpoint`, `bucket`, `region` and `key`, and the credentials come from `DAM_STATE_S3_ACCESS_KEY_ID`/`_SECRET_ACCESS_KEY`, the `state` block's `${secret.NAME}` references (with `--secrets-file` and the other secret sources) or `AWS_*`, in that order. So `dam state lock-test infra/prod.dcf --backend-config bucket=acme-dam-state-staging` tests the endpoint and bucket a staging run would use.
 
-It writes a temporary key next to the state key (`<key>.locktest-<pid>-<time>`, so it needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` there, like the lock itself), never touches the state or `.lock` objects, and deletes the key whatever the result (a warning names it if the delete fails). It exits 0 when the second write gets `412`, 1 when the endpoint overwrites (`2xx`) or answers anything else, and 2 when the stack has no S3 `state` block. `scripts/smoke_state.sh` runs it against `tests/mock_s3.py` in both modes.
+It writes a temporary key next to the state key (`<key>.locktest-<pid>-<time>`, so it needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` there, like the lock itself), never touches the state or `.lock` objects, and deletes the key whatever the result (a warning names it if the delete fails). It exits 0 when the second write and the stale `If-Match` write both get `412`, 1 when the endpoint overwrites (`2xx`) or answers anything else, and 2 when the stack has no S3 `state` block. `scripts/smoke_state.sh` runs it against `tests/mock_s3.py` in both modes.
 
 Commands such as `dam output` read the local copy. To refresh it, or to copy the remote state elsewhere:
 

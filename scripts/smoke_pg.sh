@@ -14,7 +14,13 @@
 #      checks both (against the CA file or the system roots); and against the first,
 #      plaintext-only server, prefer (and no sslmode) falls back to plaintext while
 #      require fails;
-#   4. the CA file, as libpq finds it: PGSSLROOTCERT, else ~/.postgresql/root.crt.
+#   4. the CA file, as libpq finds it: PGSSLROOTCERT, else ~/.postgresql/root.crt;
+#   5. the state lock (docs/state.md#locking): SIGINT mid-apply exits 130, pushes
+#      what was applied and releases the lock; after SIGKILL the server ends the
+#      session, the next run takes over the owner row it left and finds every wave
+#      that finished; a live run's lock is refused; a session stuck holding the lock
+#      for a run on another host is ended once that run's lease has expired, not
+#      before.
 #
 # dam runs with HOME set to a directory of the suite's (so a ~/.postgresql/root.crt
 # of your own does not count); podman keeps the real one.
@@ -205,5 +211,106 @@ rh h-dir expect_fail "cannot read the root certificate '$T/h-dir/.postgresql/roo
 # PGSSLROOTCERT wins over root.crt.
 H="$T/h-other" PGSSLROOTCERT="$T/ca.pem" expect_ok 'Plan: ' w plan infra.dcf --pg-url "$BY_NAME?sslmode=verify-full"
 H="$T/h-ca" PGSSLROOTCERT="$T/other.pem" expect_fail 'the server certificate did not verify' w plan infra.dcf --pg-url "$BY_NAME?sslmode=verify-full"
+
+echo "==> 5. the lock: SIGINT, SIGKILL, a live run, a stuck session whose lease expired"
+P5="$TMP/pgi"
+mkdir -p "$P5"
+{
+  printf 'name = pg-chain\nresources {\n'
+  printf '  a { kind = local.exec, create_cmd = ["sh", "-c", "sleep 1; echo a"], destroy_cmd = ["sh", "-c", "sleep 1"] }\n'
+  printf '  b { kind = local.exec, create_cmd = ["sh", "-c", "sleep 1; echo b-${ref.a.stdout}"], destroy_cmd = ["sh", "-c", "sleep 1"] }\n'
+  printf '  c { kind = local.exec, create_cmd = ["sh", "-c", "sleep 1; echo c-${ref.b.stdout}"], destroy_cmd = ["sh", "-c", "sleep 1"] }\n'
+  printf '}\n'
+} >"$P5/chain.dcf"
+pq() { podman exec "$CTR" psql -U dam -d "$DB" -tAc "$1"; }
+pi() { (cd "$P5" && HOME="$TMP/home" "$DAM" "$@" --pg-url "$URL"); }
+# bg EVENTS CMD...: dam CMD in the background, its events in EVENTS; the PID in DPID.
+bg() {
+  local ev="$1"
+  shift
+  : >"$ev"
+  (cd "$P5" && exec env HOME="$TMP/home" "$DAM" "$@" --pg-url "$URL" --output json --events-file "$ev" >"$ev.out" 2>"$ev.err") &
+  DPID=$!
+}
+wait_ev() {
+  local i
+  for i in $(seq 1 200); do
+    if grep -qE -- "$1" "$2" 2>/dev/null; then return 0; fi
+    sleep 0.05
+  done
+  fail "no /$1/ in $2"
+}
+reap() {
+  rc=0
+  wait "$1" 2>/dev/null || rc=$?
+}
+ended() { grep -c '"type":"resource_op_end".*"ok":true' "$1" || true; }
+lock_rows() { pq "SELECT count(*) FROM dam_state_locks WHERE stack_key = 'pg-chain'"; }
+# fresh_plan: the plan line from the remote state alone (no local copy).
+fresh_plan() { rm -rf "$P5/.dam" && pi plan chain.dcf 2>&1 | grep -E '^Plan:'; }
+
+bg "$P5/e1" apply chain.dcf
+wait_ev '"type":"resource_op_end".*"address":"a"' "$P5/e1"
+kill -INT "$DPID"
+reap "$DPID"
+[[ "$rc" == 130 ]] || { cat "$P5/e1.err" >&2; fail "SIGINT: exit $rc, want 130"; }
+grep -q '"type":"run_interrupted"' "$P5/e1" || fail "no run_interrupted event"
+[[ "$(lock_rows)" == 0 ]] || fail "SIGINT left the owner row"
+[[ "$(pq "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")" == 0 ]] || fail "SIGINT left the advisory lock"
+n="$(ended "$P5/e1")"
+got="$(fresh_plan)"
+[[ "$got" == "Plan: $((3 - n)) create, 0 update, 0 drift, 0 destroy, $n unchanged" ]] || fail "the remote state lacks the $n applied: $got"
+expect_ok 'destroyed' pi destroy chain.dcf
+
+bg "$P5/e2" apply chain.dcf
+wait_ev '"type":"resource_op_end".*"ok":true' "$P5/e2"
+sleep 0.3
+kill -KILL "$DPID"
+reap "$DPID"
+[[ "$(pq "SELECT pid FROM dam_state_locks WHERE stack_key = 'pg-chain'")" == "$DPID" ]] || fail "no owner row naming the killed run"
+done_before="$(ended "$P5/e2")"
+rm -rf "$P5/.dam"
+out="$(pi apply chain.dcf 2>&1)" || { echo "$out" >&2; fail "the apply after SIGKILL failed"; }
+grep -qE "took over the PostgreSQL state lock of dam-pid-$DPID on host .*its session has ended" <<<"$out" || { echo "$out" >&2; fail "no takeover note"; }
+grep -q "^Plan: $((3 - done_before)) create, 0 update, 0 drift, 0 destroy, $done_before unchanged" <<<"$out" || { echo "$out" >&2; fail "the remote state lacks the waves that finished before SIGKILL"; }
+[[ "$(lock_rows)" == 0 ]] || fail "the apply left the owner row"
+
+bg "$P5/e3" destroy chain.dcf
+wait_ev '"type":"resource_op_start"' "$P5/e3"
+expect_fail "locked by another dam run: dam-pid-$DPID on host .*is still running on this host" pi apply chain.dcf
+reap "$DPID"
+[[ "$rc" == 0 ]] || { cat "$P5/e3.err" >&2; fail "the destroy holding the lock failed ($rc)"; }
+
+# A session stuck holding the lock (in pg_sleep, so idle_session_timeout spares it)
+# for a run on another host. LID is dam's advisory lock ID for the stack.
+LID="$(python3 -c 'import sys
+h = 0xcbf29ce484222325
+for b in sys.argv[1].encode():
+    h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+print(h & 0x7fffffffffffffff)' pg-chain)"
+now="$(python3 -c 'import time; print(int(time.time()))')"
+# stuck LEASE_UNTIL: that session in the background, its psql's PID in SPID.
+stuck() {
+  local i
+  podman exec "$CTR" psql -U dam -d "$DB" -tA -c "SELECT pg_advisory_lock($LID)" \
+    -c "INSERT INTO dam_state_locks (stack_key, holder, host, boot, pidns, pid, started, token, acquired_at, lease_until, dam_version, backend_pid) VALUES ('pg-chain', 'dam-pid-77', 'elsewhere', 'x', '', 77, '1', 'far', $((now - 600)), $1, '', pg_backend_pid()) ON CONFLICT (stack_key) DO UPDATE SET holder = EXCLUDED.holder, host = EXCLUDED.host, pid = EXCLUDED.pid, token = EXCLUDED.token, lease_until = EXCLUDED.lease_until, backend_pid = EXCLUDED.backend_pid" \
+    -c "SELECT pg_sleep(60)" >/dev/null 2>&1 &
+  SPID=$!
+  for i in $(seq 1 100); do
+    [[ "$(pq "SELECT count(*) FROM dam_state_locks WHERE token = 'far' AND lease_until = $1")" == 1 ]] && return 0
+    sleep 0.1
+  done
+  fail "the stuck session did not take the lock"
+}
+unstick() { pq "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(60)%' AND pid <> pg_backend_pid()" >/dev/null; }
+stuck $((now + 600))
+expect_fail 'locked by another dam run: dam-pid-77 on host elsewhere .*its lease runs until' pi apply chain.dcf
+unstick
+reap "$SPID"
+stuck $((now - 1))
+expect_ok 'took over the PostgreSQL state lock of dam-pid-77 on host elsewhere .*its lease expired at' pi apply chain.dcf
+reap "$SPID"
+[[ "$(lock_rows)" == 0 ]] || fail "the owner row was left behind"
+expect_ok 'destroyed' pi destroy chain.dcf
 
 echo "smoke_pg: all checks passed"

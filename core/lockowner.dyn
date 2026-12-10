@@ -1,0 +1,238 @@
+// Who holds a state lock, and when another run may take it over.
+//
+// Every backend records the same owner with its lock (the SQLite state file's
+// state_lock row, the S3 `<key>.lock` object, the PostgreSQL dam_state_locks
+// row): the host, the process and its start time, a random token naming this
+// lock, and a lease. A run that finds a lock takes it over only when
+//   - its owner is provably gone: the same machine (host name, boot and PID
+//     namespace all match), and that process is no longer running, or its PID
+//     now belongs to a process that started at another time; or
+//   - its lease has expired and its owner cannot be checked (another machine,
+//     or a process that cannot be inspected).
+// A live owner keeps its lock even when the lease has run out, and a lock with
+// no owner (written by an older release) is never taken over:
+// `dam state force-unlock` stays the way to clear those.
+
+use "core/bytes"
+use "core/io"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/crypto/random"
+use "std/process"
+use "std/time"
+use unix "std/os/unix"
+
+pub const DefaultLockLeaseSecs: i64 = 120
+pub const MinLockLeaseSecs: i64 = 10
+
+// This machine, as far as lock owners can tell machines apart. boot changes at
+// every boot; pidns is the PID namespace (Linux containers), "" on macOS.
+pub struct HostId {
+  host: str,
+  boot: str,
+  pidns: str,
+}
+
+pub struct LockOwner {
+  // "dam-pid-<pid>", what older releases wrote and what messages lead with.
+  holder: str,
+  host: str,
+  boot: str,
+  pidns: str,
+  pid: i64,
+  // The owner's process start time as the OS reports it ("" when unknown).
+  started: str,
+  // Random; names this lock, so a release or renewal touches only its own.
+  token: str,
+  acquired_at: i64,
+  // Unix seconds; 0 for a lock with no lease (an older release's).
+  lease_until: i64,
+  version: str,
+}
+
+// What a look at a PID on this machine found. checked is false when the PID
+// was not looked at (another machine).
+pub struct PidProbe {
+  checked: bool,
+  alive: bool,
+  started: str,
+}
+
+pub enum LockVerdict { Held, Dead, Expired }
+
+pub struct LockJudgement {
+  verdict: LockVerdict,
+  // Why, for messages: "process 4242 is no longer running", ...
+  why: str,
+  // The owner ran on this machine and its process was looked at.
+  same_host: bool,
+}
+
+// The lease length: DAM_LOCK_LEASE seconds (at least MinLockLeaseSecs), else
+// DefaultLockLeaseSecs.
+pub fn lock_lease_secs() i64 {
+  scratch := mem.arena_alloc(256)
+  defer mem.arena_release(scratch)
+  empty: []u8
+  raw := trim_ascii(process.environment(scratch, "DAM_LOCK_LEASE") catch empty)
+  if raw.len == 0 { return DefaultLockLeaseSecs }
+  v: i64 = 0
+  for c in raw {
+    if c < '0' || c > '9' { return DefaultLockLeaseSecs }
+    v = v * 10 + (c - '0')
+    if v > 86400 { return 86400 }
+  }
+  if v < MinLockLeaseSecs { return MinLockLeaseSecs }
+  return v
+}
+
+pub fn this_host(arena: *mem.Arena) HostId {
+  return platform_host_id(arena)
+}
+
+// A new owner for a lock this process takes now.
+pub fn new_lock_owner(arena: *mem.Arena, lease_secs: i64) LockOwner {
+  pid := #cast(i64, process.process_id())
+  id := this_host(arena)
+  me := platform_probe(arena, pid)
+  now := now_unix_secs()
+  return LockOwner{
+    holder: strings.format(arena, "dam-pid-{}", pid),
+    host: id.host,
+    boot: id.boot,
+    pidns: id.pidns,
+    pid: pid,
+    started: me.started,
+    token: new_lock_token(arena),
+    acquired_at: now,
+    lease_until: now + lease_secs,
+    version: dam_version(),
+  }
+}
+
+fn new_lock_token(arena: *mem.Arena) str {
+  raw: [16]u8
+  random.fill(raw[..]) catch {
+    // No randomness: the time and PID still tell this lock from the last one.
+    t := time.monotonic_ns()
+    for i in 0..8 { raw[i] = (t >> (i * 8)) & 255 }
+    p := process.process_id()
+    for i in 0..8 { raw[8 + i] = (p >> (i * 8)) & 255 }
+  }
+  return hex_encode(arena, raw[..])
+}
+
+// Whether owner o ran on this machine, where its PID can be checked.
+pub fn same_machine(o: *const LockOwner, me: *const HostId) bool {
+  if o.host.len == 0 || o.boot.len == 0 || me.boot.len == 0 { return false }
+  return bytes.equal(o.host, me.host) && bytes.equal(o.boot, me.boot) && bytes.equal(o.pidns, me.pidns)
+}
+
+// Looks at o's process when it ran on this machine.
+pub fn probe_lock_owner(arena: *mem.Arena, o: *const LockOwner, me: *const HostId) PidProbe {
+  if !same_machine(o, me) || o.pid <= 0 { return PidProbe{} }
+  return platform_probe(arena, o.pid)
+}
+
+// Whether another run may take over the lock o holds at time now. probe is
+// what probe_lock_owner found.
+pub fn judge_lock(arena: *mem.Arena, o: *const LockOwner, me: *const HostId, probe: *const PidProbe, now: i64) LockJudgement {
+  if o.token.len == 0 && o.host.len == 0 {
+    return LockJudgement{ verdict: .Held, why: "the lock records no owner (an older dam release took it), so dam cannot tell whether that run is still active" }
+  }
+  if same_machine(o, me) && probe.checked {
+    if !probe.alive {
+      return LockJudgement{ verdict: .Dead, why: strings.format(arena, "process {} on this host is no longer running", o.pid), same_host: true }
+    }
+    if o.started.len > 0 && probe.started.len > 0 && !bytes.equal(o.started, probe.started) {
+      return LockJudgement{ verdict: .Dead, why: strings.format(arena, "process {} on this host is no longer running (the PID now belongs to another process)", o.pid), same_host: true }
+    }
+    return LockJudgement{ verdict: .Held, why: strings.format(arena, "process {} is still running on this host", o.pid), same_host: true }
+  }
+  if o.lease_until > 0 && now >= o.lease_until {
+    return LockJudgement{ verdict: .Expired, why: strings.format(arena, "its lease expired at {}", unix_time_text(arena, o.lease_until)) }
+  }
+  if o.lease_until > 0 {
+    return LockJudgement{ verdict: .Held, why: strings.format(arena, "its lease runs until {}", unix_time_text(arena, o.lease_until)) }
+  }
+  return LockJudgement{ verdict: .Held, why: "it has no lease" }
+}
+
+// Whether a lock judged so may be taken over.
+pub fn lock_takeover_allowed(j: *const LockJudgement) bool {
+  return j.verdict == .Dead || j.verdict == .Expired
+}
+
+// "dam-pid-4242 on host ci-7 since 2026-12-10T10:00:00Z": the holder first, as
+// messages of older releases had it.
+pub fn describe_lock_owner(arena: *mem.Arena, o: *const LockOwner) str {
+  who := o.holder
+  if who.len == 0 && o.pid > 0 { who = strings.format(arena, "dam-pid-{}", o.pid) }
+  if who.len == 0 { who = "an unknown dam run" }
+  if o.host.len > 0 { who = strings.format(arena, "{} on host {}", who, o.host) }
+  if o.acquired_at > 0 { who = strings.format(arena, "{} since {}", who, unix_time_text(arena, o.acquired_at)) }
+  return who
+}
+
+pub fn unix_time_text(arena: *mem.Arena, secs: i64) str {
+  dt := time.date_time(time.Instant{ seconds: secs }, 0)
+  return strings.format(arena, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+}
+
+// The owner as the JSON the S3 lock object holds. `holder` and `ts` are what
+// older releases wrote and read.
+pub fn lock_owner_json(arena: *mem.Arena, o: *const LockOwner) str {
+  return strings.format(
+    arena,
+    "{{\"holder\":{},\"ts\":{},\"host\":{},\"boot\":{},\"pidns\":{},\"pid\":{},\"started\":{},\"token\":{},\"lease_until\":{},\"dam_version\":{}}}",
+    json.write_string(arena, o.holder),
+    o.acquired_at,
+    json.write_string(arena, o.host),
+    json.write_string(arena, o.boot),
+    json.write_string(arena, o.pidns),
+    o.pid,
+    json.write_string(arena, o.started),
+    json.write_string(arena, o.token),
+    o.lease_until,
+    json.write_string(arena, o.version),
+  )
+}
+
+// Reads a lock object's owner. Text that is not dam's JSON gives an owner with
+// only `holder` (its first 120 bytes), which is never taken over.
+pub fn lock_owner_from_json(arena: *mem.Arena, text: []const u8) LockOwner {
+  body := trim_ascii(text)
+  v := json.parse(arena, body) catch {
+    if body.len > 120 { return LockOwner{ holder: body[..120] } }
+    return LockOwner{ holder: body }
+  }
+  if !json.is_object(v) {
+    if body.len > 120 { return LockOwner{ holder: body[..120] } }
+    return LockOwner{ holder: body }
+  }
+  empty: []const u8 = ""
+  return LockOwner{
+    holder: json.get<[]const u8>(v, "holder") catch empty,
+    host: json.get<[]const u8>(v, "host") catch empty,
+    boot: json.get<[]const u8>(v, "boot") catch empty,
+    pidns: json.get<[]const u8>(v, "pidns") catch empty,
+    pid: json.get<i64>(v, "pid") catch 0,
+    started: json.get<[]const u8>(v, "started") catch empty,
+    token: json.get<[]const u8>(v, "token") catch empty,
+    acquired_at: json.get<i64>(v, "ts") catch 0,
+    lease_until: json.get<i64>(v, "lease_until") catch 0,
+    version: json.get<[]const u8>(v, "dam_version") catch empty,
+  }
+}
+
+// Whether process pid exists (on this machine): kill(pid, 0) succeeds, or is
+// refused because the process belongs to someone else.
+fn pid_exists(pid: i64) bool {
+  if pid <= 0 { return false }
+  alive := true
+  unix.send_signal(#cast(isize, pid), 0) catch err {
+    alive = err == io.IoErr.PermissionDenied
+  }
+  return alive
+}

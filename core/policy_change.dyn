@@ -1,0 +1,209 @@
+// Change rules against a plan (live or saved): `changes { forbid = [...] }`,
+// `when` scopes and teardown_stacks (evaluate_change_policy).
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+// The tag texts a `when { tags = ... }` scope compares: list elements, a scalar,
+// or for a table of tags (`tags { protected = "true" }`) each key and `key=value`.
+fn pol_tag_texts(arena: *mem.Arena, v: *const dcf.Value) []str {
+  out := array.make_in<str>(arena)
+  if v == nil || dcf.is_missing(v) { return out.items }
+  if dcf.kind(v) == .Table {
+    c := v.first
+    for c != nil {
+      if !pol_has_unknown(c) {
+        array.push(&out, c.key)
+        array.push(&out, strings.format(arena, "{}={}", c.key, pol_val_to_str(arena, c)))
+      }
+      c = c.next
+    }
+    return out.items
+  }
+  for t in pol_texts(arena, v) {
+    if !pol_text_unknown(t) { array.push(&out, t) }
+  }
+  return out.items
+}
+
+// Whether change `ch` is in the `when` scope of `rule`: 1 yes, 0 no, -1
+// unknown (no props, or a value not known at policy time decides it).
+fn pol_when_scope(arena: *mem.Arena, rule: *const PolicyRule, ch: *const PolicyChange) isize {
+  if !rule.has_when { return 1 }
+  if ch.props == nil || dcf.kind(ch.props) != .Table { return -1 }
+  unknown := false
+  if rule.when_tags.len > 0 {
+    tv := pol_lookup_prop(ch.props, "tags")
+    hit := false
+    for t in pol_tag_texts(arena, tv) {
+      for w in rule.when_tags {
+        if pol_value_matches(t, w) { hit = true }
+      }
+    }
+    if !hit {
+      if !pol_has_unknown(tv) { return 0 }
+      unknown = true
+    }
+  }
+  for m in rule.when_props {
+    found := pol_lookup_prop(ch.props, m.key)
+    if pol_has_unknown(found) {
+      known := pol_known_part(arena, found)
+      if known != nil && pol_require_problem(arena, &m, known).len == 0 { continue }
+      unknown = true
+      continue
+    }
+    if pol_require_problem(arena, &m, found).len > 0 { return 0 }
+  }
+  if unknown { return -1 }
+  return 1
+}
+
+// Evaluates the change rules of `policy` against planned `changes` of stack
+// `stack_name`. Static rules are not evaluated here.
+pub fn evaluate_change_policy(arena: *mem.Arena, stack_name: str, changes: []const PolicyChange, policy: *const PolicySet) PolicyReport {
+  vlist := array.make_borrowing<PolicyViolation>(arena)
+  ctx := PolCtx{ vlist: &vlist, stack: stack_name }
+  teardown := pol_teardown(policy, stack_name)
+  for ch in changes {
+    for rui in 0..policy.rules.len {
+      rule := &policy.rules[rui]
+      if !pol_is_change_rule(rule) { continue }
+      if !pol_rule_applies(rule, stack_name, ch.kind, ch.address) { continue }
+      hit := false
+      for f in rule.change_forbid {
+        if bytes.equal(f, ch.action) { hit = true }
+        // A replacement deletes the old object, so forbidding destroy forbids it too.
+        if bytes.equal(f, "destroy") && bytes.equal(ch.action, "replace") { hit = true }
+      }
+      if !hit { continue }
+      deletes := bytes.equal(ch.action, "destroy") || bytes.equal(ch.action, "replace")
+      if deletes && teardown { continue }
+      if pol_excepted(arena, rule, stack_name, ch.address, nil) { continue }
+      // A `when` scope that can't be decided (props unknown) applies the rule:
+      // a protected resource must not slip through because its tags weren't known.
+      scope := pol_when_scope(arena, rule, &ch)
+      if scope == 0 || (scope < 0 && rule.unknown_allow) { continue }
+      t := PolTarget{ address: ch.address, kind: ch.kind, item: -1 }
+      detail := strings.format(arena, "the plan would {} this resource, which policy forbids", ch.action)
+      if scope < 0 {
+        detail = strings.format(arena, "the plan would {} this resource, which policy forbids for resources in the rule's `when` scope; its props are not known at policy time (for a saved plan, pass --state with the state it was made against), so the rule applies", ch.action)
+      }
+      pol_push(arena, &ctx, rule, &t, ch.action, detail)
+    }
+  }
+  return PolicyReport{
+    stack: stack_name,
+    checked_rules: policy.rules.len,
+    denies: ctx.denies,
+    warns: ctx.warns,
+    violations: vlist.items,
+    ok: ctx.denies == 0,
+    has_plan: true,
+    checked_changes: changes.len,
+  }
+}
+
+// The changes of a computed plan (unchanged resources left out).
+pub fn plan_policy_changes(arena: *mem.Arena, plan: *const StackPlan) []PolicyChange {
+  out := array.make_borrowing<PolicyChange>(arena)
+  for it in plan.items {
+    if it.kind == .Unchanged { continue }
+    action := plan_action_name(it.kind)
+    if it.replace { action = "replace" }
+    array.push(&out, PolicyChange{ address: it.address, kind: it.resource_kind, action: action })
+  }
+  return out.items
+}
+
+// The changes recorded in a saved plan file (unchanged resources left out).
+pub fn saved_plan_policy_changes(arena: *mem.Arena, pf: *const SavedPlanFile) []PolicyChange {
+  out := array.make_borrowing<PolicyChange>(arena)
+  for a in pf.actions {
+    if bytes.equal(a.action, "unchanged") { continue }
+    action := a.action
+    if a.replace { action = "replace" }
+    array.push(&out, PolicyChange{ address: a.address, kind: a.kind, action: action })
+  }
+  return out.items
+}
+
+// Whether any change rule of `policy` is scoped with `when` (and so needs the
+// props of each change: see `attach_change_props`).
+pub fn policy_change_rules_need_props(policy: *const PolicySet) bool {
+  for rule in policy.rules {
+    if pol_is_change_rule(&rule) && rule.has_when { return true }
+  }
+  return false
+}
+
+// Fills `props` on each change for `when` scopes: a create gets the desired
+// props of the stack's resource as policy evaluates them (inputs resolved,
+// unresolvable secrets and refs unknown); every other action the stored props
+// of the object (the real values when the state keeps them). `store` may be
+// nil or closed; a change left without props keeps nil, which applies a
+// `when`-scoped rule (fail closed).
+pub fn attach_change_props(
+  arena: *mem.Arena,
+  changes: []const PolicyChange,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  policy: *const PolicySet,
+) []PolicyChange {
+  out := array.make_borrowing<PolicyChange>(arena)
+  for ch in changes { array.push(&out, ch) }
+  if !policy_change_rules_need_props(policy) { return out.items }
+  desired: []ResourceSpec
+  have_desired := false
+  for i in 0..out.items.len {
+    ch := &out.items[i]
+    if ch.props != nil { continue }
+    if !bytes.equal(ch.action, "create") {
+      // Never the desired props here: a new config that drops a protected tag
+      // must not unprotect the object it is about to change or delete.
+      if store == nil || !store.open { continue }
+      row_ok := true
+      row := get_resource(arena, store, ch.address) catch {
+        row_ok = false
+        break ResourceState{}
+      }
+      if row_ok { ch.props = parse_stored_dcf(arena, prev_full_props(arena, store, &row)) }
+      continue
+    }
+    if stack == nil { continue }
+    if !have_desired {
+      desired = pol_desired_resources(arena, stack, cli_vars, vars_file)
+      have_desired = true
+    }
+    for r in desired {
+      if bytes.equal(r.address, ch.address) { ch.props = r.props }
+    }
+  }
+  return out.items
+}
+
+// The stack's resources (count/for_each expanded) with props evaluated as
+// static policy sees them; props are nil where they can't be evaluated.
+fn pol_desired_resources(arena: *mem.Arena, stack: *const StackSpec, cli_vars: []const KvPair, vars_file: *const dcf.Value) []ResourceSpec {
+  out := array.make_borrowing<ResourceSpec>(arena)
+  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
+  if !in_res.ok { return out.items }
+  no_live: []ResourceOutputsEntry
+  exp := expand_stack_dynamic(arena, stack, in_res.inputs, no_live, nil)
+  if !exp.ok { return out.items }
+  for r in exp.stack.resources {
+    rr := r
+    rr.props = nil
+    if r.props != nil {
+      ev := eval_value_mode(arena, r.props, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if ev.ok { rr.props = ev.value }
+    }
+    array.push(&out, rr)
+  }
+  return out.items
+}

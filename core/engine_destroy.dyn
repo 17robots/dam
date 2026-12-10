@@ -1,0 +1,247 @@
+// refresh_stack and destroy_stack (reverse dependency order).
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use "std/sync"
+use "std/thread"
+use "std/thread/posix"
+use dcf "../deps/dcf"
+
+// Queries every tracked resource's provider in parallel and refreshes its live state / drift status.
+// Holds the state lock, sends providers the real (unredacted) props, and only
+// updates the status/outputs columns of rows that still track the object it read.
+pub fn refresh_stack(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec) RefreshResult {
+  holder := strings.format(arena, "dam-pid-{}", process.process_id())
+  acquire_lock(store, holder) catch {
+    return RefreshResult{ ok: false, error: "state is locked by another dam process" }
+  }
+  defer release_lock(store)
+
+  all_states := list_resources(arena, store) catch []
+  owned := split_by_stack(arena, all_states, stack.name, false).owned
+  tracked_arr := array.make_borrowing<ResourceState>(arena)
+  for st in owned {
+    if !bytes.equal(st.status, DeposedStatus) { array.push(&tracked_arr, st) }
+  }
+  tracked := tracked_arr.items
+  checked: usize = 0
+  drifted: usize = 0
+  missing: usize = 0
+
+  tasks := mem.push_array<ReadTask>(arena, tracked.len)
+  for i in 0..tracked.len {
+    full := state_for_delete(arena, store, &tracked[i])
+    applied := parse_stored_dcf(arena, full.props_dcf)
+    tasks[i] = ReadTask{
+      stack: stack,
+      state: full,
+      desired_props: applied,
+      applied_props: applied,
+    }
+  }
+  run_parallel_reads(arena, tasks)
+
+  if tracked.len > 1 { store_begin(store) }
+  for i in 0..tracked.len {
+    checked += 1
+    t := &tasks[i]
+    if !t.res.ok {
+      if tracked.len > 1 { store_commit(store) }
+      return RefreshResult{
+        checked: checked,
+        drifted: drifted,
+        missing: missing,
+        ok: false,
+        error: strings.format(arena, "resource '{}': provider read failed: {}", tracked[i].address, t.copied_err),
+      }
+    }
+    status: str = "ready"
+    if !t.res.exists {
+      missing += 1
+      status = "missing"
+    } else if t.res.drifted {
+      drifted += 1
+      status = "drifted"
+    }
+    _ = update_resource_observed(store, tracked[i].address, tracked[i].provider_id, status, t.copied_outs_dcf, bytes.equal(status, "ready")) catch false
+  }
+  if tracked.len > 1 { store_commit(store) }
+
+  summary := strings.format(arena, "checked={}, drifted={}, missing={}", checked, drifted, missing)
+  _ = record_run(store, stack.name, "refresh", summary) catch 0
+  return RefreshResult{ checked: checked, drifted: drifted, missing: missing, ok: true }
+}
+
+// Destroys all tracked resources in reverse topological order and clears outputs.
+pub fn destroy_stack(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec) DestroyResult {
+  empty_opts := EngineOptions{}
+  return destroy_stack_full(arena, store, stack, [], nil, &empty_opts)
+}
+
+pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *const StackSpec, opts: *const EngineOptions) DestroyResult {
+  return destroy_stack_full(arena, store, stack, [], nil, opts)
+}
+
+// Deletes this stack's tracked resources, dependents first. The order comes
+// from the dependency edges recorded in state plus the stack's graph, built
+// both from the declared resources and, when the inputs resolve, from the
+// expanded `count`/`for_each` instances.
+pub fn destroy_stack_full(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  opts: *const EngineOptions,
+) DestroyResult {
+  holder := strings.format(arena, "dam-pid-{}", process.process_id())
+  acquire_lock(store, holder) catch {
+    return DestroyResult{ ok: false, error: "state is locked by another dam process" }
+  }
+  defer release_lock(store)
+
+  all_states := list_resources(arena, store) catch []
+  owned := split_by_stack(arena, all_states, stack.name, opts.allow_other_stacks).owned
+
+  for t in opts.targets {
+    found := false
+    for st in owned {
+      if address_matches(t, st.address) { found = true }
+    }
+    if !found {
+      return DestroyResult{ ok: false, error: strings.format(arena, "unknown --target address '{}' (not tracked in state for stack '{}')", t, stack.name) }
+    }
+  }
+  ambiguous := ambiguous_legacy_rows(store, stack.name, opts)
+  victims_arr := array.make_borrowing<ResourceState>(arena)
+  for st in owned {
+    if opts.targets.len > 0 && !targeted(opts.targets, st.address) { continue }
+    if !declared_in(stack, st.address) && legacy_unclaimed(&st, ambiguous) { continue }
+    array.push(&victims_arr, st)
+  }
+  victims := victims_arr.items
+
+  // Enforce lifecycle.prevent_destroy BEFORE deleting any resource (including expanded `addr[idx]` instances).
+  for st in victims {
+    sp := find_resource_spec(stack, st.address)
+    if sp == nil {
+      br := bytes.find(st.address, "[") catch st.address.len
+      if br < st.address.len { sp = find_resource_spec(stack, st.address[..br]) }
+    }
+    if sp != nil && sp.lifecycle.prevent_destroy {
+      return DestroyResult{
+        ok: false,
+        error: strings.format(arena, "refusing to destroy '{}': lifecycle.prevent_destroy is true", st.address),
+      }
+    }
+  }
+
+  // Change rules (`changes { forbid = ["destroy"] }`, teardown_stacks) see
+  // every destroy before any happens: one deny destroys nothing.
+  pol_rep := PolicyReport{}
+  pol_checked := false
+  if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
+    changes := array.make_borrowing<PolicyChange>(arena)
+    for st in victims {
+      array.push(&changes, PolicyChange{ address: st.address, kind: st.kind, action: "destroy", props: parse_stored_dcf(arena, prev_full_props(arena, store, &st)) })
+    }
+    pol_rep = evaluate_change_policy(arena, stack.name, changes.items, opts.change_policy)
+    pol_checked = true
+    if !pol_rep.ok {
+      return DestroyResult{ ok: false, error: "rejected by policy change rules; nothing was destroyed", policy: pol_rep, policy_checked: true }
+    }
+  }
+
+  edges := array.make_borrowing<GraphEdge>(arena)
+  base_graph := build_graph(arena, stack)
+  if base_graph.ok {
+    for e in base_graph.edges { array.push(&edges, e) }
+  }
+  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
+  if in_res.ok {
+    no_entries: []ResourceOutputsEntry
+    exp := expand_stack_dynamic(arena, stack, in_res.inputs, no_entries, store)
+    if exp.ok {
+      expanded := mem.push<StackSpec>(arena)
+      expanded.* = exp.stack
+      eg := build_graph(arena, expanded)
+      if eg.ok {
+        for e in eg.edges { array.push(&edges, e) }
+      }
+    }
+  }
+
+  if victims.len > 0 {
+    _ = create_state_snapshot(store, stack.name, "pre-destroy") catch 0
+  }
+
+  destroyed: usize = 0
+  for layer in destroy_layers_for(arena, victims, edges.items) {
+    tasks := array.make_borrowing<DestroyTask>(arena)
+    for vi in layer {
+      array.push(&tasks, DestroyTask{
+        stack: stack,
+        state: state_for_delete(arena, store, &victims[vi]),
+        worker_arena: mem.arena_alloc(0),
+        ready_lock: new_ready_lock(arena),
+      })
+    }
+    if tasks.items.len == 1 {
+      run_destroy_task(&tasks.items[0])
+    } else if tasks.items.len > 1 {
+      threads := mem.push_array<*posix.Thread>(arena, tasks.items.len)
+      for i in 0..tasks.items.len {
+        sync.lock(tasks.items[i].ready_lock)
+        no_t: *posix.Thread = nil
+        th := posix.spawn<DestroyTask>(arena, run_destroy_task, &tasks.items[i], thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+        threads[i] = th
+        sync.unlock(tasks.items[i].ready_lock)
+        if th == nil {
+          run_destroy_task(&tasks.items[i])
+        }
+      }
+      for th in threads {
+        if th != nil {
+          posix.join(th) catch {}
+        }
+      }
+    }
+    layer_err: str = ""
+    if tasks.items.len > 1 { store_begin(store) }
+    for i in 0..tasks.items.len {
+      t := &tasks.items[i]
+      sync.lock(t.ready_lock)
+      sync.unlock(t.ready_lock)
+      mem.arena_transfer(t.worker_arena)
+      if !t.res.ok {
+        if layer_err.len == 0 {
+          layer_err = strings.format(arena, "destroy '{}': {}", t.state.address, t.res.error)
+        }
+        mem.arena_release(t.worker_arena)
+        continue
+      }
+      mem.arena_release(t.worker_arena)
+      delete_resource(store, t.state.address) catch {}
+      destroyed += 1
+    }
+    if tasks.items.len > 1 { store_commit(store) }
+    if layer_err.len > 0 {
+      return DestroyResult{
+        destroyed: destroyed,
+        ok: false,
+        error: layer_err,
+        policy: pol_rep,
+        policy_checked: pol_checked,
+      }
+    }
+  }
+
+  if opts.targets.len == 0 {
+    clear_outputs(store, stack.name, !ambiguous) catch {}
+  }
+  run_id := record_run(store, stack.name, "destroy", strings.format(arena, "destroyed={}", destroyed)) catch 0
+  return DestroyResult{ destroyed: destroyed, run_id: run_id, ok: true, policy: pol_rep, policy_checked: pol_checked }
+}

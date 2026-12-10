@@ -1,0 +1,346 @@
+// POST /read: each kind's live object, its outputs and drift, and the data
+// sources (aws.ami, aws.ssm_parameter, ...).
+
+use "core/bytes"
+use "core/io"
+use json "heap/encoding/json"
+use "heap/strings"
+use "std/net/http"
+use "std/net/http/evented"
+
+fn handle_read(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
+  arena := evented.arena(res)
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  kind := json.get<str>(parsed, "kind") catch ""
+  pid := json.get<str>(parsed, "provider_id") catch ""
+  props := json.object_get(parsed, "props")
+  creds := resolve_creds(arena, props)
+  ep := json.get<str>(props, "endpoint") catch ""
+
+  if bytes.equal(kind, "aws.s3_bucket") {
+    bucket := pid
+    if bucket.len == 0 { bucket = json.get<str>(props, "bucket") catch "" }
+    url := strings.format(arena, "https://{}.s3.{}.amazonaws.com/", bucket, creds.region)
+    if ep.len > 0 { url = strings.format(arena, "{}/{}", ep, bucket) }
+    r := aws_signed_request(arena, app.curl_bin, &creds, "s3", "HEAD", url, "", "")
+    if r.ok {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"region\":{}}}}}", json.write_string(arena, bucket), json.write_string(arena, bucket), json.write_string(arena, creds.region)))
+      return
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.ec2_instance") {
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := strings.format(arena, "Action=DescribeInstances&InstanceId.1={}&Version=2016-11-15", url_encode(arena, pid))
+    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok && bytes.contains(r.body, pid) && !bytes.contains(r.body, "<name>terminated</name>") {
+      addrs := ec2_addrs(arena, r.body)
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid), ec2_addr_outputs(arena, &addrs)))
+      return
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.rds_instance") {
+    url: str = strings.format(arena, "https://rds.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := strings.format(arena, "Action=DescribeDBInstances&DBInstanceIdentifier={}&Version=2014-10-31", url_encode(arena, pid))
+    r := aws_signed_request(arena, app.curl_bin, &creds, "rds", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok && bytes.contains(r.body, pid) {
+      addr := extract_xml_tag(r.body, "<Address>", "</Address>")
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"endpoint\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid), json.write_string(arena, addr)))
+      return
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.route53_record") {
+    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{}}}}}", json.write_string(arena, pid), json.write_string(arena, pid)))
+    return
+  }
+
+  if bytes.equal(kind, "aws.vpc") {
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form: str = "Action=DescribeVpcs&Version=2016-11-15"
+    if pid.len > 0 {
+      form = strings.format(arena, "Action=DescribeVpcs&VpcId.1={}&Version=2016-11-15", url_encode(arena, pid))
+    }
+    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok {
+      vid := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
+      if vid.len == 0 { vid = pid }
+      cidr := extract_xml_tag(r.body, "<cidrBlock>", "</cidrBlock>")
+      v6 := extract_xml_tag(r.body, "<ipv6CidrBlock>", "</ipv6CidrBlock>")
+      if vid.len > 0 {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"vpc_id\":{},\"cidr_block\":{},\"ipv6_cidr_block\":{}}}}}", json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, vid), json.write_string(arena, cidr), json.write_string(arena, v6)))
+        return
+      }
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.subnet") {
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form: str = "Action=DescribeSubnets&Version=2016-11-15"
+    if pid.len > 0 {
+      form = strings.format(arena, "Action=DescribeSubnets&SubnetId.1={}&Version=2016-11-15", url_encode(arena, pid))
+    }
+    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok {
+      sid := extract_xml_tag(r.body, "<subnetId>", "</subnetId>")
+      if sid.len == 0 { sid = pid }
+      vid := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
+      cidr := extract_xml_tag(r.body, "<cidrBlock>", "</cidrBlock>")
+      if sid.len > 0 {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"subnet_id\":{},\"vpc_id\":{},\"cidr_block\":{}}}}}", json.write_string(arena, sid), json.write_string(arena, sid), json.write_string(arena, sid), json.write_string(arena, vid), json.write_string(arena, cidr)))
+        return
+      }
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.security_group") || bytes.equal(kind, "aws.default_security_group") {
+    url := ec2_endpoint(arena, &creds, ep)
+    // An empty id (a data lookup) reads the first group the account lists.
+    r := AwsHttpResp{ ok: false, status: 0, body: "" }
+    live := sg_describe(arena, app.curl_bin, &creds, url, pid, &r)
+    if r.ok && live.found {
+      gid := live.group_id
+      if gid.len == 0 { gid = pid }
+      // Drift is the live rules against the ones dam last applied (`applied_props`, from
+      // dam 0.24.1+; else the desired props): rules changed in the stack are an update the
+      // plan diffs, not drift.
+      decl := props
+      applied := json.object_get(parsed, "applied_props")
+      if json.is_object(applied) { decl = applied }
+      ingress := sg_rules_prop(arena, decl, "ingress", gid)
+      egress := sg_rules_prop(arena, decl, "egress", gid)
+      if bytes.equal(kind, "aws.default_security_group") {
+        ingress = sg_default_decl(arena, decl, "ingress", gid)
+        egress = sg_default_decl(arena, decl, "egress", gid)
+      }
+      // Rules the props cannot express are not drift dam can repair; the
+      // apply reports the problem.
+      drifted := ingress.err.len == 0 && egress.err.len == 0 && sg_drifted(arena, &live, &ingress, &egress)
+      name := json.get<str>(props, "name") catch ""
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{}}}", drifted, json.write_string(arena, gid), sg_outputs(arena, gid, live.vpc_id, name)))
+      return
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.iam_role") {
+    rname := pid
+    if rname.len == 0 { rname = json.get<str>(props, "name") catch "" }
+    url: str = "https://iam.amazonaws.com/"
+    if ep.len > 0 { url = ep }
+    form := strings.format(arena, "Action=GetRole&RoleName={}&Version=2010-05-08", url_encode(arena, rname))
+    r := aws_signed_request(arena, app.curl_bin, &creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok && rname.len > 0 {
+      arn := extract_xml_tag(r.body, "<Arn>", "</Arn>")
+      if arn.len == 0 { arn = strings.format(arena, "arn:aws:iam::000000000000:role/{}", rname) }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"arn\":{}}}}}", json.write_string(arena, rname), json.write_string(arena, rname), json.write_string(arena, rname), json.write_string(arena, arn)))
+      return
+    }
+    try send_read_missing(res, arena, &r, kind, rname)
+    return
+  }
+
+  if bytes.equal(kind, "aws.internet_gateway") {
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := "Action=DescribeInternetGateways&Version=2016-11-15"
+    if pid.len > 0 {
+      form = strings.format(arena, "Action=DescribeInternetGateways&InternetGatewayId.1={}&Version=2016-11-15", url_encode(arena, pid))
+    }
+    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok {
+      igw := extract_xml_tag(r.body, "<internetGatewayId>", "</internetGatewayId>")
+      if igw.len == 0 { igw = pid }
+      vpc_id := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
+      if igw.len > 0 {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"igw_id\":{},\"vpc_id\":{}}}}}", json.write_string(arena, igw), json.write_string(arena, igw), json.write_string(arena, igw), json.write_string(arena, vpc_id)))
+        return
+      }
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.route_table") {
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := "Action=DescribeRouteTables&Version=2016-11-15"
+    if pid.len > 0 {
+      form = strings.format(arena, "Action=DescribeRouteTables&RouteTableId.1={}&Version=2016-11-15", url_encode(arena, pid))
+    }
+    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok {
+      rtb := extract_xml_tag(r.body, "<routeTableId>", "</routeTableId>")
+      if rtb.len == 0 { rtb = pid }
+      vpc_id := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
+      if rtb.len > 0 {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"route_table_id\":{},\"vpc_id\":{}}}}}", json.write_string(arena, rtb), json.write_string(arena, rtb), json.write_string(arena, rtb), json.write_string(arena, vpc_id)))
+        return
+      }
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.iam_role_policy") {
+    rname := json.get<str>(props, "role_name") catch ""
+    pname := json.get<str>(props, "policy_name") catch ""
+    url: str = "https://iam.amazonaws.com/"
+    if ep.len > 0 { url = ep }
+    form := strings.format(arena, "Action=GetRolePolicy&RoleName={}&PolicyName={}&Version=2010-05-08", url_encode(arena, rname), url_encode(arena, pname))
+    r := aws_signed_request(arena, app.curl_bin, &creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
+    id := strings.format(arena, "{}:{}", rname, pname)
+    if r.ok && rname.len > 0 && pname.len > 0 {
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"role_name\":{},\"policy_name\":{}}}}}", json.write_string(arena, id), json.write_string(arena, id), json.write_string(arena, rname), json.write_string(arena, pname)))
+      return
+    }
+    try send_read_missing(res, arena, &r, kind, id)
+    return
+  }
+
+  if bytes.equal(kind, "aws.nat_gateway") {
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := "Action=DescribeNatGateways&Version=2016-11-15"
+    if pid.len > 0 {
+      form = strings.format(arena, "Action=DescribeNatGateways&NatGatewayId.1={}&Version=2016-11-15", url_encode(arena, pid))
+    }
+    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok && !bytes.contains(r.body, "<state>deleted</state>") {
+      ngw := extract_xml_tag(r.body, "<natGatewayId>", "</natGatewayId>")
+      if ngw.len == 0 { ngw = pid }
+      sid := extract_xml_tag(r.body, "<subnetId>", "</subnetId>")
+      alloc := extract_xml_tag(r.body, "<allocationId>", "</allocationId>")
+      pub_ip := extract_xml_tag(r.body, "<publicIp>", "</publicIp>")
+      if ngw.len > 0 {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"nat_gateway_id\":{},\"subnet_id\":{},\"allocation_id\":{},\"public_ip\":{}}}}}", json.write_string(arena, ngw), json.write_string(arena, ngw), json.write_string(arena, ngw), json.write_string(arena, sid), json.write_string(arena, alloc), json.write_string(arena, pub_ip)))
+        return
+      }
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.ecr_repository") {
+    rname := pid
+    if rname.len == 0 { rname = json.get<str>(props, "name") catch "" }
+    url: str = strings.format(arena, "https://api.ecr.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    body := strings.format(arena, "{{\"repositoryNames\":[{}]}}", json.write_string(arena, rname))
+    r := aws_signed_request_target(arena, app.curl_bin, &creds, "ecr", "POST", url, "application/x-amz-json-1.1", "AmazonEC2ContainerRegistry_V20150921.DescribeRepositories", body)
+    if r.ok && rname.len > 0 {
+      uri := ""
+      arn := ""
+      parsed_ecr := json.parse(arena, r.body) catch nil
+      if parsed_ecr != nil {
+        repos := json.object_get(parsed_ecr, "repositories")
+        if repos != nil && json.is_array(repos) && repos.first != nil {
+          uri = json.get<str>(repos.first, "repositoryUri") catch ""
+          arn = json.get<str>(repos.first, "repositoryArn") catch ""
+        }
+      }
+      if uri.len == 0 { uri = strings.format(arena, "000000000000.dkr.ecr.{}.amazonaws.com/{}", creds.region, rname) }
+      if arn.len == 0 { arn = strings.format(arena, "arn:aws:ecr:{}:000000000000:repository/{}", creds.region, rname) }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"repository_uri\":{},\"arn\":{}}}}}", json.write_string(arena, rname), json.write_string(arena, rname), json.write_string(arena, rname), json.write_string(arena, uri), json.write_string(arena, arn)))
+      return
+    }
+    try send_read_missing(res, arena, &r, kind, rname)
+    return
+  }
+
+  if bytes.equal(kind, "aws.alb") {
+    lname := json.get<str>(props, "name") catch ""
+    url: str = strings.format(arena, "https://elasticloadbalancing.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    form := "Action=DescribeLoadBalancers&Version=2015-12-01"
+    if pid.len > 0 {
+      form = strings.format(arena, "Action=DescribeLoadBalancers&LoadBalancerArns.member.1={}&Version=2015-12-01", url_encode(arena, pid))
+    } else if lname.len > 0 {
+      form = strings.format(arena, "Action=DescribeLoadBalancers&Names.member.1={}&Version=2015-12-01", url_encode(arena, lname))
+    }
+    r := aws_signed_request(arena, app.curl_bin, &creds, "elasticloadbalancing", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok {
+      arn := extract_xml_tag(r.body, "<LoadBalancerArn>", "</LoadBalancerArn>")
+      if arn.len == 0 { arn = pid }
+      dns := extract_xml_tag(r.body, "<DNSName>", "</DNSName>")
+      scheme := extract_xml_tag(r.body, "<Scheme>", "</Scheme>")
+      if arn.len > 0 {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"arn\":{},\"dns_name\":{},\"name\":{},\"scheme\":{}}}}}", json.write_string(arena, arn), json.write_string(arena, arn), json.write_string(arena, arn), json.write_string(arena, dns), json.write_string(arena, lname), json.write_string(arena, scheme)))
+        return
+      }
+    }
+    try send_read_missing(res, arena, &r, kind, pid)
+    return
+  }
+
+  if bytes.equal(kind, "aws.ssm_parameter") {
+    pname := json.get<str>(props, "name") catch ""
+    if pname.len == 0 {
+      try send_json(res, 400, json_err(arena, "aws.ssm_parameter requires props.name (e.g. /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id)"))
+      return
+    }
+    url: str = strings.format(arena, "https://ssm.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    body := strings.format(arena, "{{\"Name\":{}}}", json.write_string(arena, pname))
+    r := aws_signed_request_target(arena, app.curl_bin, &creds, "ssm", "POST", url, "application/x-amz-json-1.1", "AmazonSSM.GetParameter", body)
+    if r.ok {
+      sp := ssm_parameter_outputs(arena, pname, r.body)
+      if !sp.ok {
+        try send_json(res, 400, json_err(arena, sp.err))
+        return
+      }
+      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{}}}", json.write_string(arena, pname), sp.outputs))
+      return
+    }
+    if !aws_says_not_found(&r) {
+      try send_json(res, 502, json_err(arena, strings.format(arena, "looking up aws.ssm_parameter '{}' failed: {}", pname, aws_failure_detail(arena, &r))))
+      return
+    }
+    try send_json(res, 200, "{\"exists\":false,\"drifted\":false,\"provider_id\":\"\",\"outputs\":{}}")
+    return
+  }
+
+  if bytes.equal(kind, "aws.ami") {
+    url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+    if ep.len > 0 { url = ep }
+    name_f := json.get<str>(props, "name_filter") catch "*"
+    owner := json.get<str>(props, "owner") catch "self"
+    form := strings.format(arena, "Action=DescribeImages&Owner.1={}&Filter.1.Name=name&Filter.1.Value.1={}&Version=2016-11-15", url_encode(arena, owner), url_encode(arena, name_f))
+    r := aws_signed_request(arena, app.curl_bin, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+    if r.ok {
+      aid := extract_xml_tag(r.body, "<imageId>", "</imageId>")
+      aname := extract_xml_tag(r.body, "<name>", "</name>")
+      if aid.len > 0 {
+        try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"image_id\":{},\"name\":{}}}}}", json.write_string(arena, aid), json.write_string(arena, aid), json.write_string(arena, aid), json.write_string(arena, aname)))
+        return
+      }
+    }
+    if !r.ok && !aws_says_not_found(&r) {
+      try send_json(res, 502, json_err(arena, strings.format(arena, "looking up aws.ami failed: {}", aws_failure_detail(arena, &r))))
+      return
+    }
+    try send_json(res, 200, "{\"exists\":false,\"drifted\":false,\"provider_id\":\"\",\"outputs\":{}}")
+    return
+  }
+
+  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+}

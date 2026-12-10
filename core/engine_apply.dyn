@@ -1,0 +1,560 @@
+// apply_stack: executes a plan wave by wave under the state lock, including
+// replacements, deposed objects and orphan deletes, then writes the outputs.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use "std/sync"
+use "std/thread"
+use "std/thread/posix"
+use dcf "../deps/dcf"
+
+struct ApplyTask {
+  stack: *const StackSpec,
+  spec: *const ResourceSpec,
+  address: str,
+  is_create: bool,
+  is_replace: bool,
+  create_before_destroy: bool,
+  // Previous state with real props (for provider calls) and as stored (redacted).
+  prev_state: *const ResourceState,
+  prev_raw: *const ResourceState,
+  prev_provider_id: str,
+  desired_props: *const dcf.Value,
+  props_for_state_dcf: str,
+  // Unmasked props, set only when props_for_state_dcf is redacted.
+  full_props_dcf: str,
+  desired_hash: str,
+  depends_on: str,
+  worker_arena: *mem.Arena,
+  ready_lock: *sync.Mutex,
+  res: ProviderResult,
+  // create_before_destroy: the old object's delete error (the new one exists).
+  deposed_err: str,
+}
+
+fn run_apply_task(t: *ApplyTask) {
+  sync.lock(t.ready_lock)
+  sync.unlock(t.ready_lock)
+  mem.arena_transfer(t.worker_arena)
+  r := ProviderResult{}
+  dep_err: str = ""
+  if t.is_replace && t.prev_state != nil {
+    if t.create_before_destroy {
+      cr := provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
+      if cr.ok && !bytes.equal(cr.provider_id, t.prev_state.provider_id) {
+        del := provider_delete(t.worker_arena, t.stack, t.prev_state)
+        if !del.ok {
+          dep_err = del.error
+          if dep_err.len == 0 { dep_err = "delete failed" }
+        }
+      }
+      r = cr
+    } else {
+      del := provider_delete(t.worker_arena, t.stack, t.prev_state)
+      if !del.ok {
+        r = del
+      } else {
+        r = provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
+      }
+    }
+  } else if t.is_create {
+    r = provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
+  } else {
+    r = provider_update(t.worker_arena, t.stack, t.spec, t.prev_provider_id, t.desired_props)
+  }
+  sync.lock(t.ready_lock)
+  t.res = r
+  t.deposed_err = dep_err
+  sync.unlock(t.ready_lock)
+}
+
+fn plan_marks_replace(plan: *const StackPlan, addr: str) bool {
+  for it in plan.items {
+    if it.kind != .Move && bytes.equal(it.address, addr) { return it.replace }
+  }
+  return false
+}
+
+// Apply found that `addr` needs a replacement (props the provider declares as
+// not changeable in place). The plan normally said so already and its checks
+// ran; when it did not (a value only known during apply, such as an output of
+// a resource replaced earlier in this run), lifecycle.prevent_destroy and the
+// change policy are enforced here before anything is deleted.
+fn check_unplanned_replace(
+  arena: *mem.Arena,
+  plan: *const StackPlan,
+  stack_name: str,
+  spec: *const ResourceSpec,
+  addr: str,
+  rkeys: []const str,
+  old_props: *const dcf.Value,
+  opts: *const EngineOptions,
+) str {
+  note := replacement_note(arena, rkeys)
+  if spec.lifecycle.prevent_destroy {
+    return strings.format(arena, "refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note)
+  }
+  if plan_marks_replace(plan, addr) { return "" }
+  if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
+    ch: [1]PolicyChange = [PolicyChange{ address: addr, kind: spec.kind, action: "replace", props: old_props }]
+    rep := evaluate_change_policy(arena, stack_name, ch[..], opts.change_policy)
+    if !rep.ok {
+      return strings.format(arena, "policy denied replacing '{}' ({}), which the plan did not show; nothing more was applied", addr, note)
+    }
+  }
+  return ""
+}
+
+// Keeps an object a create_before_destroy replace could not delete as a
+// `<address>#deposed-<hash>` record. It is no longer declared, so later applies
+// retry the delete as an orphan and `dam destroy` cleans it up.
+fn keep_deposed(arena: *mem.Arena, store: *const StateStore, t: *const ApplyTask, stack_name: str) str {
+  old := t.prev_raw
+  addr := deposed_address(arena, old.address, old.provider_id)
+  rec := ResourceState{
+    address: addr,
+    kind: old.kind,
+    provider: old.provider,
+    provider_id: old.provider_id,
+    props_dcf: old.props_dcf,
+    props_hash: old.props_hash,
+    outputs_dcf: old.outputs_dcf,
+    status: DeposedStatus,
+    updated_at: now_unix_secs(),
+    depends_on: t.depends_on,
+    stack: stack_name,
+  }
+  put_resource(store, &rec) catch { return "" }
+  full_old: str = ""
+  if t.prev_state != nil && !bytes.equal(t.prev_state.props_dcf, old.props_dcf) { full_old = t.prev_state.props_dcf }
+  if !save_internal_secret(arena, store, "props", addr, full_old) { return "" }
+  return addr
+}
+
+struct DestroyTask {
+  stack: *const StackSpec,
+  state: *const ResourceState,
+  worker_arena: *mem.Arena,
+  ready_lock: *sync.Mutex,
+  res: ProviderResult,
+}
+
+fn run_destroy_task(t: *DestroyTask) {
+  sync.lock(t.ready_lock)
+  sync.unlock(t.ready_lock)
+  mem.arena_transfer(t.worker_arena)
+  r := provider_delete(t.worker_arena, t.stack, t.state)
+  sync.lock(t.ready_lock)
+  t.res = r
+  sync.unlock(t.ready_lock)
+}
+
+// Applies `stack` in topological order under an exclusive state lock,
+// dynamically resolving `${ref.*}` outputs as upstream resources finish.
+pub fn apply_stack(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+) ApplyResult {
+  empty_opts := EngineOptions{}
+  return apply_stack_opts(arena, store, stack, cli_vars, vars_file, &empty_opts)
+}
+
+pub fn apply_stack_opts(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack_in: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  opts: *const EngineOptions,
+) ApplyResult {
+  holder := strings.format(arena, "dam-pid-{}", process.process_id())
+  acquire_lock(store, holder) catch {
+    return ApplyResult{ ok: false, error: "state is locked by another dam process" }
+  }
+  defer release_lock(store)
+
+  plan := plan_stack_opts(arena, store, stack_in, cli_vars, vars_file, opts)
+  if !plan.ok { return ApplyResult{ ok: false, error: plan.error } }
+  if opts.check_expected {
+    mismatch := compare_plan_actions(arena, opts.expected_actions, &plan)
+    if mismatch.len > 0 {
+      return ApplyResult{
+        plan: plan,
+        ok: false,
+        error: strings.format(arena, "saved plan no longer matches what apply would do: {}; re-run `dam plan`", mismatch),
+      }
+    }
+  }
+  pol_rep := PolicyReport{ ok: true }
+  pol_checked := false
+  if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
+    pchanges := attach_change_props(arena, plan_policy_changes(arena, &plan), store, stack_in, cli_vars, vars_file, opts.change_policy)
+    pol_rep = evaluate_change_policy(arena, stack_in.name, pchanges, opts.change_policy)
+    pol_checked = true
+    if !pol_rep.ok {
+      return ApplyResult{ plan: plan, policy: pol_rep, policy_checked: true, ok: false, error: "policy denied the planned changes; nothing was applied" }
+    }
+  }
+
+  if plan.creates + plan.updates + plan.moves + plan.drifts + plan.destroys > 0 {
+    _ = create_state_snapshot(store, stack_in.name, "pre-apply") catch 0
+  }
+
+  in_res := resolve_inputs(arena, stack_in, cli_vars, vars_file)
+  if !in_res.ok { return ApplyResult{ ok: false, error: in_res.error } }
+
+  // 0a. Execute declarative `moved` blocks atomically in state before reconciling resources!
+  empty_rs := ResourceState{}
+  for m in stack_in.moved {
+    has_from := true
+    _ = get_resource(arena, store, m.from_addr) catch {
+      has_from = false
+      break empty_rs
+    }
+    has_to := true
+    _ = get_resource(arena, store, m.to_addr) catch {
+      has_to = false
+      break empty_rs
+    }
+    if has_from && !has_to {
+      move_resource(arena, store, m.from_addr, m.to_addr) catch {
+        return ApplyResult{ plan: plan, ok: false, error: strings.format(arena, "failed to migrate moved resource '{}' -> '{}'", m.from_addr, m.to_addr) }
+      }
+    }
+  }
+
+  // 0b. Evaluate read-only `data` sources & expand `when`/`count`/`for_each`.
+  ds_res := evaluate_data_sources(arena, stack_in, in_res.inputs, store)
+  if !ds_res.ok { return ApplyResult{ plan: plan, ok: false, error: ds_res.error } }
+  exp_res := expand_stack_dynamic(arena, stack_in, in_res.inputs, ds_res.entries, store)
+  if !exp_res.ok { return ApplyResult{ plan: plan, ok: false, error: exp_res.error } }
+  stack := mem.push<StackSpec>(arena)
+  stack.* = exp_res.stack
+
+  graph := build_graph(arena, stack)
+  if !graph.ok { return ApplyResult{ plan: plan, ok: false, error: graph.error } }
+
+  all_states := list_resources(arena, store) catch []
+  tracked := split_by_stack(arena, all_states, stack_in.name, opts.allow_other_stacks).owned
+  live_outs := build_live_outputs_map(arena, store, tracked)
+  for de in ds_res.entries { array.push(&live_outs, de) }
+
+  created: usize = 0
+  updated: usize = 0
+  destroyed: usize = 0
+
+  // 1. Apply resources wave-by-wave (independent resources within a layer run in parallel)
+  for layer in graph.apply_layers {
+    tasks := array.make_borrowing<ApplyTask>(arena)
+    for addr in layer {
+      if opts.targets.len > 0 && !targeted(opts.targets, addr) { continue }
+      spec := find_resource_spec(stack, addr)
+      if spec == nil { continue }
+
+      eval_res := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, false, false)
+      if !eval_res.ok {
+        return ApplyResult{
+          plan: plan,
+          created: created,
+          updated: updated,
+          destroyed: destroyed,
+          ok: false,
+          error: strings.format(arena, "resource '{}': {}", addr, eval_res.error),
+        }
+      }
+      serr := check_resolved_props(arena, stack, spec, eval_res.value)
+      if serr.len == 0 { serr = check_prop_limits(arena, stack, spec, eval_res.value) }
+      if serr.len > 0 {
+        return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: serr }
+      }
+
+      prev := find_state(tracked, addr)
+      ignore := spec.lifecycle.ignore_changes
+      effective_val := eval_res.value
+      if prev != nil && ignore.len > 0 {
+        // Ignored keys keep their previous REAL values (the state snapshot may hold `<sensitive>`).
+        effective_val = apply_ignore_changes(arena, eval_res.value, prev_full_props(arena, store, prev), ignore)
+      }
+
+      // Redacted snapshot stored in SQLite when sensitive values were used so plaintext secrets stay out of state.
+      // It is the redacted form of exactly what is applied (`effective_val`), so later plans compare like with like.
+      // Ignored keys always come from the redacted previous snapshot, also when
+      // this run uses no sensitive value (the kept value may still hold one).
+      state_base := eval_res.value
+      if eval_res.has_sensitive {
+        masked := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, false, true)
+        if !masked.ok {
+          return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: strings.format(arena, "resource '{}': {}", addr, masked.error) }
+        }
+        state_base = masked.value
+      }
+      props_for_state_dcf := dcf.format_value(arena, redacted_view(arena, state_base, prev, ignore))
+      full_dcf := dcf.format_value(arena, effective_val)
+      // The encrypted full copy is kept whenever the snapshot differs from what is applied.
+      full_props_dcf: str = ""
+      if !bytes.equal(props_for_state_dcf, full_dcf) { full_props_dcf = full_dcf }
+      desired_hash := desired_props_hash(arena, provider_replace_rules(stack, spec.provider_name), spec, effective_val, prev)
+
+      need_create := prev == nil
+      need_update := false
+      need_replace := false
+      prev_pid: str = ""
+
+      if prev != nil {
+        prev_pid = prev.provider_id
+        if targeted(opts.replace, addr) {
+          need_replace = true
+        } else {
+          read_res := provider_read(arena, stack, prev, effective_val, applied_props_of(arena, store, prev))
+          if !read_res.ok {
+            return ApplyResult{
+              plan: plan,
+              created: created,
+              updated: updated,
+              destroyed: destroyed,
+              ok: false,
+              error: strings.format(arena, "resource '{}': provider read failed: {}", addr, read_res.error),
+            }
+          }
+          drift_hit := drift_counts(read_res.drifted, read_res.drifted_keys, ignore)
+          if !read_res.exists {
+            need_create = true
+          } else if drift_hit || !bytes.equal(prev.props_hash, desired_hash) || !bytes.equal(prev.kind, spec.kind) {
+            rkeys: []str
+            old_full := parse_stored_dcf(arena, prev_full_props(arena, store, prev))
+            if bytes.equal(prev.kind, spec.kind) {
+              rkeys = replacement_keys(arena, provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, effective_val, drift_hit, read_res.drifted_keys, ignore)
+            }
+            if rkeys.len > 0 {
+              rep_err := check_unplanned_replace(arena, &plan, stack_in.name, spec, addr, rkeys, old_full, opts)
+              if rep_err.len > 0 {
+                return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: rep_err }
+              }
+              need_replace = true
+            } else {
+              need_update = true
+            }
+          }
+        }
+      }
+
+      if need_create || need_update || need_replace {
+        array.push(&tasks, ApplyTask{
+          stack: stack,
+          spec: spec,
+          address: addr,
+          is_create: need_create,
+          is_replace: need_replace,
+          create_before_destroy: spec.lifecycle.create_before_destroy,
+          prev_state: state_for_delete(arena, store, prev),
+          prev_raw: prev,
+          prev_provider_id: prev_pid,
+          desired_props: effective_val,
+          props_for_state_dcf: props_for_state_dcf,
+          full_props_dcf: full_props_dcf,
+          desired_hash: desired_hash,
+          depends_on: deps_for_state(arena, &graph, addr),
+          worker_arena: mem.arena_alloc(0),
+          ready_lock: new_ready_lock(arena),
+        })
+      }
+    }
+
+    if tasks.items.len == 1 {
+      run_apply_task(&tasks.items[0])
+    } else if tasks.items.len > 1 {
+      threads := mem.push_array<*posix.Thread>(arena, tasks.items.len)
+      for i in 0..tasks.items.len {
+        sync.lock(tasks.items[i].ready_lock)
+        no_t: *posix.Thread = nil
+        th := posix.spawn<ApplyTask>(arena, run_apply_task, &tasks.items[i], thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+        threads[i] = th
+        sync.unlock(tasks.items[i].ready_lock)
+        if th == nil {
+          run_apply_task(&tasks.items[i])
+        }
+      }
+      for th in threads {
+        if th != nil {
+          posix.join(th) catch {}
+        }
+      }
+    }
+
+    // Commit completed layer results to SQLite & live outputs on main thread in one WAL transaction.
+    layer_err: str = ""
+    if tasks.items.len > 1 { store_begin(store) }
+    for i in 0..tasks.items.len {
+      t := &tasks.items[i]
+      sync.lock(t.ready_lock)
+      sync.unlock(t.ready_lock)
+      mem.arena_transfer(t.worker_arena)
+      if !t.res.ok {
+        if layer_err.len == 0 {
+          verb := "update"
+          if t.is_create { verb = "create" }
+          if t.is_replace { verb = "replace" }
+          layer_err = strings.format(arena, "{} '{}': {}", verb, t.address, t.res.error)
+        }
+        mem.arena_release(t.worker_arena)
+        continue
+      }
+      dep_err: str = ""
+      if t.deposed_err.len > 0 { dep_err = strings.clone(arena, t.deposed_err) }
+      pid_copy := strings.format(arena, "{}", t.res.provider_id)
+      // Persisted state gets ONLY non-ephemeral outputs (zero plaintext secrets in `.dam/state.db`).
+      outs_dcf := dcf.format_value(arena, t.res.outputs)
+      outs_copy := parse_stored_dcf(arena, outs_dcf)
+      eph_copy: *const dcf.Value = nil
+      eph_dcf := ephemeral_for_commit(arena, store, t.address, !t.is_create && !t.is_replace, t.res.ephemeral_outputs)
+      if eph_dcf.len > 0 { eph_copy = parse_stored_dcf(arena, eph_dcf) }
+      mem.arena_release(t.worker_arena)
+
+      // Record the old object before the new record overwrites its encrypted props.
+      deposed_at: str = ""
+      if dep_err.len > 0 && t.prev_raw != nil {
+        deposed_at = keep_deposed(arena, store, t, stack_in.name)
+      }
+
+      rec := ResourceState{
+        address: t.address,
+        kind: t.spec.kind,
+        provider: t.spec.provider_name,
+        provider_id: pid_copy,
+        props_dcf: t.props_for_state_dcf,
+        props_hash: t.desired_hash,
+        outputs_dcf: outs_dcf,
+        status: "ready",
+        updated_at: now_unix_secs(),
+        depends_on: t.depends_on,
+        stack: stack_in.name,
+      }
+      put_resource(store, &rec) catch {
+        if layer_err.len == 0 {
+          layer_err = strings.format(arena, "failed to save state for '{}'", t.address)
+        }
+        continue
+      }
+      if !save_internal_secret(arena, store, "ephemeral", t.address, eph_dcf) || !save_internal_secret(arena, store, "props", t.address, t.full_props_dcf) {
+        if layer_err.len == 0 {
+          layer_err = strings.format(arena, "failed to save encrypted secrets for '{}'", t.address)
+        }
+        continue
+      }
+      upsert_live_output_with_ephemeral(&live_outs, t.address, outs_copy, eph_copy)
+      if t.is_create {
+        created += 1
+      } else {
+        updated += 1
+      }
+      if dep_err.len > 0 && layer_err.len == 0 {
+        kept := "it could not be recorded in state; delete it by hand"
+        if deposed_at.len > 0 {
+          kept = strings.format(arena, "kept in state as '{}' so the next apply or `dam destroy` retries the delete", deposed_at)
+        }
+        layer_err = strings.format(
+          arena,
+          "replace '{}': created the new object '{}', but deleting the old one '{}' failed: {}; {}",
+          t.address,
+          pid_copy,
+          t.prev_raw.provider_id,
+          dep_err,
+          kept,
+        )
+      }
+    }
+    if tasks.items.len > 1 { store_commit(store) }
+    if layer_err.len > 0 {
+      return ApplyResult{
+        plan: plan,
+        created: created,
+        updated: updated,
+        destroyed: destroyed,
+        ok: false,
+        error: layer_err,
+      }
+    }
+  }
+
+  // Decided before the pass below claims this stack's legacy rows.
+  ambiguous := ambiguous_legacy_rows(store, stack_in.name, opts)
+  // Keep every declared resource's dependency edges and owning stack current,
+  // including ones this run left unchanged (state from older releases has neither).
+  store_begin(store)
+  for addr in graph.apply_order {
+    if opts.targets.len > 0 && !targeted(opts.targets, addr) { continue }
+    if find_state(tracked, addr) == nil { continue }
+    set_resource_meta(store, addr, deps_for_state(arena, &graph, addr), stack_in.name) catch {}
+  }
+  store_commit(store)
+
+  // 2. Destroy orphaned resources no longer declared in stack (with --target,
+  // only targeted ones and the orphans that depend on them), dependents before
+  // what they depend on (edges recorded in state).
+  osel := select_orphans(arena, stack, tracked, ambiguous, opts)
+  if osel.error.len > 0 { return ApplyResult{ plan: plan, created: created, updated: updated, ok: false, error: osel.error } }
+  no_edges: []GraphEdge
+  for layer in destroy_layers_for(arena, osel.items, no_edges) {
+    for oi in layer {
+      st := &osel.items[oi]
+      del := provider_delete(arena, stack, state_for_delete(arena, store, st))
+      if !del.ok {
+        return ApplyResult{
+          plan: plan,
+          created: created,
+          updated: updated,
+          destroyed: destroyed,
+          ok: false,
+          error: strings.format(arena, "destroy orphan '{}': {}", st.address, del.error),
+        }
+      }
+      delete_resource(store, st.address) catch {}
+      destroyed += 1
+    }
+  }
+
+  // 3. Evaluate & persist this stack's outputs (other stacks sharing the file keep theirs).
+  clear_outputs(store, stack_in.name, !ambiguous) catch {}
+  for out in stack.outputs {
+    // An output naming a resource that `when`/`count`/`for_each` switched off
+    // is absent: recorded with an empty value, which `dam output` reports as
+    // absent and `dam output --dcf` leaves out (DCF has no null).
+    if value_refs_switched_off(arena, stack, out.value) {
+      _ = put_output(store, stack_in.name, out.name, AbsentOutputValue, false) catch {}
+      continue
+    }
+    ev := eval_value(arena, out.value, in_res.inputs, live_outs.items, store, false, false)
+    if !ev.ok {
+      return ApplyResult{ ok: false, error: strings.format(arena, "output '{}': {}", out.name, ev.error) }
+    }
+    val_for_store := ev.value
+    if ev.has_sensitive {
+      val_for_store = make_string_val(arena, "<sensitive>")
+    }
+    // Format scalar/table value cleanly via a temporary root key
+    tmp := make_table_val(arena)
+    table_add(tmp, out.name, clone_dcf_node(arena, val_for_store))
+    formatted := trim_ascii(dcf.format_value(arena, tmp))
+    put_output(store, stack_in.name, out.name, formatted, ev.has_sensitive) catch {}
+  }
+
+  summary := strings.format(arena, "created={}, updated={}, destroyed={}", created, updated, destroyed)
+  run_id := record_run(store, stack.name, "apply", summary) catch 0
+
+  return ApplyResult{
+    plan: plan,
+    created: created,
+    updated: updated,
+    destroyed: destroyed,
+    run_id: run_id,
+    policy: pol_rep,
+    policy_checked: pol_checked,
+    ok: true,
+  }
+}

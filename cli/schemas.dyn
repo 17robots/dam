@@ -1,0 +1,419 @@
+// DCF schemas for `dcf check` and `dcf lsp`: `dam schemas`, the per-run install
+// with provider schemas discovered on PATH, `dam tf-schema`, and `dam init`.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use "std/time"
+use core "../core"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
+  empty_e: []u8
+  xdg := process.environment(arena, "XDG_CONFIG_HOME") catch empty_e
+  reg_dir: str = ""
+  if xdg.len > 0 {
+    reg_dir = strings.format(arena, "{}/dcf", xdg)
+  } else {
+    home := process.environment(arena, "HOME") catch empty_e
+    if home.len == 0 { return }
+    reg_dir = strings.format(arena, "{}/.config/dcf", home)
+  }
+  fs.make_directory_all(reg_dir) catch {}
+  reg := strings.format(arena, "{}/prefixes.dcf", reg_dir)
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "// Schema prefixes for dcf check & dcf lsp (usage: //@schema $<name>/<schema>)\n")
+  wrote := false
+  if fs.exists(reg) {
+    src := fs.read_all(arena, reg, 256 * mem.KiB) catch empty_e
+    if src.len > 0 {
+      problem: dcf.Problem
+      _ = problem
+      tree := dcf.parse_tree(arena, src, &problem) catch nil
+      if tree != nil && dcf.kind(tree) == .Table {
+        m := tree.first
+        for m != nil {
+          if dcf.kind(m) == .String && m.key.len > 0 {
+            if bytes.equal(m.key, prefix_name) {
+              strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
+              wrote = true
+            } else {
+              strings.push(&b, strings.format(arena, "{} = \"{}\"\n", m.key, m.text))
+            }
+          }
+          m = m.next
+        }
+      }
+    }
+  }
+  if !wrote {
+    strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
+  }
+  fs.write_all(reg, strings.bytes(&b)) catch {}
+}
+
+fn dam_schemas_dir(arena: *mem.Arena) str {
+  empty_h: []u8
+  home := process.environment(arena, "HOME") catch empty_h
+  if home.len > 0 { return strings.format(arena, "{}/.dam/schemas", home) }
+  return ".dam/schemas"
+}
+
+fn ensure_dam_schemas(arena: *mem.Arena) {
+  dir := dam_schemas_dir(arena)
+  stamp := strings.format(arena, "{}/.version", dir)
+  empty_b: []u8
+  cur := fs.read_all(arena, stamp, 64) catch empty_b
+  if bytes.equal(cur, core.dam_version()) { return }
+  _ = install_dam_schemas(arena)
+}
+
+struct SchemaInstallInfo {
+  schema_ref: str,
+  provider_count: usize,
+  type_count: usize,
+  discovered: []str,
+}
+
+fn trim_ws(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+fn is_ident_char(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn str_list_contains(list: []const str, target: str) bool {
+  for item in list {
+    if bytes.equal(item, target) { return true }
+  }
+  return false
+}
+
+fn validate_provider_schema_file(arena: *mem.Arena, dir: str, prov: str, src: str) bool {
+  // Build a tiny synthetic schema importing this provider + GenericResource to ensure
+  // a malformed third-party plugin can never break ~/.dam/schemas/resource.schema.dcf.
+  names := array.make_in<str>(arena)
+  core.extract_resource_type_names(arena, src, &names)
+  if names.items.len == 0 { return false }
+  syn := strings.Builder{ arena: arena }
+  strings.push(&syn, strings.format(arena, "use ./providers/{}.schema.dcf\n", prov))
+  strings.push(&syn, "type GenericResource = {\n  use ./resource_meta.schema.dcf\n  kind: string min 1\n  ...: any\n}\n")
+  strings.push(&syn, "type TestUnion = ")
+  for n in names.items {
+    strings.push(&syn, n)
+    strings.push(&syn, " | ")
+  }
+  strings.push(&syn, "GenericResource\nresources: map { TestUnion }\n")
+  loader := dcf.SchemaLoader{ load: cli_schema_fs_loader, user: nil }
+  prob: dcf.Problem
+  _ = prob
+  base := strings.format(arena, "{}/_check.schema.dcf", dir)
+  _ = dcf.schema_with_loader(arena, strings.bytes(&syn), base, &loader, &prob) catch {
+    return false
+  }
+  return true
+}
+
+fn cli_schema_fs_loader(arena: *mem.Arena, _user: rawptr, base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
+  resolved: str = import_path
+  if !bytes.starts_with(import_path, "/") {
+    // Strip filename from base_path
+    slash: usize = 0
+    found_sl := false
+    for i in 0..base_path.len {
+      if base_path[i] == '/' {
+        slash = i
+        found_sl = true
+      }
+    }
+    dir: str = "."
+    if found_sl {
+      if slash == 0 { dir = "/" } else { dir = base_path[..slash] }
+    }
+    rel := import_path
+    for bytes.starts_with(rel, "./") || bytes.starts_with(rel, "../") {
+      if bytes.starts_with(rel, "./") {
+        rel = rel[2..]
+      } else {
+        rel = rel[3..]
+        psl: usize = 0
+        pf := false
+        for i in 0..dir.len {
+          if dir[i] == '/' {
+            psl = i
+            pf = true
+          }
+        }
+        if pf {
+          if psl == 0 { dir = "/" } else { dir = dir[..psl] }
+        }
+      }
+    }
+    resolved = strings.format(arena, "{}/{}", dir, rel)
+  }
+  data := fs.read_all(arena, resolved, 4 * mem.MiB) catch {
+    return dcf.SchemaLoadResult{ ok: false, resolved_path: resolved, error_message: "cannot read schema" }
+  }
+  return dcf.SchemaLoadResult{ ok: true, source: data, resolved_path: resolved }
+}
+
+fn discover_path_provider_schemas(arena: *mem.Arena, pdir: str) []str {
+  discovered := array.make_in<str>(arena)
+  seen := array.make_in<str>(arena)
+  scan_dirs := array.make_in<str>(arena)
+
+  if fs.exists("build") { array.push(&scan_dirs, "build") }
+  empty_p: []u8
+  path_env := process.environment(arena, "PATH") catch empty_p
+  pstart: usize = 0
+  for pstart < path_env.len {
+    colon := pstart
+    for colon < path_env.len && path_env[colon] != ':' { colon += 1 }
+    d := path_env[pstart..colon]
+    if d.len > 0 && !str_list_contains(scan_dirs.items, d) {
+      array.push(&scan_dirs, d)
+    }
+    if colon >= path_env.len { break }
+    pstart = colon + 1
+  }
+
+  for sdir in scan_dirs.items {
+    entries := fs.list(arena, sdir) catch { continue }
+    for ent in entries {
+      if !bytes.starts_with(ent.name, "dam-provider-") { continue }
+      prov := ent.name[13..]
+      if bytes.ends_with(prov, ".exe") { prov = prov[..prov.len - 4] }
+      if prov.len == 0 || str_list_contains(seen.items, prov) { continue }
+      array.push(&seen, prov)
+      full_bin := strings.format(arena, "{}/{}", sdir, ent.name)
+      argv: [2][]const u8 = [full_bin, "--schema"]
+      cap := process.capture(
+        arena,
+        full_bin,
+        argv[..],
+        process.Options{ group: true },
+        process.CaptureOptions{ timeout: 2 * time.Second, output_limit: 512 * 1024, error_limit: 16 * 1024 },
+      ) catch { continue }
+      if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 { continue }
+      raw := trim_ws(cap.output)
+      out_path := strings.format(arena, "{}/{}.schema.dcf", pdir, prov)
+      if raw.len == 0 || !bytes.contains(raw, "type ") || !bytes.contains(raw, "kind:") {
+        // The plugin publishes no schema (any more): drop one an older version wrote.
+        if fs.exists(out_path) {
+          fs.remove(out_path) catch {}
+        }
+        continue
+      }
+      norm := core.normalize_provider_schema(arena, raw)
+      fs.write_all(out_path, norm) catch { continue }
+      array.push(&discovered, prov)
+    }
+  }
+  return discovered.items
+}
+
+fn assemble_resource_schema(arena: *mem.Arena, dir: str, pdir: str) SchemaInstallInfo {
+  prov_names := array.make_in<str>(arena)
+  type_names := array.make_in<str>(arena)
+
+  // Always start with deterministic order for built-in shipped providers, then any extra discovered ones.
+  builtins: [10]str = ["aws", "gcp", "cloudflare", "podman", "ssh", "draw", "desk", "dial", "door", "do"]
+  for b in builtins {
+    pfile := strings.format(arena, "{}/{}.schema.dcf", pdir, b)
+    empty_s: []u8
+    src := fs.read_all(arena, pfile, 4 * mem.MiB) catch empty_s
+    if src.len > 0 && validate_provider_schema_file(arena, dir, b, src) {
+      array.push(&prov_names, b)
+      core.extract_resource_type_names(arena, src, &type_names)
+    }
+  }
+
+  entries := fs.list(arena, pdir) catch {
+    return SchemaInstallInfo{ schema_ref: "$dam/stack", provider_count: prov_names.items.len, type_count: type_names.items.len + 4 }
+  }
+  for ent in entries {
+    if !bytes.ends_with(ent.name, ".schema.dcf") { continue }
+    pname := ent.name[..ent.name.len - 11]
+    if pname.len == 0 || str_list_contains(prov_names.items, pname) { continue }
+    pfile := strings.format(arena, "{}/{}", pdir, ent.name)
+    empty_s: []u8
+    src := fs.read_all(arena, pfile, 4 * mem.MiB) catch empty_s
+    if src.len == 0 { continue }
+    if !validate_provider_schema_file(arena, dir, pname, src) {
+      console.eprintln("warning: skipping invalid provider schema '{}'", pfile)
+      continue
+    }
+    array.push(&prov_names, pname)
+    core.extract_resource_type_names(arena, src, &type_names)
+  }
+
+  out := strings.Builder{ arena: arena }
+  strings.push(&out, "// Generated by `dam schemas` — discriminated union of built-in + discovered provider resources.\n\n")
+  for p in prov_names.items {
+    strings.push(&out, strings.format(arena, "use ./providers/{}.schema.dcf\n", p))
+  }
+  strings.push(&out, "\ntype LocalDir = {\n  use ./resource_meta.schema.dcf\n  /// Local filesystem directory managed by dam.\n  kind: \"local.dir\"\n  /// Directory path (relative to stack directory or absolute).\n  path?: string min 1\n}\n\n")
+  strings.push(&out, "type LocalFile = {\n  use ./resource_meta.schema.dcf\n  /// Local filesystem file managed by dam.\n  kind: \"local.file\"\n  /// File path (relative to stack directory or absolute).\n  path?: string min 1\n  /// File text contents.\n  content?: string\n  /// Optional octal file permissions mode (e.g. \"0644\").\n  mode?: string min 1\n}\n\n")
+  strings.push(&out, "type LocalTemplateDcf = {\n  use ./resource_meta.schema.dcf\n  /// Rendered canonical `.dcf` file written from structured `data` (e.g. for `desk` to `use`).\n  kind: \"local.template_dcf\"\n  /// Destination `.dcf` file path.\n  path?: string min 1\n  /// Structured DCF table rendered into the target file.\n  data?: map { any } | string min 1\n}\n\n")
+  strings.push(&out, "type LocalExec = {\n  use ./resource_meta.schema.dcf\n  /// Local shell command resource managed by dam.\n  kind: \"local.exec\"\n  /// Command argv list or shell string run on create/update.\n  create_cmd?: [string min 1] | string min 1\n  /// Optional command argv list or shell string run on read/refresh.\n  read_cmd?: [string min 1] | string min 1\n  /// Optional command argv list or shell string run on destroy.\n  destroy_cmd?: [string min 1] | string min 1\n  /// Optional working directory for command execution.\n  workdir?: string min 1\n}\n\n")
+  strings.push(&out, "type GenericResource = {\n  use ./resource_meta.schema.dcf\n  /// Provider-qualified resource kind (e.g. custom.widget, local.file, aws.vpc).\n  kind: string min 1 max 128\n  /// Flat resource properties forwarded directly to the provider (merged with `props` if both are present).\n  ...: any\n}\n\n")
+  strings.push(&out, "type ResourceDecl = LocalDir | LocalFile | LocalTemplateDcf | LocalExec")
+  for t in type_names.items {
+    strings.push(&out, " | ")
+    strings.push(&out, t)
+  }
+  strings.push(&out, " | GenericResource\n")
+
+  fs.write_all(strings.format(arena, "{}/resource.schema.dcf", dir), strings.bytes(&out)) catch {}
+  return SchemaInstallInfo{
+    schema_ref: "$dam/stack",
+    provider_count: prov_names.items.len + 1,
+    type_count: type_names.items.len + 4,
+  }
+}
+
+fn install_dam_schemas_with_discovery(arena: *mem.Arena, scan_path: bool) SchemaInstallInfo {
+  dir := dam_schemas_dir(arena)
+  fs.make_directory_all(dir) catch {}
+  fs.write_all(strings.format(arena, "{}/input.schema.dcf", dir), schemas.InputSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/provider.schema.dcf", dir), schemas.ProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/resource_meta.schema.dcf", dir), schemas.ResourceMetaSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/stack.schema.dcf", dir), schemas.StackSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/policy.schema.dcf", dir), schemas.PolicySchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/prices.schema.dcf", dir), schemas.PricesSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/approved.schema.dcf", dir), schemas.ApprovedSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/project.schema.dcf", dir), schemas.ProjectSchemaSrc) catch {}
+  pdir := strings.format(arena, "{}/providers", dir)
+  fs.make_directory_all(pdir) catch {}
+  fs.write_all(strings.format(arena, "{}/aws.schema.dcf", pdir), schemas.AwsProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/gcp.schema.dcf", pdir), schemas.GcpProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/cloudflare.schema.dcf", pdir), schemas.CloudflareProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/podman.schema.dcf", pdir), schemas.PodmanProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/ssh.schema.dcf", pdir), schemas.SshProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/draw.schema.dcf", pdir), schemas.DrawProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/desk.schema.dcf", pdir), schemas.DeskProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/dial.schema.dcf", pdir), schemas.DialProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/door.schema.dcf", pdir), schemas.DoorProviderSchemaSrc) catch {}
+  fs.write_all(strings.format(arena, "{}/do.schema.dcf", pdir), schemas.DigitalOceanProviderSchemaSrc) catch {}
+
+  var_disc: []str
+  if scan_path {
+    var_disc = discover_path_provider_schemas(arena, pdir)
+  }
+  info := assemble_resource_schema(arena, dir, pdir)
+  info.discovered = var_disc
+  fs.write_all(strings.format(arena, "{}/.version", dir), core.dam_version()) catch {}
+  register_dcf_prefix(arena, "dam", dir)
+  return info
+}
+
+fn install_dam_schemas(arena: *mem.Arena) str {
+  info := install_dam_schemas_with_discovery(arena, false)
+  return info.schema_ref
+}
+
+fn cmd_tf_schema(arena: *mem.Arena, args: [][]const u8) i32 {
+  from_json := find_flag(args, "--from-json", "")
+  prov_src := first_positional(args)
+  if from_json.len == 0 && prov_src.len == 0 {
+    console.eprintln("usage: dam tf-schema <provider_source> [--version V] [--from-json FILE] [--out FILE]")
+    return 2
+  }
+  res := core.TfSchemaCompileResult{}
+  if from_json.len > 0 {
+    raw := fs.read_all(arena, from_json, 32 * mem.MiB) catch {
+      console.eprintln("error: cannot read '{}'", from_json)
+      return 1
+    }
+    res = core.compile_tf_provider_schema_json(arena, raw, prov_src)
+  } else {
+    ver := find_flag(args, "--version", "")
+    res = core.fetch_tf_provider_schema(arena, prov_src, ver)
+  }
+  if !res.ok {
+    console.eprintln("tf-schema error: {}", res.error)
+    return 1
+  }
+  out_path := find_flag(args, "--out", "")
+  if out_path.len > 0 {
+    fs.write_all(out_path, res.dcf_schema) catch {
+      console.eprintln("error: failed to write '{}'", out_path)
+      return 1
+    }
+    console.println("generated DCF schema '{}' ({} Terraform resource type(s))", out_path, res.resource_count)
+    return 0
+  }
+  // Install directly into ~/.dam/schemas/providers/tf_<slug>.schema.dcf and rebuild $dam/stack union!
+  dir := dam_schemas_dir(arena)
+  pdir := strings.format(arena, "{}/providers", dir)
+  fs.make_directory_all(pdir) catch {}
+  dest := strings.format(arena, "{}/tf_{}.schema.dcf", pdir, res.provider_slug)
+  fs.write_all(dest, res.dcf_schema) catch {
+    console.eprintln("error: failed to install schema '{}'", dest)
+    return 1
+  }
+  info := install_dam_schemas_with_discovery(arena, false)
+  console.println(
+    "installed Terraform provider schema -> {} ({} resource type(s); $dam/stack now covers {} typed resource kinds)",
+    dest,
+    res.resource_count,
+    info.type_count,
+  )
+  return 0
+}
+
+fn cmd_schemas(arena: *mem.Arena, _args: [][]const u8) i32 {
+  info := install_dam_schemas_with_discovery(arena, true)
+  console.println(
+    "installed DCF schemas for dcf lsp -> {} ({} providers, {} typed resource kinds + GenericResource fallback)",
+    info.schema_ref,
+    info.provider_count,
+    info.type_count,
+  )
+  if info.discovered.len > 0 {
+    b := strings.Builder{ arena: arena }
+    for i in 0..info.discovered.len {
+      if i > 0 { strings.push(&b, ", ") }
+      strings.push(&b, info.discovered[i])
+    }
+    console.println("discovered provider schemas on PATH: {}", strings.bytes(&b))
+  }
+  console.println("add at top of infra.dcf: //@schema {}", info.schema_ref)
+  return 0
+}
+
+fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
+  out_path := first_positional(args)
+  if out_path.len == 0 { out_path = "infra.dcf" }
+  if fs.exists(out_path) {
+    console.eprintln("error: '{}' already exists", out_path)
+    return 1
+  }
+  schema_path := install_dam_schemas(arena)
+  cloud := find_flag(args, "--cloud", "podman")
+  body: str = ""
+  if bytes.equal(cloud, "aws") {
+    body = "// Starter AWS dam stack (dam-provider-aws is auto-discovered on PATH)\nname = aws-infra\n\ninputs {\n  region = us-east-1\n  ami = ami-0c55b159cbfafe1f0\n}\n\nresources {\n  uploads {\n    kind = aws.s3_bucket\n    bucket = \"my-desk-uploads\"\n    region = \"${input.region}\"\n  }\n  control_plane {\n    kind = aws.ec2_instance\n    name = \"desk-cp\"\n    ami = \"${input.ami}\"\n    instance_type = \"t3.small\"\n    region = \"${input.region}\"\n  }\n}\n\noutputs {\n  bucket = \"${ref.uploads.bucket}\"\n  cp_ip = \"${ref.control_plane.ip}\"\n}\n"
+  } else if bytes.equal(cloud, "gcp") {
+    body = "// Starter GCP dam stack (dam-provider-gcp is auto-discovered on PATH)\nname = gcp-infra\n\ninputs {\n  project { type = string }\n  zone = us-central1-a\n}\n\nresources {\n  uploads {\n    kind = gcp.storage_bucket\n    project = \"${input.project}\"\n    bucket = \"my-desk-uploads\"\n  }\n  control_plane {\n    kind = gcp.compute_instance\n    project = \"${input.project}\"\n    zone = \"${input.zone}\"\n    name = \"desk-cp\"\n    machine_type = \"e2-small\"\n  }\n}\n\noutputs {\n  bucket = \"${ref.uploads.bucket}\"\n  cp_name = \"${ref.control_plane.name}\"\n}\n"
+  } else {
+    body = "// Starter Podman dam stack (dam-provider-podman is auto-discovered on PATH)\nname = local-infra\n\ninputs {\n  release = v1\n}\n\nresources {\n  app_net {\n    kind = podman.network\n    name = \"myapp_net\"\n  }\n  app_vol {\n    kind = podman.volume\n    name = \"myapp_vol\"\n  }\n  desk_env {\n    kind = local.template_dcf\n    path = \"./generated/app_env.dcf\"\n    data {\n      RELEASE = \"${input.release}\"\n      VOL_NAME = \"${ref.app_vol.name}\"\n    }\n  }\n}\n\noutputs {\n  network = \"${ref.app_net.name}\"\n  volume = \"${ref.app_vol.name}\"\n}\n"
+  }
+  content := strings.format(arena, "//@schema {}\n{}", schema_path, body)
+  fs.write_all(out_path, content) catch {
+    console.eprintln("error: failed to write '{}'", out_path)
+    return 1
+  }
+  console.println("created '{}' (cloud={}, schemas installed for dcf lsp; run: dam validate {} && dam plan {})", out_path, cloud, out_path, out_path)
+  return 0
+}

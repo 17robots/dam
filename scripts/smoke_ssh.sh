@@ -5,7 +5,7 @@
 #   0. the dial/door/desk providers answer a remote delete with 400 for invalid props and
 #      502 for an unreachable host, never "deleted";
 #   1. dial.server as root: install from the GitHub release (checksum verified), systemd
-#      unit, health from the host, idempotent plan, version pin -> drift -> downgrade, the
+#      unit, health from the host, idempotent plan, version pin -> update -> downgrade, the
 #      root token never in the unit or `systemctl show` (env and flag mode),
 #      a stopped service -> drift -> restart, destroy removes the unit;
 #   2. the same as a non-root `deploy` user with passwordless sudo, plus door.server and a
@@ -138,7 +138,9 @@ older=$(curl -fsSL "https://api.github.com/repos/17robots/dial/releases?per_page
   python3 -c 'import json,sys; t=[r["tag_name"].lstrip("v") for r in json.load(sys.stdin)]; print(t[1])')
 stack root "version = \"$older\"
     root_token = \"smoke-root-token\""
-plan_tail | grep "1 drift" >/dev/null || fail "version pin did not show drift"
+# A new pin changes the stack's props, so it plans as an update (drift is judged
+# against the props last applied).
+plan_tail | grep "1 update" >/dev/null || fail "version pin did not plan an update: $(plan_tail)"
 dam apply ./infra.dcf | tail -1
 on_host '/usr/local/bin/dial version' | grep " $older" >/dev/null || fail "remote dial was not changed to $older"
 no_token_in_unit "pinned $older"

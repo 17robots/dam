@@ -1,0 +1,157 @@
+// `dam test [PATH...] [--filter TEXT] [--var k=v] [--vars-file f.dcf] [--json]`:
+// runs `*.test.dcf` files (core/testrun.dyn, docs/testing.md).
+
+use "core/bytes"
+use "core/sort"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use core "../core"
+
+const TestFileSuffix: str = ".test.dcf"
+
+fn dt_path_less(a: str, b: str) bool {
+  n := a.len
+  if b.len < n { n = b.len }
+  for i in 0..n {
+    if a[i] != b[i] { return a[i] < b[i] }
+  }
+  return a.len < b.len
+}
+
+// The `*.test.dcf` files directly in `dir`, sorted.
+fn dt_files_in(arena: *mem.Arena, dir: str, out: *array.Array<str>) {
+  entries := fs.list(arena, dir) catch { return }
+  found := array.make_borrowing<str>(arena)
+  for ent in entries {
+    if !bytes.ends_with(ent.name, TestFileSuffix) || ent.name.len == TestFileSuffix.len { continue }
+    path := strings.format(arena, "{}/{}", dir, ent.name)
+    if bytes.equal(dir, ".") { path = strings.clone(arena, ent.name) }
+    md := fs.metadata(path) catch { continue }
+    if !fs.is_file(md) { continue }
+    array.push(&found, path)
+  }
+  sort.sort_by(found.items, dt_path_less)
+  for p in found.items { array.push(out, p) }
+}
+
+// A file is itself; a directory gives its `*.test.dcf` files and those of its `tests/`.
+fn collect_test_files(arena: *mem.Arena, paths: []const str, out: *array.Array<str>) str {
+  for p in paths {
+    md := fs.metadata(p) catch { return strings.format(arena, "no such file or directory: {}", p) }
+    if fs.is_directory(md) {
+      dt_files_in(arena, p, out)
+      sub: str = strings.format(arena, "{}/tests", p)
+      if bytes.equal(p, ".") { sub = "tests" }
+      dt_files_in(arena, sub, out)
+    } else {
+      array.push(out, p)
+    }
+  }
+  return ""
+}
+
+fn print_test_json(arena: *mem.Arena, results: []const core.TestFileResult, passed: usize, failed: usize) {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, strings.format(arena, "{{\"ok\":{},\"passed\":{},\"failed\":{},\"files\":[", failed == 0, passed, failed))
+  for i in 0..results.len {
+    f := &results[i]
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, strings.format(arena, "{{\"path\":{},\"stack\":{},\"ok\":{},\"error\":{},\"runs\":[", json.write_string(arena, f.path), json.write_string(arena, f.stack), f.ok, json.write_string(arena, f.error)))
+    for j in 0..f.runs.len {
+      r := &f.runs[j]
+      if j > 0 { strings.push(&b, ",") }
+      strings.push(&b, strings.format(arena, "{{\"name\":{},\"command\":{},\"ok\":{},\"failures\":[", json.write_string(arena, r.name), json.write_string(arena, r.command), r.ok))
+      for k in 0..r.failures.len {
+        if k > 0 { strings.push(&b, ",") }
+        strings.push(&b, json.write_string(arena, r.failures[k]))
+      }
+      strings.push(&b, "]}")
+    }
+    strings.push(&b, "]}")
+  }
+  strings.push(&b, "]}")
+  console.println("{}", strings.bytes(&b))
+}
+
+fn cmd_test(arena: *mem.Arena, args: [][]const u8) i32 {
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    console.println("usage: dam test [PATH...] [--filter TEXT] [--var k=v] [--vars-file f.dcf] [--json]")
+    console.println("  PATH: a *.test.dcf file, or a directory (its *.test.dcf files and those in its tests/); default .")
+    return 0
+  }
+  paths := all_positionals(arena, args)
+  if paths.len == 0 {
+    dl := array.make_in<str>(arena)
+    array.push(&dl, ".")
+    paths = dl.items
+  }
+  files := array.make_borrowing<str>(arena)
+  cerr := collect_test_files(arena, paths, &files)
+  if cerr.len > 0 {
+    console.eprintln("error: {}", cerr)
+    return 1
+  }
+  filter := find_flag(args, "--filter", "")
+  selected := array.make_borrowing<str>(arena)
+  for f in files.items {
+    if filter.len == 0 || bytes.contains(f, filter) { array.push(&selected, f) }
+  }
+  if selected.items.len == 0 {
+    console.eprintln("error: no *.test.dcf files found (looked in {} and its tests/)", paths[0])
+    return 1
+  }
+
+  vars_ok := true
+  vars_file := load_optional_vars_file(arena, args, &vars_ok)
+  if !vars_ok { return 1 }
+  opts := core.TestOptions{ cli_vars: collect_cli_vars(arena, args), vars_file: vars_file }
+  as_json := has_flag(args, "--json")
+
+  results := array.make_borrowing<core.TestFileResult>(arena)
+  passed: usize = 0
+  failed: usize = 0
+  for path in selected.items {
+    r := core.run_test_file(arena, path, &opts)
+    for run in r.runs {
+      if run.ok {
+        passed += 1
+      } else {
+        failed += 1
+      }
+    }
+    if r.error.len > 0 && r.runs.len == 0 { failed += 1 }
+    array.push(&results, r)
+    if as_json { continue }
+    console.println("{}", path)
+    for run in r.runs {
+      status := "PASS"
+      if !run.ok { status = "FAIL" }
+      console.println("  {} {} ({})", status, run.name, run.command)
+      for msg in run.failures {
+        console.println("       {}", msg)
+      }
+    }
+    if r.error.len > 0 { console.println("  ERROR {}", r.error) }
+  }
+  any_error := false
+  for r in results.items {
+    if !r.ok { any_error = true }
+  }
+  if as_json {
+    print_test_json(arena, results.items, passed, failed)
+  } else {
+    console.println("")
+    console.println("{} passed, {} failed ({} file{})", passed, failed, selected.items.len, plural_s(selected.items.len))
+  }
+  if failed > 0 || any_error { return 1 }
+  return 0
+}
+
+fn plural_s(n: usize) str {
+  if n == 1 { return "" }
+  return "s"
+}

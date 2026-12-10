@@ -1,0 +1,181 @@
+// `dam test`: test files, mocked providers and overrides, and a run of a
+// whole file against a throwaway state (testrun.dyn, testmock.dyn).
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+fn tr_parse(arena: *mem.Arena, src: str) TestParseResult {
+  problem: dcf.Problem
+  _ = problem
+  root := dcf.parse_tree(arena, src, &problem) catch {
+    testing.expect(false, strings.format(arena, "test source parses: {}", dcf.describe(arena, &problem)))
+    return TestParseResult{}
+  }
+  return parse_test_value(arena, root, "dir/tests/a.test.dcf")
+}
+
+fn tr_parse_error(arena: *mem.Arena, src: str, want: str) {
+  r := tr_parse(arena, src)
+  testing.expect(!r.ok, strings.format(arena, "'{}' is refused", src))
+  testing.expect(bytes.contains(r.error, want), strings.format(arena, "error '{}' names '{}'", r.error, want))
+}
+
+const TrFile: str = "stack = ../stack.dcf\nvars { env = dev }\nmock_providers { aws { defaults { vpc { vpc_id = vpc-1 } } } }\noverride_data { ami { outputs { id = ami-1 } } }\nruns {\n  first {\n    command = plan\n    assert = [\n      { value = \"${plan.vpc.action}\", condition { in = [create] }, message = created },\n      { value = \"${output.id}\", condition { regex = \"vpc-.*\" } },\n    ]\n  }\n  second {\n    vars { env = prod }\n    override_resource { \"web[0]\" { outputs { ip = x } } }\n    assert { value = \"${ref.web[0].ip}\", condition { not { in = [y] } } }\n  }\n  third { command = plan, expect_error = \"must be (dev|prod)\" }\n}\n"
+
+fn test_test_file_parses_runs_in_order() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  r := tr_parse(arena, TrFile)
+  testing.expect(r.ok, r.error)
+  f := &r.file
+  testing.expect(bytes.equal(f.stack_path, "dir/tests/../stack.dcf"), f.stack_path)
+  testing.expect(f.providers.len == 1 && bytes.equal(f.providers[0].name, "aws") && f.providers[0].defaults != nil, "aws is mocked with defaults")
+  testing.expect(f.data.len == 1 && bytes.equal(f.data[0].address, "ami"), "ami is overridden")
+  testing.expect(f.runs.len == 3, "three runs")
+  testing.expect(bytes.equal(f.runs[0].name, "first") && bytes.equal(f.runs[0].command, "plan"), "first plans")
+  testing.expect(f.runs[0].asserts.len == 2 && bytes.equal(f.runs[0].asserts[0].message, "created"), "a list of assertions")
+  testing.expect(bytes.equal(f.runs[1].command, "apply"), "apply is the default")
+  testing.expect(f.runs[1].asserts.len == 1 && f.runs[1].resources.len == 1, "one assertion block, one run-level override")
+  testing.expect(bytes.equal(f.runs[1].resources[0].address, "web[0]"), "the override names an instance")
+  testing.expect(bytes.equal(f.runs[2].expect_error, "must be (dev|prod)"), "expect_error")
+
+  list := tr_parse(arena, "stack = s.dcf\nmock_providers = [aws, tf]\nruns { a {} }\n")
+  testing.expect(list.ok && list.file.providers.len == 2 && list.file.providers[1].defaults == nil, list.error)
+  testing.expect(bytes.equal(list.file.stack_path, "dir/tests/s.dcf"), list.file.stack_path)
+}
+
+fn test_test_file_errors_name_the_problem() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tr_parse_error(arena, "runs { a {} }\n", "`stack` is required")
+  tr_parse_error(arena, "stack = s.dcf\n", "`runs` is required")
+  tr_parse_error(arena, "stack = s.dcf\nrun { a {} }\n", "unknown key 'run'")
+  tr_parse_error(arena, "stack = s.dcf\nruns { a { comand = plan } }\n", "run 'a': unknown key 'comand'")
+  tr_parse_error(arena, "stack = s.dcf\nruns { a { command = destroy } }\n", "`command` must be plan or apply")
+  tr_parse_error(arena, "stack = s.dcf\nruns { a { assert { condition { regex = x } } } }\n", "`value` must be a string")
+  tr_parse_error(arena, "stack = s.dcf\nruns { a { assert { value = x } } }\n", "`condition` is required")
+  tr_parse_error(arena, "stack = s.dcf\nruns { a { assert { value = x, condition { regx = y } } } }\n", "unknown predicate 'regx'")
+  tr_parse_error(arena, "stack = s.dcf\nruns { a { assert { value = x, condition { in = [\"${ref.a.b}\"] } } } }\n", "operands may only reference")
+  tr_parse_error(arena, "stack = s.dcf\nruns { a { expect_error = \"(\" } }\n", "cannot compile")
+  tr_parse_error(arena, "stack = s.dcf\noverride_resource { web { ip = x } }\nruns { a {} }\n", "unknown key 'ip' (expected outputs)")
+  tr_parse_error(arena, "stack = s.dcf\nmock_providers { aws { defaults = [] } }\nruns { a {} }\n", "defaults` must be a table")
+}
+
+fn test_mock_answers_from_defaults_props_and_overrides() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  problem: dcf.Problem
+  _ = problem
+  defaults := dcf.parse_tree(arena, "vm { ip = \"10.0.0.1\", state = running, size = small }\n", &problem) catch nil
+  props := dcf.parse_tree(arena, "size = large, name = a\n", &problem) catch nil
+  over := dcf.parse_tree(arena, "state = stopped\n", &problem) catch nil
+  provs: [1]MockProvider = [MockProvider{ name: "cloud", defaults: defaults }]
+  res: [1]MockOutputs = [MockOutputs{ address: "web", outputs: over }]
+  no_data: []MockOutputs
+  mocks := TestMocks{ providers: provs[..], resources: res[..], data: no_data }
+  stack := StackSpec{ name: "s", test_mocks: &mocks }
+
+  testing.expect(mock_override(res[..], "web[1]") == over && mock_override(res[..], "webx") == nil, "an override covers the instances of its resource")
+
+  out := ProviderResult{}
+  testing.expect(mock_resource_call(arena, &stack, "/create", "web[1]", "cloud", "vm", "", props, &out), "a mocked provider answers")
+  testing.expect(out.ok && out.exists && bytes.equal(out.provider_id, "mock-web[1]"), out.provider_id)
+  testing.expect(bytes.equal(dcf.get(out.outputs, "ip").text, "10.0.0.1"), "a default")
+  testing.expect(bytes.equal(dcf.get(out.outputs, "size").text, "large"), "props over defaults")
+  testing.expect(bytes.equal(dcf.get(out.outputs, "name").text, "a"), "a prop")
+  testing.expect(bytes.equal(dcf.get(out.outputs, "state").text, "stopped"), "the override over props")
+
+  testing.expect(mock_resource_call(arena, &stack, "/read", "web[1]", "cloud", "vm", "mock-web[1]", props, &out), "read")
+  testing.expect(out.exists && !out.drifted && bytes.equal(out.provider_id, "mock-web[1]"), "read keeps the id, never drifts")
+  testing.expect(mock_resource_call(arena, &stack, "/delete", "web[1]", "cloud", "vm", "mock-web[1]", nil, &out), "delete")
+  testing.expect(out.ok && !out.exists, "deleted")
+
+  testing.expect(!mock_resource_call(arena, &stack, "/create", "db", "other", "vm", "", props, &out), "another provider is called")
+  testing.expect(mock_resource_call(arena, &stack, "/create", "web", "other", "vm", "", props, &out), "an overridden resource is answered whatever its provider")
+  testing.expect(bytes.equal(dcf.get(out.outputs, "state").text, "stopped") && dcf.is_missing(dcf.get(out.outputs, "ip")), "no provider defaults then")
+
+  plain := StackSpec{ name: "s" }
+  testing.expect(!mock_resource_call(arena, &plain, "/create", "web", "cloud", "vm", "", props, &out), "no mocks outside dam test")
+  testing.expect(stack_mocks_provider(&stack, "cloud") && !stack_mocks_provider(&stack, "other"), "stack_mocks_provider")
+}
+
+fn test_mock_data_reads() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  problem: dcf.Problem
+  _ = problem
+  over := dcf.parse_tree(arena, "id = ami-1\n", &problem) catch nil
+  no_provs: []MockProvider
+  no_res: []MockOutputs
+  data: [1]MockOutputs = [MockOutputs{ address: "ami", outputs: over }]
+  mocks := TestMocks{ providers: no_provs, resources: no_res, data: data[..] }
+  stack := StackSpec{ name: "s", test_mocks: &mocks }
+  ds := DataSourceSpec{ name: "ami", provider_name: "aws", resource_type: "ami" }
+  out := ProviderResult{}
+  testing.expect(mock_data_read(arena, &stack, &ds, nil, &out), "an overridden data source is not read")
+  testing.expect(out.ok && bytes.equal(dcf.get(out.outputs, "id").text, "ami-1"), "its outputs are the override")
+  other := DataSourceSpec{ name: "zones", provider_name: "aws", resource_type: "zones" }
+  testing.expect(!mock_data_read(arena, &stack, &other, nil, &out), "another data source is read")
+}
+
+fn test_plan_actions_and_cli_vars() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  it := ResourcePlanItem{ kind: .Update, replace: true }
+  testing.expect(bytes.equal(dt_plan_action(&it), "replace"), "replace")
+  it.replace = false
+  testing.expect(bytes.equal(dt_plan_action(&it), "update"), "update")
+  it.kind = .Create
+  testing.expect(bytes.equal(dt_plan_action(&it), "create"), "create")
+  it.kind = .Unchanged
+  testing.expect(bytes.equal(dt_plan_action(&it), "none"), "none")
+  it.kind = .DriftRepair
+  testing.expect(bytes.equal(dt_plan_action(&it), "repair"), "repair")
+
+  problem: dcf.Problem
+  _ = problem
+  over := dcf.parse_tree(arena, "env = prod\n", &problem) catch nil
+  cli: [3]KvPair = [KvPair{ key: "env", value: "dev" }, KvPair{ key: "s:env", value: "dev" }, KvPair{ key: "size", value: "l" }]
+  kept := dt_cli_vars(arena, cli[..], over)
+  testing.expect(kept.len == 1 && bytes.equal(kept[0].key, "size"), "the test's vars win over --var")
+}
+
+fn test_test_schema_accepts_the_example() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ps_schema_check(arena, schemas.TestSchemaSrc, "embedded/test.schema.dcf", TrFile, true, "test file")
+  ps_schema_check(arena, schemas.TestSchemaSrc, "embedded/test.schema.dcf", "stack = s.dcf\nruns { a { comand = plan } }\n", false, "run typo")
+  ps_schema_check(arena, schemas.TestSchemaSrc, "embedded/test.schema.dcf", "stack = s.dcf\nruns { a { assert { value = x, condition { regx = y } } } }\n", false, "predicate typo")
+}
+
+// A whole file: a local file and a mocked provider nothing answers (port 9),
+// applied, checked and destroyed.
+fn test_run_test_spec_applies_checks_and_cleans_up() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  _ = fs.make_directory_all(tmp_path(arena, "/tmp/dam-tr")) catch {}
+  stack_src := "name = tr\nproviders = [ { kind = http, name = cloud, endpoint = \"http://127.0.0.1:9\" } ]\ninputs { msg = hi }\nresources {\n  vm { kind = cloud.vm, size = small }\n  f { kind = local.file, path = \"/tmp/dam-tr/f.txt\", content = \"${input.msg} ${ref.vm.ip}\" }\n}\noutputs { ip = \"${ref.vm.ip}\" }\n"
+  fs.write_all(tmp_path(arena, "/tmp/dam-tr/stack.dcf"), tmp_path(arena, stack_src)) catch {}
+  test_src := "stack = stack.dcf\nmock_providers { cloud { defaults { vm { ip = \"10.0.0.9\" } } } }\nruns {\n  early { command = plan, assert { value = \"${output.ip}\", condition { regex = \".*\" } } }\n  make { assert = [ { value = \"${output.ip}\", condition { in = [\"10.0.0.9\"] } }, { value = \"${ref.vm.size}\", condition { in = [large] }, message = big } ] }\n  bad { command = plan, vars { msg = \"\" }, expect_error = nothing }\n}\n"
+  path := tmp_path(arena, "/tmp/dam-tr/a.test.dcf")
+  fs.write_all(path, test_src) catch {}
+
+  opts := TestOptions{}
+  r := run_test_file(arena, path, &opts)
+  testing.expect(r.error.len == 0, r.error)
+  testing.expect(!r.ok && r.runs.len == 3, "three runs, not all passing")
+  testing.expect(!r.runs[0].ok && r.runs[0].failures.len == 1 && bytes.contains(r.runs[0].failures[0], "unknown until apply"), "a value unknown at plan")
+  testing.expect(!r.runs[1].ok && r.runs[1].failures.len == 1 && bytes.equal(r.runs[1].failures[0], "big (got 'small')"), "one failed assertion of two")
+  testing.expect(!r.runs[2].ok && bytes.contains(r.runs[2].failures[0], "but the plan succeeded"), "an expected error that did not come")
+  testing.expect(!fs.exists(tmp_path(arena, "/tmp/dam-tr/f.txt")), "the file the runs applied is destroyed")
+
+  missing := run_test_file(arena, tmp_path(arena, "/tmp/dam-tr/none.test.dcf"), &opts)
+  testing.expect(!missing.ok && bytes.contains(missing.error, "cannot read"), missing.error)
+}

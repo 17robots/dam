@@ -24,3 +24,4 @@
    - Out-of-process HTTP provider plugin protocol (`kind = http`, `POST /read`, `/create`, `/update`, `/delete`) exchanging JSON `{ address, kind, provider_id, props }` ↔ `{ exists, drifted, provider_id, outputs }`.
 6. **Reconciliation Engine (`core/engine.dyn`)**
    - `plan_stack`, `apply_stack`, `refresh_stack`, `destroy_stack` with live provider reads, automatic drift repair, orphan cleanup, and clean `.dcf` output generation.
+   - `dam test` (`core/testrun.dyn`, `cli/testcmd.dyn`) runs a `*.test.dcf` file's runs through `plan_stack_opts`/`apply_stack_opts` against a throwaway SQLite state, checks assertions with `core/validate.dyn`'s predicates, and destroys what they applied. Mocks live on the stack (`StackSpec.test_mocks`, `core/testmock.dyn`): every provider call (`provider_read/create/update/delete`, `provider_read_data`) asks them first, so a mocked provider or overridden object is answered in-process.

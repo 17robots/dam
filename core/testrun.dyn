@@ -1,0 +1,692 @@
+// `dam test`: runs a stack's `*.test.dcf` files (docs/testing.md).
+//
+// A test file names a stack and an ordered list of runs. Each run plans or
+// applies the stack with its vars, then checks its assertions: a value
+// (`${output.NAME}`, `${ref.R.ATTR}`, `${data.D.ATTR}`, `${input.X}`,
+// `${plan.R.action}`) against a `condition` of the same predicates an input's
+// `validation` uses (validate.dyn). The runs of a file share one throwaway
+// state file; whatever they applied is destroyed when the file ends, failed
+// or not. Providers can be mocked and single objects overridden
+// (testmock.dyn), so a test can run without a cloud account.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use regex "heap/text/regex"
+use "std/fs"
+use "std/process"
+use "std/time"
+use dcf "../deps/dcf"
+
+pub const TestCommandPlan: str = "plan"
+pub const TestCommandApply: str = "apply"
+
+pub struct TestAssert {
+  // The value checked, as written: "${output.url}", "${plan.web.action}".
+  value: str,
+  condition: *const dcf.Value,
+  message: str,
+}
+
+pub struct TestRunSpec {
+  name: str,
+  // plan or apply.
+  command: str,
+  vars: *const dcf.Value,
+  asserts: []TestAssert,
+  // The run must fail with an error this regular expression finds.
+  expect_error: str,
+  // Run-level overrides, over the file's.
+  resources: []MockOutputs,
+  data: []MockOutputs,
+}
+
+pub struct TestFileSpec {
+  path: str,
+  // The stack, resolved against the test file's directory.
+  stack_path: str,
+  vars: *const dcf.Value,
+  providers: []MockProvider,
+  resources: []MockOutputs,
+  data: []MockOutputs,
+  runs: []TestRunSpec,
+}
+
+pub struct TestParseResult {
+  file: TestFileSpec,
+  ok: bool,
+  error: str,
+}
+
+pub struct TestRunResult {
+  name: str,
+  command: str,
+  ok: bool,
+  // Why the run failed: its error, or one line per failed assertion.
+  failures: []str,
+}
+
+pub struct TestFileResult {
+  path: str,
+  stack: str,
+  runs: []TestRunResult,
+  // The file could not run (parse, stack, providers) or clean up.
+  error: str,
+  ok: bool,
+}
+
+pub struct TestOptions {
+  // --var and --vars-file: below the file's and the run's `vars`.
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+}
+
+fn dt_dir_of(path: str) str {
+  i := path.len
+  for i > 0 {
+    if path[i - 1] == '/' { return path[..i - 1] }
+    i -= 1
+  }
+  return "."
+}
+
+fn dt_join(arena: *mem.Arena, dir: str, rel: str) str {
+  if rel.len > 0 && rel[0] == '/' { return rel }
+  if dir.len == 0 || bytes.equal(dir, ".") { return rel }
+  return strings.format(arena, "{}/{}", dir, rel)
+}
+
+fn dt_key_in(key: str, allowed: []const str) bool {
+  for a in allowed {
+    if bytes.equal(a, key) { return true }
+  }
+  return false
+}
+
+// `override_resource { web { outputs { ... } } }` (or `override_data`).
+fn parse_test_overrides(arena: *mem.Arena, v: *const dcf.Value, what: str, out: *array.Array<MockOutputs>) str {
+  if dcf.is_missing(v) { return "" }
+  if dcf.kind(v) != .Table { return strings.format(arena, "`{}` must be a table of name -> {{ outputs {{ ... }} }}", what) }
+  c := v.first
+  for c != nil {
+    if dcf.kind(c) != .Table { return strings.format(arena, "`{}.{}` must be a table with `outputs`", what, c.key) }
+    m := c.first
+    for m != nil {
+      if !bytes.equal(m.key, "outputs") { return strings.format(arena, "`{}.{}`: unknown key '{}' (expected outputs)", what, c.key, m.key) }
+      m = m.next
+    }
+    outs := dcf.get(c, "outputs")
+    if dcf.kind(outs) != .Table { return strings.format(arena, "`{}.{}.outputs` must be a table", what, c.key) }
+    array.push(out, MockOutputs{ address: c.key, outputs: outs })
+    c = c.next
+  }
+  return ""
+}
+
+// `mock_providers = [aws, tf]`, or `mock_providers { aws { defaults { TYPE { ... } } } }`.
+fn parse_test_mock_providers(arena: *mem.Arena, v: *const dcf.Value, out: *array.Array<MockProvider>) str {
+  if dcf.is_missing(v) { return "" }
+  if dcf.kind(v) == .String {
+    array.push(out, MockProvider{ name: v.text })
+    return ""
+  }
+  if dcf.kind(v) == .List {
+    c := v.first
+    for c != nil {
+      if dcf.kind(c) != .String || c.text.len == 0 { return "`mock_providers` lists provider names" }
+      array.push(out, MockProvider{ name: c.text })
+      c = c.next
+    }
+    return ""
+  }
+  if dcf.kind(v) != .Table { return "`mock_providers` must be a list of provider names or a table of name -> { defaults { TYPE { ... } } }" }
+  c := v.first
+  for c != nil {
+    if dcf.kind(c) != .Table { return strings.format(arena, "`mock_providers.{}` must be a table (`{{ defaults {{ TYPE {{ ... }} }} }}`)", c.key) }
+    m := c.first
+    for m != nil {
+      if !bytes.equal(m.key, "defaults") { return strings.format(arena, "`mock_providers.{}`: unknown key '{}' (expected defaults)", c.key, m.key) }
+      m = m.next
+    }
+    d := dcf.get(c, "defaults")
+    defaults: *const dcf.Value = nil
+    if !dcf.is_missing(d) {
+      if dcf.kind(d) != .Table { return strings.format(arena, "`mock_providers.{}.defaults` must be a table of resource type -> outputs", c.key) }
+      t := d.first
+      for t != nil {
+        if dcf.kind(t) != .Table { return strings.format(arena, "`mock_providers.{}.defaults.{}` must be a table of outputs", c.key, t.key) }
+        t = t.next
+      }
+      defaults = d
+    }
+    array.push(out, MockProvider{ name: c.key, defaults: defaults })
+    c = c.next
+  }
+  return ""
+}
+
+fn parse_test_assert(arena: *mem.Arena, v: *const dcf.Value, where: str, out: *array.Array<TestAssert>) str {
+  if dcf.kind(v) != .Table { return strings.format(arena, "{}: an assertion is a table `{{ value, condition {{ ... }}, message }}`", where) }
+  allowed: [3]str = ["value", "condition", "message"]
+  c := v.first
+  for c != nil {
+    if !dt_key_in(c.key, allowed[..]) { return strings.format(arena, "{}: unknown key '{}' (expected value, condition, message)", where, c.key) }
+    c = c.next
+  }
+  val := dcf.get(v, "value")
+  if dcf.kind(val) != .String || val.text.len == 0 { return strings.format(arena, "{}: `value` must be a string such as \"${{output.NAME}}\"", where) }
+  cond := dcf.get(v, "condition")
+  if dcf.is_missing(cond) { return strings.format(arena, "{}: `condition` is required", where) }
+  why := check_condition(arena, cond, false)
+  if why.len > 0 { return strings.format(arena, "{}: condition: {}", where, why) }
+  msg := dcf.get(v, "message")
+  message: str = ""
+  if !dcf.is_missing(msg) {
+    if dcf.kind(msg) != .String { return strings.format(arena, "{}: `message` must be a string", where) }
+    message = msg.text
+  }
+  array.push(out, TestAssert{ value: val.text, condition: cond, message: message })
+  return ""
+}
+
+fn parse_test_run(arena: *mem.Arena, v: *const dcf.Value, out: *TestRunSpec) str {
+  name := v.key
+  if dcf.kind(v) != .Table { return strings.format(arena, "run '{}' must be a table", name) }
+  allowed: [6]str = ["command", "vars", "assert", "expect_error", "override_resource", "override_data"]
+  c := v.first
+  for c != nil {
+    if !dt_key_in(c.key, allowed[..]) {
+      return strings.format(arena, "run '{}': unknown key '{}' (expected command, vars, assert, expect_error, override_resource, override_data)", name, c.key)
+    }
+    c = c.next
+  }
+  command := TestCommandApply
+  cv := dcf.get(v, "command")
+  if !dcf.is_missing(cv) {
+    if dcf.kind(cv) != .String || (!bytes.equal(cv.text, TestCommandPlan) && !bytes.equal(cv.text, TestCommandApply)) {
+      return strings.format(arena, "run '{}': `command` must be plan or apply", name)
+    }
+    command = cv.text
+  }
+  vars := dcf.get(v, "vars")
+  if dcf.is_missing(vars) {
+    vars = nil
+  } else if dcf.kind(vars) != .Table {
+    return strings.format(arena, "run '{}': `vars` must be a table", name)
+  }
+  asserts := array.make_borrowing<TestAssert>(arena)
+  av := dcf.get(v, "assert")
+  if !dcf.is_missing(av) {
+    if dcf.kind(av) == .List {
+      a := av.first
+      idx: usize = 0
+      for a != nil {
+        err := parse_test_assert(arena, a, strings.format(arena, "run '{}' assert[{}]", name, idx), &asserts)
+        if err.len > 0 { return err }
+        idx += 1
+        a = a.next
+      }
+    } else {
+      err := parse_test_assert(arena, av, strings.format(arena, "run '{}' assert", name), &asserts)
+      if err.len > 0 { return err }
+    }
+  }
+  expect: str = ""
+  ev := dcf.get(v, "expect_error")
+  if !dcf.is_missing(ev) {
+    if dcf.kind(ev) != .String || ev.text.len == 0 { return strings.format(arena, "run '{}': `expect_error` must be a regular expression", name) }
+    _ = regex.compile(arena, ev.text) catch {
+      return strings.format(arena, "run '{}': `expect_error`: cannot compile '{}'", name, ev.text)
+    }
+    expect = ev.text
+  }
+  res := array.make_borrowing<MockOutputs>(arena)
+  err := parse_test_overrides(arena, dcf.get(v, "override_resource"), "override_resource", &res)
+  if err.len > 0 { return strings.format(arena, "run '{}': {}", name, err) }
+  dat := array.make_borrowing<MockOutputs>(arena)
+  err = parse_test_overrides(arena, dcf.get(v, "override_data"), "override_data", &dat)
+  if err.len > 0 { return strings.format(arena, "run '{}': {}", name, err) }
+  out.* = TestRunSpec{
+    name: name,
+    command: command,
+    vars: vars,
+    asserts: asserts.items,
+    expect_error: expect,
+    resources: res.items,
+    data: dat.items,
+  }
+  return ""
+}
+
+// Decodes a parsed test file. `path` names it (and its directory anchors `stack`).
+pub fn parse_test_value(arena: *mem.Arena, root: *const dcf.Value, path: str) TestParseResult {
+  if dcf.kind(root) != .Table { return TestParseResult{ ok: false, error: "a test file is a table" } }
+  allowed: [6]str = ["stack", "vars", "mock_providers", "override_resource", "override_data", "runs"]
+  c := root.first
+  for c != nil {
+    if !dt_key_in(c.key, allowed[..]) {
+      return TestParseResult{ ok: false, error: strings.format(arena, "unknown key '{}' (expected stack, vars, mock_providers, override_resource, override_data, runs)", c.key) }
+    }
+    c = c.next
+  }
+  sv := dcf.get(root, "stack")
+  if dcf.kind(sv) != .String || sv.text.len == 0 {
+    return TestParseResult{ ok: false, error: "`stack` is required: the stack file, relative to this test file" }
+  }
+  vars := dcf.get(root, "vars")
+  if dcf.is_missing(vars) {
+    vars = nil
+  } else if dcf.kind(vars) != .Table {
+    return TestParseResult{ ok: false, error: "`vars` must be a table" }
+  }
+  provs := array.make_borrowing<MockProvider>(arena)
+  err := parse_test_mock_providers(arena, dcf.get(root, "mock_providers"), &provs)
+  if err.len > 0 { return TestParseResult{ ok: false, error: err } }
+  res := array.make_borrowing<MockOutputs>(arena)
+  err = parse_test_overrides(arena, dcf.get(root, "override_resource"), "override_resource", &res)
+  if err.len > 0 { return TestParseResult{ ok: false, error: err } }
+  dat := array.make_borrowing<MockOutputs>(arena)
+  err = parse_test_overrides(arena, dcf.get(root, "override_data"), "override_data", &dat)
+  if err.len > 0 { return TestParseResult{ ok: false, error: err } }
+  rv := dcf.get(root, "runs")
+  if dcf.kind(rv) != .Table || rv.count == 0 {
+    return TestParseResult{ ok: false, error: "`runs` is required: a table of run name -> { command, vars, assert, ... }, run in order" }
+  }
+  runs := array.make_borrowing<TestRunSpec>(arena)
+  r := rv.first
+  for r != nil {
+    spec := TestRunSpec{}
+    rerr := parse_test_run(arena, r, &spec)
+    if rerr.len > 0 { return TestParseResult{ ok: false, error: rerr } }
+    array.push(&runs, spec)
+    r = r.next
+  }
+  return TestParseResult{
+    file: TestFileSpec{
+      path: path,
+      stack_path: dt_join(arena, dt_dir_of(path), sv.text),
+      vars: vars,
+      providers: provs.items,
+      resources: res.items,
+      data: dat.items,
+      runs: runs.items,
+    },
+    ok: true,
+  }
+}
+
+pub fn load_test_file(arena: *mem.Arena, path: str) TestParseResult {
+  source := fs.read_all(arena, path, 4 * mem.MiB) catch {
+    return TestParseResult{ ok: false, error: "cannot read the file" }
+  }
+  problem: dcf.Problem
+  _ = problem
+  loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
+  root := dcf.parse_tree_with_loader(arena, source, path, &loader, &problem) catch {
+    return TestParseResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+  return parse_test_value(arena, root, path)
+}
+
+// The plan action of `it` as a test names it.
+pub fn dt_plan_action(it: *const ResourcePlanItem) str {
+  case it.kind {
+    .Create => { return "create" }
+    .Update => {
+      if it.replace { return "replace" }
+      return "update"
+    }
+    .Move => { return "move" }
+    .DriftRepair => { return "repair" }
+    .Destroy => { return "destroy" }
+    _ => { return "none" }
+  }
+}
+
+// --var values the test's own vars do not set: the file's and the run's
+// `vars` win over the command line.
+fn dt_cli_vars(arena: *mem.Arena, cli: []const KvPair, over: *const dcf.Value) []KvPair {
+  out := array.make_borrowing<KvPair>(arena)
+  for cv in cli {
+    key := cv.key
+    for i in 0..key.len {
+      if key[i] == ':' {
+        key = key[i + 1..]
+        break
+      }
+    }
+    if over != nil && !dcf.is_missing(dcf.get(over, key)) { continue }
+    array.push(&out, cv)
+  }
+  return out.items
+}
+
+// What an assertion sees: the run's inputs, the objects state holds (minus
+// the ones a plan run would change), the data sources and the run's plan.
+struct TestEvalCtx {
+  stack: *const StackSpec,
+  store: *const StateStore,
+  inputs: []const InputValue,
+  live: []const ResourceOutputsEntry,
+  plan: *const StackPlan,
+  // A plan run: what the plan would change is unknown, not an error.
+  allow_unknown: bool,
+}
+
+fn dt_find_output(stack: *const StackSpec, name: str) *const OutputSpec {
+  for i in 0..stack.outputs.len {
+    if bytes.equal(stack.outputs[i].name, name) { return &stack.outputs[i] }
+  }
+  return nil
+}
+
+fn dt_eval_token(arena: *mem.Arena, ctx: *const TestEvalCtx, expr: str) EvalResult {
+  if bytes.starts_with(expr, "output.") {
+    rest := expr[7..]
+    name := rest
+    sub: str = ""
+    for i in 0..rest.len {
+      if rest[i] == '.' {
+        name = rest[..i]
+        sub = rest[i + 1..]
+        break
+      }
+    }
+    out := dt_find_output(ctx.stack, name)
+    if out == nil { return EvalResult{ ok: false, error: strings.format(arena, "the stack has no output '{}'", name) } }
+    ev := eval_value(arena, out.value, ctx.inputs, ctx.live, ctx.store, ctx.allow_unknown, false)
+    if !ev.ok || ev.has_unknown || sub.len == 0 { return ev }
+    v := dcf.get(ev.value, sub)
+    if dcf.is_missing(v) { return EvalResult{ ok: false, error: strings.format(arena, "output '{}' has no key '{}'", name, sub) } }
+    return EvalResult{ value: v, has_sensitive: ev.has_sensitive, ok: true }
+  }
+  if bytes.starts_with(expr, "plan.") {
+    rest := expr[5..]
+    if !bytes.ends_with(rest, ".action") || rest.len <= 7 {
+      return EvalResult{ ok: false, error: strings.format(arena, "'${{{}}}': a plan value is plan.ADDRESS.action", expr) }
+    }
+    addr := rest[..rest.len - 7]
+    action := "none"
+    if ctx.plan != nil {
+      for i in 0..ctx.plan.items.len {
+        if bytes.equal(ctx.plan.items[i].address, addr) { action = dt_plan_action(&ctx.plan.items[i]) }
+      }
+    }
+    return EvalResult{ value: make_string_val(arena, action), ok: true }
+  }
+  return eval_single_token(arena, expr, ctx.inputs, ctx.live, ctx.store, ctx.allow_unknown, false, SecretsRequired)
+}
+
+// Evaluates an assertion's `value`: one `${...}` keeps its type, text with
+// several becomes text.
+fn dt_eval_text(arena: *mem.Arena, ctx: *const TestEvalCtx, text: str) EvalResult {
+  if text.len >= 4 && text[0] == '$' && text[1] == '{' && text[text.len - 1] == '}' {
+    close := find_close_brace(text, 2)
+    if close == text.len - 1 { return dt_eval_token(arena, ctx, trim_ascii(text[2..close])) }
+  }
+  out := strings.Builder{ arena: arena }
+  has_unk := false
+  has_sens := false
+  i: usize = 0
+  for i < text.len {
+    if is_escaped_token(text, i) {
+      strings.push(&out, "${")
+      i += 3
+      continue
+    }
+    if i + 2 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
+      if close < text.len {
+        tok := dt_eval_token(arena, ctx, trim_ascii(text[i + 2..close]))
+        if !tok.ok { return tok }
+        if tok.has_unknown { has_unk = true }
+        if tok.has_sensitive { has_sens = true }
+        strings.push(&out, value_to_interp_text(arena, tok.value))
+        i = close + 1
+        continue
+      }
+    }
+    strings.push(&out, text[i..i + 1])
+    i += 1
+  }
+  return EvalResult{ value: make_string_val(arena, strings.bytes(&out)), has_unknown: has_unk, has_sensitive: has_sens, ok: true }
+}
+
+fn dt_show_value(arena: *mem.Arena, ev: *const EvalResult) str {
+  if ev.has_sensitive { return "<sensitive>" }
+  t := value_to_interp_text(arena, ev.value)
+  if t.len > 200 { t = strings.format(arena, "{}...", t[..200]) }
+  return t
+}
+
+// Checks one assertion; "" when it holds, else why not.
+fn dt_check_assert(arena: *mem.Arena, ctx: *const TestEvalCtx, a: *const TestAssert) str {
+  label := a.message
+  if label.len == 0 { label = strings.format(arena, "{} does not meet its condition", a.value) }
+  ev := dt_eval_text(arena, ctx, a.value)
+  if !ev.ok { return strings.format(arena, "{}: {}", a.value, ev.error) }
+  if ev.has_unknown { return strings.format(arena, "{}: unknown until apply (assert it in a `command = apply` run)", a.value) }
+  no_live: []ResourceOutputsEntry
+  cond := eval_value(arena, a.condition, ctx.inputs, no_live, nil, false, false)
+  if !cond.ok { return strings.format(arena, "{} (the condition could not be evaluated: {})", label, cond.error) }
+  if dcf.kind(cond.value) != .Table || !condition_holds(arena, cond.value, ev.value) {
+    return strings.format(arena, "{} (got '{}')", label, dt_show_value(arena, &ev))
+  }
+  return ""
+}
+
+fn dt_temp_dir(arena: *mem.Arena) str {
+  empty_e: []u8
+  root := trim_ascii(process.environment(arena, "TMPDIR") catch empty_e)
+  if root.len == 0 { root = "/tmp" }
+  for n in 0..1000 {
+    dir := strings.format(arena, "{}/dam-test-{}-{}-{}", root, process.process_id(), time.realtime_now().seconds, n)
+    fs.make_directory_exclusive(dir, 448) catch { continue }
+    return dir
+  }
+  return ""
+}
+
+fn dt_mocks_for(arena: *mem.Arena, file: *const TestFileSpec, run: *const TestRunSpec) *TestMocks {
+  m := mem.push<TestMocks>(arena)
+  res := array.make_borrowing<MockOutputs>(arena)
+  dat := array.make_borrowing<MockOutputs>(arena)
+  if run != nil {
+    for o in run.resources { array.push(&res, o) }
+    for o in run.data { array.push(&dat, o) }
+  } else {
+    // Cleanup: every object any run overrode, so its delete stays in-process.
+    for r in file.runs {
+      for o in r.resources { array.push(&res, o) }
+    }
+  }
+  for o in file.resources { array.push(&res, o) }
+  for o in file.data { array.push(&dat, o) }
+  m.* = TestMocks{ providers: file.providers, resources: res.items, data: dat.items }
+  return m
+}
+
+// Mocked providers become `mock` providers: dam starts no plugin for them.
+fn dt_mock_provider_specs(arena: *mem.Arena, stack: *StackSpec, file: *const TestFileSpec) {
+  provs := array.make_borrowing<ProviderSpec>(arena)
+  for p in stack.providers {
+    q := p
+    for mp in file.providers {
+      if bytes.equal(mp.name, p.name) { q.kind = "mock" }
+    }
+    array.push(&provs, q)
+  }
+  for mp in file.providers {
+    found := false
+    for p in provs.items {
+      if bytes.equal(p.name, mp.name) { found = true }
+    }
+    if !found { array.push(&provs, ProviderSpec{ kind: "mock", name: mp.name }) }
+  }
+  stack.providers = provs.items
+}
+
+fn dt_run_one(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *StackSpec,
+  file: *const TestFileSpec,
+  run: *const TestRunSpec,
+  opts: *const TestOptions,
+  last_vars: **const dcf.Value,
+  last_cli: *[]KvPair,
+) TestRunResult {
+  failures := array.make_borrowing<str>(arena)
+  stack.test_mocks = dt_mocks_for(arena, file, run)
+  over := merge_vars_tables(arena, file.vars, run.vars)
+  vars_file := merge_vars_tables(arena, opts.vars_file, over)
+  cli := dt_cli_vars(arena, opts.cli_vars, over)
+  eng := EngineOptions{}
+
+  run_error: str = ""
+  plan := StackPlan{}
+  if bytes.equal(run.command, TestCommandPlan) {
+    plan = plan_stack_opts(arena, store, stack, cli, vars_file, &eng)
+    if !plan.ok { run_error = plan.error }
+  } else {
+    last_vars.* = vars_file
+    last_cli.* = cli
+    ap := apply_stack_opts(arena, store, stack, cli, vars_file, &eng)
+    if !ap.ok { run_error = ap.error }
+    plan = ap.plan
+  }
+
+  if run.expect_error.len > 0 {
+    if run_error.len == 0 {
+      array.push(&failures, strings.format(arena, "expected an error matching '{}', but the {} succeeded", run.expect_error, run.command))
+    } else {
+      prog := regex.compile(arena, run.expect_error) catch regex.Program{}
+      if !regex.matches(prog, run_error) {
+        array.push(&failures, strings.format(arena, "the error does not match expect_error '{}': {}", run.expect_error, run_error))
+      }
+    }
+    return TestRunResult{ name: run.name, command: run.command, ok: failures.items.len == 0, failures: failures.items }
+  }
+  if run_error.len > 0 {
+    array.push(&failures, run_error)
+    return TestRunResult{ name: run.name, command: run.command, ok: false, failures: failures.items }
+  }
+  if run.asserts.len == 0 { return TestRunResult{ name: run.name, command: run.command, ok: true } }
+
+  in_res := resolve_inputs(arena, stack, cli, vars_file)
+  if !in_res.ok {
+    array.push(&failures, in_res.error)
+    return TestRunResult{ name: run.name, command: run.command, ok: false, failures: failures.items }
+  }
+  states := list_resources(arena, store) catch []
+  all_live := build_live_outputs_map(arena, store, states)
+  live := array.make_borrowing<ResourceOutputsEntry>(arena)
+  for e in all_live.items {
+    // A plan run only planned its changes: their outputs are unknown.
+    changing := false
+    if bytes.equal(run.command, TestCommandPlan) {
+      for it in plan.items {
+        if bytes.equal(it.address, e.address) && it.kind != .Unchanged { changing = true }
+      }
+    }
+    if !changing { array.push(&live, e) }
+  }
+  if stack.data_sources.len > 0 {
+    ds := evaluate_data_sources(arena, stack, in_res.inputs, store)
+    if !ds.ok {
+      array.push(&failures, strings.format(arena, "data sources: {}", ds.error))
+      return TestRunResult{ name: run.name, command: run.command, ok: false, failures: failures.items }
+    }
+    for e in ds.entries { array.push(&live, e) }
+  }
+  ctx := TestEvalCtx{
+    stack: stack,
+    store: store,
+    inputs: in_res.inputs,
+    live: live.items,
+    plan: &plan,
+    allow_unknown: bytes.equal(run.command, TestCommandPlan),
+  }
+  for i in 0..run.asserts.len {
+    why := dt_check_assert(arena, &ctx, &run.asserts[i])
+    if why.len > 0 { array.push(&failures, why) }
+  }
+  return TestRunResult{ name: run.name, command: run.command, ok: failures.items.len == 0, failures: failures.items }
+}
+
+// Runs every run of `file` in order against a throwaway state, then destroys
+// what they applied.
+pub fn run_test_spec(arena: *mem.Arena, file: *const TestFileSpec, opts: *const TestOptions) TestFileResult {
+  result := TestFileResult{ path: file.path, stack: file.stack_path }
+  proj := StackProject{}
+  perr := find_stack_project(arena, file.stack_path, "", &proj)
+  if perr.len > 0 {
+    result.error = perr
+    return result
+  }
+  pp: *const StackProject = nil
+  if proj.path.len > 0 { pp = &proj }
+  loaded := load_stack_file_in(arena, file.stack_path, pp)
+  if !loaded.ok {
+    result.error = strings.format(arena, "stack {}: {}", file.stack_path, loaded.error)
+    return result
+  }
+  stack := mem.push<StackSpec>(arena)
+  stack.* = loaded.stack
+  dt_mock_provider_specs(arena, stack, file)
+
+  dir := dt_temp_dir(arena)
+  if dir.len == 0 {
+    result.error = "cannot create a temporary state directory"
+    return result
+  }
+  defer {
+    fs.remove_tree_in(arena, dir) catch {}
+  }
+  store := open_sqlite_store(arena, strings.format(arena, "{}/state.db", dir)) catch {
+    result.error = "cannot open the temporary state file"
+    return result
+  }
+
+  plugins := start_stack_plugins(arena, stack)
+  if !plugins.ok {
+    close_store(&store)
+    result.error = strings.format(arena, "providers: {}", plugins.error)
+    return result
+  }
+
+  runs := array.make_borrowing<TestRunResult>(arena)
+  all_ok := true
+  last_vars: *const dcf.Value = merge_vars_tables(arena, opts.vars_file, file.vars)
+  last_cli := dt_cli_vars(arena, opts.cli_vars, file.vars)
+  for i in 0..file.runs.len {
+    rr := dt_run_one(arena, &store, stack, file, &file.runs[i], opts, &last_vars, &last_cli)
+    if !rr.ok { all_ok = false }
+    array.push(&runs, rr)
+  }
+
+  // Clean up whatever the runs applied, even after a failure.
+  left := list_resources(arena, &store) catch []
+  if left.len > 0 {
+    stack.test_mocks = dt_mocks_for(arena, file, nil)
+    eng := EngineOptions{}
+    dr := destroy_stack_full(arena, &store, stack, last_cli, last_vars, &eng)
+    if !dr.ok {
+      all_ok = false
+      result.error = strings.format(arena, "cleanup: destroy failed: {} (the objects stay where the runs left them)", dr.error)
+    }
+  }
+  stop_stack_plugins(&plugins)
+  close_store(&store)
+
+  result.runs = runs.items
+  result.ok = all_ok && result.error.len == 0
+  return result
+}
+
+pub fn run_test_file(arena: *mem.Arena, path: str, opts: *const TestOptions) TestFileResult {
+  parsed := load_test_file(arena, path)
+  if !parsed.ok { return TestFileResult{ path: path, error: parsed.error } }
+  return run_test_spec(arena, &parsed.file, opts)
+}

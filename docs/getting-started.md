@@ -63,6 +63,10 @@ dam apply infra.dcf
 dam output --dcf
 ```
 
+To check a stack before it reaches a cloud, write `*.test.dcf` files that plan and apply it
+with mocked providers and assert on what comes out, and run them with `dam test`; see
+[Testing stacks](testing.md).
+
 ## Handing Off to Desk
 
 Any `local.template_dcf` resource (or `dam output --dcf`) emits plain typed DCF that [Desk](https://17robots.github.io/desk/) imports directly via `use "../generated/app_env.dcf"`. When `cluster.dcf` sets `infra = "../infra/dev.dcf"`, `desk apply deploy/dev.dcf --with-infra` runs `dam apply` automatically before reconciling workloads.

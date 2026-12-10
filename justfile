@@ -17,9 +17,12 @@ schemas:
     {{dcf}} schema schemas/prices.schema.dcf
     {{dcf}} schema schemas/approved.schema.dcf
     {{dcf}} schema schemas/project.schema.dcf
+    {{dcf}} schema schemas/test.schema.dcf
     {{dcf}} schema schemas/providers/digitalocean.schema.dcf
     {{dcf}} check examples/local_stack.dcf
     {{dcf}} check examples/prod_stack.dcf
+    {{dcf}} check examples/testing/stack.dcf
+    {{dcf}} check examples/testing/tests/web.test.dcf
 
 # Typecheck all Dyn packages
 check:
@@ -112,7 +115,7 @@ site:
 
 # The offline smoke suites (what CI runs): mocks only, no cloud account or network
 smoke: build
-    for suite in smoke smoke_engine smoke_state smoke_policy smoke_project smoke_modules smoke_providers smoke_aws smoke_digitalocean; do ./scripts/$suite.sh ./build/dam; done
+    for suite in smoke smoke_engine smoke_state smoke_policy smoke_project smoke_modules smoke_providers smoke_aws smoke_digitalocean smoke_test_cmd; do ./scripts/$suite.sh ./build/dam; done
 
 # Run full verification suite (schemas, unit tests, build, the offline smoke suites + podman/desk integration)
 verify: test smoke

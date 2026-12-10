@@ -13,6 +13,7 @@ that line for a new stack.
 | `$dam/policy` | `--policy` files | [Policy](policy.md) |
 | `$dam/prices` | `dam cost --prices` tables | [Policy: the cost gate](policy.md) |
 | `$dam/approved` | `dam cost --approved` spend approvals and phases | [Policy: phases](policy.md#phases-several-approvals-in-one-file) |
+| `$dam/test` | `*.test.dcf` files for `dam test` | [Testing stacks](testing.md) |
 
 The props of each provider's kinds come from `providers/<name>.schema.dcf`, which
 `$dam/stack` includes, so a stack's resources are checked by kind (see

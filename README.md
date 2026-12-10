@@ -22,6 +22,7 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (Di
 - **Projects:** one `project.dcf` runs several stacks in dependency order (`dam project plan|apply|destroy|cost`), each reading the others' outputs as `${stack.<key>.<output>}` from their state, with one cost gate over all of them (named spend phases in one approved file), one shared state backend with a key per stack, named input types shared by every stack, and credential-free pull request plans from redacted snapshots (`dam project plan --state-dir`).
 - **Terraform / OpenTofu Provider Bridge (`dam-provider-tf`)**: any Terraform/OpenTofu Registry provider as `kind = tf.<resource_type>` (resources and data sources), planned by tofu itself (replacements, drift, sensitive attributes as encrypted ephemeral outputs, `dam import` by import id), its tofu state kept encrypted in dam's state, with typed DCF schemas from `dam tf-schema <provider>`; see [Providers](docs/providers.md#terraform--opentofu-providers-dam-provider-tf).
 - **Policy as Code and the cost gate (`dam policy check`, `--policy`, `dam cost`)**: deny/warn guardrails on props and planned changes, enforced by `dam plan` / `dam apply`, and per-cloud spend approvals.
+- **Stack tests (`dam test`)**: `*.test.dcf` files plan and apply a stack against a throwaway state and check its outputs, attributes and planned actions with the predicates of input validation, with providers mocked in-process (no account, network or plugin) and resources or data sources given fixed outputs; see [Testing stacks](docs/testing.md).
 - **External KMS envelope encryption (`DAM_KMS_KEY`)**: HashiCorp Vault Transit, AWS KMS and GCP Cloud KMS, with `dam secret rewrap`.
 - **Team-Ready Encrypted Remote State & Adoption:** Local SQLite state with workspaces, **S3/R2/MinIO remote state** with conditional `If-None-Match: *` locking + **client-side ChaCha20-Poly1305 AEAD encryption** (`state.encrypt = true` / `DAM_STATE_KEY`), `dam state force-unlock`, PostgreSQL remote state (`--pg-url`), declarative `moved` blocks, and **`dam import --generate`** emitting ready-to-paste typed DCF.
 
@@ -62,7 +63,7 @@ dam destroy infra.dcf
 ## Documentation
 
 - [Getting started](docs/getting-started.md) (install: `curl -fsSL https://raw.githubusercontent.com/17robots/dam/main/scripts/install.sh | bash`)
-- [Stacks](docs/stacks.md), [Providers](docs/providers.md), [State](docs/state.md), [Projects](docs/projects.md), [Policy and the cost gate](docs/policy.md)
+- [Stacks](docs/stacks.md), [Providers](docs/providers.md), [State](docs/state.md), [Projects](docs/projects.md), [Policy and the cost gate](docs/policy.md), [Testing stacks](docs/testing.md)
 - [Migrating from Terraform / OpenTofu](docs/migrating.md)
 - Reference: [CLI](docs/cli.md), [configuration schema](docs/CONFIG.md), [architecture](ARCHITECTURE.md)
 
@@ -87,6 +88,7 @@ mocks in `tests/` unless noted. Each takes the dam binary as its first argument 
 | `smoke_engine.sh` | Engine behaviour: provider read failures, replacements and deposed objects, orphans, saved plans, `moved`, import, ephemeral outputs, nested references, `when`, `??`, conditionals, input validation, `--refresh=false`. |
 | `smoke_state.sh` | Workspaces, the S3 backend (push/pull, locking, `lock-test`, `--backend-config`). |
 | `smoke_policy.sh` | Policy rules, change rules and the cost gate. |
+| `smoke_test_cmd.sh` | `dam test`: the example's tests, failed assertions, mocked providers and overrides that reach no provider, shared state and cleanup, vars precedence, discovery. |
 | `smoke_project.sh` | Projects: order, stack references, cost, saved plans, shared state, named types, phases; redacted snapshots of a stack and of a project (`state pull --redact`, `plan --state-file`, `project plan --state-dir`). |
 | `smoke_modules.sh` | Remote module sources from local git repositories and a served archive: `dam modules get` (a tag, a commit, a branch, a subdir module, a nested remote module), plan/apply through them, the checks on every load (not locked, edited, missing, another sha256), `--update`, offline use, and refused archives (links, `..`, absolute paths, wrong bytes). Needs git. |
 | `smoke_providers.sh` | The plugin contract (API errors, not-found, deletes, secrets out of curl's argv) and the schemas for `dcf` (`dam schemas`, `dcf check`, `dcf lsp`). Needs dcf. |

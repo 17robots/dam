@@ -1,5 +1,11 @@
 # CLI Reference
 
+Every command also takes `--output json` (one `dam.result/v1` object on stdout; `--json`
+is the same), `--events jsonl` / `--events-file PATH` (a `dam.event/v1` stream) and
+`--vars-json JSON|@FILE|-` (inputs as JSON). Exit codes: 0 ok, 1 error, 2 a usage error
+or (with `ok: true` in the result) changes found by `plan --detailed-exitcode` or
+`drift`, 3 a policy denial. See [Automation API](automation.md).
+
 ## Core Workflow
 
 | Command | Description |

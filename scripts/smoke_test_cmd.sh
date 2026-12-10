@@ -33,7 +33,7 @@ dt() { TMPDIR="$STATE_TMP" "$DAM" test "$@"; }
 
 echo "== 1. the example passes"
 expect_ok '5 passed, 0 failed' dt "$ROOT/examples/testing"
-expect_ok '"ok":true,"passed":5,"failed":0' dt "$ROOT/examples/testing" --json
+expect_ok '"ok":true,.*"passed":5,"failed":0' dt "$ROOT/examples/testing" --json
 expect_ok 'PASS rejects_bad_env \(plan\)' dt "$ROOT/examples/testing/tests/web.test.dcf"
 expect_ok 'PASS large_only_in_prod \(plan\)' dt "$ROOT/examples/testing/tests/web.test.dcf"
 

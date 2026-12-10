@@ -1,0 +1,167 @@
+# Automation API
+
+Programs drive dam through its command line: they run the `dam` binary, read one
+JSON result per command and, if they like, a stream of JSON events while it runs.
+Stacks stay in DCF. The interface is versioned (`dam.result/v1`, `dam.event/v1`) and
+described by JSON Schemas in [`schemas/api/`](../schemas/api/). Thin clients for Go,
+TypeScript and Python live in [`sdk/`](../sdk/); anything else can speak the
+protocol directly.
+
+```bash
+dam apply infra.dcf --vars-json '{"env": "prod", "replicas": 3}' --output json --events jsonl
+```
+
+```json
+{"schema":"dam.event/v1","seq":1,"time":"2026-12-10T20:08:49Z","elapsed_ms":0,"type":"run_start","command":"apply","dam_version":"0.30.0"}
+{"schema":"dam.event/v1","seq":2,"time":"2026-12-10T20:08:49Z","elapsed_ms":5,"type":"resource_planned","stack":"web","address":"f","kind":"local.file","action":"create","summary":"create local.file (1d241be0b4c2fcda)","unknown_values":false,"sensitive":false,"diffs":["+ path = ./f.txt"]}
+{"schema":"dam.event/v1","seq":3,"time":"2026-12-10T20:08:49Z","elapsed_ms":5,"type":"resource_op_start","stack":"web","address":"f","kind":"local.file","op":"create"}
+{"schema":"dam.event/v1","seq":4,"time":"2026-12-10T20:08:49Z","elapsed_ms":6,"type":"resource_op_end","stack":"web","address":"f","kind":"local.file","op":"create","ok":true,"duration_ms":1,"provider_id":"./f.txt"}
+...
+{"schema":"dam.event/v1","seq":9,"time":"2026-12-10T20:08:49Z","elapsed_ms":6,"type":"run_end","command":"apply","ok":true,"exit_code":0,"duration_ms":6}
+{"schema":"dam.result/v1","command":"apply","ok":true,"exit_code":0,"dam_version":"0.30.0","duration_ms":6,"stack":"web","run_id":1,"created":1,"updated":0,"destroyed":0,"plan_file":"","resources":[...],"outputs":{"path":"./f.txt"},"diagnostics":[]}
+```
+
+## The flags
+
+Every command takes these; they are taken out of the arguments before the command
+sees them.
+
+| Flag | Meaning |
+| --- | --- |
+| `--output json` | Print one `dam.result/v1` object on stdout when the command ends, and nothing else there: human text goes to stderr. `--json` (which several commands took before) is the same. `--output text` is the default. |
+| `--events jsonl` | Write `dam.event/v1` objects, one per line, to stdout as things happen. Implies `--output json`: the result is the stream's last line. |
+| `--events-file PATH` | Append the events to `PATH` instead (implies `--events jsonl`). `/dev/fd/N` names a descriptor the caller passed down. stdout then follows `--output`. |
+| `--vars-json JSON` | Inputs as a JSON object: inline, `@FILE`, or `-` for stdin. Strings, numbers, booleans, lists and objects map to DCF values; `null` leaves an input unset. It sits over every `--vars-file` and under `--var`. |
+
+`--var k=v`, `--vars-file F`, `--state PATH`, `--target ADDR` and the rest work as
+in [the CLI reference](cli.md). The workspace comes from `DAM_WORKSPACE` (else
+`.dam/workspace`, else `default`).
+
+## The result: `dam.result/v1`
+
+One object, on one line, always last on stdout, also when the command failed early
+(a stack that does not parse, a bad flag). Every result has:
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `"dam.result/v1"`. |
+| `command` | `plan`, `apply`, `state list`, `project plan`, ... (with the subcommand). |
+| `ok` | The command did what was asked: exit code 0, or 2 when the command reports changes (`plan --detailed-exitcode`, `drift`, `project plan --detailed-exitcode`). |
+| `exit_code` | The process exit code (below). |
+| `dam_version` | The dam that answered. |
+| `duration_ms` | How long the command ran. |
+| `diagnostics` | `[{severity, message, address?}]`: every message dam wrote to stderr, `severity` `error`, `warning` or `info`. `address` is the resource a message names, when it names one. |
+
+and, when it ran, the command's own fields:
+
+| Command | Fields |
+| --- | --- |
+| `version` | `version`, `api` (`{result: [...], event: [...]}`: the schema versions this dam speaks). |
+| `plan` | `stack`, `create`, `update`, `move`, `drift`, `destroy`, `unchanged`, `has_changes`, `refreshed`, `plan_file` (`--out`, or ""), `resources` (planned resources, below), `warnings` (failing `checks`), and `snapshot*` for a plan against a snapshot. |
+| `apply` | `stack`, `run_id`, `created`, `updated`, `destroyed`, `plan_file` (the saved plan applied, or ""), `resources` (what the run planned), `outputs` (name -> value), `warnings`. |
+| `destroy` | `stack`, `run_id`, `destroyed`. |
+| `refresh` | `stack`, `checked`, `drifted`, `missing`. |
+| `drift` | `stack`, `drifted`, `drift_count`, `create`, `update`, `destroy`, `unchanged`, `resources`. |
+| `output` | `outputs` (name -> value), `items` (`[{stack, name, value, sensitive}]`). |
+| `state list` | `resources` (`[{address, kind, status, provider_id, props_hash, stack}]`). |
+| `policy check` | The policy report: `stack`, `denies`, `warns`, `violations`, ... |
+| `cost` | The cost report: `currency`, `clouds`, `resources`, `stacks`, ... |
+| `test` | `passed`, `failed`, `files` (`[{path, stack, ok, error, runs: [{name, command, ok, failures}], kept_dir?, retry?, leaked?}]`). |
+| `project *` | `stacks`: one entry per stack run, `{key, ok, exit_code}` plus that stack's own fields (as `plan`, `apply`, ... give them). |
+
+A planned resource (in `resources`) is `{address, kind, action, summary,
+unknown_values, sensitive, diffs}`; `action` is `create`, `update`, `replace`, `move`,
+`repair` (drift dam puts back), `destroy` or `none`. `diffs` are the lines dam's text
+plan shows. Any command run with `--policy` adds `policy`, the report of the rules it
+checked.
+
+**Sensitive values never appear** in a result or an event: sensitive outputs read
+`"<sensitive>"`, and diffs of sensitive props show `<sensitive>`, as in dam's text
+output.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Done. |
+| 1 | An error: the stack, a provider, the state, a failed test or cost gate. |
+| 2 | A usage error (a missing argument, a bad flag value), or, with `ok: true`, changes: `plan --detailed-exitcode` and `project plan --detailed-exitcode` found changes, `drift` found drift. |
+| 3 | A policy rule denied (`policy check`, `plan`/`apply`/`destroy --policy`, `project policy`). |
+
+These are the codes dam has always used; `ok` tells the two meanings of 2 apart.
+
+## Events: `dam.event/v1`
+
+Each line is one object with `schema` (`"dam.event/v1"`), `seq` (1, 2, 3, ... in the
+order written), `time` (UTC, seconds), `elapsed_ms` (since the command started) and
+`type`:
+
+| Type | Fields | When |
+| --- | --- | --- |
+| `run_start` | `command`, `dam_version` | First. |
+| `resource_planned` | `stack`, `address`, `kind`, `action`, `summary`, `unknown_values`, `sensitive`, `diffs` | Per resource, once a plan is made (`plan`, `drift`, and `apply` before it changes anything). |
+| `check_warning` | `stack`, `message` | A failing `checks` assertion. |
+| `summary` | `stack`, `phase` and counts | After a plan (`phase` `plan`, `drift`, `apply`: `create`, `update`, `move`, `drift`, `destroy`, `unchanged`, `has_changes`), after an apply (`applied`: `run_id`, `created`, `updated`, `destroyed`), `refresh` (`checked`, `drifted`, `missing`) and `destroy` (`destroyed`). |
+| `resource_op_start` | `stack`, `address`, `kind`, `op` | A provider call begins: `op` is `create`, `update`, `replace` or `delete`. Operations on independent resources run in parallel, so their events interleave. |
+| `resource_op_progress` | `stack`, `address`, `kind`, `op`, `message` | Reserved for providers that report progress; none do yet. |
+| `resource_op_end` | `stack`, `address`, `kind`, `op`, `ok`, `duration_ms`, `provider_id`?, `error`? | The call returned. |
+| `diagnostic` | `severity`, `message`, `address`? | As it is written to stderr (the result lists them all again). |
+| `policy_result` | `report` | A policy check ran (`policy check`, or `--policy` on another command). |
+| `cost_result` | `report` | `dam cost` priced the stacks. |
+| `outputs` | `stack`, `outputs` | After an apply. |
+| `test_result` | `file`, `ok`, `run`?, `command`?, `failures`?, `error`? | Per run of a test file, and for a file that failed as a whole. |
+| `run_end` | `command`, `ok`, `exit_code`, `duration_ms` | Last, just before the result. |
+
+A `dam test` run also streams the events of the plans and applies its runs make.
+
+## Versioning and compatibility
+
+The `v1` in `dam.result/v1` and `dam.event/v1` is the contract. While it stays
+`v1`, dam may:
+
+- add fields to a result, an event or a nested object;
+- add event types, `command` values, `action` and `op` values, and `diagnostic`
+  severities;
+- change the wording of messages, summaries and diffs (they are for people);
+- change the order of fields and the timing and number of events of a kind
+  (`diagnostic`, `resource_op_*`).
+
+It may not, without a `v2`: remove or rename a field, change a field's type or
+meaning, stop emitting `run_start`, `run_end` or the result, change the exit codes,
+or put anything but events and the result on stdout under `--output json`.
+
+A client should therefore ignore unknown fields and event types, compare `schema` to
+the versions it knows, and read `dam version --output json` (its `api` field) to see
+which versions a dam speaks. A dam that moves to `v2` will keep answering `v1` for at
+least one minor release, behind a flag.
+
+The schemas in [`schemas/api/`](../schemas/api/) are checked against dam's real
+output by `scripts/smoke_api.sh` (part of `just smoke`), with the stdlib-only
+checker `scripts/lib/api_check.py`, which other tools can use too:
+
+```bash
+dam plan infra.dcf --output json --events jsonl | python3 scripts/lib/api_check.py schemas/api --result-last
+```
+
+## Cancelling
+
+Send dam `SIGINT` (or `SIGTERM`). dam stops where it is: it has no handler, so an
+operation in flight is cut off, and the state records what finished before. State
+backends with a lock (S3, PostgreSQL) keep it until it expires or `dam state
+force-unlock`. The SDKs send `SIGINT` on cancellation or timeout, then `SIGKILL`
+after a grace period.
+
+## The SDKs
+
+| SDK | Where | Needs |
+| --- | --- | --- |
+| Go | [`sdk/go`](../sdk/go/), `github.com/17robots/dam/sdk/go` | Go 1.21+ |
+| TypeScript | [`sdk/typescript`](../sdk/typescript/) | Node 18+, no dependencies |
+| Python | [`sdk/python`](../sdk/python/) | Python 3.9+, no dependencies |
+
+Each wraps one stack (its file, working directory, workspace, inputs and
+environment) and offers `plan`, `apply` (also of a saved plan), `destroy`,
+`refresh`, `outputs`, `state list`, `drift`, `policy check`, `cost` and `test`,
+with an event callback (or iterator), a timeout and cancellation. A failed command
+raises (or returns) an error carrying the result and its diagnostics. They find
+`dam` on `PATH` unless given a path (`DAM_BIN`). See each SDK's README.

@@ -242,3 +242,4 @@ Terragrunt exists primarily to keep multi-environment Terraform DRY and pass out
 If you use Pulumi or CDK because you needed custom logic or APIs Terraform didn't support:
 - Keep your declarative stack clean and schema-validated in DCF (zero Node/Python dependency trees or synthesis steps).
 - Whenever you need custom provisioning logic against an internal API or SaaS service, scaffold a tiny compiled pure-Dyn HTTP provider with `dam plugin init <name>` (5 JSON routes: `/health`, `/read`, `/create`, `/update`, `/delete`).
+- If you drove Pulumi from a program (its Automation API), drive dam the same way: every command prints one versioned JSON result (`--output json`) and streams JSON events (`--events jsonl`), and thin Go, TypeScript and Python clients in `sdk/` wrap them in typed calls (plan, apply, destroy, refresh, outputs, drift, policy, cost, test). See [Automation API](automation.md).

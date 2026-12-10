@@ -12,7 +12,99 @@ use dcf "../deps/dcf"
 
 const DefaultStatePath: str = ".dam/state.db"
 
+// The machine interface's flags (docs/automation.md), taken out of the
+// arguments before the command sees them: --output json|text, --events jsonl,
+// --events-file PATH, --vars-json JSON|@FILE|-. Then the command runs, and
+// its result (and the run_end event) is written once it returns.
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
+  kept := array.make_in<[]const u8>(arena)
+  output: str = ""
+  events: str = ""
+  events_file: str = ""
+  vars_json: str = ""
+  has_vars_json := false
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if i == 0 {
+      array.push(&kept, a)
+      i += 1
+      continue
+    }
+    name: str = ""
+    value: str = ""
+    has_value := false
+    gflags: [4]str = ["--output", "--events", "--events-file", "--vars-json"]
+    for g in gflags {
+      if bytes.equal(a, g) {
+        name = g
+        if i + 1 < args.len {
+          value = args[i + 1]
+          has_value = true
+        }
+      } else if a.len > g.len && bytes.starts_with(a, g) && a[g.len] == '=' {
+        name = g
+        value = a[g.len + 1..]
+        has_value = true
+      }
+    }
+    if name.len == 0 {
+      array.push(&kept, a)
+      i += 1
+      continue
+    }
+    if !has_value {
+      core.errln("error: {} needs a value", name)
+      return 2
+    }
+    if bytes.equal(name, "--output") { output = value }
+    if bytes.equal(name, "--events") { events = value }
+    if bytes.equal(name, "--events-file") { events_file = value }
+    if bytes.equal(name, "--vars-json") {
+      vars_json = value
+      has_vars_json = true
+    }
+    if bytes.equal(a, name) { i += 2 } else { i += 1 }
+  }
+  if output.len > 0 && !bytes.equal(output, "json") && !bytes.equal(output, "text") {
+    core.errln("error: --output takes json or text, not '{}'", output)
+    return 2
+  }
+  json_out := bytes.equal(output, "json") || (kept.items.len > 2 && has_flag(kept.items[2..], "--json"))
+  aerr := core.api_init(arena, api_command_name(arena, kept.items), json_out, events, events_file)
+  if aerr.len > 0 {
+    core.errln("error: {}", aerr)
+    core.api_finish(arena, 2)
+    return 2
+  }
+  if has_vars_json {
+    rc := load_vars_json(arena, vars_json)
+    if rc != 0 {
+      core.api_finish(arena, rc)
+      return rc
+    }
+  }
+  rc := run_command(arena, kept.items)
+  core.api_finish(arena, rc)
+  return rc
+}
+
+// "plan", "state list", "project plan", ...: the command a result reports.
+fn api_command_name(arena: *mem.Arena, args: [][]const u8) str {
+  if args.len < 2 { return "help" }
+  cmd := args[1]
+  if bytes.equal(cmd, "--version") { return "version" }
+  if bytes.equal(cmd, "ws") { cmd = "workspace" }
+  subs: [8]str = ["state", "project", "policy", "workspace", "secret", "modules", "plugin", "schemas"]
+  for s in subs {
+    if bytes.equal(cmd, s) && args.len > 2 && !bytes.starts_with(args[2], "-") {
+      return strings.format(arena, "{} {}", cmd, args[2])
+    }
+  }
+  return cmd
+}
+
+pub fn run_command(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
     print_usage()
     return 0
@@ -25,7 +117,8 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
   if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
-    console.println("dam {}", core.dam_version())
+    core.outln("dam {}", core.dam_version())
+    core.api_set_result(strings.format(arena, "{{\"version\":\"{}\",\"api\":{{\"result\":[\"{}\"],\"event\":[\"{}\"]}}}}", core.dam_version(), core.ApiResultSchema, core.ApiEventSchema))
     return 0
   }
   if bytes.equal(cmd, "self-update") {
@@ -40,7 +133,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   // A redacted snapshot is only ever planned against (and read by `dam output`);
   // nothing that writes state or reaches a provider takes one.
   if has_flag(rest, "--state-file") && !bytes.equal(cmd, "plan") && !bytes.equal(cmd, "output") {
-    console.eprintln("error: --state-file (a redacted state snapshot) is only for `dam plan` and `dam output`; dam {} needs the real state", cmd)
+    core.errln("error: --state-file (a redacted state snapshot) is only for `dam plan` and `dam output`; dam {} needs the real state", cmd)
     return 2
   }
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
@@ -69,50 +162,57 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "modules") { return cmd_modules(arena, rest) }
   if bytes.equal(cmd, "project") { return cmd_project(arena, rest) }
 
-  console.eprintln("error: unknown command '{}'", cmd)
+  core.errln("error: unknown command '{}'", cmd)
   print_usage()
   return 2
 }
 
 fn print_usage() {
-  console.println("dam {} — DCF-native Infrastructure as Code engine", core.dam_version())
-  console.println("")
-  console.println("Usage:")
-  console.println("  dam validate  <stack.dcf> [--var k=v] [--vars-file f.dcf]   Validate schemas, inputs & DAG")
-  console.println("  dam policy    check <stack.dcf> --policy <p.dcf> [--plan F] [--json]  Evaluate Policy-as-Code rules")
-  console.println("  dam cost      <stack.dcf>... --prices <p.dcf> [--plan F] [--ceiling N|--approved a.dcf [--phase NAME]] [--max-ceiling N] [--json]  Cost gate")
-  console.println("  dam graph     <stack.dcf> [--dot]                           Print resource dependency DAG")
-  console.println("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR] [--refresh=false]")
-  console.println("  dam plan      <stack.dcf> --state-file SNAPSHOT [--refresh=false] [--out plan.json]  Plan against a redacted snapshot (no backend)")
-  console.println("  dam test      [PATH...] [--filter TEXT] [--var k=v] [--vars-file f.dcf] [--json]  Run *.test.dcf files (mocked providers, throwaway state)")
-  console.println("  dam drift     <stack.dcf> [--json] [--var k=v] [--state PATH]  Read-only CI drift audit (exit 2 on drift)")
-  console.println("  dam apply     <stack.dcf|plan.json> [--policy p.dcf] [--target ADDR] [--replace ADDR] [--allow-other-stacks]")
-  console.println("  dam refresh   <stack.dcf> [--state PATH]                    Refresh live state from providers")
-  console.println("  dam destroy   <stack.dcf> [--policy p.dcf] [--target ADDR] [--vars-file f.dcf] [--state PATH]  Destroy in reverse DAG order")
-  console.println("  dam output    [name] [--stack NAME] [--dcf] [--state PATH|--state-file SNAPSHOT]  Print stack outputs (or valid .dcf)")
-  console.println("  dam state     list|show|mv|rm|force-unlock [args]           Inspect or manage state entries")
-  console.println("  dam state     pull <stack.dcf> [--out F|-] | push <stack.dcf> F [--force]  Copy remote state to or from a file")
-  console.println("  dam state     pull <stack.dcf> --redact --out F|- [--var k=v] [--vars-file f.dcf] [--no-provider-info] [--no-data]  Write a redacted snapshot (state + data sources) for dam plan --state-file")
-  console.println("  dam state     import-tfstate <stack.dcf> <terraform.tfstate> [--dry-run]  Adopt what an OpenTofu/Terraform state holds")
-  console.println("  dam state     lock-test <stack.dcf> [--backend-config K=V]  Check the S3 endpoint honours the lock's conditional PUT")
-  console.println("  dam project   validate|graph|policy|cost|plan|apply|destroy|output [STACK...] [--project project.dcf]  Run a project's stacks in dependency order")
-  console.println("  dam project   plan --state-dir DIR | state pull --redact --out DIR | state lock-test  Snapshot plans and the S3 lock test for a project (dam project help)")
-  console.println("  dam workspace show|list|new|select|delete [name]            Isolate state per environment workspace")
-  console.println("  dam history   [--state PATH]                                Show apply/refresh/destroy runs")
-  console.println("  dam rollback  [snapshot_id] [--list] [--state PATH]         List or restore pre-apply state snapshots")
-  console.println("  dam secret    set|get|list|rm|import|rewrap ...             Manage AEAD/KMS/Dial secrets")
-  console.println("  dam plugin    init <name> [dir]                             Scaffold a custom Dyn HTTP provider plugin")
-  console.println("  dam tf-schema <provider> [--version V] [--from-json FILE] [--out FILE]   Generate typed DCF schemas from Terraform/OpenTofu")
-  console.println("  dam schemas   [install]                                     Install DCF schemas for dcf lsp")
-  console.println("  dam import    <stack.dcf> <addr> <provider_id> [--generate] Adopt an existing resource into state")
-  console.println("  dam convert   <dir|file.tf...> [--out stack.dcf] [--force] [--allow-partial]  Convert an OpenTofu/Terraform configuration")
-  console.println("  dam discover  <cidr|ips> [--user root] [--key K] [--out F]  Discover LAN/VLAN SSH hosts & emit .dcf")
-  console.println("  dam init      [infra.dcf] [--cloud podman|aws|gcp]          Scaffold a starter infra.dcf stack")
-  console.println("  dam modules   get [stack.dcf] [--update]                    Fetch remote modules into .dam/modules and pin them in dam.lock")
-  console.println("  dam version                                                 Print version")
-  console.println("  dam self-update [VERSION] [--check] [--force]               Upgrade dam and its providers to the latest release")
-  console.println("")
-  console.println("S3 state: --backend-config endpoint|bucket|region|key=VALUE (repeatable) overrides DAM_STATE_S3_*, which override the stack.")
+  core.outln("dam {} — DCF-native Infrastructure as Code engine", core.dam_version())
+  core.outln("")
+  core.outln("Usage:")
+  core.outln("  dam validate  <stack.dcf> [--var k=v] [--vars-file f.dcf]   Validate schemas, inputs & DAG")
+  core.outln("  dam policy    check <stack.dcf> --policy <p.dcf> [--plan F] [--json]  Evaluate Policy-as-Code rules")
+  core.outln("  dam cost      <stack.dcf>... --prices <p.dcf> [--plan F] [--ceiling N|--approved a.dcf [--phase NAME]] [--max-ceiling N] [--json]  Cost gate")
+  core.outln("  dam graph     <stack.dcf> [--dot]                           Print resource dependency DAG")
+  core.outln("  dam plan      <stack.dcf> [--policy p.dcf] [--out plan.json] [--detailed-exitcode] [--target ADDR] [--refresh=false]")
+  core.outln("  dam plan      <stack.dcf> --state-file SNAPSHOT [--refresh=false] [--out plan.json]  Plan against a redacted snapshot (no backend)")
+  core.outln("  dam test      [PATH...] [--filter TEXT] [--var k=v] [--vars-file f.dcf] [--json]  Run *.test.dcf files (mocked providers, throwaway state)")
+  core.outln("  dam drift     <stack.dcf> [--json] [--var k=v] [--state PATH]  Read-only CI drift audit (exit 2 on drift)")
+  core.outln("  dam apply     <stack.dcf|plan.json> [--policy p.dcf] [--target ADDR] [--replace ADDR] [--allow-other-stacks]")
+  core.outln("  dam refresh   <stack.dcf> [--state PATH]                    Refresh live state from providers")
+  core.outln("  dam destroy   <stack.dcf> [--policy p.dcf] [--target ADDR] [--vars-file f.dcf] [--state PATH]  Destroy in reverse DAG order")
+  core.outln("  dam output    [name] [--stack NAME] [--dcf] [--state PATH|--state-file SNAPSHOT]  Print stack outputs (or valid .dcf)")
+  core.outln("  dam state     list|show|mv|rm|force-unlock [args]           Inspect or manage state entries")
+  core.outln("  dam state     pull <stack.dcf> [--out F|-] | push <stack.dcf> F [--force]  Copy remote state to or from a file")
+  core.outln("  dam state     pull <stack.dcf> --redact --out F|- [--var k=v] [--vars-file f.dcf] [--no-provider-info] [--no-data]  Write a redacted snapshot (state + data sources) for dam plan --state-file")
+  core.outln("  dam state     import-tfstate <stack.dcf> <terraform.tfstate> [--dry-run]  Adopt what an OpenTofu/Terraform state holds")
+  core.outln("  dam state     lock-test <stack.dcf> [--backend-config K=V]  Check the S3 endpoint honours the lock's conditional PUT")
+  core.outln("  dam project   validate|graph|policy|cost|plan|apply|destroy|output [STACK...] [--project project.dcf]  Run a project's stacks in dependency order")
+  core.outln("  dam project   plan --state-dir DIR | state pull --redact --out DIR | state lock-test  Snapshot plans and the S3 lock test for a project (dam project help)")
+  core.outln("  dam workspace show|list|new|select|delete [name]            Isolate state per environment workspace")
+  core.outln("  dam history   [--state PATH]                                Show apply/refresh/destroy runs")
+  core.outln("  dam rollback  [snapshot_id] [--list] [--state PATH]         List or restore pre-apply state snapshots")
+  core.outln("  dam secret    set|get|list|rm|import|rewrap ...             Manage AEAD/KMS/Dial secrets")
+  core.outln("  dam plugin    init <name> [dir]                             Scaffold a custom Dyn HTTP provider plugin")
+  core.outln("  dam tf-schema <provider> [--version V] [--from-json FILE] [--out FILE]   Generate typed DCF schemas from Terraform/OpenTofu")
+  core.outln("  dam schemas   [install]                                     Install DCF schemas for dcf lsp")
+  core.outln("  dam import    <stack.dcf> <addr> <provider_id> [--generate] Adopt an existing resource into state")
+  core.outln("  dam convert   <dir|file.tf...> [--out stack.dcf] [--force] [--allow-partial]  Convert an OpenTofu/Terraform configuration")
+  core.outln("  dam discover  <cidr|ips> [--user root] [--key K] [--out F]  Discover LAN/VLAN SSH hosts & emit .dcf")
+  core.outln("  dam init      [infra.dcf] [--cloud podman|aws|gcp]          Scaffold a starter infra.dcf stack")
+  core.outln("  dam modules   get [stack.dcf] [--update]                    Fetch remote modules into .dam/modules and pin them in dam.lock")
+  core.outln("  dam version                                                 Print version")
+  core.outln("  dam self-update [VERSION] [--check] [--force]               Upgrade dam and its providers to the latest release")
+  core.outln("")
+  core.outln("S3 state: --backend-config endpoint|bucket|region|key=VALUE (repeatable) overrides DAM_STATE_S3_*, which override the stack.")
+  core.outln("")
+  core.outln("Machine interface (docs/automation.md), for every command:")
+  core.outln("  --output json            one dam.result/v1 object on stdout (--json is the same); human text goes to stderr")
+  core.outln("  --events jsonl           dam.event/v1 lines on stdout before the result (implies --output json)")
+  core.outln("  --events-file PATH       the events appended to PATH instead (/dev/fd/N for an inherited descriptor)")
+  core.outln("  --vars-json JSON|@F|-    inputs as a JSON object (inline, from file F or stdin), over --vars-file, under --var")
+  core.outln("Exit codes: 0 ok, 1 error, 2 usage error or (plan --detailed-exitcode, drift) changes, 3 policy denial.")
 }
 
 fn has_flag(args: [][]const u8, name: str) bool {
@@ -271,33 +371,61 @@ fn note_project_state(arena: *mem.Arena, stack: *const core.StackSpec, proj: *co
   if bytes.equal(stack.state_driver, "s3") {
     where = strings.format(arena, "s3://{}/{}", stack.state_s3.bucket, stack.state_s3.key)
   }
-  console.eprintln("note: stack '{}' has no state block of its own: it uses the one of project '{}' ({}, stack '{}'): {}", stack.name, proj.name, proj.path, proj.key, where)
+  core.errln("note: stack '{}' has no state block of its own: it uses the one of project '{}' ({}, stack '{}'): {}", stack.name, proj.name, proj.path, proj.key, where)
 }
 
 // Every `--vars-file`, merged in order: a key in a later file overrides the
 // same key in an earlier one. nil when there are none. `dam project` adds the
 // stack references of the stack it runs (project.dyn): its `mock_outputs`
 // under the files, the upstream outputs read from state over them.
+// `--vars-json`: inputs over every --vars-file, under --var.
+g_vars_json: *const dcf.Value = nil
+
+// Reads --vars-json: inline JSON, @FILE or - (stdin). 0, or the exit code.
+fn load_vars_json(arena: *mem.Arena, value: str) i32 {
+  text := value
+  if bytes.equal(value, "-") {
+    text = console.read_all(arena, 16 * mem.MiB) catch {
+      core.errln("error: cannot read --vars-json from stdin")
+      return 1
+    }
+  } else if bytes.starts_with(value, "@") {
+    text = fs.read_all(arena, value[1..], 16 * mem.MiB) catch {
+      core.errln("error: cannot read --vars-json file '{}'", value[1..])
+      return 1
+    }
+  }
+  err: str = ""
+  v := core.vars_from_json(arena, text, &err)
+  if err.len > 0 {
+    core.errln("error: {}", err)
+    return 2
+  }
+  g_vars_json = v
+  return 0
+}
+
 fn load_optional_vars_file(arena: *mem.Arena, args: [][]const u8, ok_out: *bool) *const dcf.Value {
   paths := collect_repeated_flag(arena, args, "--vars-file")
   ok_out.* = true
-  over := g_project_vars.base != nil || g_project_vars.top != nil
+  over := g_project_vars.base != nil || g_project_vars.top != nil || g_vars_json != nil
   if paths.len == 0 && !over { return nil }
   merged: *const dcf.Value = g_project_vars.base
   for path in paths {
     v := core.load_vars_dcf_file(arena, path) catch {
-      console.eprintln("error: failed to load --vars-file '{}'", path)
+      core.errln("error: failed to load --vars-file '{}'", path)
       ok_out.* = false
       return nil
     }
     if paths.len == 1 && !over { return v }
     if dcf.kind(v) != .Table {
-      console.eprintln("error: --vars-file '{}' must be a table of input = value", path)
+      core.errln("error: --vars-file '{}' must be a table of input = value", path)
       ok_out.* = false
       return nil
     }
     merged = core.merge_vars_tables(arena, merged, v)
   }
+  if g_vars_json != nil { merged = core.merge_vars_tables(arena, merged, g_vars_json) }
   if g_project_vars.top != nil { merged = core.merge_vars_tables(arena, merged, g_project_vars.top) }
   return merged
 }
@@ -335,12 +463,12 @@ fn resolve_state_path(arena: *mem.Arena, args: [][]const u8, stack_state_path: s
 fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: dam validate <stack.dcf> [--var k=v] [--vars-file f.dcf]")
+    core.errln("usage: dam validate <stack.dcf> [--var k=v] [--vars-file f.dcf]")
     return 2
   }
   loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
-    console.eprintln("invalid stack '{}':\n{}", path, loaded.error)
+    core.errln("invalid stack '{}':\n{}", path, loaded.error)
     return 1
   }
   vars_ok := true
@@ -350,15 +478,15 @@ fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
 
   in_res := core.resolve_inputs(arena, &loaded.stack, cli_vars, vars_file)
   if !in_res.ok {
-    console.eprintln("input error: {}", in_res.error)
+    core.errln("input error: {}", in_res.error)
     return 1
   }
   graph := core.build_validation_graph(arena, &loaded.stack, in_res.inputs)
   if !graph.ok {
-    console.eprintln("graph error: {}", graph.error)
+    core.errln("graph error: {}", graph.error)
     return 1
   }
-  console.println(
+  core.outln(
     "valid: stack '{}' ({} input(s), {} resource(s), {} edge(s), {} output(s))",
     loaded.stack.name,
     loaded.stack.inputs.len,
@@ -372,23 +500,23 @@ fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
 fn cmd_graph(arena: *mem.Arena, args: [][]const u8) i32 {
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: dam graph <stack.dcf> [--dot]")
+    core.errln("usage: dam graph <stack.dcf> [--dot]")
     return 2
   }
   loaded := load_stack_cli(arena, path, args)
   if !loaded.ok {
-    console.eprintln("error: {}", loaded.error)
+    core.errln("error: {}", loaded.error)
     return 1
   }
   graph := core.build_graph(arena, &loaded.stack)
   if !graph.ok {
-    console.eprintln("graph error: {}", graph.error)
+    core.errln("graph error: {}", graph.error)
     return 1
   }
   if has_flag(args, "--dot") {
-    console.print("{}", core.format_graph_dot(arena, &loaded.stack, &graph))
+    core.out("{}", core.format_graph_dot(arena, &loaded.stack, &graph))
   } else {
-    console.print("{}", core.format_graph_text(arena, &loaded.stack, &graph))
+    core.out("{}", core.format_graph_text(arena, &loaded.stack, &graph))
   }
   return 0
 }

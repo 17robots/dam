@@ -14,6 +14,8 @@
 #   6. once fetched, plan, apply and `dam modules get` need neither git nor the network
 #   7. an archive with a link or a path out of the tree, and one whose bytes are not
 #      the pinned ones, are refused
+#   8. a git module is fetched as committed: the user's git configuration (a smudge
+#      filter, as git-lfs installs, and autocrlf) and global attributes do not apply
 #
 # Usage: scripts/smoke_modules.sh [path/to/dam]   (needs git, python3 and curl)
 set -euo pipefail
@@ -263,5 +265,47 @@ cp "$WWW/sym.tar.gz" "$WWW/swap.tar.gz"
 stack "x { source = \"$URL2/swap.tar.gz//net?checksum=sha256:$s\", tag = x }"
 expect_fail "not the pinned $s; refusing it" dam modules get infra.dcf
 [[ -z "$(find "$W/.dam/modules" -name '.tmp-*')" ]] || fail "a refused fetch left its temporary directory"
+
+echo "== 8. the user's git filters, eol settings and attributes do not apply"
+mkdir -p "$SRC/filt"
+g "$SRC/filt" init -q
+printf 'name = filt\n// clean text\n' >"$SRC/filt/main.dcf"
+printf '*.dcf filter=fake\n' >"$SRC/filt/.gitattributes"
+g "$SRC/filt" add -A
+g "$SRC/filt" commit -qm filt
+g "$SRC/filt" tag v1
+# A global configuration with a required smudge filter (as `git lfs install` writes)
+# and autocrlf, and global attributes asking for CRLF.
+mkdir -p "$TMP/xdg/git"
+cat >"$TMP/fake-gitconfig" <<'EOF'
+[filter "fake"]
+	smudge = sed s/clean/SMUDGED/
+	clean = cat
+	required = true
+[core]
+	autocrlf = true
+EOF
+printf '* text eol=crlf\n' >"$TMP/xdg/git/attributes"
+userenv() { env GIT_CONFIG_GLOBAL="$TMP/fake-gitconfig" XDG_CONFIG_HOME="$TMP/xdg" "$@"; }
+# The setup bites: git archive with that configuration changes the file.
+userenv git -C "$SRC/filt" archive --format=tar v1 main.dcf | tar -xOf - main.dcf | grep -q SMUDGED ||
+  fail "the fake filter does not apply to a plain git archive"
+F="$TMP/filtproj"
+mkdir -p "$F"
+cat >"$F/infra.dcf" <<EOF
+name = filt-top
+modules {
+  m { source = "git::file://$SRC/filt//main.dcf?ref=v1" }
+}
+EOF
+expect_ok "fetched git::file://$SRC/filt\\?ref=v1" userenv sh -c 'cd "$1" && "$2" modules get infra.dcf' _ "$F" "$DAM"
+got="$(find "$F/.dam/modules" -name main.dcf -exec cat {} \;)"
+[[ "$got" == "$(printf 'name = filt\n// clean text')" ]] || fail "the cached module is not the committed file: $(printf '%q' "$got")"
+# The same tree hash as a fetch without that configuration.
+h1="$(grep -A3 "filt?ref=v1" "$F/dam.lock" | grep hash)"
+rm -rf "$F/.dam" "$F/dam.lock"
+expect_ok "fetched git::file://$SRC/filt\\?ref=v1" sh -c 'cd "$1" && GIT_CONFIG_GLOBAL=/dev/null "$2" modules get infra.dcf' _ "$F" "$DAM"
+h2="$(grep -A3 "filt?ref=v1" "$F/dam.lock" | grep hash)"
+[[ -n "$h1" && "$h1" == "$h2" ]] || fail "the tree hash depends on the user's git configuration: $h1 / $h2"
 
 echo "PASS: smoke_modules"

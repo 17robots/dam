@@ -131,7 +131,10 @@ and the cache.
 Fetching runs nothing from the module: git runs with hooks off
 (`core.hooksPath=/dev/null`), no submodules, no `ext::` transport and
 `GIT_TERMINAL_PROMPT=0`, fetching into a fresh bare repository from which the tree is read
-with `git archive`. dam unpacks archives itself and refuses links, devices, absolute paths,
+with `git archive`. The fetch uses your git configuration (credentials, proxies, URL
+rewrites); `git archive` uses none of it, nor global or system attributes, so filters such
+as git-lfs's smudge and `core.autocrlf` never change the tree: an LFS file is cached as its
+pointer, the same on every machine. dam unpacks archives itself and refuses links, devices, absolute paths,
 `..` and trees over 256 MiB or 20000 files. `dam init` only scaffolds a stack;
 `dam modules get` is the one step that reaches the network for modules, so CI runs it
 explicitly (or restores `.dam/modules` from a cache keyed on `dam.lock`).

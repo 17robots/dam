@@ -11,7 +11,9 @@
 #   3. sensitive values (random_password.result, tls private keys, a sensitive data
 #      source) are masked in outputs and plans and never in the plain state;
 #   4. a second plan has no changes, also with the bridge's work directories gone (the
-#      tofu state comes back from dam's state, as on another machine);
+#      tofu state comes back from dam's state, as on another machine), and from another
+#      working directory (a path relative to the stack reaches tofu as the same
+#      absolute path, wherever dam runs);
 #   5. an in-place update (time_rotating.rotation_days) plans as an update and keeps
 #      the object; a change tofu can only make by replacing (random_pet.length, a
 #      null_resource trigger, local_file.content) plans as a replacement, with
@@ -223,6 +225,11 @@ echo "==> 4. no changes, also without the bridge's work directories"
 expect_rc 0 '0 create, 0 update, 0 drift, 0 destroy, 12 unchanged' w plan infra.dcf --detailed-exitcode
 find "$W/.dam/tf" -mindepth 1 -maxdepth 1 ! -name plugin-cache -exec rm -rf {} +
 expect_rc 0 '0 create, 0 update, 0 drift, 0 destroy, 12 unchanged' w plan infra.dcf --detailed-exitcode
+grep -Eq '"filename":"/[^"]*/w/out.txt"' "$W"/.dam/tf/local_file-*/main.tf.json ||
+  fail "./out.txt did not reach tofu as an absolute path: $(cat "$W"/.dam/tf/local_file-*/main.tf.json)"
+mkdir -p "$TMP/elsewhere/sub"
+elsewhere() { (cd "$TMP/elsewhere/sub" && "$DAM" "$@"); }
+expect_rc 0 '0 create, 0 update, 0 drift, 0 destroy, 12 unchanged' elsewhere plan "$W/infra.dcf" --state "$W/.dam/state.db" --detailed-exitcode
 
 echo "==> 5. in place, replacements, create_before_destroy, --replace"
 ROT="$(out rot_id)"

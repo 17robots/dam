@@ -185,13 +185,13 @@ idempotent "after the first apply"
 sed 's/launched by dam/launched again/' stack.dcf >changed.dcf
 out="$("$DAM" plan changed.dcf 2>&1)" || { echo "$out" >&2; fail "plan of a changed user_data"; }
 grep -F -- '-/+ app: replace aws.ec2_instance (user_data forces replacement)' >/dev/null <<<"$out" || { echo "$out" >&2; fail "user_data change is not a replacement"; }
-grep -E -- '^ +- +- \[echo, launched by dam\]$' >/dev/null <<<"$out" && grep -E -- '^ +\+ +- \[echo, launched again\]$' >/dev/null <<<"$out" || { echo "$out" >&2; fail "the user_data diff is not readable text"; }
+{ grep -E -- '^ +- +- \[echo, launched by dam\]$' >/dev/null <<<"$out" && grep -E -- '^ +\+ +- \[echo, launched again\]$' >/dev/null <<<"$out"; } || { echo "$out" >&2; fail "the user_data diff is not readable text"; }
 grep -F 'H4sI' >/dev/null <<<"$out" && fail "the plan shows gzip"
 # Without compress, the same text is over EC2's 16 KB: refused at plan time
 # (the plugin's GET /info limit), before anything is sent.
 sed 's/      compress = gzip//' stack.dcf >big.dcf
 out="$("$DAM" plan big.dcf 2>&1)" && { echo "$out" >&2; fail "plan accepted 16 KB+ user_data"; }
-grep -F "resource 'app' (aws.ec2_instance): user_data is " >/dev/null <<<"$out" && grep -F "accepts at most 16384 bytes" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the EC2 user_data limit error"; }
+{ grep -F "resource 'app' (aws.ec2_instance): user_data is " >/dev/null <<<"$out" && grep -F "accepts at most 16384 bytes" >/dev/null <<<"$out"; } || { echo "$out" >&2; fail "the EC2 user_data limit error"; }
 
 echo "==> 2. a rule added out of band is drift; apply revokes it"
 curl -sS -X POST -d '{"dir": "ingress", "rule": "tcp|3389|3389|cidr|0.0.0.0/0"}' "$API/_sg/$WEB" >/dev/null

@@ -39,6 +39,7 @@ smoke_init() {
   [[ -n "$dam" ]] || dam="$ROOT/build/dam"
   [[ -e "$dam" ]] || fail "no dam binary at $dam (run just build, or pass its path)"
   DAM="$(cd "$(dirname "$dam")" && pwd)/$(basename "$dam")"
+  # shellcheck disable=SC2034  # for the suites that source this file
   BIN_DIR="$(dirname "$DAM")"
   TMP="$(mktemp -d "${TMPDIR:-/tmp}/dam-$name.XXXXXX")"
   mkdir -p "$TMP/logs"

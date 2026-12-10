@@ -208,7 +208,7 @@ echo "==> 3. never-applied upstream fails with the reason; apply runs in order"
 expect_fail "\\$\{stack.net.(net_id|tier|region)\} has no value: stack 'net' has no state yet \(s3://st/proj/net.db\); apply it first" lab project plan app
 expect_fail "the cost gate failed; nothing was applied" lab project apply --var extra_on=true
 out="$(lab project apply 2>&1)" || { echo "$out" >&2; fail "project apply failed"; }
-grep -E '^==> net: applied$' <<<"$out" >/dev/null && grep -E '^==> app: applied$' <<<"$out" >/dev/null || { echo "$out" >&2; fail "apply summary"; }
+{ grep -E '^==> net: applied$' <<<"$out" >/dev/null && grep -E '^==> app: applied$' <<<"$out" >/dev/null; } || { echo "$out" >&2; fail "apply summary"; }
 grep -E '^==> extra: skipped \(disabled: extra_on is false\)$' <<<"$out" >/dev/null || { echo "$out" >&2; fail "extra should be skipped"; }
 [[ "$(grep -n '==> net: apply' <<<"$out" | cut -d: -f1)" -lt "$(grep -n '==> app: apply' <<<"$out" | cut -d: -f1)" ]] || fail "net must apply before app"
 net_id="$(lab project output net 2>/dev/null | sed -n 's/^net_id = "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')"
@@ -304,7 +304,7 @@ expect_ok "lock test PASSED" lab project state lock-test
 echo "==> 8. destroy: reverse order, dependents first, policy change rules"
 expect_fail "stack 'app' depends on 'net' and still has resources; destroy it first" lab project destroy net
 out="$(lab project destroy 2>&1)" && { echo "$out" >&2; fail "the keep-net rule should deny the destroy of net"; }
-grep -E '^==> app: destroyed$' <<<"$out" >/dev/null && grep -E "^==> net: DENIED by policy \(exit 3\), nothing destroyed$" <<<"$out" >/dev/null || { echo "$out" >&2; fail "destroy summary"; }
+{ grep -E '^==> app: destroyed$' <<<"$out" >/dev/null && grep -E "^==> net: DENIED by policy \(exit 3\), nothing destroyed$" <<<"$out" >/dev/null; } || { echo "$out" >&2; fail "destroy summary"; }
 grep -q 'keep-net' <<<"$out" || { echo "$out" >&2; fail "the denial does not name the rule"; }
 sed -i 's/^teardown_stacks = \[\]/teardown_stacks = ["proj-net"]/' "$W/policy/guard.dcf"
 expect_ok "==> net: destroyed" lab project destroy

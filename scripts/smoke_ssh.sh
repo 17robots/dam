@@ -17,7 +17,8 @@
 #      fails (the service keeps running and stays in state) instead of reporting success.
 #
 # Needs podman (rootless is fine), ssh, ssh-keygen, curl and network access for the
-# container image and the dial/door/desk releases. Uses ports 2222, 17600, 18300 and 19300.
+# container image and the dial/door/desk releases. Picks free host ports for sshd and the
+# three services.
 #
 # Usage: scripts/smoke_ssh.sh [path/to/dam]   (default: build/dam; providers beside it)
 set -euo pipefail
@@ -51,18 +52,18 @@ del_status() { # PORT BODY -> HTTP status of POST /delete
   curl -sS -o "$TMP/del.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data "$2" "http://127.0.0.1:$1/delete"
 }
 for spec in "dial dial.server" "door door.server" "desk desk.control_plane" "desk desk.agent"; do
-  set -- $spec
+  read -r prov kind <<<"$spec"
   pport="$(free_port)"
-  "$BIN_DIR/dam-provider-$1" --port "$pport" >/dev/null 2>&1 &
+  "$BIN_DIR/dam-provider-$prov" --port "$pport" >/dev/null 2>&1 &
   PROV_PIDS="$PROV_PIDS $!"
   for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$pport/health" >/dev/null 2>&1 && break; sleep 0.1; done
-  bad='{"kind":"'"$2"'","props":{"host":"-oProxyCommand=touch /tmp/dam-pwned","name":"n","server":"http://127.0.0.1:1","token":"t"}}'
+  bad='{"kind":"'"$kind"'","props":{"host":"-oProxyCommand=touch /tmp/dam-pwned","name":"n","server":"http://127.0.0.1:1","token":"t"}}'
   code=$(del_status "$pport" "$bad")
-  [ "$code" = 400 ] || fail "$2: delete with an invalid host returned $code, want 400: $(cat "$TMP/del.json")"
-  grep 'props.host' "$TMP/del.json" >/dev/null || fail "$2: 400 does not name props.host: $(cat "$TMP/del.json")"
-  down='{"kind":"'"$2"'","props":{"host":"127.0.0.1","ssh_port":1,"name":"n","server":"http://127.0.0.1:1","token":"t"}}'
+  [ "$code" = 400 ] || fail "$kind: delete with an invalid host returned $code, want 400: $(cat "$TMP/del.json")"
+  grep 'props.host' "$TMP/del.json" >/dev/null || fail "$kind: 400 does not name props.host: $(cat "$TMP/del.json")"
+  down='{"kind":"'"$kind"'","props":{"host":"127.0.0.1","ssh_port":1,"name":"n","server":"http://127.0.0.1:1","token":"t"}}'
   code=$(del_status "$pport" "$down")
-  [ "$code" = 502 ] || fail "$2: delete with an unreachable host returned $code, want 502: $(cat "$TMP/del.json")"
+  [ "$code" = 502 ] || fail "$kind: delete with an unreachable host returned $code, want 502: $(cat "$TMP/del.json")"
 done
 for p in $PROV_PIDS; do kill "$p" 2>/dev/null || true; done
 PROV_PIDS=""
@@ -86,8 +87,11 @@ CMD ["/sbin/init"]
 EOF
 echo "### building the systemd + sshd test host"
 podman build -q -t "$IMG" "$TMP/img" >/dev/null
-podman run -d --name "$CTR" --systemd=always -p 2222:22 -p 18300:18300 -p 19300:19300 -p 17600:17600 "$IMG" >/dev/null
-on_host() { ssh -o BatchMode=yes -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -p 2222 -i "$KEY" root@127.0.0.1 "$@"; }
+# Each service listens on the same port inside the container as on the host, so the
+# addresses dam computes (desk.agent's server) work on both sides.
+P_SSH="$(free_port)" P_DIAL="$(free_port)" P_DOOR="$(free_port)" P_DESK="$(free_port)"
+podman run -d --name "$CTR" --systemd=always -p "$P_SSH:22" -p "$P_DIAL:$P_DIAL" -p "$P_DOOR:$P_DOOR" -p "$P_DESK:$P_DESK" "$IMG" >/dev/null
+on_host() { ssh -o BatchMode=yes -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -p "$P_SSH" -i "$KEY" root@127.0.0.1 "$@"; }
 for _ in $(seq 1 30); do on_host true 2>/dev/null && break; sleep 1; done
 on_host '[ -d /run/systemd/system ]' || fail "systemd is not running in the test host"
 
@@ -102,10 +106,10 @@ resources {
   vault {
     kind = "dial.server"
     host = "127.0.0.1"
-    ssh_port = 2222
+    ssh_port = $P_SSH
     user = "$1"
     key = "$KEY"
-    port = 18300
+    port = $P_DIAL
     dev = true
     $2
   }
@@ -129,7 +133,7 @@ no_token_in_unit() {
 echo "### 1. dial.server as root"
 stack root 'root_token = "smoke-root-token"'
 dam apply ./infra.dcf | tail -1
-healthy 18300 /v1/sys/health
+healthy "$P_DIAL" /v1/sys/health
 on_host 'systemctl is-active --quiet dial' || fail "dial unit not active"
 no_token_in_unit "latest"
 latest=$(on_host '/usr/local/bin/dial version' | awk '{print $2}')
@@ -157,26 +161,26 @@ on_host 'rm -rf /var/lib/dial'
 stack deploy '' "  gate {
     kind = \"door.server\"
     host = \"127.0.0.1\"
-    ssh_port = 2222
+    ssh_port = $P_SSH
     user = \"deploy\"
     key = \"$KEY\"
-    port = 19300
+    port = $P_DOOR
     dev = true
   }
   cp {
     kind = \"desk.control_plane\"
     host = \"127.0.0.1\"
-    ssh_port = 2222
+    ssh_port = $P_SSH
     user = \"deploy\"
     key = \"$KEY\"
-    port = 17600
+    port = $P_DESK
     token = \"smoke-desk-token\"
   }
   worker {
     kind = \"desk.agent\"
     depends_on = [\"cp\"]
     host = \"127.0.0.1\"
-    ssh_port = 2222
+    ssh_port = $P_SSH
     user = \"deploy\"
     key = \"$KEY\"
     name = \"edge-1\"
@@ -184,14 +188,14 @@ stack deploy '' "  gate {
     token = \"smoke-desk-token\"
   }"
 dam apply ./infra.dcf | tail -1
-healthy 18300 /v1/sys/health
-healthy 19300 /v1/health
-healthy 17600 /api/v1/health
+healthy "$P_DIAL" /v1/sys/health
+healthy "$P_DOOR" /v1/health
+healthy "$P_DESK" /api/v1/health
 on_host 'systemctl is-active --quiet dial && systemctl is-active --quiet door' || fail "units not active"
 on_host 'systemctl is-active --quiet desk-server && systemctl is-active --quiet desk-agent-edge-1' || fail "desk units not active"
 nodes=""
 for _ in $(seq 1 20); do
-  nodes=$(curl -fsS -H "Authorization: Bearer smoke-desk-token" http://127.0.0.1:17600/api/v1/nodes 2>/dev/null || true)
+  nodes=$(curl -fsS -H "Authorization: Bearer smoke-desk-token" "http://127.0.0.1:$P_DESK/api/v1/nodes" 2>/dev/null || true)
   echo "$nodes" | grep edge-1 >/dev/null && break
   sleep 1
 done
@@ -199,7 +203,7 @@ echo "$nodes" | grep edge-1 >/dev/null || fail "remote desk agent did not regist
 idempotent "deploy"
 on_host 'systemctl restart dial'
 sleep 2
-curl -fsS http://127.0.0.1:18300/v1/sys/health | grep "\"sealed\":false" >/dev/null || fail "dial dev server came back sealed after a systemd restart"
+curl -fsS "http://127.0.0.1:$P_DIAL/v1/sys/health" | grep "\"sealed\":false" >/dev/null || fail "dial dev server came back sealed after a systemd restart"
 dam destroy ./infra.dcf | tail -1
 on_host 'ls /etc/systemd/system/ | grep -E "^(dial|door|desk)" ' && fail "units left behind" || true
 echo "deploy OK"
@@ -213,7 +217,7 @@ resources {
   motd {
     kind = "ssh.file"
     host = "127.0.0.1"
-    port = 2222
+    port = $P_SSH
     user = "deploy"
     key = "$KEY"
     path = "/home/deploy/notes.txt"
@@ -223,7 +227,7 @@ resources {
   banner {
     kind = "ssh.file"
     host = "127.0.0.1"
-    port = 2222
+    port = $P_SSH
     user = "deploy"
     key = "$KEY"
     sudo = true
@@ -233,7 +237,7 @@ resources {
   ticker {
     kind = "ssh.systemd_unit"
     host = "127.0.0.1"
-    port = 2222
+    port = $P_SSH
     user = "deploy"
     key = "$KEY"
     name = "dam-ticker"

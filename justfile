@@ -27,8 +27,11 @@ check:
 # Run Dyn unit tests
 test: schemas
     {{dyn}} test core
-    {{dyn}} test plugins/digitalocean
+    {{dyn}} test plugins/service_host
+    {{dyn}} test plugins/ssh
+    {{dyn}} test plugins/door
     {{dyn}} test plugins/aws
+    {{dyn}} test plugins/digitalocean
 
 # Build the dam binary and pure-Dyn provider plugins
 build:

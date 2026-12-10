@@ -484,7 +484,7 @@ if dam apply ./infra.dcf > apply_oldgw2.log 2>&1; then fail "max_client_sessions
 grep -F "need door 0.6.0 or newer" apply_oldgw2.log >/dev/null || { cat apply_oldgw2.log >&2; fail "no clear error for max_client_sessions on an older gateway"; }
 write_old_stack ''
 dam apply ./infra.dcf > apply_oldgw3.log 2>&1 || { cat apply_oldgw3.log >&2; fail "a connector without client props on a door 0.5 gateway"; }
-grep -F '"name": "vpc-old"' creates.log >/dev/null && ! grep -F '"roles"' creates.log >/dev/null || { cat creates.log >&2; fail "the connector was not created, or was sent roles"; }
+{ grep -F '"name": "vpc-old"' creates.log >/dev/null && ! grep -F '"roles"' creates.log >/dev/null; } || { cat creates.log >&2; fail "the connector was not created, or was sent roles"; }
 dam plan ./infra.dcf | tail -1 | grep -F "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || { dam plan ./infra.dcf >&2; fail "re-plan against the door 0.5 gateway is not clean"; }
 dam destroy ./infra.dcf > destroy_oldgw.log 2>&1 || { cat destroy_oldgw.log >&2; fail "destroy against the door 0.5 gateway"; }
 

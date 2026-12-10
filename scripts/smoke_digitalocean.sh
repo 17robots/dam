@@ -43,7 +43,7 @@
 set -euo pipefail
 
 . "$(dirname "$0")/lib/common.sh"
-smoke_init do "${1:-}"
+smoke_init "do" "${1:-}"
 [[ -x "$BIN_DIR/dam-provider-do" ]] || fail "missing $BIN_DIR/dam-provider-do (build plugins/digitalocean next to dam)"
 
 TOKEN="do-t0ken-smoke-1234"
@@ -98,7 +98,7 @@ WEB_SIZE=s-1vcpu-1gb
 ALLOW_RESIZE=false
 UD_WEB="$UD_WEB_1"
 WEB_LIFECYCLE=""
-KEY_NAME=admin
+KEY_NAME="admin"
 KEY_SECRET=do_token
 
 write_stack() {
@@ -308,7 +308,7 @@ expect_ssh_keys_change() {
   local out="$1"
   grep -F -- '-/+ web: replace do.droplet (ssh_keys forces replacement)' >/dev/null <<<"$out" || { echo "$out" >&2; fail "the snapshot plan does not replace web for its new ssh_keys"; }
   grep -F -- '-/+ worker: replace do.droplet (ssh_keys forces replacement)' >/dev/null <<<"$out" || { echo "$out" >&2; fail "the snapshot plan does not replace worker for its new ssh_keys"; }
-  grep -F -- "$2" >/dev/null <<<"$out" && grep -F -- "$3" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the snapshot plan does not show ssh_keys $2 -> $3"; }
+  { grep -F -- "$2" >/dev/null <<<"$out" && grep -F -- "$3" >/dev/null <<<"$out"; } || { echo "$out" >&2; fail "the snapshot plan does not show ssh_keys $2 -> $3"; }
   grep -F 'known after data read' >/dev/null <<<"$out" && { echo "$out" >&2; fail "the snapshot plan did not use the recorded lookup"; }
   return 0
 }
@@ -337,7 +337,7 @@ out="$(snap_plan stack.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapsh
 expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "snapshot plan with other lookup props"
 grep -F 'known after data read' >/dev/null <<<"$out" && { echo "$out" >&2; fail "an unknown data value shows as a change"; }
 grep -E 'web: unchanged \(.*not compared' >/dev/null <<<"$out" || { echo "$out" >&2; fail "web is not marked as not compared (other lookup props)"; }
-KEY_NAME=admin
+KEY_NAME="admin"
 # The credential is left out of what the snapshot matches: pointing it at
 # another secret still uses the recorded lookup.
 KEY_SECRET=do_token_b
@@ -362,7 +362,7 @@ write_stack
 pull "$TMP/snap-deploy.json"
 out="$(snap_plan stack.dcf "$TMP/snap-deploy.json")" || { echo "$out" >&2; fail "snapshot plan of another lookup name failed"; }
 expect_ssh_keys_change "$out" "$FP" "aa:bb:cc:dd:03"
-KEY_NAME=admin
+KEY_NAME="admin"
 write_stack
 # Back to the unchanged stack: clean against the first snapshot again.
 out="$(snap_plan stack.dcf "$TMP/snap.json")" || { echo "$out" >&2; fail "snapshot plan of the restored stack failed"; }
@@ -584,10 +584,10 @@ for c in "${CASES[@]}"; do
   ctl "$P_API" '{"fail_status": 0}'
   [[ "$code" != 200 ]] || { cat "$TMP/pc.out" >&2; fail "$kind: a failing delete answered HTTP 200"; }
   code="$(plugin_call read "$req")"
-  [[ "$code" == 200 ]] && grep -F '"exists":true' "$TMP/pc.out" >/dev/null || { cat "$TMP/pc.out" >&2; fail "$kind: the object is gone after a failed delete"; }
+  { [[ "$code" == 200 ]] && grep -F '"exists":true' "$TMP/pc.out" >/dev/null; } || { cat "$TMP/pc.out" >&2; fail "$kind: the object is gone after a failed delete"; }
   gone="{\"kind\":\"$kind\",\"provider_id\":\"$missing\",\"props\":{}}"
   code="$(plugin_call read "$gone")"
-  [[ "$code" == 200 ]] && grep -F '"exists":false' "$TMP/pc.out" >/dev/null || { cat "$TMP/pc.out" >&2; fail "$kind: a missing object did not read as gone"; }
+  { [[ "$code" == 200 ]] && grep -F '"exists":false' "$TMP/pc.out" >/dev/null; } || { cat "$TMP/pc.out" >&2; fail "$kind: a missing object did not read as gone"; }
   code="$(plugin_call delete "$gone")"
   [[ "$code" == 200 ]] || { cat "$TMP/pc.out" >&2; fail "$kind: deleting a missing object answered HTTP $code"; }
 done

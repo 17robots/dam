@@ -23,13 +23,13 @@ set -euo pipefail
 
 . "$(dirname "$0")/lib/common.sh"
 smoke_init policy "${1:-}"
-start_mock PORT provider
+start_mock P_PROV provider
 
 # write_stack FILE NAME DROPLETS INBOUND OUTBOUND
 write_stack() {
   cat >"$1" <<EOF
 name = $2
-providers = [ { kind = http, name = mock, endpoint = "http://127.0.0.1:$PORT" } ]
+providers = [ { kind = http, name = mock, endpoint = "http://127.0.0.1:$P_PROV" } ]
 resources {
   fw {
     kind = mock.firewall
@@ -231,7 +231,7 @@ expect_rc 2 'not both' "$DAM" cost "$TMP/v1.dcf" --prices "$TMP/prices.dcf" --ce
 write_sized() { # write_sized NAME EXTRA_INPUT_LINE
   cat >"$TMP/$1.dcf" <<EOF
 name = $1
-providers = [ { kind = http, name = mock, endpoint = "http://127.0.0.1:$PORT" } ]
+providers = [ { kind = http, name = mock, endpoint = "http://127.0.0.1:$P_PROV" } ]
 inputs {
   n = 1
   size = s-1vcpu-1gb

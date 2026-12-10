@@ -122,7 +122,7 @@ DCF
 echo "==> 5. Clean teardown of BOTH desk workloads and dam Podman infrastructure"
 "$DESK" down --state "$DESK_DB" | grep 'stopped 1 managed instance' >/dev/null
 "$DAM" destroy "$TMP/infra.dcf" --state "$DAM_DB" | grep 'destroyed 4 resource' >/dev/null
-! podman volume exists "$VOL_NAME"
-! podman network exists "$NET_NAME"
+podman volume exists "$VOL_NAME" && fail "destroy left the volume $VOL_NAME behind"
+podman network exists "$NET_NAME" && fail "destroy left the network $NET_NAME behind"
 
 echo "END-TO-END DAM + PODMAN + DESK INTEGRATION PASSED!"

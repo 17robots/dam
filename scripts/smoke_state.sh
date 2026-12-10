@@ -330,7 +330,7 @@ s22_pr plan up.dcf --state-file up.snap.json --detailed-exitcode >/dev/null 2>&1
 # A config change shows as its diff; a changed literal the snapshot redacted shows through the props hash.
 sed '0,/^    size = small$/s//    size = large/' "$TMP/s22pr/up.dcf" >"$TMP/s22pr/up-big.dcf"
 out22="$(s22_pr plan up-big.dcf --state-file up.snap.json 2>&1)" || { echo "$out22" >&2; fail "snapshot plan of a changed stack failed"; }
-grep -E '~ vm: update cloud.vm' <<<"$out22" >/dev/null && grep -E '~ size: small -> large' <<<"$out22" >/dev/null || { echo "$out22" >&2; fail "the size change is not shown"; }
+{ grep -E '~ vm: update cloud.vm' <<<"$out22" >/dev/null && grep -E '~ size: small -> large' <<<"$out22" >/dev/null; } || { echo "$out22" >&2; fail "the size change is not shown"; }
 grep -E 'Plan: 0 create, 1 update, 0 drift, 0 destroy, 4 unchanged' <<<"$out22" >/dev/null || { echo "$out22" >&2; fail "snapshot plan of one change"; }
 if grep -a -E "$S22_SECRETS" <<<"$out22"; then fail "a secret value is in the snapshot plan output"; fi
 sed 's/svc-tok3n-literal1/svc-tok3n-rotated2/' "$TMP/s22pr/up.dcf" >"$TMP/s22pr/up-rot.dcf"

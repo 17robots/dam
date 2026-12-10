@@ -184,19 +184,23 @@ sed -i.bak -e "s|@VERSION@|$VERSION_LINE|" -e "s|@P_DIAL@|$P_DIAL|; s|@P_DOOR@|$
 dam validate ./infra.dcf
 dam apply ./infra.dcf | tail -2
 dam output
-curl -fsS http://127.0.0.1:$P_DIAL/v1/sys/health >/dev/null || fail "dial not healthy"
-curl -fsS -H "Authorization: Bearer v019-door-tok" http://127.0.0.1:$P_DOOR/v1/targets | grep demo-web >/dev/null || fail "door target missing"
-curl -fsS http://127.0.0.1:$P_DESK/api/v1/health >/dev/null || fail "desk not healthy"
+curl -fsS "http://127.0.0.1:$P_DIAL/v1/sys/health" >/dev/null || fail "dial not healthy"
+curl -fsS -H "Authorization: Bearer v019-door-tok" "http://127.0.0.1:$P_DOOR/v1/targets" | grep demo-web >/dev/null || fail "door target missing"
+curl -fsS "http://127.0.0.1:$P_DESK/api/v1/health" >/dev/null || fail "desk not healthy"
 ok=0; out=""
 for _ in $(seq 1 100); do
-  if out=$(curl -fsS http://127.0.0.1:$P_APP/ 2>/dev/null); then ok=1; break; fi
+  if out=$(curl -fsS "http://127.0.0.1:$P_APP/" 2>/dev/null); then ok=1; break; fi
   sleep 0.2
 done
 [ $ok = 1 ] || fail "desk workload not serving"
 echo "$out" | grep '"has_secret": true' >/dev/null || fail "workload did not get its dial secret: $out"
 echo "workload: $out"
 if command -v sqlite3 >/dev/null 2>&1; then
-  if sqlite3 .dam/state.db .dump | grep "v019-dial-root\|v019-desk-tok\|v019-door-tok" >/dev/null; then
+  # "./": sqlite3 3.55+ reads an argument starting with "." as a dot-command, and a
+  # failed dump must not pass as "no plaintext tokens".
+  dump="$(sqlite3 ./.dam/state.db .dump)" || fail "cannot dump the state DB"
+  grep "CREATE TABLE" >/dev/null <<<"$dump" || fail "empty state DB dump"
+  if grep "v019-dial-root\|v019-desk-tok\|v019-door-tok" >/dev/null <<<"$dump"; then
     fail "sensitive input stored in plain text"
   fi
   echo "state: no plaintext tokens"
@@ -205,7 +209,7 @@ plan_changes | grep "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || fail 
 # dial.pki_ca with replace_existing = true replaces only a CA whose common_name differs: an
 # update that keeps the name adopts the CA, it never regenerates it.
 ca_field() {
-  curl -fsS -H "X-Vault-Token: v019-dial-root" http://127.0.0.1:$P_DIAL/v1/pki/ca |
+  curl -fsS -H "X-Vault-Token: v019-dial-root" "http://127.0.0.1:$P_DIAL/v1/pki/ca" |
     python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
 }
 set_ca_props() { # COMMON_NAME TTL_DAYS
@@ -302,7 +306,7 @@ EOF
   dam apply ./infra.dcf | tail -1
   cp keys/draw.key.pub keys/good.pub
   sed -e 's/gate-demo/other/; s#./keys/draw.key#./keys/other.key#' app.dcf > other.dcf
-  dam_draw="$(command -v draw || ls -d "$DAM_TOOLS_DIR"/draw/*/draw 2>/dev/null | tail -1)"
+  dam_draw="$(command -v draw || find "$DAM_TOOLS_DIR/draw" -path '*/draw' -type f 2>/dev/null | sort | tail -1)"
   # A real signed build creates a second key pair; a dry run no longer signs (draw 0.11+).
   "$dam_draw" build other.dcf >/dev/null 2>&1 || true
   podman rmi -f localhost/dam-other:v1 >/dev/null 2>&1 || true
@@ -340,6 +344,8 @@ resources {
 }
 EOF
   }
+  # The binary path is the first word of the args, which pgrep -l does not print.
+  # shellcheck disable=SC2009
   running() { ps -eo args | grep -E "^[^ ]*dial server .*$P_DIAL2" | grep -v grep | awk '{print $1}' | head -1; }
   latest=$(curl -fsSI https://github.com/17robots/dial/releases/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/v##p')
   [ -n "$latest" ] || fail "cannot look up the latest dial release"

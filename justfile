@@ -10,6 +10,7 @@ deps:
 schemas:
     {{dcf}} schema schemas/input.schema.dcf
     {{dcf}} schema schemas/provider.schema.dcf
+    {{dcf}} schema schemas/resource_meta.schema.dcf
     {{dcf}} schema schemas/resource.schema.dcf
     {{dcf}} schema schemas/stack.schema.dcf
     {{dcf}} schema schemas/policy.schema.dcf

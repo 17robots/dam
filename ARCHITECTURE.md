@@ -1,6 +1,6 @@
 # Dam Architecture
 
-`dam` is a pure-Dyn, single-binary Infrastructure as Code engine designed to compose cleanly alongside `desk` via DCF 0.5:
+`dam` is a pure-Dyn, single-binary Infrastructure as Code engine designed to compose cleanly alongside `desk` via shared DCF schemas:
 
 1. **Schema & Stack Loader (`schemas/`, `core/spec.dyn`)**
    - Canonical `.schema.dcf` schemas (`input`, `provider`, `resource`, `stack`) are embedded via `schemas/embed.dyn`.

@@ -12,6 +12,7 @@
 #   6. `dcf check` accepts typed, third-party and fallback kinds, locals and for_each,
 #      and rejects a misspelled prop of a discovered kind
 #   7. `dcf lsp` completes the props of the kind at hand, discovered kinds included
+#   8. `dam tf-schema` runs tofu in a workspace of its own under $TMPDIR and removes it
 #
 # Usage: scripts/smoke_providers.sh [path/to/dam]
 #   The plugins are taken from the dam binary's directory. Needs python3, curl and dcf.
@@ -374,5 +375,24 @@ finally:
         proc.kill()
 print("LSP dynamic per-kind autocomplete OK!")
 PY
+
+echo "==> 8. dam tf-schema: a workspace of its own under \$TMPDIR, removed afterwards"
+# A stand-in tofu: `init` leaves a provider download behind and records the workspace,
+# `providers schema -json` prints one resource type.
+mkdir -p "$TMP/tf-tmp"
+cat >"$TMP/fake-tofu" <<EOF
+#!/bin/sh
+dir="\${1#-chdir=}"
+case "\$2" in
+  init) mkdir -p "\$dir/.terraform/providers" && echo plugin >"\$dir/.terraform/providers/bin" && echo "\$dir" >"$TMP/tf-seen" ;;
+  providers) echo '{"format_version":"1.0","provider_schemas":{"registry.opentofu.org/hashicorp/random":{"resource_schemas":{"random_pet":{"block":{"attributes":{"length":{"type":"number","optional":true}}}}}}}}' ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$TMP/fake-tofu"
+expect_ok "1 Terraform resource" env DAM_TF_BIN="$TMP/fake-tofu" TMPDIR="$TMP/tf-tmp" "$DAM" tf-schema hashicorp/random --out "$TMP/tf_random.schema.dcf"
+grep -F 'kind: "tf.random_pet"' "$TMP/tf_random.schema.dcf" >/dev/null || fail "tf-schema did not write the random_pet kind"
+[[ "$(cat "$TMP/tf-seen")" == "$TMP/tf-tmp/dam-tf-schema-random-"* ]] || fail "tf-schema did not work under TMPDIR: $(cat "$TMP/tf-seen")"
+[[ -z "$(ls -A "$TMP/tf-tmp")" ]] || fail "tf-schema left its workspace behind: $(ls -A "$TMP/tf-tmp")"
 
 echo "smoke_providers: all checks passed"

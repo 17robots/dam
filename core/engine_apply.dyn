@@ -157,6 +157,44 @@ fn run_destroy_task(t: *DestroyTask) {
 
 // Applies `stack` in topological order under an exclusive state lock,
 // dynamically resolving `${ref.*}` outputs as upstream resources finish.
+// The failing postconditions of a layer's resources (with --target, the targeted
+// ones), naming what apply did to each object.
+fn layer_postconditions(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  layer: []const str,
+  tasks: *const array.Array<ApplyTask>,
+  inputs: []const InputValue,
+  live: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  opts: *const EngineOptions,
+) str {
+  env := CondEnv{ inputs: inputs, live: live, store: store }
+  fails := array.make_in<str>(arena)
+  for addr in layer {
+    if opts.targets.len > 0 && !targeted(opts.targets, addr) { continue }
+    spec := find_resource_spec(stack, addr)
+    if spec == nil || spec.conditions == nil { continue }
+    r := eval_conditions(arena, spec.conditions, "postcondition", strings.format(arena, "resource '{}'", addr), self_ref_prefix(arena, addr), &env)
+    if r.failures.len == 0 { continue }
+    done: str = ""
+    for t in tasks.items {
+      if !bytes.equal(t.address, addr) { continue }
+      done = "updated"
+      if t.is_create { done = "created" }
+      if t.is_replace { done = "replaced" }
+    }
+    for f in r.failures {
+      if done.len > 0 {
+        array.push(&fails, strings.format(arena, "{}; the object was {} and is kept in state", f, done))
+      } else {
+        array.push(&fails, f)
+      }
+    }
+  }
+  return join_lines(arena, fails.items)
+}
+
 pub fn apply_stack(
   arena: *mem.Arena,
   store: *const StateStore,
@@ -275,6 +313,14 @@ pub fn apply_stack_opts(
       if serr.len == 0 { serr = check_prop_limits(arena, stack, spec, eval_res.value) }
       if serr.len > 0 {
         return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: serr }
+      }
+      // Preconditions, now that what they wait on is applied (conditions.dyn).
+      if spec.conditions != nil {
+        cenv := CondEnv{ inputs: in_res.inputs, live: live_outs.items, store: store }
+        pre := eval_conditions(arena, spec.conditions, "precondition", strings.format(arena, "resource '{}'", addr), "", &cenv)
+        if pre.failures.len > 0 {
+          return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: join_lines(arena, pre.failures) }
+        }
       }
 
       prev := find_state(tracked, addr)
@@ -485,6 +531,13 @@ pub fn apply_stack_opts(
         error: layer_err,
       }
     }
+    // Postconditions of the layer's resources, against what they output now.
+    // A failing one stops the apply before anything that depends on the object;
+    // the object itself stays in state, as it now exists.
+    post_err := layer_postconditions(arena, stack, layer, &tasks, in_res.inputs, live_outs.items, store, opts)
+    if post_err.len > 0 {
+      return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: post_err }
+    }
   }
 
   // Decided before the pass below claims this stack's legacy rows.
@@ -524,7 +577,13 @@ pub fn apply_stack_opts(
     }
   }
 
-  // 3. Evaluate & persist this stack's outputs (other stacks sharing the file keep theirs).
+  // 3. Evaluate & persist this stack's outputs (other stacks sharing the file keep theirs),
+  // once their preconditions hold.
+  out_env := CondEnv{ inputs: in_res.inputs, live: live_outs.items, store: store }
+  ofails := output_precondition_failures(arena, stack, &out_env)
+  if ofails.len > 0 {
+    return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: join_lines(arena, ofails) }
+  }
   clear_outputs(store, stack_in.name, !ambiguous) catch {}
   for out in stack.outputs {
     // An output naming a resource that `when`/`count`/`for_each` switched off
@@ -551,6 +610,8 @@ pub fn apply_stack_opts(
 
   summary := strings.format(arena, "created={}, updated={}, destroyed={}", created, updated, destroyed)
   run_id := record_run(store, stack.name, "apply", summary) catch 0
+  // The checks, against what this apply left: they warn, never fail.
+  plan.warnings = eval_checks(arena, stack.checks, &out_env)
 
   return ApplyResult{
     plan: plan,

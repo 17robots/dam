@@ -1,0 +1,501 @@
+// Preconditions, postconditions and check blocks.
+//
+// A resource or data source may declare, in its `lifecycle`, conditions that must hold:
+//
+//   lifecycle {
+//     precondition { value = "${input.size}", condition { in = [small, medium] }, message = "..." }
+//     postcondition = [
+//       { value = "${self.ip}", condition { cidr_within = ["10.0.0.0/8"] }, message = "..." }
+//     ]
+//   }
+//
+// An output may declare preconditions (`outputs { url { value = "...", precondition { ... } } }`),
+// and the stack may declare checks (`checks { NAME { assert = [ { value, condition, message } ] } }`).
+//
+// There is no expression language: `value` is any string with `${...}` tokens (inputs,
+// refs, data, and `${self.ATTR}`, the object's own attribute, in a postcondition), and
+// `condition` is a table of the input-validation predicates (validate.dyn), whose operands
+// may only reference inputs.
+//
+// A precondition is checked before the object's provider call: by plan when its value is
+// known (a value that waits on a resource this run changes is checked by apply), and by
+// apply before it changes the object. A postcondition is checked after the object was
+// created, updated or read: by apply, and by plan for an object the plan leaves unchanged.
+// A failing precondition or postcondition fails the plan or apply; a failing check only
+// warns.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+
+pub struct CheckSpec {
+  name: str,
+  // A list of `{ value, condition, message }` tables.
+  asserts: *const dcf.Value,
+}
+
+// One condition's outcome.
+pub enum CondOutcome {
+  Held,
+  Failed,
+  // Its value is not known yet (plan): checked later.
+  Unknown,
+}
+
+// What a condition's value is evaluated against.
+pub struct CondEnv {
+  inputs: []const InputValue,
+  live: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  // Plan: a value not known yet is Unknown (checked later). Apply: a failure.
+  allow_unknown: bool,
+  // SecretsRequired, or (plan --refresh=false, --state-file) SecretsOrUnknown/SecretsUnknown.
+  secrets: u8,
+}
+
+pub struct CondReport {
+  failures: []str,
+  unknown: usize,
+}
+
+// The items of a block-or-list node: a table is one item, a list its items.
+fn cond_items(arena: *mem.Arena, node: *const dcf.Value, where: str, what: str, out: *array.Array<*const dcf.Value>) str {
+  if dcf.kind(node) == .Table {
+    array.push(out, node)
+    return ""
+  }
+  if dcf.kind(node) == .List {
+    it := node.first
+    for it != nil {
+      if dcf.kind(it) != .Table { return strings.format(arena, "{}: each {} must be a block with value, condition and message", where, what) }
+      array.push(out, it)
+      it = it.next
+    }
+    return ""
+  }
+  return strings.format(arena, "{}: `{}` must be a block or a list of blocks", where, what)
+}
+
+// Checks one `{ value, condition, message }` block; "" or why it is malformed.
+fn check_cond_block(arena: *mem.Arena, b: *const dcf.Value, where: str, what: str, need_message: bool) str {
+  ch := b.first
+  for ch != nil {
+    if !bytes.equal(ch.key, "value") && !bytes.equal(ch.key, "condition") && !bytes.equal(ch.key, "message") {
+      return strings.format(arena, "{}: unknown {} key '{}' (expected value, condition and message)", where, what, ch.key)
+    }
+    ch = ch.next
+  }
+  v := dcf.get(b, "value")
+  if dcf.is_missing(v) { return strings.format(arena, "{}: {} needs a `value` (a string such as \"${{ref.web.ip}}\")", where, what) }
+  if dcf.kind(v) != .String { return strings.format(arena, "{}: the {} `value` must be a string such as \"${{ref.web.ip}}\"", where, what) }
+  msg := dcf.get(b, "message")
+  if !dcf.is_missing(msg) && dcf.kind(msg) != .String { return strings.format(arena, "{}: the {} `message` must be a string", where, what) }
+  if need_message && (dcf.kind(msg) != .String || trim_ascii(msg.text).len == 0) {
+    return strings.format(arena, "{}: {} needs a `message`", where, what)
+  }
+  cond := dcf.get(b, "condition")
+  if dcf.is_missing(cond) { return strings.format(arena, "{}: {} needs a `condition`", where, what) }
+  // A resource's `count`/`for_each` instance gives each its own condition: its
+  // `${each.*}` and `${count.index}` are replaced before it is evaluated.
+  err := check_condition(arena, each_as_input(arena, cond), false)
+  if err.len > 0 { return strings.format(arena, "{}: {} condition: {}", where, what, err) }
+  return ""
+}
+
+// `node` with `${each.X}` and `${count.index}` written as input references, so the
+// operand check (validate.dyn) lets them through.
+fn each_as_input(arena: *mem.Arena, node: *const dcf.Value) *const dcf.Value {
+  case dcf.kind(node) {
+    .String => {
+      if !bytes.contains(node.text, "${each.") && !bytes.contains(node.text, "${count.index}") { return node }
+      t := strings.replace(arena, node.text, "${each.", "${input.each_")
+      t = strings.replace(arena, t, "${count.index}", "${input.count_index}")
+      v := make_string_val(arena, t)
+      v.key = node.key
+      return v
+    }
+    .List => {
+      out := make_list_val(arena)
+      out.key = node.key
+      it := node.first
+      for it != nil {
+        list_add(out, clone_dcf_node(arena, each_as_input(arena, it)))
+        it = it.next
+      }
+      return out
+    }
+    .Table => {
+      out := make_table_val(arena)
+      out.key = node.key
+      it := node.first
+      for it != nil {
+        table_add(out, it.key, clone_dcf_node(arena, each_as_input(arena, it)))
+        it = it.next
+      }
+      return out
+    }
+    _ => { return node }
+  }
+}
+
+// A list node of the checked blocks of `node` (one block or a list).
+fn cond_list(arena: *mem.Arena, node: *const dcf.Value, where: str, what: str, need_message: bool, err: *str) *const dcf.Value {
+  items := array.make_borrowing<*const dcf.Value>(arena)
+  e := cond_items(arena, node, where, what, &items)
+  if e.len > 0 {
+    err.* = e
+    return nil
+  }
+  list := make_list_val(arena)
+  for b in items.items {
+    e2 := check_cond_block(arena, b, where, what, need_message)
+    if e2.len > 0 {
+      err.* = e2
+      return nil
+    }
+    list_add(list, clone_dcf_node(arena, b))
+  }
+  return list
+}
+
+// The `precondition`/`postcondition` blocks of a resource's or data source's
+// `lifecycle`, checked and normalized to `{ precondition = [...], postcondition = [...] }`;
+// nil when there are none. `where` names the object ("resource 'web'").
+pub fn decode_lifecycle_conditions(arena: *mem.Arena, where: str, lc_node: *const dcf.Value, err: *str) *const dcf.Value {
+  if dcf.kind(lc_node) != .Table { return nil }
+  out := make_table_val(arena)
+  any := false
+  kinds: [2]str = ["precondition", "postcondition"]
+  for k in kinds {
+    n := dcf.get(lc_node, k)
+    if dcf.is_missing(n) { continue }
+    l := cond_list(arena, n, where, k, true, err)
+    if l == nil { return nil }
+    if bytes.equal(k, "precondition") && uses_self(l) {
+      err.* = strings.format(arena, "{}: a precondition is checked before the object exists, so only a postcondition may use ${{self.ATTR}}", where)
+      return nil
+    }
+    table_add(out, k, #cast(*dcf.Value, l))
+    any = true
+  }
+  if !any { return nil }
+  return out
+}
+
+fn uses_self(l: *const dcf.Value) bool {
+  it := l.first
+  for it != nil {
+    v := dcf.get(it, "value")
+    if dcf.kind(v) == .String {
+      for i in 0..v.text.len {
+        if self_ref_at(v.text, i) { return true }
+      }
+    }
+    it = it.next
+  }
+  return false
+}
+
+// An output written as `NAME { value = ..., precondition { ... } }` (the table form,
+// told from a map value by having both keys and nothing else but `description`).
+pub fn is_output_with_conditions(node: *const dcf.Value) bool {
+  if dcf.kind(node) != .Table { return false }
+  if dcf.is_missing(dcf.get(node, "value")) || dcf.is_missing(dcf.get(node, "precondition")) { return false }
+  ch := node.first
+  for ch != nil {
+    if !bytes.equal(ch.key, "value") && !bytes.equal(ch.key, "precondition") && !bytes.equal(ch.key, "description") { return false }
+    ch = ch.next
+  }
+  return true
+}
+
+// The stack's `checks { NAME { assert = ... } }`.
+pub fn decode_checks(arena: *mem.Arena, node: *const dcf.Value, out: *[]CheckSpec) str {
+  list := array.make_borrowing<CheckSpec>(arena)
+  out.* = list.items
+  if dcf.is_missing(node) { return "" }
+  if dcf.kind(node) != .Table { return "`checks` must be a table of named checks" }
+  c := node.first
+  for c != nil {
+    where := strings.format(arena, "check '{}'", c.key)
+    if dcf.kind(c) != .Table { return strings.format(arena, "{}: a check is a block with `assert`", where) }
+    ch := c.first
+    for ch != nil {
+      if !bytes.equal(ch.key, "assert") && !bytes.equal(ch.key, "description") {
+        return strings.format(arena, "{}: unknown key '{}' (expected assert)", where, ch.key)
+      }
+      ch = ch.next
+    }
+    a := dcf.get(c, "assert")
+    if dcf.is_missing(a) { return strings.format(arena, "{}: needs an `assert`", where) }
+    e: str = ""
+    l := cond_list(arena, a, where, "assert", true, &e)
+    if l == nil { return e }
+    array.push(&list, CheckSpec{ name: c.key, asserts: l })
+    c = c.next
+  }
+  out.* = list.items
+  return ""
+}
+
+// `text` with `${self.` (also inside `??` chains and conditionals) read as `self_prefix`
+// (`ref.web.` or `data.ami.`).
+pub fn subst_self(arena: *mem.Arena, text: str, self_prefix: str) str {
+  if self_prefix.len == 0 || !bytes.contains(text, "self.") { return text }
+  b := strings.Builder{ arena: arena }
+  i: usize = 0
+  for i < text.len {
+    if self_ref_at(text, i) {
+      strings.push(&b, self_prefix)
+      i += 5
+      continue
+    }
+    strings.push_byte(&b, text[i])
+    i += 1
+  }
+  return strings.bytes(&b)
+}
+
+// Whether `self.` at `i` is a reference (inside a `${...}` token, not part of a
+// longer name such as `myself.` or `ref.self.`).
+fn self_ref_at(text: str, i: usize) bool {
+  if i + 5 > text.len || !bytes.equal(text[i..i + 5], "self.") { return false }
+  // Inside a token: an unclosed `${` before it.
+  open := false
+  j: usize = 0
+  for j < i {
+    if j + 1 < text.len && text[j] == '$' && text[j + 1] == '{' {
+      open = true
+      j += 2
+      continue
+    }
+    if text[j] == '}' { open = false }
+    j += 1
+  }
+  if !open { return false }
+  if i == 0 { return true }
+  prev := text[i - 1]
+  word := (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '.'
+  return !word
+}
+
+fn cond_show(arena: *mem.Arena, ev: *const EvalResult) str {
+  if ev.has_sensitive { return "<sensitive>" }
+  t := value_to_interp_text(arena, ev.value)
+  if t.len > 200 { t = strings.format(arena, "{}...", t[..200]) }
+  return t
+}
+
+// Evaluates one `{ value, condition, message }` block. With `env.allow_unknown` (plan), a
+// value not known yet is Unknown; without it (apply), it is a failure. `why` gets the failure.
+pub fn eval_cond_block(
+  arena: *mem.Arena,
+  b: *const dcf.Value,
+  self_prefix: str,
+  env: *const CondEnv,
+  why: *str,
+) CondOutcome {
+  vnode := dcf.get(b, "value")
+  // A module's `${input.X}` value is already the input's value (spec.dyn), so
+  // it may be any node; a string reads `${self.` as the object's own address.
+  vtext := value_to_interp_text(arena, vnode)
+  if dcf.kind(vnode) == .String {
+    vtext = subst_self(arena, vnode.text, self_prefix)
+    vnode = make_string_val(arena, vtext)
+  }
+  msg := trim_ascii(val_str(dcf.get(b, "message"), ""))
+  if msg.len == 0 { msg = strings.format(arena, "{} does not meet its condition", vtext) }
+  ev := eval_value_mode(arena, vnode, env.inputs, env.live, env.store, env.allow_unknown, false, env.secrets)
+  if !ev.ok {
+    why.* = strings.format(arena, "{} ({} could not be evaluated: {})", msg, vtext, ev.error)
+    return .Failed
+  }
+  if ev.has_unknown {
+    if env.allow_unknown { return .Unknown }
+    why.* = strings.format(arena, "{} ({} is not known)", msg, vtext)
+    return .Failed
+  }
+  no_live: []ResourceOutputsEntry
+  cond := eval_value(arena, dcf.get(b, "condition"), env.inputs, no_live, nil, false, false)
+  if !cond.ok {
+    why.* = strings.format(arena, "{} (the condition could not be evaluated: {})", msg, cond.error)
+    return .Failed
+  }
+  if dcf.kind(cond.value) != .Table || !condition_holds(arena, cond.value, ev.value) {
+    why.* = strings.format(arena, "{} (got '{}')", msg, cond_show(arena, &ev))
+    return .Failed
+  }
+  return .Held
+}
+
+// Evaluates the `kind` (precondition, postcondition) blocks of `conds` (as
+// decode_lifecycle_conditions returns them) for the object `what` ("resource 'web'").
+// Each failure is a line "resource 'web': precondition failed: MESSAGE (got 'x')".
+pub fn eval_conditions(
+  arena: *mem.Arena,
+  conds: *const dcf.Value,
+  kind: str,
+  what: str,
+  self_prefix: str,
+  env: *const CondEnv,
+) CondReport {
+  if conds == nil { return CondReport{} }
+  return eval_cond_list(arena, dcf.get(conds, kind), kind, what, self_prefix, env)
+}
+
+// Evaluates a list of condition blocks (`kind` names them in failures).
+pub fn eval_cond_list(
+  arena: *mem.Arena,
+  l: *const dcf.Value,
+  kind: str,
+  what: str,
+  self_prefix: str,
+  env: *const CondEnv,
+) CondReport {
+  fails := array.make_in<str>(arena)
+  unknown: usize = 0
+  it: *const dcf.Value = nil
+  if l != nil && dcf.kind(l) == .List { it = l.first }
+  for it != nil {
+    why: str = ""
+    o := eval_cond_block(arena, it, self_prefix, env, &why)
+    if o == .Failed { array.push(&fails, strings.format(arena, "{}: {} failed: {}", what, kind, why)) }
+    if o == .Unknown { unknown += 1 }
+    it = it.next
+  }
+  return CondReport{ failures: fails.items, unknown: unknown }
+}
+
+// The stack's checks: one warning line per failing assertion ("check 'NAME': MESSAGE"),
+// and (plan) per check whose value is not known yet.
+pub fn eval_checks(
+  arena: *mem.Arena,
+  checks: []const CheckSpec,
+  env: *const CondEnv,
+) []str {
+  out := array.make_in<str>(arena)
+  for c in checks {
+    unknown := false
+    it: *const dcf.Value = nil
+    if dcf.kind(c.asserts) == .List { it = c.asserts.first }
+    for it != nil {
+      why: str = ""
+      o := eval_cond_block(arena, it, "", env, &why)
+      if o == .Failed { array.push(&out, strings.format(arena, "check '{}': {}", c.name, why)) }
+      if o == .Unknown { unknown = true }
+      it = it.next
+    }
+    if unknown { array.push(&out, strings.format(arena, "check '{}': known after apply (apply checks it)", c.name)) }
+  }
+  return out.items
+}
+
+// `live` without the entries of `skip` (addresses whose outputs this plan changes, so
+// their recorded values are not the ones apply will see).
+pub fn live_without(arena: *mem.Arena, live: []const ResourceOutputsEntry, skip: []const str) []ResourceOutputsEntry {
+  out := array.make_borrowing<ResourceOutputsEntry>(arena)
+  for e in live {
+    if !str_in_slice(skip, e.address) { array.push(&out, e) }
+  }
+  return out.items
+}
+
+// Joins failure lines into one error.
+pub fn join_lines(arena: *mem.Arena, lines: []const str) str {
+  return strings.join(arena, lines, "\n")
+}
+
+// `ref.ADDR.`: what `${self.` reads as in a resource's postcondition.
+pub fn self_ref_prefix(arena: *mem.Arena, addr: str) str {
+  return strings.format(arena, "ref.{}.", addr)
+}
+
+// Plan's part: the preconditions of the planned resources (a value waiting on a
+// resource this plan changes is unknown, so apply checks it), the postconditions of
+// the ones it leaves unchanged, the outputs' preconditions, and the checks (into
+// `warnings`). `env.live` holds no outputs of the changed resources. Returns the
+// failures, one per line, or "".
+pub fn plan_conditions(
+  arena: *mem.Arena,
+  stack: *const StackSpec,
+  planned: []const str,
+  changed: []const str,
+  env: *const CondEnv,
+  warnings: *[]str,
+) str {
+  fails := array.make_in<str>(arena)
+  for addr in planned {
+    spec := find_resource_spec(stack, addr)
+    if spec == nil || spec.conditions == nil { continue }
+    what := strings.format(arena, "resource '{}'", addr)
+    pre := eval_conditions(arena, spec.conditions, "precondition", what, "", env)
+    for f in pre.failures { array.push(&fails, f) }
+    if !str_in_slice(changed, addr) {
+      post := eval_conditions(arena, spec.conditions, "postcondition", what, self_ref_prefix(arena, addr), env)
+      for f in post.failures { array.push(&fails, f) }
+    }
+  }
+  ofails := output_precondition_failures(arena, stack, env)
+  for f in ofails { array.push(&fails, f) }
+  warnings.* = eval_checks(arena, stack.checks, env)
+  return join_lines(arena, fails.items)
+}
+
+// The failing preconditions of the stack's outputs (an output naming a switched-off
+// resource is absent, and not checked).
+pub fn output_precondition_failures(arena: *mem.Arena, stack: *const StackSpec, env: *const CondEnv) []str {
+  fails := array.make_in<str>(arena)
+  for out in stack.outputs {
+    if out.preconditions == nil || value_refs_switched_off(arena, stack, out.value) { continue }
+    r := eval_cond_list(arena, out.preconditions, "precondition", strings.format(arena, "output '{}'", out.name), "", env)
+    for f in r.failures { array.push(&fails, f) }
+  }
+  return fails.items
+}
+
+// `node` with `${self.` in every string read as `self_prefix` (decode refused it
+// in preconditions, so only postconditions have it).
+pub fn subst_self_dcf(arena: *mem.Arena, node: *const dcf.Value, self_prefix: str) *const dcf.Value {
+  if node == nil { return nil }
+  case dcf.kind(node) {
+    .String => {
+      t := subst_self(arena, node.text, self_prefix)
+      if bytes.equal(t, node.text) { return node }
+      v := make_string_val(arena, t)
+      v.key = node.key
+      return v
+    }
+    .List => {
+      out := make_list_val(arena)
+      out.key = node.key
+      it := node.first
+      for it != nil {
+        list_add(out, clone_dcf_node(arena, subst_self_dcf(arena, it, self_prefix)))
+        it = it.next
+      }
+      return out
+    }
+    .Table => {
+      out := make_table_val(arena)
+      out.key = node.key
+      it := node.first
+      for it != nil {
+        table_add(out, it.key, clone_dcf_node(arena, subst_self_dcf(arena, it, self_prefix)))
+        it = it.next
+      }
+      return out
+    }
+    _ => { return node }
+  }
+}
+
+// Conditions as expansion leaves them: `${self.` read as `self_prefix` (when set)
+// and `??` chains resolved now that what is switched off is known (fallback.dyn).
+pub fn expand_conditions(arena: *mem.Arena, conds: *const dcf.Value, self_prefix: str, off: []const str, err: *str) *const dcf.Value {
+  if conds == nil { return nil }
+  c := conds
+  if self_prefix.len > 0 { c = subst_self_dcf(arena, c, self_prefix) }
+  return resolve_defaults(arena, c, off, err)
+}

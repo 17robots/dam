@@ -371,6 +371,7 @@ fn resolve_data_defaults(arena: *mem.Arena, ds: *const DataSourceSpec, off: []co
   err: str = ""
   if ds.when_val != nil { out.when_val = resolve_defaults(arena, ds.when_val, off, &err) }
   out.props = resolve_defaults(arena, ds.props, off, &err)
+  if ds.conditions != nil { out.conditions = expand_conditions(arena, ds.conditions, strings.format(arena, "data.{}.", ds.name), off, &err) }
   return out
 }
 
@@ -464,6 +465,7 @@ pub fn expand_stack_dynamic(
         inst.for_each_val = nil
         inst.when_val = nil
         inst.props = subst_each_dcf(arena, r.props, idx_s, nil, idx_s, idx_s)
+        if r.conditions != nil { inst.conditions = subst_each_dcf(arena, r.conditions, idx_s, nil, idx_s, idx_s) }
         if r.depends_on.len > 0 {
           deps := array.make_in<str>(arena)
           for d in r.depends_on { array.push(&deps, subst_each_str(arena, d, idx_s, nil, idx_s, idx_s)) }
@@ -502,6 +504,7 @@ pub fn expand_stack_dynamic(
           inst.for_each_val = nil
           inst.when_val = nil
           inst.props = subst_each_dcf(arena, r.props, k, it, k, idx_s)
+          if r.conditions != nil { inst.conditions = subst_each_dcf(arena, r.conditions, k, it, k, idx_s) }
           if r.depends_on.len > 0 {
             deps := array.make_in<str>(arena)
             for d in r.depends_on { array.push(&deps, subst_each_str(arena, d, k, it, k, idx_s)) }
@@ -533,6 +536,7 @@ pub fn expand_stack_dynamic(
           inst.for_each_val = nil
           inst.when_val = nil
           inst.props = subst_each_dcf(arena, r.props, k, ch, v_txt, idx_s)
+          if r.conditions != nil { inst.conditions = subst_each_dcf(arena, r.conditions, k, ch, v_txt, idx_s) }
           if r.depends_on.len > 0 {
             deps := array.make_in<str>(arena)
             for d in r.depends_on { array.push(&deps, subst_each_str(arena, d, k, ch, v_txt, idx_s)) }
@@ -571,6 +575,9 @@ pub fn expand_stack_dynamic(
     // Conditionals whose condition the inputs (or data read) decide become
     // their taken branch, so only that branch's references are edges.
     if derr.len == 0 { inst.props = resolve_conditionals(arena, inst.props, inputs, live_data, &derr) }
+    if derr.len == 0 && inst.conditions != nil {
+      inst.conditions = expand_conditions(arena, inst.conditions, self_ref_prefix(arena, inst.address), switched_off.items, &derr)
+    }
     if inst.triggers.len > 0 {
       tr := array.make_borrowing<KvPair>(arena)
       for kv in inst.triggers {
@@ -598,9 +605,25 @@ pub fn expand_stack_dynamic(
       if oerr.len > 0 {
         return ExpandStackResult{ ok: false, error: strings.format(arena, "output '{}': {}", o.name, oerr) }
       }
-      array.push(&outs, OutputSpec{ name: o.name, value: v })
+      pre := expand_conditions(arena, o.preconditions, "", switched_off.items, &oerr)
+      if oerr.len > 0 {
+        return ExpandStackResult{ ok: false, error: strings.format(arena, "output '{}': {}", o.name, oerr) }
+      }
+      array.push(&outs, OutputSpec{ name: o.name, value: v, preconditions: pre })
     }
     out.outputs = outs.items
+  }
+  if stack.checks.len > 0 {
+    chs := array.make_borrowing<CheckSpec>(arena)
+    for c in stack.checks {
+      cerr: str = ""
+      a := expand_conditions(arena, c.asserts, "", switched_off.items, &cerr)
+      if cerr.len > 0 {
+        return ExpandStackResult{ ok: false, error: strings.format(arena, "check '{}': {}", c.name, cerr) }
+      }
+      array.push(&chs, CheckSpec{ name: c.name, asserts: a })
+    }
+    out.checks = chs.items
   }
   return ExpandStackResult{ stack: out, ok: true }
 }
@@ -807,6 +830,21 @@ pub fn evaluate_data_sources_opts(
       array.push(&off, strings.format(arena, "data.{}", ds.name))
       continue
     }
+    // Preconditions, before the read (conditions.dyn). Data sources read before
+    // resources: a value waiting on one is not known here, and not checked.
+    if ds.conditions != nil {
+      penv := CondEnv{ inputs: inputs, live: outs.items, store: store, allow_unknown: true, secrets: SecretsRequired }
+      if opts.use_recorded { penv.secrets = SecretsUnknown }
+      pre := eval_conditions(arena, ds.conditions, "precondition", strings.format(arena, "data source '{}'", ds.name), "", &penv)
+      if pre.failures.len > 0 {
+        msg := join_lines(arena, pre.failures)
+        if opts.tolerant {
+          array.push(&warnings, msg)
+          continue
+        }
+        return DataEvalResult{ ok: false, error: msg }
+      }
+    }
     if opts.use_recorded {
       // Only props this plan knows exactly (credentials aside, secrets by
       // name) can match what was read.
@@ -819,6 +857,8 @@ pub fn evaluate_data_sources_opts(
       array.push(&hashes, h)
       none: []str
       array.push(&secret_vals, none)
+      perr := data_postconditions(arena, &ds, inputs, outs.items, store, SecretsUnknown)
+      if perr.len > 0 { return DataEvalResult{ ok: false, error: perr } }
       continue
     }
     ev := eval_value(arena, ds.props, inputs, outs.items, store, false, false)
@@ -853,8 +893,31 @@ pub fn evaluate_data_sources_opts(
     })
     array.push(&hashes, h)
     array.push(&secret_vals, sv)
+    // Postconditions, against what was read (`${self.ATTR}` is `${data.NAME.ATTR}`).
+    perr := data_postconditions(arena, &ds, inputs, outs.items, store, SecretsRequired)
+    if perr.len > 0 {
+      if opts.tolerant {
+        array.push(&warnings, perr)
+        continue
+      }
+      return DataEvalResult{ ok: false, error: perr }
+    }
   }
   return DataEvalResult{ entries: outs.items, props_hashes: hashes.items, secret_values: secret_vals.items, switched_off: off.items, warnings: warnings.items, ok: true }
+}
+
+fn data_postconditions(
+  arena: *mem.Arena,
+  ds: *const DataSourceSpec,
+  inputs: []const InputValue,
+  outs: []const ResourceOutputsEntry,
+  store: *const StateStore,
+  secrets: u8,
+) str {
+  if ds.conditions == nil { return "" }
+  env := CondEnv{ inputs: inputs, live: outs, store: store, allow_unknown: true, secrets: secrets }
+  r := eval_conditions(arena, ds.conditions, "postcondition", strings.format(arena, "data source '{}'", ds.name), strings.format(arena, "data.{}.", ds.name), &env)
+  return join_lines(arena, r.failures)
 }
 
 // Built-in local + HTTP provider read-only data source dispatcher.

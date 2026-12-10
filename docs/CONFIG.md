@@ -35,7 +35,8 @@ for a Terraform provider. Unknown fields are errors throughout.
 | `moved` | Address moves, so a rename does not destroy and recreate. | same |
 | `modules` | Sub-stacks: see below. | |
 | `resources` | Managed resources keyed by address: `kind`, meta-arguments, props. | [Stacks](stacks.md), [Providers](providers.md) |
-| `outputs` | Stack outputs (`dam output`, `dam output --dcf` for desk). | [Getting started](getting-started.md#handing-off-to-desk) |
+| `outputs` | Stack outputs (`dam output`, `dam output --dcf` for desk); `NAME { value, precondition }` checks one first. | [Getting started](getting-started.md#handing-off-to-desk), [Conditions](stacks.md#preconditions-postconditions-and-checks) |
+| `checks` | Assertions about the stack that warn after plan and apply. | [Conditions](stacks.md#preconditions-postconditions-and-checks) |
 
 A resource's props are written flat next to `kind` (`bucket = "logs"`), or inside
 `props { ... }` when one is named like a meta-argument (`count`, `depends_on`, `lifecycle`,

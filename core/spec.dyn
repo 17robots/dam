@@ -67,6 +67,9 @@ pub struct ResourceSpec {
   triggers: []KvPair,
   lifecycle: LifecycleSpec,
   sensitive: []str,
+  // `lifecycle { precondition, postcondition }`, checked and normalized
+  // (conditions.dyn); nil when there are none.
+  conditions: *const dcf.Value,
   // A prop's whole value is a token the schema could only check once it
   // resolves (deferred_schema.dyn): plan and apply check the evaluated props.
   schema_deferred: bool,
@@ -82,6 +85,8 @@ pub struct DataSourceSpec {
   when_val: *const dcf.Value,
   depends_on: []str,
   props: *const dcf.Value,
+  // `lifecycle { precondition, postcondition }` (conditions.dyn); nil when none.
+  conditions: *const dcf.Value,
 }
 
 pub struct MovedSpec {
@@ -122,6 +127,9 @@ fn state_secret_ref(arena: *mem.Arena, state_val: *const dcf.Value, field: str, 
 pub struct OutputSpec {
   name: str,
   value: *const dcf.Value,
+  // `NAME { value = ..., precondition { ... } }`: the checked list of
+  // preconditions (conditions.dyn); nil for a plain output.
+  preconditions: *const dcf.Value,
 }
 
 pub struct StackSpec {
@@ -139,6 +147,8 @@ pub struct StackSpec {
   moved: []MovedSpec,
   resources: []ResourceSpec,
   outputs: []OutputSpec,
+  // `checks { NAME { assert = ... } }`: warn, never fail (conditions.dyn).
+  checks: []CheckSpec,
   // Set by expansion: the declared resources that have no instances
   // (`when = false`, `count = 0`, an empty `for_each`). An output naming one
   // is absent rather than an error.
@@ -926,6 +936,9 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str, 
         dparts := split_kind(dkind)
         dwhen := dcf.get(child, "when")
         if dcf.is_missing(dwhen) { dwhen = nil }
+        dcerr: str = ""
+        dconds := decode_lifecycle_conditions(arena, strings.format(arena, "data source '{}'", child.key), dcf.get(child, "lifecycle"), &dcerr)
+        if dcerr.len > 0 { return StackLoadResult{ ok: false, error: dcerr } }
         array.push(&ds_list, DataSourceSpec{
           name: child.key,
           kind: dkind,
@@ -934,6 +947,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str, 
           when_val: dwhen,
           depends_on: decode_string_list(arena, dcf.get(child, "depends_on")),
           props: build_resource_props(arena, child),
+          conditions: dconds,
         })
       }
       child = child.next
@@ -1065,6 +1079,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str, 
             triggers: mr.triggers,
             lifecycle: mr.lifecycle,
             sensitive: mr.sensitive,
+            conditions: rewrite_module_dcf(arena, mr.conditions, mname, ik.items, inodes.items, ikvs.items),
             schema_deferred: mr.schema_deferred,
           })
         }
@@ -1092,6 +1107,12 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str, 
       parts := split_kind(kind_str)
       lc := LifecycleSpec{}
       lc_node := dcf.get(child, "lifecycle")
+      rcerr: str = ""
+      rconds := decode_lifecycle_conditions(arena, strings.format(arena, "resource '{}'", child.key), lc_node, &rcerr)
+      if rcerr.len > 0 { return StackLoadResult{ ok: false, error: rcerr } }
+      if rconds != nil && mod_outs.items.len > 0 {
+        rconds = rewrite_parent_module_refs_dcf(arena, rconds, mod_outs.items)
+      }
       if dcf.kind(lc_node) == .Table {
         lc = LifecycleSpec{
           prevent_destroy: val_bool(dcf.get(lc_node, "prevent_destroy"), false),
@@ -1123,6 +1144,7 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str, 
         triggers: decode_kv_map(arena, dcf.get(child, "triggers")),
         lifecycle: lc,
         sensitive: decode_string_list(arena, dcf.get(child, "sensitive")),
+        conditions: rconds,
       })
       child = child.next
     }
@@ -1137,17 +1159,38 @@ fn decode_stack_value(arena: *mem.Arena, root: *const dcf.Value, base_dir: str, 
     child := o_node.first
     for child != nil {
       oval: *const dcf.Value = child
+      opre: *const dcf.Value = nil
+      if is_output_with_conditions(child) {
+        // `NAME { value = ..., precondition { ... } }`: the output is its `value`.
+        operr: str = ""
+        opre = cond_list(arena, dcf.get(child, "precondition"), strings.format(arena, "output '{}'", child.key), "precondition", true, &operr)
+        if opre == nil { return StackLoadResult{ ok: false, error: operr } }
+        named := clone_shallow_member(arena, dcf.get(child, "value"))
+        named.key = child.key
+        oval = named
+      }
       if mod_outs.items.len > 0 {
-        oval = rewrite_parent_module_refs_dcf(arena, child, mod_outs.items)
+        oval = rewrite_parent_module_refs_dcf(arena, oval, mod_outs.items)
+        if opre != nil { opre = rewrite_parent_module_refs_dcf(arena, opre, mod_outs.items) }
       }
       array.push(&out_list, OutputSpec{
         name: child.key,
         value: oval,
+        preconditions: opre,
       })
       child = child.next
     }
   }
   stack.outputs = out_list.items
+
+  // Checks: assertions that warn when they do not hold.
+  cherr := decode_checks(arena, dcf.get(root, "checks"), &stack.checks)
+  if cherr.len > 0 { return StackLoadResult{ ok: false, error: cherr } }
+  if mod_outs.items.len > 0 {
+    for i in 0..stack.checks.len {
+      stack.checks[i].asserts = rewrite_parent_module_refs_dcf(arena, stack.checks[i].asserts, mod_outs.items)
+    }
+  }
 
   return StackLoadResult{ stack: stack, ok: true }
 }

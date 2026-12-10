@@ -669,6 +669,79 @@ resources {
 - **`ignore_changes = [prop]`**: suppresses diffs for externally managed properties. Ignored props keep their previously applied values, including real values of secret-bearing props. Drift that a provider reports is still repaired unless every drifted key it lists (`drifted_keys`) is ignored.
 - **`sensitive = [prop]`**: redacts values as `(sensitive)` in plan diffs (alongside automatic redaction of common secret keys like `*password*`, `*token*`, `*secret*`).
 
+## Preconditions, Postconditions and Checks
+
+A resource or data source may state, in its `lifecycle`, what must hold before and after
+dam acts on it; an output what must hold before it is recorded; and the stack, in
+`checks`, what should hold once it is applied:
+
+```dcf
+inputs {
+  size = small
+}
+data {
+  ami {
+    kind = aws.ami
+    name = "web-*"
+    lifecycle {
+      postcondition { value = "${self.architecture}", condition { in = [x86_64] }, message = "the image must be x86_64" }
+    }
+  }
+}
+resources {
+  web {
+    kind = aws.ec2_instance
+    ami = "${data.ami.id}"
+    lifecycle {
+      precondition { value = "${input.size}", condition { in = [small, medium] }, message = "size must be small or medium" }
+      postcondition = [
+        { value = "${self.private_ip}", condition { cidr_within = ["10.0.0.0/8"] }, message = "web must get a private address" }
+      ]
+    }
+  }
+}
+outputs {
+  url {
+    value = "https://${ref.web.public_dns}"
+    precondition { value = "${ref.web.public_dns}", condition { min_length = 1 }, message = "web has no public name" }
+  }
+}
+checks {
+  prod_size {
+    description = "production runs on medium machines"
+    assert { value = "${input.size}", condition { in = [medium] }, message = "not a production size" }
+  }
+}
+```
+
+Each block (one, or a list) has a `value`, a `condition` and a `message`. There is no
+expression language: `value` is any string with `${...}` tokens (inputs, `${ref.R.ATTR}`,
+`${data.NAME.ATTR}`, `${module.M.OUTPUT}`, `${each.*}`, and in a postcondition
+`${self.ATTR}`, the object's own output), and `condition` is a table of the
+[validation predicates](#typed-inputs-and-validation), whose operands may reference only
+`${input.NAME}` (and, in a resource with `count`/`for_each`, `${each.*}` and
+`${count.index}`). The stack is refused when a block is malformed, names an unknown
+predicate, or a precondition uses `${self...}`.
+
+| Block | Checked | A failure |
+| --- | --- | --- |
+| resource `precondition` | by plan when its value is known; by apply before the resource is created, changed or read | fails the plan or apply; nothing is done to the resource |
+| resource `postcondition` | by apply once the resource is created or changed (or found unchanged); by plan for a resource it leaves unchanged | fails the apply before anything that depends on the resource. The object exists, so it stays in state, and the error says so |
+| data `precondition` / `postcondition` | before / after the read, by plan and apply | fails the plan or apply |
+| output `precondition` | by plan when its value is known; by apply before outputs are recorded | fails the apply; outputs keep their previous values |
+| `checks { NAME { assert } }` | after plan and after apply | prints `Warning: check 'NAME': MESSAGE (got 'VALUE')`, and adds `warnings` to `dam plan --json`; plan and apply still succeed |
+
+The error names the object and quotes the value: `resource 'web': precondition failed: size
+must be small or medium (got 'large')` (a sensitive value shows as `<sensitive>`). A value
+that waits on a resource this plan creates or changes is known only after apply, so plan
+leaves it to apply (a check says `known after apply`). Data sources are read before
+resources, so their conditions may use inputs and other data sources. In `dam test`, a run
+with `expect_error` matches a failed condition's message.
+
+Conditions in a module's resources are checked as the module's (`resource 'network/vpc'`);
+a module's own `outputs` preconditions and `checks` are not evaluated, only the root
+stack's.
+
 ## Targeted Operations
 
 Operate on a subset of resources or force replacement without touching the rest of the stack:

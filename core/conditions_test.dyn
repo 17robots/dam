@@ -1,0 +1,152 @@
+// Preconditions, postconditions and checks (conditions.dyn): load-time checks,
+// when plan and apply evaluate them, and what a failure leaves behind.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+fn cn_load(arena: *mem.Arena, src: str) StackSpec {
+  l := parse_stack_source(arena, tmp_path(arena, src), "cond.dcf")
+  testing.expect(l.ok, l.error)
+  return l.stack
+}
+
+fn cn_load_error(arena: *mem.Arena, src: str) str {
+  l := parse_stack_source(arena, src, "cond.dcf")
+  testing.expect(!l.ok, "the stack must be refused")
+  return l.error
+}
+
+fn test_subst_self() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(subst_self(arena, "${self.ip}", "ref.web."), "${ref.web.ip}"), "self in a token")
+  testing.expect(bytes.equal(subst_self(arena, "a ${self.ip ?? 'x'} b", "ref.w[0]."), "a ${ref.w[0].ip ?? 'x'} b"), "self in a chain")
+  testing.expect(bytes.equal(subst_self(arena, "self.ip ${myself.x} ${ref.self.y}", "ref.web."), "self.ip ${myself.x} ${ref.self.y}"), "self outside a token or inside a longer name is text")
+  testing.expect(bytes.equal(subst_self(arena, "${self.ip}", ""), "${self.ip}"), "no prefix, no change")
+}
+
+fn test_condition_blocks_checked_at_load() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  head := "name = c\ninputs {\n  size = small\n}\nresources {\n  d {\n    kind = local.dir\n    path = /tmp/x\n    lifecycle {\n"
+  tail := "    }\n  }\n}\n"
+
+  e := cn_load_error(arena, strings.format(arena, "{}      precondition {{ value = \"${{self.path}}\", condition {{ regex = \"x\" }}, message = m }}\n{}", head, tail))
+  testing.expect(bytes.contains(e, "only a postcondition may use"), e)
+  e = cn_load_error(arena, strings.format(arena, "{}      precondition {{ value = \"${{input.size}}\", condition {{ bogus = 1 }}, message = m }}\n{}", head, tail))
+  testing.expect(bytes.contains(e, "unknown predicate 'bogus'"), e)
+  e = cn_load_error(arena, strings.format(arena, "{}      postcondition {{ value = \"${{self.path}}\", condition {{ regex = \"${{ref.d.path}}\" }}, message = m }}\n{}", head, tail))
+  testing.expect(bytes.contains(e, "operands may only reference"), e)
+  e = cn_load_error(arena, "name = c\nchecks {\n  k {\n    assert { value = x, condition { in = [x] } }\n  }\n}\n")
+  testing.expect(e.len > 0, "an assert needs a message")
+
+  // `${each.key}` in an operand is fine: each instance gets its own.
+  ok := parse_stack_source(arena, "name = c\nresources {\n  d {\n    kind = local.dir\n    for_each = [a]\n    path = \"/tmp/${each.key}\"\n    lifecycle {\n      postcondition { value = \"${self.path}\", condition { regex = \".*/${each.key}\" }, message = m }\n    }\n  }\n}\n", "c.dcf")
+  testing.expect(ok.ok, ok.error)
+  testing.expect(ok.stack.resources[0].conditions != nil, "conditions decoded")
+
+  // The table form of an output is its value; a plain table output is a map.
+  o := parse_stack_source(arena, "name = c\noutputs {\n  url {\n    value = \"http://x\"\n    precondition { value = \"http://x\", condition { regex = \"http://.*\" }, message = m }\n  }\n  tags {\n    value = a\n    team = b\n  }\n}\n", "c.dcf")
+  testing.expect(o.ok, o.error)
+  testing.expect(o.stack.outputs[0].preconditions != nil && dcf_kind_is_string(o.stack.outputs[0].value), "url is its value")
+  testing.expect(o.stack.outputs[1].preconditions == nil, "a map output stays a map")
+}
+
+fn dcf_kind_is_string(v: *const dcf.Value) bool {
+  return dcf.kind(v) == .String
+}
+
+const CondSrc: str = "name = cond\ninputs {\n  size = small\n  want = /tmp/dam-c/a\n  out_re = \".*a\"\n}\ndata {\n  probe {\n    kind = local.exec\n    cmd = \"echo hello\"\n    lifecycle {\n      postcondition { value = \"${self.stdout}\", condition { regex = \"hel.*\" }, message = \"probe must greet\" }\n    }\n  }\n}\nresources {\n  a {\n    kind = local.dir\n    path = /tmp/dam-c/a\n    lifecycle {\n      precondition { value = \"${input.size}\", condition { in = [small, medium] }, message = \"size must be small or medium\" }\n      postcondition { value = \"${self.path}\", condition { in = [\"${input.want}\"] }, message = \"a has the wanted path\" }\n    }\n  }\n  b {\n    kind = local.dir\n    path = \"${ref.a.path}/b\"\n    lifecycle {\n      precondition { value = \"${ref.a.path}\", condition { regex = \".*/a\" }, message = \"b sits under a\" }\n    }\n  }\n}\noutputs {\n  dir {\n    value = \"${ref.b.path}\"\n    precondition { value = \"${ref.a.path}\", condition { regex = \"${input.out_re}\" }, message = \"the output names a\" }\n  }\n}\nchecks {\n  prod {\n    assert { value = \"${input.size}\", condition { in = [large] }, message = \"not a production size\" }\n  }\n  later {\n    assert { value = \"${ref.b.path}\", condition { min_length = 1 }, message = \"b has a path\" }\n  }\n}\n"
+
+fn cn_var(arena: *mem.Arena, k: str, v: str) []KvPair {
+  one := mem.push_array<KvPair>(arena, 1)
+  one[0] = KvPair{ key: k, value: v }
+  return one
+}
+
+fn test_conditions_in_plan_and_apply() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  _ = fs.make_directory_all(tmp_path(arena, "/tmp/dam-c")) catch {}
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  stack := cn_load(arena, CondSrc)
+  testing.expect(stack.checks.len == 2 && stack.data_sources[0].conditions != nil, "checks and data conditions decoded")
+
+  // A precondition on inputs fails the plan.
+  bad := plan_stack(arena, &store, &stack, cn_var(arena, "size", "huge"), nil)
+  testing.expect(!bad.ok && bytes.contains(bad.error, "resource 'a': precondition failed: size must be small or medium (got 'huge')"), bad.error)
+
+  // b's precondition waits on a, so plan leaves it to apply; one check warns,
+  // the other is known only after apply.
+  p := plan_stack(arena, &store, &stack, [], nil)
+  testing.expect(p.ok && p.creates == 2, p.error)
+  testing.expect(p.warnings.len == 2, strings.format(arena, "warnings: {}", p.warnings.len))
+  testing.expect(bytes.contains(p.warnings[0], "check 'prod': not a production size (got 'small')"), p.warnings[0])
+  testing.expect(bytes.contains(p.warnings[1], "check 'later': known after apply"), p.warnings[1])
+
+  r := apply_stack(arena, &store, &stack, [], nil)
+  testing.expect(r.ok && r.created == 2, r.error)
+  testing.expect(r.plan.warnings.len == 1 && bytes.contains(r.plan.warnings[0], "check 'prod'"), "apply's own checks")
+
+  // Unchanged: the postcondition is checked by plan, against state.
+  p2 := plan_stack(arena, &store, &stack, cn_var(arena, "want", "/elsewhere"), nil)
+  testing.expect(!p2.ok && bytes.contains(p2.error, "resource 'a': postcondition failed: a has the wanted path"), p2.error)
+
+  // An output precondition stops the apply before outputs are recorded.
+  r2 := apply_stack(arena, &store, &stack, cn_var(arena, "out_re", ".*zzz"), nil)
+  testing.expect(!r2.ok && bytes.contains(r2.error, "output 'dir': precondition failed: the output names a"), r2.error)
+}
+
+fn test_postcondition_failure_keeps_object() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  _ = fs.make_directory_all(tmp_path(arena, "/tmp/dam-c")) catch {}
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  stack := cn_load(arena, CondSrc)
+
+  // The postcondition fails once a exists: a stays in state, b is never made.
+  r := apply_stack(arena, &store, &stack, cn_var(arena, "want", "/elsewhere"), nil)
+  testing.expect(!r.ok && bytes.contains(r.error, "resource 'a': postcondition failed") && bytes.contains(r.error, "the object was created and is kept in state"), r.error)
+  _ = get_resource(arena, &store, "a") catch {
+    testing.expect(false, "a is in state")
+    return
+  }
+  b_missing := false
+  none := ResourceState{}
+  _ = get_resource(arena, &store, "b") catch {
+    b_missing = true
+    break none
+  }
+  testing.expect(b_missing, "b depends on a and is not created")
+}
+
+fn test_data_source_postcondition() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+  stack := cn_load(arena, strings.replace(arena, CondSrc, "echo hello", "echo bye"))
+  p := plan_stack(arena, &store, &stack, [], nil)
+  testing.expect(!p.ok && bytes.contains(p.error, "data source 'probe': postcondition failed: probe must greet (got 'bye')"), p.error)
+}

@@ -36,6 +36,9 @@
 #      fallback (`?? []`) or a conditional (`${input.on ? [input.role] : []}`) as a typed
 #      list; the conditional draws only the taken branch's edges; typed provider props
 #      (door.connector roles) are schema-checked once the token resolves
+#  19. preconditions, postconditions and checks: a precondition fails plan, one that
+#      waits on a new resource fails apply, a postcondition keeps the object in state,
+#      an output precondition records no outputs, checks only warn (and in --json)
 #
 # Usage: scripts/smoke_engine.sh [path/to/dam]   (needs python3 and curl)
 set -euo pipefail
@@ -872,5 +875,68 @@ sed "s/name = conn-a/name = \"c-\${input.log_shipping ? ['x'] : []}\"/" "$TMP/s2
 expect_fail "must be a prop's whole value" "$DAM" validate "$TMP/s25-door-text.dcf"
 sed 's/input.log_shipping ? \[input.log_role\]/input.log_role ? [input.log_role]/' "$TMP/s25-door.dcf" >"$TMP/s25-door-cond.dcf"
 expect_fail "the condition 'input.log_role' of .* must be a bool \(true or false\), got 'log-shipper'" "$DAM" plan "$TMP/s25-door-cond.dcf" --state "$TMP/s25-door.db" --refresh=false
+
+echo "==> 19. preconditions, postconditions and checks"
+mkdir -p "$TMP/c19"
+cat >"$TMP/c19.dcf" <<EOF
+name = conds
+inputs {
+  size = small
+  want = "$TMP/c19/a"
+}
+resources {
+  a {
+    kind = local.dir
+    path = "$TMP/c19/a"
+    lifecycle {
+      precondition { value = "\${input.size}", condition { in = [small, medium] }, message = "size must be small or medium" }
+      postcondition { value = "\${self.path}", condition { in = ["\${input.want}"] }, message = "a has the wanted path" }
+    }
+  }
+  b {
+    kind = local.dir
+    path = "\${ref.a.path}/b"
+    lifecycle {
+      precondition { value = "\${ref.a.path}", condition { regex = ".*/a" }, message = "b sits under a" }
+    }
+  }
+}
+outputs {
+  dir {
+    value = "\${ref.b.path}"
+    precondition { value = "\${ref.b.path}", condition { regex = ".*/a/b" }, message = "dir names b" }
+  }
+}
+checks {
+  prod { assert { value = "\${input.size}", condition { in = [large] }, message = "not a production size" } }
+  later { assert { value = "\${ref.b.path}", condition { min_length = 1 }, message = "b has a path" } }
+}
+EOF
+ST19="$TMP/c19.db"
+expect_fail "resource 'a': precondition failed: size must be small or medium \(got 'huge'\)" "$DAM" plan "$TMP/c19.dcf" --state "$ST19" --var size=huge
+expect_ok "Warning: check 'prod': not a production size \(got 'small'\)" "$DAM" plan "$TMP/c19.dcf" --state "$ST19"
+expect_ok "Warning: check 'later': known after apply" "$DAM" plan "$TMP/c19.dcf" --state "$ST19"
+expect_ok '"warnings":\["check .prod.: not a production size' "$DAM" plan "$TMP/c19.dcf" --state "$ST19" --json
+# The postcondition fails once a exists: a stays in state, b is never made.
+expect_fail "resource 'a': postcondition failed: a has the wanted path .*; the object was created and is kept in state" "$DAM" apply "$TMP/c19.dcf" --state "$ST19" --var want=/elsewhere
+expect_ok '^a ' "$DAM" state list "$TMP/c19.dcf" --state "$ST19"
+[ -d "$TMP/c19/a/b" ] && fail "b was created after a's postcondition failed"
+# b's precondition waits on a; with a not yet made, the plan leaves it to apply.
+# Once a exists, plan checks it.
+sed 's|regex = ".\*/a" }|regex = ".*/zzz" }|' "$TMP/c19.dcf" >"$TMP/c19-pre.dcf"
+expect_ok '2 create' "$DAM" plan "$TMP/c19-pre.dcf" --state "$TMP/c19-pre.db"
+expect_fail "resource 'b': precondition failed: b sits under a" "$DAM" apply "$TMP/c19-pre.dcf" --state "$TMP/c19-pre.db"
+expect_fail "resource 'b': precondition failed: b sits under a" "$DAM" plan "$TMP/c19-pre.dcf" --state "$ST19"
+# An output precondition: nothing is recorded.
+sed 's|regex = ".\*/a/b" }|regex = ".*/zzz" }|' "$TMP/c19.dcf" >"$TMP/c19-out.dcf"
+expect_fail "output 'dir': precondition failed: dir names b" "$DAM" apply "$TMP/c19-out.dcf" --state "$ST19"
+expect_ok 'No outputs recorded' "$DAM" output --state "$ST19"
+# Checks only warn: the apply succeeds and reports what it found.
+out="$("$DAM" apply "$TMP/c19.dcf" --state "$ST19" 2>&1)" || { echo "$out" >&2; fail "apply with a failing check"; }
+grep -F "Warning: check 'prod'" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the apply reports the failing check"; }
+grep -F "check 'later'" >/dev/null <<<"$out" && { echo "$out" >&2; fail "a check that holds after apply still warns"; }
+expect_ok "dir = $TMP/c19/a/b" "$DAM" output --state "$ST19"
+# Unchanged: plan checks the postcondition against state.
+expect_fail "resource 'a': postcondition failed" "$DAM" plan "$TMP/c19.dcf" --state "$ST19" --var want=/elsewhere
 
 echo "smoke_engine: all checks passed"

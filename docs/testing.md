@@ -75,6 +75,10 @@ A run takes:
 | `expect_error` | The run must fail with an error this regular expression finds (anywhere in it). Its assertions are skipped. |
 | `override_resource`, `override_data` | Overrides for this run, over the file's. |
 
+`expect_error` also matches a failed [precondition or postcondition](stacks.md#preconditions-postconditions-and-checks)
+(`precondition failed: <message>`), as `large_only_in_prod` does in the example; `checks`
+only warn, so they never fail a run.
+
 Inputs come from, last winning: `--vars-file`, `--var`, the file's `vars`, the run's `vars`.
 Inputs the stack declares with defaults need no value.
 

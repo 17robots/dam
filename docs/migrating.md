@@ -20,18 +20,22 @@ If you already know Terraform or OpenTofu, every core command and lifecycle prim
 | `var.region` | `${input.region}` |
 | `output "bucket" { ... }` | `outputs { bucket = "${ref.uploads.bucket}" }` |
 | `lifecycle { prevent_destroy, create_before_destroy, ignore_changes }` | `lifecycle { prevent_destroy, create_before_destroy, ignore_changes }` |
+| `precondition` / `postcondition` blocks, `check` blocks | `lifecycle { precondition { value, condition, message } }` (`${self.ATTR}` in a postcondition), an output's `precondition`, and `checks { NAME { assert { ... } } }`; conditions are input-validation predicates, not expressions (see [Conditions](stacks.md#preconditions-postconditions-and-checks)) |
+| `terraform test` (`*.tftest.hcl`, `mock_provider`, `override_resource`) | `dam test` (`*.test.dcf`, `mock_providers`, `override_resource`, `override_data`, `expect_error`); see [Testing stacks](testing.md) |
 | `sensitive = true` | `sensitive = [prop_name]` + AEAD `dam secret` (`${secret.name}`) |
 | `terraform plan -out=tfplan` + `apply tfplan` | `dam plan infra.dcf --out plan.json` + `dam apply plan.json` (checksummed; refused if the stack or live state changed) |
 | `terraform plan -detailed-exitcode` | `dam plan infra.dcf --detailed-exitcode` (`0` clean, `2` changes, `1` error) |
 | `terraform apply -target=... -replace=...` | `dam apply infra.dcf --target ... --replace ...` |
+| `terraform init` (modules), `.terraform.lock.hcl` | `dam modules get` fetches remote module sources into `.dam/modules` and pins them in `dam.lock`, checked on every load; providers need no separate init (bundled plugins; the tf bridge runs `tofu init` itself, with a shared plugin cache) |
 | `terraform state list\|show\|mv\|rm` | `dam state list\|show\|mv\|rm` |
 | `terraform import` | `dam import infra.dcf <addr> <provider_id>` (`--generate` prints the resource as typed DCF) |
 | `*.tf` and `terraform.tfstate` | `dam convert` and `dam state import-tfstate` (see [Converting a configuration](#converting-a-configuration)) |
 | `terraform refresh` / `destroy` | `dam refresh` / `dam destroy` |
+| `backend "pg"` | `state = "postgres://..."` or `--pg-url` (advisory lock; `sslmode` defaults to `prefer` and `~/.postgresql/root.crt` is the default CA, as libpq) |
 | S3 + DynamoDB remote state backend | `state { driver = s3, ... }` (conditional-write lock, client-side AEAD encryption), or `--pg-url postgres://...` (advisory lock); see [State](state.md) |
 | Sentinel / OPA / Checkov | `dam policy check` and `--policy guardrails.dcf` (exit 3 on a deny); see [Policy](policy.md) |
 | KMS-encrypted state secrets | `DAM_KMS_KEY` (`vault://`, `aws-kms://`, `gcp-kms://`) and `dam secret rewrap` |
-| Provider registry binaries (gRPC) | Bundled pure-Dyn HTTP plugins + `dam plugin init <name>` |
+| Provider registry binaries (gRPC) | Bundled pure-Dyn HTTP plugins + `dam plugin init <name>`, or any registry provider through the tf bridge (`kind = tf.<type>`, see [Providers](providers.md#terraform--opentofu-providers-dam-provider-tf)) |
 
 ### Side-by-Side Example
 

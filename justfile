@@ -134,6 +134,10 @@ smoke-door: build
 smoke-pg: build
     ./scripts/smoke_pg.sh ./build/dam
 
+# The Automation API clients (sdk/go, sdk/typescript, sdk/python) against build/dam, toolchains from mise
+test-sdk: build
+    ./scripts/test_sdks.sh ./build/dam
+
 # The tf bridge (dam-provider-tf) with real registry providers (random, null, tls, local, time) run by OpenTofu
 smoke-tf: build
     ./scripts/smoke_tf.sh ./build/dam

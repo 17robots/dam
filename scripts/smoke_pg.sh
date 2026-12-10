@@ -46,13 +46,21 @@ DB='dam/state'
 DB_ENC='dam%2Fstate'
 URL="postgres://dam:$PASS_ENC@127.0.0.1:$PORT/$DB_ENC"
 
-# wait_pg CTR PORT: until the server the image keeps (after its init scripts) answers on TCP.
+# wait_pg CTR PORT: until the server the image keeps (after its init scripts) takes a
+# query over TCP, or 180 seconds pass. The init scripts run a temporary server on the
+# Unix socket only, so a TCP connection that authenticates is the final server; with
+# sslmode=prefer the same check suits the plaintext server and the TLS-only one
+# (hostssl). No `podman logs | grep -q` here: under pipefail, grep exiting at the
+# match makes podman logs fail with SIGPIPE whenever more lines follow.
 wait_pg() {
-  local i
-  for i in $(seq 1 120); do
-    if podman exec "$1" pg_isready -h 127.0.0.1 -U dam -d "$DB" >/dev/null 2>&1 \
-      && podman logs "$1" 2>&1 | grep -q 'PostgreSQL init process complete'; then break; fi
-    [[ $i -lt 120 ]] || { podman logs "$1" >&2; fail "postgres in $1 did not start"; }
+  local deadline=$((SECONDS + 180))
+  until podman exec -e PGPASSWORD="$PASS" "$1" \
+    psql "host=127.0.0.1 port=5432 user=dam dbname=$DB sslmode=prefer connect_timeout=3" \
+    -tAc 'SELECT 1' >/dev/null 2>&1; do
+    if [[ $SECONDS -ge $deadline ]]; then
+      podman logs "$1" >&2 || true
+      fail "postgres in $1 did not take a query over TCP within 180s"
+    fi
     sleep 0.5
   done
   wait_tcp "$2"

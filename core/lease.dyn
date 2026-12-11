@@ -142,6 +142,12 @@ pub fn lock_lost() bool {
   return true
 }
 
+// Whether the lock was recorded lost, without checking the fence: no side
+// effects, so callers that hold the API lock (the result line) may ask.
+pub fn lock_lost_latched() bool {
+  return atomic.load_u32(&g_lock_lost, atomic.SeqCst) != 0
+}
+
 pub fn lock_lost_reason() str {
   if atomic.load_u32(&g_lock_lost, atomic.SeqCst) == 0 { return "this run lost its state lock" }
   return g_lost_why[..g_lost_why_len]
@@ -454,6 +460,42 @@ fn lease_renew_pg(arena: *mem.Arena) {
     pg_renewed(pg_renew_lock_locked(arena, g_lease.pg, lease), fence)
   }
   sync.unlock(g_lease.pg_io)
+}
+
+// Before a wave of resource operations starts (and so before the first): with
+// an S3 lock, confirms that the remote state is still what this run last
+// pulled or pushed. A write that landed late (a previous holder's, after this
+// run took its lock over) or a push by something else must not be built on:
+// the run then stops, as when its lock is lost. Pushes wait meanwhile.
+pub fn lease_wave_check() {
+  if !g_lease.enabled || lock_lost() { return }
+  sync.lock(g_lease.push_mu)
+  defer sync.unlock(g_lease.push_mu)
+  sync.lock(g_lease.s3_mu)
+  active := g_lease.s3_active
+  c := g_lease.s3
+  sync.unlock(g_lease.s3_mu)
+  if !active { return }
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  c.timeout_secs = lock_request_timeout_secs(g_lease.lease_secs)
+  r: i32 = -1
+  for attempt in 0..3 {
+    if attempt > 0 { time.sleep(time.Second) }
+    r = s3_state_unchanged(arena, &c)
+    if r != -1 { break }
+  }
+  if r == 1 {
+    sync.lock(g_lease.s3_mu)
+    g_lease.s3.state_etag = strings.clone(g_lease.arena, c.state_etag)
+    g_lease.s3.state_missing = c.state_missing
+    g_lease.s3.state_pending = strings.clone(g_lease.arena, c.state_pending)
+    sync.unlock(g_lease.s3_mu)
+  } else if r == 0 {
+    note_lock_lost(strings.format(arena, "the remote state s3://{}/{} was changed by something other than this run while it held the lock (`dam state push`, a tool other than dam, or a write of a run whose lock lapsed that landed late), so this run starts nothing from the copy it had", c.bucket, c.key))
+  } else {
+    note_lock_lost(strings.format(arena, "cannot confirm that the remote state s3://{}/{} is still the copy this run has (no answer), so this run starts nothing from it", c.bucket, c.key))
+  }
 }
 
 // After a wave of changes was written to the store: pushes a snapshot of it

@@ -4,7 +4,7 @@ smoke_project.sh and smoke_interrupt.sh.
 
 Usage: mock_s3.py PORT
 
-GET/PUT/DELETE /<bucket>/<key>; PUT with `If-None-Match: *` answers 412 when the
+GET/HEAD/PUT/DELETE /<bucket>/<key>; PUT with `If-None-Match: *` answers 412 when the
 object exists (dam's lock), and PUT with `If-Match: <etag>` answers 412 unless the
 object exists with that ETag (a lock takeover); DELETE with `If-Match` likewise.
 Multipart uploads: POST ?uploads, PUT ?partNumber=N&uploadId=ID, POST ?uploadId=ID
@@ -37,6 +37,14 @@ Test control:
   POST /_ctl {"fail_lock_key": "AK"}  requests for .lock objects signed with access
                               key AK answer 503 ("" = off): that run cannot renew
   POST /_ctl {"deny_probe": true}  PUTs of .probe objects answer 403
+  POST /_ctl {"commit_delay": S}  a write that makes a state object visible (a PUT,
+                              or a completion) is committed S seconds after its request
+                              was received, its condition checked then, whether or not
+                              the client is still there (S3 finishing a request whose
+                              client gave up)
+  POST /_ctl {"complete_ignores_if_match": true}  completions ignore If-Match
+  POST /_ctl {"min_part_size": B}  a completion whose parts (but the last) are smaller
+                              than B bytes answers 400 EntityTooSmall
   GET  /_keys                 the stored keys, as a JSON list
   GET  /_has/<bucket>/<key>   200 if the object exists, else 404
   GET  /_last_key             the access key id of the last signed request
@@ -57,7 +65,7 @@ store = {}
 ctl = {"fail_get": 0, "deny_missing": False, "ignore_if_none_match": False, "if_none_match_status": 412,
        "ignore_if_match": False, "no_etag": False, "date_offset": 0, "no_date": False,
        "upload_rate": 0, "drop_put": 0, "reject_conditional": 0, "fail_lock_key": "",
-       "deny_probe": False}
+       "deny_probe": False, "commit_delay": 0, "complete_ignores_if_match": False, "min_part_size": 0}
 mu = threading.Lock()
 etags = {}
 versions = [0]
@@ -140,12 +148,26 @@ class H(http.server.BaseHTTPRequestHandler):
         with mu:
             self._get()
 
+    def do_HEAD(self):
+        with mu:
+            count(self.path)
+            if self.key in store:
+                self._reply(200, store[self.key], etags.get(self.key), head=True)
+            else:
+                self._reply(404, head=True)
+
+    def _late(self):
+        """Waits commit_delay for a state write that makes an object visible."""
+        if ctl["commit_delay"] and is_state(self.key) and "partNumber" not in self.query:
+            time.sleep(ctl["commit_delay"])
+
     def do_PUT(self):
         if self._lock_denied():
             return
         body = self._body()
         if body is None:
             return
+        self._late()
         with mu:
             self._put(body)
 
@@ -158,6 +180,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
+        if "uploadId" in self.query:
+            self._late()
         with mu:
             self._post(body)
 
@@ -192,14 +216,15 @@ class H(http.server.BaseHTTPRequestHandler):
         else:
             self._reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
 
-    def _precondition(self):
+    def _precondition(self, completion=False):
         """The status a conditional write gets, or 0 when it may go ahead."""
         if ctl["reject_conditional"] and conditional(self.headers):
             return ctl["reject_conditional"]
         if self.headers.get("If-None-Match") == "*" and self.key in store and not ctl["ignore_if_none_match"]:
             return ctl["if_none_match_status"]
         want = self.headers.get("If-Match")
-        if want is not None and not ctl["ignore_if_match"] and (self.key not in store or etags.get(self.key) != want):
+        ignore = ctl["ignore_if_match"] or (completion and ctl["complete_ignores_if_match"])
+        if want is not None and not ignore and (self.key not in store or etags.get(self.key) != want):
             return 412
         return 0
 
@@ -272,13 +297,16 @@ class H(http.server.BaseHTTPRequestHandler):
             if up is None or up["key"] != self.key:
                 self._reply(404, b"<Error><Code>NoSuchUpload</Code></Error>")
                 return
-            status = self._precondition()
+            status = self._precondition(completion=True)
             if status:
                 self._reply(status, b"<Error><Code>PreconditionFailed</Code></Error>")
                 return
             order = [int(n) for n in re.findall(rb"<PartNumber>(\d+)</PartNumber>", body)]
             if not order or any(n not in up["parts"] for n in order):
                 self._reply(400, b"<Error><Code>InvalidPart</Code></Error>")
+                return
+            if any(len(up["parts"][n]) < ctl["min_part_size"] for n in order[:-1]):
+                self._reply(400, b"<Error><Code>EntityTooSmall</Code><Message>Your proposed upload is smaller than the minimum allowed size</Message></Error>")
                 return
             del uploads[upload_id]
             multipart["completed"] += 1
@@ -290,14 +318,17 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         self._reply(404)
 
-    def _reply(self, status, body=b"", etag=None):
-        self.send_response(status)
-        self.send_header("Content-Length", str(len(body)))
-        if etag and not ctl["no_etag"]:
-            self.send_header("ETag", etag)
-        self.end_headers()
-        if body:
-            self.wfile.write(body)
+    def _reply(self, status, body=b"", etag=None, head=False):
+        try:
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            if etag and not ctl["no_etag"]:
+                self.send_header("ETag", etag)
+            self.end_headers()
+            if body and not head:
+                self.wfile.write(body)
+        except OSError:  # the client went away (a late commit's)
+            self.close_connection = True
 
     def send_response(self, code, message=None):
         self.log_request(code)

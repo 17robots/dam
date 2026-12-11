@@ -319,8 +319,13 @@ expect_fail 'S3 remote state is locked by dam-pid-77 on host elsewhere .*its lea
 put_lock $((now - 1))
 expect_ok 'took over the S3 state lock .* of dam-pid-77 on host elsewhere .*its lease expired' "$DAM" plan stack.dcf
 if has_lock; then fail "plan left the S3 lock behind"; fi
-# lock-test: If-Match must refuse a stale version, as a takeover needs.
+# lock-test: If-Match must refuse a stale version, as a takeover needs, and
+# CompleteMultipartUpload too, as a state pushed in parts needs.
 expect_ok 'stale If-Match: HTTP 412' "$DAM" state lock-test stack.dcf
+expect_ok 'multipart: CompleteMultipartUpload honours If-Match' "$DAM" state lock-test stack.dcf
+ctl "$P_S3" '{"complete_ignores_if_match": true}'
+expect_ok 'multipart: the endpoint completed a multipart upload although its If-Match named a stale ETag; so dam pushes a state larger than DAM_S3_PART_SIZE in a single PUT' "$DAM" state lock-test stack.dcf
+ctl "$P_S3" '{"complete_ignores_if_match": false}'
 ctl "$P_S3" '{"ignore_if_match": true}'
 expect_fail 'ignores If-Match' "$DAM" state lock-test stack.dcf
 ctl "$P_S3" '{"ignore_if_match": false}'
@@ -496,7 +501,7 @@ LG="$TMP/large"
 s3stack "$LG" large/state.db
 ctl "$P_S3" '{"upload_rate": 6000}'
 before="$(curl -sS "http://127.0.0.1:$P_S3/_multipart" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["completed"])')"
-out="$(cd "$LG" && DAM_LOCK_LEASE=20 DAM_S3_PART_SIZE=32768 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply with a slow multipart upload failed"; }
+out="$(cd "$LG" && DAM_LOCK_LEASE=20 DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply with a slow multipart upload failed"; }
 ctl "$P_S3" '{"upload_rate": 0}'
 if grep -qiE 'lock|renew' <<<"$out"; then echo "$out" >&2; fail "an apply with slow state uploads had lock trouble"; fi
 curl -sS "http://127.0.0.1:$P_S3/_multipart" | python3 -I -c '
@@ -504,6 +509,76 @@ import json, sys
 m = json.load(sys.stdin)
 sys.exit(0 if m["completed"] >= int(sys.argv[1]) + 2 and m["open"] == 0 else 1)' "$before" || fail "the large state did not go up in parts: $(curl -sS "http://127.0.0.1:$P_S3/_multipart")"
 [[ "$(cd "$LG" && rm -rf .dam && "$DAM" plan stack.dcf 2>&1 | grep -E '^Plan:')" == "Plan: 0 create, 0 update, 0 drift, 0 destroy, 1 unchanged" ]] || fail "the multipart upload did not land"
+
+# Parts: at least 5 MiB unless DAM_S3_PART_SIZE_UNSAFE=1 (so this 100 KB state
+# goes up in one PUT); an S3 error that is not about conditions does not
+# suggest DAM_S3_CONDITIONAL=off; and on an endpoint whose
+# CompleteMultipartUpload ignores If-Match, a large state goes up in one PUT.
+mp_completed() { curl -sS "http://127.0.0.1:$P_S3/_multipart" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["completed"])'; }
+s3stack "$TMP/parts" parts/state.db
+before="$(mp_completed)"
+out="$(cd "$TMP/parts" && DAM_S3_PART_SIZE=32768 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply with a small DAM_S3_PART_SIZE failed"; }
+grep -q 'warning: DAM_S3_PART_SIZE=32768 is below 5242880 bytes' <<<"$out" || { echo "$out" >&2; fail "no warning for a part size below 5 MiB"; }
+[[ "$(mp_completed)" == "$before" ]] || fail "a part size below 5 MiB was used"
+ctl "$P_S3" '{"min_part_size": 65536}'
+s3stack "$TMP/small" small/state.db
+out="$(cd "$TMP/small" && DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" && { echo "$out" >&2; fail "parts the endpoint refused were pushed"; }
+ctl "$P_S3" '{"min_part_size": 0}'
+grep -q 'cannot push the state to s3://st/small/state.db: HTTP 400 (EntityTooSmall: ' <<<"$out" || { echo "$out" >&2; fail "no EntityTooSmall error"; }
+if grep -q 'DAM_S3_CONDITIONAL' <<<"$out"; then echo "$out" >&2; fail "EntityTooSmall suggested DAM_S3_CONDITIONAL=off"; fi
+curl -sS -X DELETE "http://127.0.0.1:$P_S3/st/small/state.db.lock" >/dev/null
+ctl "$P_S3" '{"complete_ignores_if_match": true}'
+s3stack "$TMP/mpno" mpno/state.db
+out="$(cd "$TMP/mpno" && DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply on an endpoint whose completions ignore If-Match failed"; }
+ctl "$P_S3" '{"complete_ignores_if_match": false}'
+[[ "$(grep -c 'completed a multipart upload although its If-Match named a stale ETag; so dam does not rely on a conditional multipart upload there, and pushes the state' <<<"$out")" == 1 ]] || { echo "$out" >&2; fail "no single warning about completions that ignore If-Match"; }
+[[ "$(cd "$TMP/mpno" && rm -rf .dam && "$DAM" plan stack.dcf 2>&1 | grep -E '^Plan:')" == "Plan: 0 create, 0 update, 0 drift, 0 destroy, 1 unchanged" ]] || fail "the single-PUT fallback did not land"
+
+# A holder's last state write that S3 commits after the holder gave up on it
+# (it had the whole request): a run that takes the expired lock over waits
+# first, so it plans on that write (late_holder S: committed S seconds after
+# it arrived). late1 is the state with a, late2 with a and b.
+LT="$TMP/late"
+LATE_URL="http://127.0.0.1:$P_S3/st/late/state.db"
+mkdir -p "$LT"
+late_stack() {
+  {
+    printf 'name = late\nstate {\n  driver = s3\n  bucket = st\n  key = late/state.db\n  endpoint = "http://127.0.0.1:%s"\n}\n' "$P_S3"
+    printf 'data {\n  x { kind = local.exec, cmd = "%s" }\n}\n' "$1"
+    printf 'resources {\n  a { kind = local.exec, create_cmd = ["sh", "-c", "echo a"] }\n'
+    if [[ "$2" == ab ]]; then printf '  b { kind = local.exec, create_cmd = ["sh", "-c", "echo b"] }\n'; fi
+    printf '}\n'
+  } >"$LT/stack.dcf"
+}
+late_stack 'echo x' a
+(cd "$LT" && "$DAM" apply stack.dcf >/dev/null 2>&1) || fail "late: the first apply failed"
+curl -sS -o "$TMP/late1" "$LATE_URL"
+late_stack 'echo x' ab
+(cd "$LT" && "$DAM" apply stack.dcf >/dev/null 2>&1) || fail "late: the second apply failed"
+curl -sS -o "$TMP/late2" "$LATE_URL"
+late_holder() {
+  curl -sS -X PUT --data-binary @"$TMP/late1" "$LATE_URL" >/dev/null
+  local now etag
+  now="$(python3 -c 'import time; print(int(time.time()))')"
+  curl -sS -X PUT --data-binary "{\"holder\":\"dam-pid-66\",\"ts\":$((now - 600)),\"host\":\"elsewhere\",\"boot\":\"x\",\"pidns\":\"\",\"pid\":66,\"started\":\"1\",\"token\":\"late\",\"lease_until\":$((now - 1))}" "$LATE_URL.lock" >/dev/null
+  etag="$(curl -sS -D - -o /dev/null "$LATE_URL" | tr -d '\r' | awk 'tolower($1) == "etag:" { print $2 }')"
+  ctl "$P_S3" "{\"commit_delay\": $1}"
+  curl -sS -m 1 -X PUT -H "If-Match: $etag" --data-binary @"$TMP/late2" "$LATE_URL" >/dev/null 2>&1 || true
+  ctl "$P_S3" '{"commit_delay": 0}'
+}
+late_holder 5
+(cd "$LT" && rm -rf .dam && DAM_LOCK_LEASE=20 "$DAM" apply stack.dcf --output json --events-file "$TMP/l1" >"$TMP/l1.out" 2>"$TMP/l1.err") || { cat "$TMP/l1.err" >&2; fail "late: the taker failed"; }
+grep -q 'waiting 15s for a state write it may still have in flight' "$TMP/l1.err" || { cat "$TMP/l1.err" >&2; fail "late: the taker did not wait"; }
+if grep -q '"type":"resource_op_start"' "$TMP/l1"; then cat "$TMP/l1.err" >&2; fail "late: the taker planned on the state from before the holder's last write"; fi
+# Committed after the taker pulled (it waits 15 s, then reads data for 4 s):
+# the taker starts no operation on the copy it pulled.
+late_stack 'sleep 4; echo x' ab
+late_holder 18
+(cd "$LT" && rm -rf .dam && DAM_LOCK_LEASE=20 "$DAM" apply stack.dcf --output json --events-file "$TMP/l2" >"$TMP/l2.out" 2>"$TMP/l2.err") && fail "late: a taker whose pulled state was overwritten went on"
+grep -q 'was changed by something other than this run while it held the lock' "$TMP/l2.err" || { cat "$TMP/l2.err" >&2; fail "late: no error for a state written after the pull"; }
+if grep -q '"type":"resource_op_start"' "$TMP/l2"; then cat "$TMP/l2.err" >&2; fail "late: the taker started an operation on the state it pulled before the late write"; fi
+cmp -s <(curl -sS "$LATE_URL") "$TMP/late2" || fail "late: the holder's late write was overwritten"
+if curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/st/late/state.db.lock" 2>/dev/null; then fail "late: the stopped taker left its lock"; fi
 
 # A state changed while this run holds the lock by something other than a dam
 # run (no takeover): the run stops at its next push, as when its lock is lost,

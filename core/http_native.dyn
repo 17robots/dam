@@ -5,7 +5,12 @@ use atomic "core/sync/atomic"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
+use "std/net"
+use "std/net/dns"
 use "std/net/http"
+use "std/net/socket"
+use tls13 "std/net/tls13"
+use "std/sync"
 use "std/thread"
 use "std/thread/posix"
 use "std/time"
@@ -30,27 +35,115 @@ pub fn native_http_do(
 }
 
 // Ends a request at a deadline: timeout_secs bounds each socket operation, so a
-// slow but steady transfer would otherwise run on. At deadline_ns (monotonic)
-// the watchdog shuts the request's sockets down, and the request fails.
+// slow but steady transfer would otherwise run on. The request owns its
+// connection (no pool that may close it behind the watchdog's back): `fd` is
+// set under `mu` once connected and closed only after the watchdog is joined,
+// so the watchdog never resets a descriptor that another thread reuses.
 struct HttpWatchdog {
-  pool: *http.ClientPool,
+  mu: sync.Mutex,
+  fd: isize,
   deadline_ns: i64,
   done: atomic.AtomicU32,
-  fired: atomic.AtomicU32,
+  fired: bool,
 }
 
 fn http_watchdog(w: *HttpWatchdog) {
   for atomic.load_u32(&w.done, atomic.SeqCst) == 0 {
     if time.monotonic_ns() >= w.deadline_ns {
-      for i in 0..w.pool.entries.len {
-        e := &w.pool.entries[i]
-        if e.active && e.conn.descriptor > 2 { socket_abort(e.conn.descriptor) }
-      }
-      atomic.store_u32(&w.fired, 1, atomic.SeqCst)
+      sync.lock(&w.mu)
+      w.fired = true
+      if w.fd > 2 { socket_abort(w.fd) }
+      sync.unlock(&w.mu)
       return
     }
     time.sleep(10 * time.Millisecond)
   }
+}
+
+// A TCP connection to host:port, as the std client pool makes one.
+fn native_connect(arena: *mem.Arena, host: str, port: u16, timeout_ns: i64) net.Connection!io.IoErr {
+  ip6_lit := dns.parse_ipv6_literal(host) catch {
+    last_err: io.IoErr = .NotFound
+    empty4: []dns.Ipv4
+    ips4 := dns.lookup_ipv4(arena, host, timeout_ns) catch err {
+      last_err = err
+      break empty4
+    }
+    for ip in ips4 {
+      addr := socket.ipv4(ip.a, ip.b, ip.c, ip.d, port)
+      c := net.connect_tcp_ipv4(&addr) catch err {
+        last_err = err
+        continue
+      }
+      return c
+    }
+    is_ip4 := true
+    _ = dns.parse_ipv4_literal(host) catch {
+      is_ip4 = false
+      break dns.Ipv4{}
+    }
+    if !is_ip4 {
+      empty6: []dns.Ipv6
+      ips6 := dns.lookup_ipv6(arena, host, timeout_ns) catch err {
+        if last_err == .NotFound { last_err = err }
+        break empty6
+      }
+      for ip6 in ips6 {
+        addr6 := socket.ipv6(ip6.bytes, port, 0)
+        c := net.connect_tcp_ipv6(&addr6) catch err {
+          last_err = err
+          continue
+        }
+        return c
+      }
+    }
+    fail last_err
+  }
+  addr6 := socket.ipv6(ip6_lit.bytes, port, 0)
+  return try net.connect_tcp_ipv6(&addr6)
+}
+
+// One request over its own connection, ended at w.deadline_ns by the watchdog.
+fn native_http_watched(arena: *mem.Arena, req_arena: *mem.Arena, w: *HttpWatchdog, method: str, url: str, headers: []const http.Header, body: []const u8, tls_verify: bool, t_ns: i64) http.ClientResponse!io.IoErr {
+  parsed := http.parse_url(url) catch { fail .InvalidInput }
+  conn := try native_connect(req_arena, parsed.host, parsed.port, t_ns)
+  // Closed after the watchdog is joined (the caller's defer runs first).
+  sync.lock(&w.mu)
+  if w.fired {
+    sync.unlock(&w.mu)
+    net.connection_close(&conn)
+    fail .Interrupted
+  }
+  w.fd = conn.descriptor
+  sync.unlock(&w.mu)
+  defer net.connection_close(&conn)
+  try socket.receive_timeout(conn.descriptor, t_ns)
+  try socket.send_timeout(conn.descriptor, t_ns)
+  req := http.ClientRequest{
+    method: method,
+    target: parsed.target,
+    host: parsed.host,
+    headers: headers,
+    body: body,
+    keep_alive: false,
+  }
+  if !parsed.secure {
+    return try http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req)
+  }
+  anchors: []const []const u8
+  if tls_verify { anchors = try tls13.load_system_roots(req_arena) }
+  cfg := tls13.ClientConfig{
+    hostname: parsed.host,
+    alpn: "http/1.1",
+    anchors: anchors,
+    now_unix: now_unix_secs(),
+    insecure_skip_verify: !tls_verify,
+  }
+  sess := try tls13.client_handshake(req_arena, net.connection_reader(&conn), net.connection_writer(&conn), cfg)
+  defer {
+    _ = tls13.close_notify(sess) catch {}
+  }
+  return try http.client_do_with(arena, tls13.reader(sess), tls13.writer(sess), req)
 }
 
 // native_http_do, ended at deadline_ns (monotonic; 0: no deadline) whatever
@@ -86,28 +179,24 @@ pub fn native_http_do_until(
 
   t_ns := timeout_secs * time.Second
   if t_ns <= 0 { t_ns = 30 * time.Second }
-  // In the request's arena, not on the stack: the watchdog thread reads it.
-  pool := mem.push<http.ClientPool>(req_arena)
-  pool.tls_insecure_skip_verify = !tls_verify
-  pool.timeout_ns = t_ns
-  defer http.pool_close(pool)
-
   if deadline_ns > 0 {
     if time.monotonic_ns() >= deadline_ns { fail .Interrupted }
     w := mem.push<HttpWatchdog>(req_arena)
-    w.pool = pool
+    w.mu = sync.mutex()
+    w.fd = -1
     w.deadline_ns = deadline_ns
     no_t: *posix.Thread = nil
     th := posix.spawn<HttpWatchdog>(req_arena, http_watchdog, w, thread.SpawnOptions{ stack_size: 64 * mem.KiB }) catch no_t
     if th == nil { fail .Interrupted }
-    // The watchdog stops before the pool's sockets are closed (the defer above
-    // runs after this one), so it never touches a reused descriptor.
     defer {
       atomic.store_u32(&w.done, 1, atomic.SeqCst)
       posix.join(th) catch {}
     }
-    resp := try http.client_fetch(arena, pool, url_copy, method_copy, hdrs.items, body_copy, 0)
-    if atomic.load_u32(&w.fired, atomic.SeqCst) != 0 { fail .Interrupted }
+    resp := try native_http_watched(arena, req_arena, w, method_copy, url_copy, hdrs.items, body_copy, tls_verify, t_ns)
+    sync.lock(&w.mu)
+    fired := w.fired
+    sync.unlock(&w.mu)
+    if fired { fail .Interrupted }
     return NativeHttpResp{
       status: resp.status,
       raw: resp.raw,
@@ -115,6 +204,10 @@ pub fn native_http_do_until(
       ok: resp.status >= 200 && resp.status < 300,
     }
   }
+  pool := mem.push<http.ClientPool>(req_arena)
+  pool.tls_insecure_skip_verify = !tls_verify
+  pool.timeout_ns = t_ns
+  defer http.pool_close(pool)
   resp := try http.client_fetch(arena, pool, url_copy, method_copy, hdrs.items, body_copy, 5)
   return NativeHttpResp{
     status: resp.status,

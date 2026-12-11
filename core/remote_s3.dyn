@@ -6,6 +6,7 @@ use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
 use "core/crypto/sha256"
 use "core/io"
+use "core/parse"
 use "heap/container/array"
 use "heap/encoding/base64"
 use "heap/mem"
@@ -45,6 +46,9 @@ pub struct S3StateConn {
   state_pending: str,
   // Seconds a request may take (0: 60).
   timeout_secs: i64,
+  // When a request must have ended, whatever its pace (monotonic ns; 0: no
+  // limit): a state write by a lock holder ends before its fence.
+  deadline_ns: i64,
   // DAM_S3_CONDITIONAL=off: the endpoint takes no If-Match or If-None-Match,
   // so dam sends none (and takes over no lock by its lease).
   no_cond: bool,
@@ -306,13 +310,19 @@ pub fn http_header_value(raw: []const u8, name: str) str {
   return ""
 }
 
-fn s3_signed_request_cond(arena: *mem.Arena, c: *const S3StateConn, method: str, key: str, body0: str, cond0: S3Cond) S3Resp {
-  body := body0
+fn s3_signed_request_cond(arena: *mem.Arena, c: *const S3StateConn, method: str, key: str, body: str, cond: S3Cond) S3Resp {
+  return s3_request(arena, c, method, key, "", body, cond)
+}
+
+// A signed request; query is the canonical query string ("uploads=",
+// "partNumber=1&uploadId=..."; names sorted, values URI-encoded) or "".
+fn s3_request(arena: *mem.Arena, c: *const S3StateConn, method: str, key: str, query: str, body: str, cond0: S3Cond) S3Resp {
   cond := cond0
   if c.no_cond { cond = S3Cond{} }
   url := s3_object_url(arena, c, key)
   host := s3_host_of(url)
   path := s3_path_of(url)
+  if query.len > 0 { url = strings.format(arena, "{}?{}", url, query) }
   dt := time.date_time(time.realtime_now(), 0)
   date_stamp := strings.format(arena, "{:04}{:02}{:02}", dt.year, dt.month, dt.day)
   amz_date := strings.format(arena, "{}T{:02}{:02}{:02}Z", date_stamp, dt.hour, dt.minute, dt.second)
@@ -327,7 +337,7 @@ fn s3_signed_request_cond(arena: *mem.Arena, c: *const S3StateConn, method: str,
     canon_headers = strings.format(arena, "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
     signed_headers = "host;x-amz-content-sha256;x-amz-date"
   }
-  canon_req := strings.format(arena, "{}\n{}\n\n{}\n{}\n{}", method, path, canon_headers, signed_headers, payload_hash)
+  canon_req := strings.format(arena, "{}\n{}\n{}\n{}\n{}\n{}", method, path, query, canon_headers, signed_headers, payload_hash)
   scope := strings.format(arena, "{}/{}/s3/aws4_request", date_stamp, c.region)
   sts := strings.format(arena, "AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, s3_sha256_hex(arena, canon_req))
 
@@ -357,7 +367,11 @@ fn s3_signed_request_cond(arena: *mem.Arena, c: *const S3StateConn, method: str,
 
   timeout := c.timeout_secs
   if timeout <= 0 { timeout = 60 }
-  resp := native_http_do(arena, method, url, hdrs.items, body, true, timeout) catch {
+  if c.deadline_ns > 0 {
+    left := (c.deadline_ns - time.monotonic_ns()) / time.Second + 1
+    if left < timeout { timeout = left }
+  }
+  resp := native_http_do_until(arena, method, url, hdrs.items, body, true, timeout, c.deadline_ns) catch {
     return S3Resp{ status: 0, body: "native S3 HTTP request failed", ok: false }
   }
   return S3Resp{ status: resp.status, body: resp.body, ok: resp.ok, etag: http_header_value(resp.raw, "etag"), date: http_date_unix(http_header_value(resp.raw, "date")) }
@@ -516,6 +530,9 @@ pub fn s3_remote_begin_report(arena: *mem.Arena, cfg: *const StateS3Config, work
   }
 
   lock_uri := strings.format(arena, "s3://{}/{}", conn.bucket, conn.lock_key)
+  if conn.no_cond {
+    errln("warning: DAM_S3_CONDITIONAL=off: dam sends no If-Match or If-None-Match to {}, so two runs that start at about the same time can both take the state lock, and another host's lock is never taken over", lock_uri)
+  }
   lerr := s3_take_lock(arena, &conn)
   if lerr.len > 0 {
     why.* = lerr
@@ -575,6 +592,10 @@ pub fn s3_remote_begin_report(arena: *mem.Arena, cfg: *const StateS3Config, work
 // with DAM_S3_CONDITIONAL=off, it is refused. Without s3:ListBucket, S3
 // answers 403 for a missing object, so a 403 on the read says nothing and the
 // create decides. Returns "" or why (a held lock says "locked by").
+// How long a takeover whose If-Match support is unproven waits before it reads
+// the lock back once more.
+const S3SettleSecs: i64 = 2
+
 fn s3_take_lock(arena: *mem.Arena, conn: *S3StateConn) str {
   lock_uri := strings.format(arena, "s3://{}/{}", conn.bucket, conn.lock_key)
   lease := lock_lease_secs()
@@ -608,12 +629,20 @@ fn s3_take_lock(arena: *mem.Arena, conn: *S3StateConn) str {
       if chk.etag.len == 0 && !lc.no_cond {
         return strings.format(arena, "S3 remote state is locked by {} (lock object {}): {}, but the endpoint sent no ETag to replace it by; delete that object if no dam run is active", describe_lock_owner(arena, &cur), lock_uri, j.why)
       }
-      // A dead owner on this host cannot renew; another host's run might, so
-      // replacing its lock needs If-Match to work.
-      if j.verdict == .Expired {
-        perr := s3_prove_if_match(arena, &lc)
-        if perr.len > 0 {
+      // Replacing a stale lock needs If-Match to work, or two runs could both
+      // take it. A dead owner on this host cannot renew, so when the probe
+      // cannot be written its lock is still taken, then read back after a
+      // settle; another host's lock never is.
+      settle := lc.no_cond
+      if !lc.no_cond {
+        perr := ""
+        pr := s3_prove_if_match(arena, &lc, &perr)
+        if pr == 2 || (pr == 1 && j.verdict != .Dead) {
           return strings.format(arena, "S3 remote state is locked by {} (lock object {}): {}, but {}; `dam state lock-test` checks the endpoint, and `dam state force-unlock` clears the lock once no dam run is active", describe_lock_owner(arena, &cur), lock_uri, j.why, perr)
+        }
+        if pr == 1 {
+          errln("warning: {}, so the endpoint's If-Match support is unverified; taking over the lock of a process that is gone from this host, and reading it back after {}s", perr, S3SettleSecs)
+          settle = true
         }
       }
       put := s3_signed_request_cond(arena, &lc, "PUT", lc.lock_key, body, S3Cond{ name: "if-match", value: chk.etag })
@@ -624,6 +653,12 @@ fn s3_take_lock(arena: *mem.Arena, conn: *S3StateConn) str {
       }
       etag := ""
       if !s3_confirm_lock(arena, &lc, me.token, &etag) { continue }
+      if settle {
+        // Without proof that If-Match works, another run's write may land a
+        // moment later: wait, and read the lock again.
+        time.sleep(S3SettleSecs * time.Second)
+        if !s3_confirm_lock(arena, &lc, me.token, &etag) { continue }
+      }
       errln("note: took over the S3 state lock {} of {}: {}", lock_uri, describe_lock_owner(arena, &cur), j.why)
       s3_note_held(arena, conn, &me, body, etag, fence)
       return ""
@@ -662,20 +697,28 @@ fn s3_confirm_lock(arena: *mem.Arena, conn: *const S3StateConn, token: str, etag
 
 // Whether the endpoint refuses a PUT whose If-Match names a stale ETag, tried
 // on the probe object `<lock>.probe` (one per lock, overwritten by every
-// probe, and deleted after it as far as the endpoint lets dam). "" when it
-// does, else why not.
-fn s3_prove_if_match(arena: *mem.Arena, conn: *const S3StateConn) str {
+// probe, and deleted after it as far as the endpoint lets dam). 0 it does, 1
+// the probe could not be written (403: no s3:PutObject there), 2 it does not
+// (why says so).
+fn s3_prove_if_match(arena: *mem.Arena, conn: *const S3StateConn, why: *str) i32 {
   probe := strings.format(arena, "{}.probe", conn.lock_key)
   p1 := s3_signed_request(arena, conn, "PUT", probe, "dam if-match probe")
   if !p1.ok {
-    return strings.format(arena, "the endpoint did not take the probe object {} that checks If-Match support (HTTP {}; needs s3:PutObject and s3:DeleteObject there)", probe, p1.status)
+    why.* = strings.format(arena, "the endpoint did not take the probe object {} that checks If-Match support (HTTP {}; needs s3:PutObject and s3:DeleteObject there)", probe, p1.status)
+    if p1.status == 403 { return 1 }
+    return 2
   }
   p2 := s3_signed_request_cond(arena, conn, "PUT", probe, "dam if-match probe 2", S3Cond{ name: "if-match", value: "\"dam-stale-probe\"" })
   _ = s3_signed_request(arena, conn, "DELETE", probe, "")
-  if p2.status == 412 { return "" }
-  if p2.ok { return "the endpoint ignores If-Match, so two runs could both take over the lock" }
-  if s3_cond_rejected(p2.status) { return s3_cond_hint(arena, "PUT (If-Match)", p2.status) }
-  return strings.format(arena, "the endpoint answered HTTP {} to a PUT with a stale If-Match, not 412", p2.status)
+  if p2.status == 412 { return 0 }
+  if p2.ok {
+    why.* = "the endpoint ignores If-Match, so two runs could both take over the lock"
+  } else if s3_cond_rejected(p2.status) {
+    why.* = s3_cond_hint(arena, "PUT (If-Match)", p2.status)
+  } else {
+    why.* = strings.format(arena, "the endpoint answered HTTP {} to a PUT with a stale If-Match, not 412", p2.status)
+  }
+  return 2
 }
 
 fn s3_note_held(arena: *mem.Arena, conn: *S3StateConn, me: *const LockOwner, body: str, etag: str, fence: LockFence) {
@@ -741,13 +784,20 @@ pub fn s3_push_state_guarded(arena: *mem.Arena, conn: *S3StateConn, path: str, l
 
 // Uploads the SQLite snapshot at path with If-Match on the state's last known
 // ETag (If-None-Match: * when there was none), so a newer state another run
-// pushed is never overwritten. An upload whose answer was lost (no answer, or
-// a 5xx) may have landed: the state is read back, and if it is what was sent,
-// its ETag is adopted. A 412 is a takeover only when the lock object names
-// another run; with the lock still this run's, the state there may be this
-// run's own earlier upload (state_pending), adopted likewise, else it was
-// changed by something other than a dam run holding the lock, and is left
-// alone. 1 pushed, 0 the lock is no longer this run's, -1 not pushed.
+// pushed is never overwritten. Every request of the upload ends before the
+// lock's fence (s3_write_deadline), so it can never land once another run
+// may have taken the lock over and pulled; a state larger than the part size
+// goes up in parts (s3_write_multipart), each with its own deadline, while the
+// lock is renewed between them.
+//
+// An upload whose answer was lost (no answer, or a 5xx) may have landed: the
+// state is read back, and if it is what was sent, its ETag is adopted. A 412
+// is a takeover when the lock object names another run. With the lock still
+// this run's, the state there may be this run's own earlier upload
+// (state_pending), adopted likewise; anything else was changed by something
+// other than this run, and the run stops, as when its lock is lost. 1 pushed,
+// 0 the lock or the state is no longer this run's (lock_lost says why), -1
+// not pushed.
 pub fn s3_upload_state(arena: *mem.Arena, conn: *S3StateConn, path: str) i32 {
   raw := fs.read_all(arena, path, 32 * mem.MiB) catch { return -1 }
   payload: str = ""
@@ -760,11 +810,18 @@ pub fn s3_upload_state(arena: *mem.Arena, conn: *S3StateConn, path: str) i32 {
   mine := s3_sha256_hex(arena, payload)
   for attempt in 0..2 {
     _ = attempt
-    put := s3_signed_request_cond(arena, conn, "PUT", conn.key, payload, s3_state_cond(conn))
+    w := s3_write_state(arena, conn, payload)
+    if w.fenced {
+      if lock_lost() { return 0 }
+      return -1
+    }
+    put := w.resp
     if put.ok {
       s3_state_adopt(arena, conn, put.etag)
       return 1
     }
+    // Failed before the request that makes it visible: nothing can land.
+    if !w.committed { return -1 }
     if put.status == 412 || put.status == 409 {
       if conn.token.len > 0 {
         lk := s3_signed_request(arena, conn, "GET", conn.lock_key, "")
@@ -786,8 +843,8 @@ pub fn s3_upload_state(arena: *mem.Arena, conn: *S3StateConn, path: str) i32 {
         s3_state_adopt(arena, conn, etag)
         continue
       }
-      errln("error: the remote state s3://{}/{} was changed by something other than this run while it held the lock (`dam state push`, or a tool other than dam); not overwriting it", conn.bucket, conn.key)
-      return -1
+      note_lock_lost(strings.format(arena, "the remote state s3://{}/{} was changed by something other than this run while it held the lock (`dam state push`, or a tool other than dam), so this run does not overwrite it", conn.bucket, conn.key))
+      return 0
     }
     if put.status == 0 || put.status >= 500 {
       there := ""
@@ -805,6 +862,204 @@ pub fn s3_upload_state(arena: *mem.Arena, conn: *S3StateConn, path: str) i32 {
     return -1
   }
   return -1
+}
+
+// The shortest time a state write request is given: with less left before the
+// fence, it is not sent.
+const MinStateWriteSecs: i64 = 2
+// The default part size of a multipart state upload (DAM_S3_PART_SIZE, bytes).
+const DefaultS3PartSize: usize = 8 * mem.MiB
+
+// The part size: DAM_S3_PART_SIZE bytes (at least 4 KiB; AWS S3 needs 5 MiB
+// for every part but the last), else 8 MiB.
+fn s3_part_size(arena: *mem.Arena) usize {
+  empty: []u8
+  v := trim_ascii(process.environment(arena, "DAM_S3_PART_SIZE") catch empty)
+  if v.len == 0 { return DefaultS3PartSize }
+  n := parse.value<i64>(v) catch 0
+  if n < 4096 { return DefaultS3PartSize }
+  return #cast(usize, n)
+}
+
+// When the next state write by this run must have ended (monotonic ns): before
+// the lock's fence, so a run that lost its lock never writes after another run
+// may have taken it over (a taker wins a whole lease after the renewal the
+// fence counts from, so a quarter lease, at least 5 seconds, is left over),
+// and within the request timeout. The fence is the tracked one (the heartbeat
+// renews it), else this connection's, renewed here when half the lease has
+// passed. 0: no lock, so no limit but the timeout; -1: less than
+// MinStateWriteSecs left (or the lock is lost), so nothing may be sent.
+fn s3_write_deadline(arena: *mem.Arena, conn: *S3StateConn) i64 {
+  if conn.token.len == 0 { return 0 }
+  if lock_lost() { return -1 }
+  f := LockFence{}
+  if !lease_tracked_s3_fence(conn, &f) {
+    lease := lock_lease_secs()
+    if lock_fence_left_secs(&conn.fence, time.monotonic_ns(), now_unix_secs()) < lease / 2 {
+      nf := LockFence{}
+      if s3_renew_lock(arena, conn, lease, &nf) == 0 {
+        note_lock_lost(strings.format(arena, "the S3 state lock s3://{}/{} is no longer this run's (its lease lapsed, or another run took it over)", conn.bucket, conn.lock_key))
+        return -1
+      }
+    }
+    f = conn.fence
+  }
+  now := time.monotonic_ns()
+  left := f.mono_ns - now
+  by_wall := (f.wall - now_unix_secs()) * time.Second
+  if by_wall < left { left = by_wall }
+  cap := conn.timeout_secs
+  if cap <= 0 { cap = 60 }
+  if cap * time.Second < left { left = cap * time.Second }
+  if left < MinStateWriteSecs * time.Second {
+    _ = lock_lost()
+    return -1
+  }
+  return now + left
+}
+
+// One attempt at writing the state: the response of the request that makes it
+// visible (committed: that request was sent), or fenced: no time was left to
+// send it.
+struct S3Write {
+  resp: S3Resp,
+  committed: bool,
+  fenced: bool,
+}
+
+fn s3_write_state(arena: *mem.Arena, conn: *S3StateConn, payload: str) S3Write {
+  part := s3_part_size(arena)
+  if payload.len > part { return s3_write_multipart(arena, conn, payload, part) }
+  d := s3_write_deadline(arena, conn)
+  if d < 0 { return S3Write{ fenced: true } }
+  wc := conn.*
+  wc.deadline_ns = d
+  return S3Write{ resp: s3_request(arena, &wc, "PUT", conn.key, "", payload, s3_state_cond(conn)), committed: true }
+}
+
+// A multipart upload: parts of `part` bytes, each sent only with time left
+// before the fence and ended by it, then CompleteMultipartUpload with the
+// state's condition, also ended by it. An upload that is not completed never
+// becomes visible; it is aborted.
+fn s3_write_multipart(arena: *mem.Arena, conn: *S3StateConn, payload: str, part: usize) S3Write {
+  d := s3_write_deadline(arena, conn)
+  if d < 0 { return S3Write{ fenced: true } }
+  wc := conn.*
+  wc.deadline_ns = d
+  init := s3_request(arena, &wc, "POST", conn.key, "uploads=", "", S3Cond{})
+  id := s3_xml_text(arena, init.body, "UploadId")
+  if !init.ok || id.len == 0 { return S3Write{ resp: S3Resp{ status: init.status, body: init.body } } }
+  upload := s3_uri_encode(arena, id)
+  etags := array.make_in<str>(arena)
+  n: usize = 0
+  at: usize = 0
+  for at < payload.len {
+    end := at + part
+    if end > payload.len { end = payload.len }
+    n += 1
+    q := strings.format(arena, "partNumber={}&uploadId={}", n, upload)
+    pr := S3Resp{}
+    sent := false
+    for attempt in 0..2 {
+      _ = attempt
+      d = s3_write_deadline(arena, conn)
+      if d < 0 {
+        s3_abort_multipart(arena, conn, upload)
+        return S3Write{ fenced: true }
+      }
+      wc = conn.*
+      wc.deadline_ns = d
+      pr = s3_request(arena, &wc, "PUT", conn.key, q, payload[at..end], S3Cond{})
+      if pr.ok && pr.etag.len > 0 {
+        sent = true
+        break
+      }
+      if pr.status != 0 && pr.status < 500 { break }
+    }
+    if !sent {
+      s3_abort_multipart(arena, conn, upload)
+      return S3Write{ resp: S3Resp{ status: pr.status, body: pr.body } }
+    }
+    array.push(&etags, strings.clone(arena, pr.etag))
+    at = end
+  }
+  xml := strings.Builder{ arena: arena }
+  strings.push(&xml, "<CompleteMultipartUpload>")
+  for i in 0..etags.items.len {
+    strings.push(&xml, strings.format(arena, "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", i + 1, etags.items[i]))
+  }
+  strings.push(&xml, "</CompleteMultipartUpload>")
+  d = s3_write_deadline(arena, conn)
+  if d < 0 {
+    s3_abort_multipart(arena, conn, upload)
+    return S3Write{ fenced: true }
+  }
+  wc = conn.*
+  wc.deadline_ns = d
+  r := s3_request(arena, &wc, "POST", conn.key, strings.format(arena, "uploadId={}", upload), strings.bytes(&xml), s3_state_cond(conn))
+  if r.ok {
+    if bytes.contains(r.body, "<Error>") {
+      // An error inside a 200: whether it completed is not known.
+      r.ok = false
+      r.status = 500
+    } else {
+      e := s3_xml_text(arena, r.body, "ETag")
+      if e.len > 0 { r.etag = e }
+    }
+  }
+  if !r.ok { s3_abort_multipart(arena, conn, upload) }
+  return S3Write{ resp: r, committed: true }
+}
+
+fn s3_abort_multipart(arena: *mem.Arena, conn: *const S3StateConn, upload: str) {
+  ac := conn.*
+  ac.deadline_ns = 0
+  ac.timeout_secs = lock_request_timeout_secs(lock_lease_secs())
+  _ = s3_request(arena, &ac, "DELETE", conn.key, strings.format(arena, "uploadId={}", upload), "", S3Cond{})
+}
+
+// The text of the first <name> element in an S3 XML answer ("" if none), with
+// &quot; and &amp; undone.
+fn s3_xml_text(arena: *mem.Arena, body: str, name: str) str {
+  open := strings.format(arena, "<{}>", name)
+  at := bytes.find(body, open) catch body.len
+  if at >= body.len { return "" }
+  rest := body[at + open.len..]
+  end := bytes.find(rest, "</") catch rest.len
+  v := rest[..end]
+  out := strings.Builder{ arena: arena }
+  i: usize = 0
+  for i < v.len {
+    if bytes.starts_with(v[i..], "&quot;") {
+      strings.push(&out, "\"")
+      i += 6
+    } else if bytes.starts_with(v[i..], "&amp;") {
+      strings.push(&out, "&")
+      i += 5
+    } else {
+      strings.push_byte(&out, v[i])
+      i += 1
+    }
+  }
+  return strings.bytes(&out)
+}
+
+// A query value as SigV4 encodes it: unreserved characters kept, every other
+// byte %XX (upper case).
+fn s3_uri_encode(arena: *mem.Arena, v: str) str {
+  hex := "0123456789ABCDEF"
+  out := strings.Builder{ arena: arena }
+  for c in v {
+    keep := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+    if keep {
+      strings.push_byte(&out, c)
+    } else {
+      strings.push_byte(&out, '%')
+      strings.push_byte(&out, hex[c >> 4])
+      strings.push_byte(&out, hex[c & 15])
+    }
+  }
+  return strings.bytes(&out)
 }
 
 fn s3_state_cond(conn: *const S3StateConn) S3Cond {
@@ -854,8 +1109,9 @@ pub fn s3_release_own_lock(arena: *mem.Arena, conn: *S3StateConn) bool {
     return true
   }
   d := s3_signed_request_cond(arena, &lc, "DELETE", lc.lock_key, "", S3Cond{ name: "if-match", value: g.etag })
-  if s3_cond_rejected(d.status) && !lc.no_cond {
-    // The token was read just now, and the lease is this run's.
+  if d.status == 501 && !lc.no_cond {
+    // NotImplemented: the endpoint has no conditional DELETE. The token was
+    // read just now, and the lease is this run's.
     errln("warning: {}; deleted the lock without it", s3_cond_hint(arena, "DELETE (If-Match)", d.status))
     d = s3_signed_request(arena, &lc, "DELETE", lc.lock_key, "")
   }
@@ -872,7 +1128,9 @@ pub fn s3_remote_commit_and_unlock(arena: *mem.Arena, conn: *S3StateConn, local_
   if push_changes && fs.exists(local_db_path) {
     if lock_lost() {
       lease_untrack_s3(conn, arena)
-      conn.locked = false
+      // Deleted only if it still names this run (a stop for a state changed
+      // under it, not a takeover).
+      _ = s3_release_own_lock(arena, conn)
       errln("error: this run lost the S3 state lock s3://{}/{} ({}), so the state was not pushed; this run's state is in {}", conn.bucket, conn.lock_key, lock_lost_reason(), local_db_path)
       fail .PermissionDenied
     }

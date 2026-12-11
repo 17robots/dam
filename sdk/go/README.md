@@ -117,7 +117,11 @@ state lock and prints its result: exit code 130, `OK` false and `Interrupted`
 grace period (`GracePeriod`, default 10 s), it gets `SIGKILL`. Unless the environment
 sets `DAM_INTERRUPT_GRACE` (dam's own wait for the operations in flight), the SDK sets
 it to the grace period less 6 seconds (dam's forced stop takes at most 5), so dam has
-time to push the state and unlock. On Windows the
+time to push the state and unlock. It sets `DAM_INTERRUPT_CLEANUP_GRACE` (how long
+after the signal a cancelled `dam test` may go on destroying what its runs made) the
+same way, so dam stops that cleanup before `SIGKILL`; what it had not destroyed by
+then is left behind, so give `Test` a `GracePeriod` long enough for its teardown. On
+Windows the
 process is killed right away. See [Cancelling](../../docs/automation.md#cancelling).
 
 ## Compatibility

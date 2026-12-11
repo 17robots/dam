@@ -114,16 +114,20 @@ function withRaw(obj) {
 
 /**
  * The environment with DAM_INTERRUPT_GRACE (dam's wait for the operations in flight
- * after SIGINT) set to the grace less 6 s (dam's forced stop takes at most 5 s), so
- * dam can push and unlock before SIGKILL, unless
- * it is set already.
+ * after SIGINT) and DAM_INTERRUPT_CLEANUP_GRACE (how long after SIGINT `dam test` may
+ * go on destroying what its runs made) each set to the grace less 6 s (dam's forced
+ * stop takes at most 5 s), so dam can push and unlock before SIGKILL, unless it is
+ * set already.
  * @param {Record<string, string|undefined>} env @param {number} graceMs
  */
 const INTERRUPT_GRACE_MARGIN_MS = 6000;
 
 function withInterruptGrace(env, graceMs) {
-  if (env.DAM_INTERRUPT_GRACE !== undefined) return env;
-  return { ...env, DAM_INTERRUPT_GRACE: String(Math.max(0, Math.floor((graceMs - INTERRUPT_GRACE_MARGIN_MS) / 1000))) };
+  const secs = String(Math.max(0, Math.floor((graceMs - INTERRUPT_GRACE_MARGIN_MS) / 1000)));
+  const out = { ...env };
+  if (out.DAM_INTERRUPT_GRACE === undefined) out.DAM_INTERRUPT_GRACE = secs;
+  if (out.DAM_INTERRUPT_CLEANUP_GRACE === undefined) out.DAM_INTERRUPT_CLEANUP_GRACE = secs;
+  return out;
 }
 
 /** @param {string} text */

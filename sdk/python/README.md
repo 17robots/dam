@@ -138,7 +138,10 @@ stderr tail. If dam is still running after `grace_period` seconds (default 10), 
 gets `SIGKILL` and `result` is None. Unless the environment sets
 `DAM_INTERRUPT_GRACE` (dam's own wait for the operations in flight), the SDK sets it
 to `grace_period` less 6 seconds (dam's forced stop takes at most 5), so dam has time
-to push the state and unlock (see
+to push the state and unlock. It sets `DAM_INTERRUPT_CLEANUP_GRACE` (how long after
+the signal a cancelled `dam test` may go on destroying what its runs made) the same
+way, so dam stops that cleanup before `SIGKILL`; what it had not destroyed by then is
+left behind, so give `test()` a `grace_period` long enough for its teardown (see
 [Cancelling](../../docs/automation.md#cancelling)). If dam had already printed an
 `ok` result when the cancel arrived, that result is returned.
 

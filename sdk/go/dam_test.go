@@ -694,8 +694,8 @@ func TestInterruptedResult(t *testing.T) {
 }
 
 func TestInterruptGraceEnv(t *testing.T) {
-	// The fake prints the DAM_INTERRUPT_GRACE it got.
-	bin := fakeDam(t, `printf '{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[],"g":"%s"}\n' "$DAM_INTERRUPT_GRACE"`)
+	// The fake prints the DAM_INTERRUPT_GRACE and DAM_INTERRUPT_CLEANUP_GRACE it got.
+	bin := fakeDam(t, `printf '{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[],"g":"%s/%s"}\n' "$DAM_INTERRUPT_GRACE" "$DAM_INTERRUPT_CLEANUP_GRACE"`)
 	grace := func(r *Result) string {
 		var g string
 		if _, err := r.Lookup("g", &g); err != nil {
@@ -709,12 +709,13 @@ func TestInterruptGraceEnv(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{nil, nil, "4"},
-		{[]Option{GracePeriod(30 * time.Second)}, nil, "24"},
-		{[]Option{GracePeriod(6500 * time.Millisecond)}, nil, "0"},
-		{[]Option{GracePeriod(2500 * time.Millisecond)}, nil, "0"},
-		{[]Option{GracePeriod(300 * time.Millisecond)}, nil, "0"},
-		{nil, map[string]string{"DAM_INTERRUPT_GRACE": "5"}, "5"},
+		{nil, nil, "4/4"},
+		{[]Option{GracePeriod(30 * time.Second)}, nil, "24/24"},
+		{[]Option{GracePeriod(6500 * time.Millisecond)}, nil, "0/0"},
+		{[]Option{GracePeriod(2500 * time.Millisecond)}, nil, "0/0"},
+		{[]Option{GracePeriod(300 * time.Millisecond)}, nil, "0/0"},
+		{nil, map[string]string{"DAM_INTERRUPT_GRACE": "5"}, "5/4"},
+		{nil, map[string]string{"DAM_INTERRUPT_CLEANUP_GRACE": "300"}, "4/300"},
 	} {
 		s.Env = c.env
 		res, err := s.Plan(ctxT(t), PlanOptions{}, c.opts...)
@@ -722,7 +723,7 @@ func TestInterruptGraceEnv(t *testing.T) {
 			t.Fatal(err)
 		}
 		if g := grace(&res.Result); g != c.want {
-			t.Errorf("%+v: DAM_INTERRUPT_GRACE=%q, want %q", c, g, c.want)
+			t.Errorf("%+v: DAM_INTERRUPT_GRACE/DAM_INTERRUPT_CLEANUP_GRACE=%q, want %q", c, g, c.want)
 		}
 	}
 	// Set in the parent's environment: left alone (Version passes the parent's).
@@ -731,8 +732,8 @@ func TestInterruptGraceEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g := grace(&v.Result); g != "3" {
-		t.Errorf("parent env: DAM_INTERRUPT_GRACE=%q, want 3", g)
+	if g := grace(&v.Result); g != "3/4" {
+		t.Errorf("parent env: DAM_INTERRUPT_GRACE/DAM_INTERRUPT_CLEANUP_GRACE=%q, want 3/4", g)
 	}
 }
 

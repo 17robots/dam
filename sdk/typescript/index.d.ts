@@ -465,7 +465,11 @@ export interface CallOptions {
   timeoutMs?: number;
   /**
    * Time between SIGINT and SIGKILL on cancellation (default 10 000). Unless the
-   * environment sets `DAM_INTERRUPT_GRACE`, dam gets it as this less 6 s, in seconds.
+   * environment sets them, dam gets `DAM_INTERRUPT_GRACE` and
+   * `DAM_INTERRUPT_CLEANUP_GRACE` as this less 6 s, in seconds, so it stops (a
+   * cancelled `dam test` its cleanup too) before SIGKILL; what a test's cleanup had
+   * not destroyed by then is left behind, so give a test a grace long enough for its
+   * teardown.
    */
   graceMs?: number;
   /** Arguments added after the SDK's own. */

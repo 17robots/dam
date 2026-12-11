@@ -142,11 +142,14 @@ def run(
     SIGKILL after ``grace_period`` seconds. An exception from a callback (or a
     KeyboardInterrupt) stops dam the same way and propagates. ``env`` (None: this
     process's) gets ``DAM_INTERRUPT_GRACE``, dam's wait for the operations in flight
-    after SIGINT, set to ``grace_period`` less 6 seconds (dam's forced stop takes at
-    most 5) unless it sets it."""
+    after SIGINT, and ``DAM_INTERRUPT_CLEANUP_GRACE``, how long after SIGINT ``dam
+    test`` may go on destroying what its runs made, each set to ``grace_period`` less
+    6 seconds (dam's forced stop takes at most 5) unless it sets it."""
     argv = list(argv)
     child_env = dict(os.environ if env is None else env)
-    child_env.setdefault("DAM_INTERRUPT_GRACE", str(max(0, math.floor(grace_period - INTERRUPT_GRACE_MARGIN))))
+    secs = str(max(0, math.floor(grace_period - INTERRUPT_GRACE_MARGIN)))
+    child_env.setdefault("DAM_INTERRUPT_GRACE", secs)
+    child_env.setdefault("DAM_INTERRUPT_CLEANUP_GRACE", secs)
     proc = subprocess.Popen(
         argv,
         cwd=cwd,

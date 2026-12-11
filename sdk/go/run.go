@@ -29,6 +29,9 @@ const DefaultGracePeriod = 10 * time.Second
 // interruptGraceEnv is dam's own grace after SIGINT, in seconds.
 const interruptGraceEnv = "DAM_INTERRUPT_GRACE"
 
+// cleanupGraceEnv is how long after SIGINT a `dam test` cleanup may run, in seconds.
+const cleanupGraceEnv = "DAM_INTERRUPT_CLEANUP_GRACE"
+
 // interruptGraceMargin is what the SDK leaves dam after its own grace: dam's
 // forced stop (pushing the state and releasing the lock) takes at most 5 s.
 const interruptGraceMargin = 6 * time.Second
@@ -72,7 +75,12 @@ func Timeout(d time.Duration) Option { return func(c *callConfig) { c.timeout = 
 // finish for DAM_INTERRUPT_GRACE seconds, then records them, releases the
 // state lock and prints its result; unless the environment sets
 // DAM_INTERRUPT_GRACE, the SDK sets it to the grace period less 6 seconds
-// (at least 0), so dam has time to do that before SIGKILL.
+// (at least 0), so dam has time to do that before SIGKILL. It sets
+// DAM_INTERRUPT_CLEANUP_GRACE (how long after the signal `dam test` may go on
+// destroying what its runs made) the same way, so dam stops a cancelled
+// test's cleanup and exits before SIGKILL rather than being killed in it.
+// What the cleanup had not destroyed by then is left behind: give a test a
+// grace period long enough for its teardown.
 func GracePeriod(d time.Duration) Option { return func(c *callConfig) { c.grace = d } }
 
 // ExtraArgs appends arguments to the dam command line.
@@ -232,22 +240,32 @@ func run(ctx context.Context, inv invocation, c callConfig) (*Result, error) {
 	}
 }
 
-// withInterruptGrace returns env (nil: the parent's) with DAM_INTERRUPT_GRACE
-// set to the grace period less interruptGraceMargin, unless env sets it already.
+// withInterruptGrace returns env (nil: the parent's) with DAM_INTERRUPT_GRACE and
+// DAM_INTERRUPT_CLEANUP_GRACE (how long after the signal a `dam test` cleanup may
+// run) each set to the grace period less interruptGraceMargin, unless env sets it
+// already: dam then finishes, cleanup and forced stop included, before SIGKILL.
 func withInterruptGrace(env []string, grace time.Duration) []string {
 	if env == nil {
 		env = os.Environ()
-	}
-	for _, kv := range env {
-		if strings.HasPrefix(kv, interruptGraceEnv+"=") {
-			return env
-		}
 	}
 	secs := int64((grace - interruptGraceMargin) / time.Second)
 	if secs < 0 {
 		secs = 0
 	}
-	return append(env[:len(env):len(env)], interruptGraceEnv+"="+strconv.FormatInt(secs, 10))
+	out := env[:len(env):len(env)]
+	for _, name := range []string{interruptGraceEnv, cleanupGraceEnv} {
+		set := false
+		for _, kv := range env {
+			if strings.HasPrefix(kv, name+"=") {
+				set = true
+				break
+			}
+		}
+		if !set {
+			out = append(out, name+"="+strconv.FormatInt(secs, 10))
+		}
+	}
+	return out
 }
 
 // stdoutParser sorts stdout lines into events and the result.

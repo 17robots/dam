@@ -170,8 +170,11 @@ class Stack:
     ``env`` is added to this process's environment; ``workspace`` sets
     ``DAM_WORKSPACE``; ``state`` is passed as ``--state``; ``dam_bin`` is the dam
     binary (else ``$DAM_BIN``, else ``dam`` on PATH); ``grace_period`` is how long a
-    cancelled dam gets between SIGINT and SIGKILL (``DAM_INTERRUPT_GRACE`` is set to
-    it less 6 seconds unless the environment sets it).
+    cancelled dam gets between SIGINT and SIGKILL (``DAM_INTERRUPT_GRACE`` and
+    ``DAM_INTERRUPT_CLEANUP_GRACE`` are each set to it less 6 seconds unless the
+    environment sets them, so a cancelled ``dam test`` stops its cleanup before
+    SIGKILL; what the cleanup had not destroyed by then is left behind, so give a
+    test a grace period long enough for its teardown).
 
     Every method takes, keyword-only: ``on_event`` (called with each
     :class:`~dam_automation.events.Event` while dam runs), ``on_stderr`` (each line

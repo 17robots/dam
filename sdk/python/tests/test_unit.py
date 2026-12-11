@@ -265,8 +265,9 @@ class FakeDamTest(TempDirCase):
             """
             import os
             print('{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,'
-                  '"dam_version":"x","duration_ms":0,"diagnostics":[],"g":"%s"}'
-                  % os.environ.get("DAM_INTERRUPT_GRACE", ""))
+                  '"dam_version":"x","duration_ms":0,"diagnostics":[],"g":"%s","c":"%s"}'
+                  % (os.environ.get("DAM_INTERRUPT_GRACE", ""),
+                     os.environ.get("DAM_INTERRUPT_CLEANUP_GRACE", "")))
             """
         )
         saved = os.environ.pop("DAM_INTERRUPT_GRACE", None)
@@ -278,6 +279,13 @@ class FakeDamTest(TempDirCase):
             self.assertEqual(s.plan(grace_period=0.3).get("g"), "0")
             s.env = {"DAM_INTERRUPT_GRACE": "5"}
             self.assertEqual(s.plan().get("g"), "5")
+            s.env = {}
+            self.assertEqual(s.plan().get("c"), "4")
+            self.assertEqual(s.plan(grace_period=30).get("c"), "24")
+            s.env = {"DAM_INTERRUPT_GRACE": "5"}
+            self.assertEqual(s.plan().get("c"), "4")
+            s.env = {"DAM_INTERRUPT_CLEANUP_GRACE": "300"}
+            self.assertEqual(s.plan().get("c"), "300")
             s.env = {}
             os.environ["DAM_INTERRUPT_GRACE"] = "4"
             self.assertEqual(s.plan().get("g"), "4")

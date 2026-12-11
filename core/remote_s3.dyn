@@ -170,6 +170,8 @@ struct S3Resp {
   // The Date response header in Unix seconds (0 when absent or unreadable):
   // the backend's clock, which lock leases are written and judged by.
   date: i64,
+  // A request cut off at its deadline (the lease fence): how far it got.
+  cut: HttpCut,
 }
 
 // A conditional request header: `If-None-Match: *` (create only) or
@@ -383,8 +385,9 @@ fn s3_request(arena: *mem.Arena, c: *const S3StateConn, method: str, key: str, q
     left := (c.deadline_ns - time.monotonic_ns()) / time.Second + 1
     if left < timeout { timeout = left }
   }
-  resp := native_http_do_until(arena, method, url, hdrs.items, body, true, timeout, c.deadline_ns) catch {
-    return S3Resp{ status: 0, body: "native S3 HTTP request failed", ok: false }
+  cut := HttpCut{}
+  resp := native_http_do_cut(arena, method, url, hdrs.items, body, true, timeout, c.deadline_ns, &cut) catch {
+    return S3Resp{ status: 0, body: "native S3 HTTP request failed", ok: false, cut: cut }
   }
   return S3Resp{ status: resp.status, body: resp.body, ok: resp.ok, etag: http_header_value(resp.raw, "etag"), date: http_date_unix(http_header_value(resp.raw, "date")) }
 }
@@ -608,6 +611,11 @@ pub fn s3_remote_begin_report(arena: *mem.Arena, cfg: *const StateS3Config, work
 // the lock back once more.
 const S3SettleSecs: i64 = 2
 
+// How long a takeover of a dead process's lock on this host waits before it
+// takes the lock (and so before it pulls): S3's own commit latency for a
+// request that process had fully sent.
+const S3DeadSettleSecs: i64 = 5
+
 // How long a takeover by an expired lease waits before it takes the lock (and
 // so before it pulls): a quarter of the lease, at least 15 seconds. The holder
 // sent nothing after its fence, a quarter lease before its lease ran out; this
@@ -676,6 +684,23 @@ fn s3_take_lock(arena: *mem.Arena, conn: *S3StateConn) str {
           errln("warning: {}, so the endpoint's If-Match support is unverified; taking over the lock of a process that is gone from this host, and reading it back after {}s", perr, S3SettleSecs)
           settle = true
         }
+      }
+      if j.verdict == .Dead {
+        // A dead holder sends nothing more (its state writes reset on close,
+        // so the kernel delivers nothing it left queued), but S3 may still be
+        // committing a request it had fully received: wait for that before
+        // the pull. The check before the first wave confirms it.
+        errln("note: {} is no longer running; waiting {}s for a state write it may have left in flight to land before taking over the S3 state lock {}", describe_lock_owner(arena, &cur), S3DeadSettleSecs, lock_uri)
+        if !sleep_unless_interrupted(S3DeadSettleSecs) {
+          return strings.format(arena, "interrupted while waiting to take over the S3 state lock {}", lock_uri)
+        }
+        again := s3_signed_request(arena, &lc, "GET", lc.lock_key, "")
+        if again.status != 200 || !bytes.equal(again.etag, chk.etag) { continue }
+        fence = fence_from_now(lease)
+        server_now = s3_server_now(&again)
+        me.acquired_at = server_now
+        me.lease_until = server_now + lease
+        body = lock_owner_json(arena, &me)
       }
       if j.verdict == .Expired {
         // The holder's requests ended by its fence, but S3 may still commit
@@ -871,7 +896,10 @@ pub fn s3_upload_state(arena: *mem.Arena, conn: *S3StateConn, path: str) i32 {
       return 1
     }
     // Failed before the request that makes it visible: nothing can land.
-    if !w.committed { return -1 }
+    if !w.committed {
+      if put.cut.cut { errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cut_advice(arena, put.cut, strings.format(arena, "a part of the multipart state upload ({})", s3_bytes_text(arena, put.cut.size)), false)) }
+      return -1
+    }
     if put.status == 412 || put.status == 409 {
       if conn.token.len > 0 {
         lk := s3_signed_request(arena, conn, "GET", conn.lock_key, "")
@@ -904,6 +932,12 @@ pub fn s3_upload_state(arena: *mem.Arena, conn: *S3StateConn, path: str) i32 {
         return 1
       }
       conn.state_pending = mine
+      if put.cut.cut {
+        // A single PUT although the state is larger than a part: the endpoint
+        // failed the conditional multipart check.
+        single := payload.len > s3_part_size(arena) && !conn.no_cond && g_mp_verdict == 2
+        errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cut_advice(arena, put.cut, strings.format(arena, "the state upload ({})", s3_bytes_text(arena, put.cut.size)), single))
+      }
       return -1
     }
     if s3_cond_rejected(put) && s3_state_cond(conn).name.len > 0 && !conn.no_cond {
@@ -914,6 +948,41 @@ pub fn s3_upload_state(arena: *mem.Arena, conn: *S3StateConn, path: str) i32 {
     return -1
   }
   return -1
+}
+
+// Why a state write cut off at the lease fence failed, and what to change:
+// a longer lease (worked out from the rate the cut request reached), or, for
+// a state pushed in a single PUT because the endpoint failed the conditional
+// multipart check, an endpoint that passes it.
+fn s3_cut_advice(arena: *mem.Arena, cut: HttpCut, what: str, single: bool) str {
+  secs := cut.elapsed_ns / time.Second
+  if secs < 1 { secs = 1 }
+  lease := lock_lease_secs()
+  msg := strings.format(arena, "{} could not be sent before the lease fence: it had {}s, the time left before another run could take the lock over (DAM_LOCK_LEASE={})", what, secs, lease)
+  rate: i64 = 0
+  if cut.delivered > 0 && cut.elapsed_ns > 0 { rate = cut.delivered * time.Second / cut.elapsed_ns }
+  if rate > 0 {
+    need := (cut.size + rate - 1) / rate
+    // After a renewal a write has three quarters of the lease, less the
+    // renewal (up to an eighth): five eighths. Half as much again as it needs.
+    want := (need * 3 / 2 + MinStateWriteSecs) * 8 / 5
+    want = (want + 9) / 10 * 10
+    if want <= lease { want = lease * 2 }
+    msg = strings.format(arena, "{}; at the {}/s it reached, it needs about {}s, so set DAM_LOCK_LEASE={} or more", msg, s3_bytes_text(arena, rate), need, want)
+  } else {
+    msg = strings.format(arena, "{}; raise DAM_LOCK_LEASE", msg)
+  }
+  if single {
+    msg = strings.format(arena, "{}, or use an endpoint that passes the multipart check of `dam state lock-test`, so the state goes up in parts with the lock renewed between them", msg)
+  }
+  return msg
+}
+
+// "12.3 MiB", "98.0 KiB", "512 B".
+fn s3_bytes_text(arena: *mem.Arena, n: i64) str {
+  if n >= 1024 * 1024 { return strings.format(arena, "{}.{} MiB", n / (1024 * 1024), n % (1024 * 1024) * 10 / (1024 * 1024)) }
+  if n >= 1024 { return strings.format(arena, "{}.{} KiB", n / 1024, n % 1024 * 10 / 1024) }
+  return strings.format(arena, "{} B", n)
 }
 
 // The shortest time a state write request is given: with less left before the
@@ -979,9 +1048,9 @@ fn s3_write_deadline(arena: *mem.Arena, conn: *S3StateConn) i64 {
   left := f.mono_ns - now
   by_wall := (f.wall - now_unix_secs()) * time.Second
   if by_wall < left { left = by_wall }
-  cap := conn.timeout_secs
-  if cap <= 0 { cap = 60 }
-  if cap * time.Second < left { left = cap * time.Second }
+  // The fence is the limit, however long that is; a budget (the forced stop's)
+  // may shorten it.
+  if conn.timeout_secs > 0 && conn.timeout_secs * time.Second < left { left = conn.timeout_secs * time.Second }
   if left < MinStateWriteSecs * time.Second {
     _ = lock_lost()
     return -1
@@ -1049,7 +1118,7 @@ fn s3_write_multipart(arena: *mem.Arena, conn: *S3StateConn, payload: str, part:
     }
     if !sent {
       s3_abort_multipart(arena, conn, conn.key, upload)
-      return S3Write{ resp: S3Resp{ status: pr.status, body: pr.body } }
+      return S3Write{ resp: S3Resp{ status: pr.status, body: pr.body, cut: pr.cut } }
     }
     array.push(&etags, strings.clone(arena, pr.etag))
     at = end

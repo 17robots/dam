@@ -293,7 +293,10 @@ if HOME="$TMP/home" "$DCF_BIN" check "$TMP/work/bad_acme.dcf" 2>/dev/null; then
 fi
 
 echo "==> 7. dcf lsp: completion narrowed per kind (built-in aws.vpc, discovered acme.widget)"
-HOME="$TMP/home" DCF_BIN="$DCF_BIN" TMP_WORK="$TMP/work" python3 - <<'PY'
+# The interpreter itself, not a version manager's shim: with HOME moved, a
+# shim (mise's) would look for its trusted configs under the new HOME.
+PYTHON3="$(python3 -c 'import sys; print(sys.executable)')"
+HOME="$TMP/home" DCF_BIN="$DCF_BIN" TMP_WORK="$TMP/work" "$PYTHON3" - <<'PY'
 import json, os, subprocess
 from pathlib import Path
 

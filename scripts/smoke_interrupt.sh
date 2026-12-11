@@ -579,6 +579,73 @@ grep -q 'was changed by something other than this run while it held the lock' "$
 if grep -q '"type":"resource_op_start"' "$TMP/l2"; then cat "$TMP/l2.err" >&2; fail "late: the taker started an operation on the state it pulled before the late write"; fi
 cmp -s <(curl -sS "$LATE_URL") "$TMP/late2" || fail "late: the holder's late write was overwritten"
 if curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/st/late/state.db.lock" 2>/dev/null; then fail "late: the stopped taker left its lock"; fi
+# A holder on this host that died (SIGKILL) with a state write S3 had fully
+# received: the next run waits a few seconds before it takes the dead
+# holder's lock over and pulls, so it plans on that write.
+late_stack 'sleep 30; echo x' a
+curl -sS -X PUT --data-binary @"$TMP/late1" "$LATE_URL" >/dev/null
+(cd "$LT" && rm -rf .dam && exec "$DAM" apply stack.dcf >/dev/null 2>&1) &
+DPID=$!
+for _ in $(seq 1 200); do curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/st/late/state.db.lock" 2>/dev/null && break; sleep 0.05; done
+kill -KILL "$DPID"
+finish "$DPID"
+etag="$(curl -sS -D - -o /dev/null "$LATE_URL" | tr -d '\r' | awk 'tolower($1) == "etag:" { print $2 }')"
+ctl "$P_S3" '{"commit_delay": 3}'
+curl -sS -m 1 -X PUT -H "If-Match: $etag" --data-binary @"$TMP/late2" "$LATE_URL" >/dev/null 2>&1 || true
+ctl "$P_S3" '{"commit_delay": 0}'
+late_stack 'echo x' ab
+(cd "$LT" && rm -rf .dam && "$DAM" apply stack.dcf --output json --events-file "$TMP/l3" >"$TMP/l3.out" 2>"$TMP/l3.err") || { cat "$TMP/l3.err" >&2; fail "late: the run after a dead holder failed"; }
+grep -q "dam-pid-$DPID .*no longer running; waiting 5s for a state write it may have left in flight" "$TMP/l3.err" || { cat "$TMP/l3.err" >&2; fail "late: no wait before taking over a dead holder's lock"; }
+if grep -q '"type":"resource_op_start"' "$TMP/l3"; then cat "$TMP/l3.err" >&2; fail "late: the run planned on the state from before the dead holder's last write"; fi
+
+# A holder killed in the middle of a slow state upload: its state writes reset
+# on close, so the kernel does not deliver the rest of the body after it died
+# (it would land well after the next run took the lock over and pulled).
+s3stack "$TMP/killed" killed/state.db
+ctl "$P_S3" '{"upload_rate": 4000}'
+: >"$TMP/k1"
+(cd "$TMP/killed" && DAM_LOCK_LEASE=50 exec "$DAM" apply stack.dcf --output json --events-file "$TMP/k1" >/dev/null 2>&1) &
+DPID=$!
+wait_for '"type":"resource_op_end"' "$TMP/k1"
+sleep 3
+kill -KILL "$DPID"
+finish "$DPID"
+t0=$SECONDS
+out="$(cd "$TMP/killed" && rm -rf .dam && "$DAM" plan stack.dcf 2>&1)" || { echo "$out" >&2; fail "the plan after a holder killed mid-upload failed"; }
+grep -q '^Plan: 1 create' <<<"$out" || { echo "$out" >&2; fail "the plan after a holder killed mid-upload did not start from no state"; }
+sleep $((30 - (SECONDS - t0)))
+ctl "$P_S3" '{"upload_rate": 0}'
+[[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$P_S3/st/killed/state.db")" == 404 ]] || fail "a killed holder's state upload landed after it died"
+
+# A state that cannot be sent before the lease fence (a single PUT, as the
+# endpoint's CompleteMultipartUpload ignores If-Match) fails with why, the
+# rate it reached and a lease to set; that lease then works.
+s3stack "$TMP/fence" fence/state.db
+ctl "$P_S3" '{"upload_rate": 6000, "complete_ignores_if_match": true}'
+out="$(cd "$TMP/fence" && DAM_LOCK_LEASE=20 DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" && { echo "$out" >&2; fail "a push longer than the fence succeeded"; }
+grep -q 'the state upload (.*) could not be sent before the lease fence: it had [0-9]*s, .*(DAM_LOCK_LEASE=20); at the .*/s it reached, it needs about [0-9]*s, so set DAM_LOCK_LEASE=[0-9]* or more, or use an endpoint that passes the multipart check of `dam state lock-test`' <<<"$out" || { echo "$out" >&2; fail "no fence error with a lease to set"; }
+want="$(grep -o 'set DAM_LOCK_LEASE=[0-9]*' <<<"$out" | head -n 1 | cut -d= -f2)"
+curl -sS -X DELETE "http://127.0.0.1:$P_S3/st/fence/state.db.lock" >/dev/null
+out="$(cd "$TMP/fence" && DAM_LOCK_LEASE="$want" DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "the suggested DAM_LOCK_LEASE=$want did not let the push finish"; }
+ctl "$P_S3" '{"upload_rate": 0, "complete_ignores_if_match": false}'
+
+# The check before each wave rides out transient errors (backing off), and
+# stops only when it reaches the lease fence without an answer.
+mkdir -p "$TMP/heads"
+chain "$TMP/heads/stack.dcf" heads "state {
+  driver = s3
+  bucket = st
+  key = heads/state.db
+  endpoint = \"http://127.0.0.1:$P_S3\"
+}"
+ctl "$P_S3" '{"fail_head": 5}'
+out="$(cd "$TMP/heads" && "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "transient HEAD errors stopped a run"; }
+ctl "$P_S3" '{"fail_head": 100000}'
+t0=$SECONDS
+out="$(cd "$TMP/heads" && DAM_LOCK_LEASE=20 "$DAM" destroy stack.dcf 2>&1)" && { echo "$out" >&2; fail "a run went on without the remote state confirmed"; }
+ctl "$P_S3" '{"fail_head": 0}'
+grep -q 'cannot confirm that the remote state s3://st/heads/state.db is still the copy this run has: no answer to [0-9]* tries over [0-9]*s, up to the lease fence' <<<"$out" || { echo "$out" >&2; fail "no error for a state that could not be confirmed"; }
+(( SECONDS - t0 <= 25 )) || fail "the unconfirmed state check ran past the fence ($((SECONDS - t0))s)"
 
 # A state changed while this run holds the lock by something other than a dam
 # run (no takeover): the run stops at its next push, as when its lock is lost,

@@ -43,6 +43,7 @@ Test control:
                               the client is still there (S3 finishing a request whose
                               client gave up)
   POST /_ctl {"complete_ignores_if_match": true}  completions ignore If-Match
+  POST /_ctl {"fail_head": N}  the next N HEADs answer 503 (a transient error)
   POST /_ctl {"min_part_size": B}  a completion whose parts (but the last) are smaller
                               than B bytes answers 400 EntityTooSmall
   GET  /_keys                 the stored keys, as a JSON list
@@ -65,7 +66,7 @@ store = {}
 ctl = {"fail_get": 0, "deny_missing": False, "ignore_if_none_match": False, "if_none_match_status": 412,
        "ignore_if_match": False, "no_etag": False, "date_offset": 0, "no_date": False,
        "upload_rate": 0, "drop_put": 0, "reject_conditional": 0, "fail_lock_key": "",
-       "deny_probe": False, "commit_delay": 0, "complete_ignores_if_match": False, "min_part_size": 0}
+       "deny_probe": False, "commit_delay": 0, "complete_ignores_if_match": False, "min_part_size": 0, "fail_head": 0}
 mu = threading.Lock()
 etags = {}
 versions = [0]
@@ -151,7 +152,10 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         with mu:
             count(self.path)
-            if self.key in store:
+            if ctl["fail_head"]:
+                ctl["fail_head"] -= 1
+                self._reply(503, head=True)
+            elif self.key in store:
                 self._reply(200, store[self.key], etags.get(self.key), head=True)
             else:
                 self._reply(404, head=True)

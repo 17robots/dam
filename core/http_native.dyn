@@ -43,8 +43,24 @@ struct HttpWatchdog {
   mu: sync.Mutex,
   fd: isize,
   deadline_ns: i64,
+  started_ns: i64,
   done: atomic.AtomicU32,
   fired: bool,
+  // Bytes the connection's writer handed to the kernel, and, once fired, how
+  // many of them had reached the peer.
+  written: atomic.AtomicU64,
+  delivered: i64,
+}
+
+// What a request cut off at its deadline had done: for an error that says how
+// fast the link went.
+pub struct HttpCut {
+  cut: bool,
+  // The request's size on the wire (headers and body), and how much of it
+  // reached the peer before the cut.
+  size: i64,
+  delivered: i64,
+  elapsed_ns: i64,
 }
 
 fn http_watchdog(w: *HttpWatchdog) {
@@ -52,7 +68,11 @@ fn http_watchdog(w: *HttpWatchdog) {
     if time.monotonic_ns() >= w.deadline_ns {
       sync.lock(&w.mu)
       w.fired = true
-      if w.fd > 2 { socket_abort(w.fd) }
+      if w.fd > 2 {
+        sent := #cast(i64, atomic.load_u64(&w.written, atomic.SeqCst)) - socket_unsent(w.fd)
+        if sent > 0 { w.delivered = sent }
+        socket_abort(w.fd)
+      }
       sync.unlock(&w.mu)
       return
     }
@@ -103,6 +123,36 @@ fn native_connect(arena: *mem.Arena, host: str, port: u16, timeout_ns: i64) net.
   return try net.connect_tcp_ipv6(&addr6)
 }
 
+// Whether the watchdog cut the request off; if so, fills cut (when not nil).
+fn http_watchdog_fired(w: *HttpWatchdog, cut: *HttpCut, body_len: usize) bool {
+  sync.lock(&w.mu)
+  fired := w.fired
+  if fired && cut != nil {
+    cut.cut = true
+    cut.size = #cast(i64, body_len)
+    cut.delivered = w.delivered
+    cut.elapsed_ns = w.deadline_ns - w.started_ns
+  }
+  sync.unlock(&w.mu)
+  return fired
+}
+
+// The connection's writer, counting what the kernel took (in pieces, so the
+// count moves during a large body).
+struct CountingWriter {
+  inner: io.Writer,
+  w: *HttpWatchdog,
+}
+
+fn counting_write(data: rawptr, src: []const u8) usize!io.IoErr {
+  cw := #cast(*CountingWriter, data)
+  n := src.len
+  if n > 16 * mem.KiB { n = 16 * mem.KiB }
+  got := try cw.inner.write(cw.inner.data, src[..n])
+  _ = atomic.fetch_add_u64(&cw.w.written, got, atomic.SeqCst)
+  return got
+}
+
 // One request over its own connection, ended at w.deadline_ns by the watchdog.
 fn native_http_watched(arena: *mem.Arena, req_arena: *mem.Arena, w: *HttpWatchdog, method: str, url: str, headers: []const http.Header, body: []const u8, tls_verify: bool, t_ns: i64) http.ClientResponse!io.IoErr {
   parsed := http.parse_url(url) catch { fail .InvalidInput }
@@ -114,6 +164,9 @@ fn native_http_watched(arena: *mem.Arena, req_arena: *mem.Arena, w: *HttpWatchdo
     fail .Interrupted
   }
   w.fd = conn.descriptor
+  // A reset on any close, the kernel's at this process's death included: a
+  // body still queued is never delivered after the run can no longer stop it.
+  socket_linger_zero(conn.descriptor)
   sync.unlock(&w.mu)
   // Closed under w.mu with w.fd cleared first: this runs before the caller
   // joins the watchdog, so the watchdog must never see a descriptor number
@@ -134,8 +187,12 @@ fn native_http_watched(arena: *mem.Arena, req_arena: *mem.Arena, w: *HttpWatchdo
     body: body,
     keep_alive: false,
   }
+  cw := mem.push<CountingWriter>(req_arena)
+  cw.inner = net.connection_writer(&conn)
+  cw.w = w
+  out := io.Writer{ data: cw, write: counting_write }
   if !parsed.secure {
-    return try http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req)
+    return try http.client_do_with(arena, net.connection_reader(&conn), out, req)
   }
   anchors: []const []const u8
   if tls_verify { anchors = try tls13.load_system_roots(req_arena) }
@@ -146,7 +203,7 @@ fn native_http_watched(arena: *mem.Arena, req_arena: *mem.Arena, w: *HttpWatchdo
     now_unix: now_unix_secs(),
     insecure_skip_verify: !tls_verify,
   }
-  sess := try tls13.client_handshake(req_arena, net.connection_reader(&conn), net.connection_writer(&conn), cfg)
+  sess := try tls13.client_handshake(req_arena, net.connection_reader(&conn), out, cfg)
   defer {
     _ = tls13.close_notify(sess) catch {}
   }
@@ -164,6 +221,23 @@ pub fn native_http_do_until(
   tls_verify: bool,
   timeout_secs: i64,
   deadline_ns: i64,
+) NativeHttpResp!io.IoErr {
+  no_cut: *HttpCut = nil
+  return try native_http_do_cut(arena, method, url, headers, body, tls_verify, timeout_secs, deadline_ns, no_cut)
+}
+
+// native_http_do_until; a request cut off at the deadline fills `cut` (when
+// not nil) with how far it got.
+pub fn native_http_do_cut(
+  arena: *mem.Arena,
+  method: str,
+  url: str,
+  headers: []const http.Header,
+  body: []const u8,
+  tls_verify: bool,
+  timeout_secs: i64,
+  deadline_ns: i64,
+  cut: *HttpCut,
 ) NativeHttpResp!io.IoErr {
   req_arena := mem.arena_alloc(0)
   defer mem.arena_release(req_arena)
@@ -192,6 +266,7 @@ pub fn native_http_do_until(
     w.mu = sync.mutex()
     w.fd = -1
     w.deadline_ns = deadline_ns
+    w.started_ns = time.monotonic_ns()
     no_t: *posix.Thread = nil
     th := posix.spawn<HttpWatchdog>(req_arena, http_watchdog, w, thread.SpawnOptions{ stack_size: 64 * mem.KiB }) catch no_t
     if th == nil { fail .Interrupted }
@@ -199,11 +274,11 @@ pub fn native_http_do_until(
       atomic.store_u32(&w.done, 1, atomic.SeqCst)
       posix.join(th) catch {}
     }
-    resp := try native_http_watched(arena, req_arena, w, method_copy, url_copy, hdrs.items, body_copy, tls_verify, t_ns)
-    sync.lock(&w.mu)
-    fired := w.fired
-    sync.unlock(&w.mu)
-    if fired { fail .Interrupted }
+    resp := native_http_watched(arena, req_arena, w, method_copy, url_copy, hdrs.items, body_copy, tls_verify, t_ns) catch err {
+      if !http_watchdog_fired(w, cut, body_copy.len) { fail err }
+      fail .Interrupted
+    }
+    if http_watchdog_fired(w, cut, body_copy.len) { fail .Interrupted }
     return NativeHttpResp{
       status: resp.status,
       raw: resp.raw,

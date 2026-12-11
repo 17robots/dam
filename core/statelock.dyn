@@ -55,10 +55,11 @@ pub fn take_state_lock(arena: *mem.Arena, store: *const StateStore) str {
   host := this_host(arena)
   for attempt in 0..4 {
     _ = attempt
+    fence := fence_from_now(lock_lease_secs())
     ins := insert_lock_row(store, &me)
     if ins == 1 {
       set_held_token(store, me.token)
-      lease_track_local(store.db_path, me.token)
+      lease_track_local(store.db_path, me.token, fence)
       return ""
     }
     if ins < 0 { return "cannot write the state lock (the state file is busy or read-only)" }
@@ -70,7 +71,7 @@ pub fn take_state_lock(arena: *mem.Arena, store: *const StateStore) str {
     if !lock_takeover_allowed(&j) { return state_locked_message(arena, &cur, &j) }
     if take_over_lock_row(store, &cur, &me) {
       set_held_token(store, me.token)
-      lease_track_local(store.db_path, me.token)
+      lease_track_local(store.db_path, me.token, fence)
       errln("note: took over the state lock of {}: {}", describe_lock_owner(arena, &cur), j.why)
       return ""
     }
@@ -123,13 +124,15 @@ fn bind_owner(st: *sq.Statement, o: *const LockOwner) bool {
   return true
 }
 
-// Replaces the lock row of `old` (matched by its token) with `me`.
+// Replaces the lock row of `old` with `me`, only as it was judged: the same
+// token and the same lease, so a renewal that lands first makes it fail.
 fn take_over_lock_row(store: *const StateStore, old: *const LockOwner, me: *const LockOwner) bool {
   if old.token.len == 0 { return false }
-  prep := sq.prepare(store.db, "UPDATE state_lock SET holder = ?, acquired_at = ?, host = ?, boot = ?, pidns = ?, pid = ?, started = ?, token = ?, lease_until = ?, dam_version = ? WHERE id = 1 AND token = ?") catch { return false }
+  prep := sq.prepare(store.db, "UPDATE state_lock SET holder = ?, acquired_at = ?, host = ?, boot = ?, pidns = ?, pid = ?, started = ?, token = ?, lease_until = ?, dam_version = ? WHERE id = 1 AND token = ? AND lease_until = ?") catch { return false }
   defer sq.finalize(&prep.statement)
   if !bind_owner(&prep.statement, me) { return false }
   sq.bind_text(&prep.statement, 11, old.token) catch { return false }
+  sq.bind_i64(&prep.statement, 12, old.lease_until) catch { return false }
   _ = sq.step(&prep.statement) catch { return false }
   return sq.changes(store.db) == 1
 }
@@ -231,17 +234,46 @@ pub fn release_state_lock_at(arena: *mem.Arena, db_path: str, token: str) {
 }
 
 // A consistent copy of the state file at db_path (VACUUM INTO, which sees only
-// committed transactions, the WAL's included) at out_path.
+// committed transactions, the WAL's included) at out_path, without its lock
+// row: the copy is what a remote backend gets, and the run's own lock must not
+// travel with it (another host would pull a live-looking lock).
 pub fn snapshot_state_file(arena: *mem.Arena, db_path: str, out_path: str) bool {
   db: sq.Database
   if !open_lock_conn(arena, db_path, &db) { return false }
   defer sq.close(db)
-  return vacuum_into(arena, db, out_path)
+  if !vacuum_into(arena, db, out_path) { return false }
+  return clear_state_lock_at(arena, out_path)
 }
 
 // The same through an open store.
 pub fn snapshot_store(arena: *mem.Arena, store: *const StateStore, out_path: str) bool {
-  return vacuum_into(arena, store.db, out_path)
+  if !vacuum_into(arena, store.db, out_path) { return false }
+  return clear_state_lock_at(arena, out_path)
+}
+
+// Removes any lock row from the state file at path (a remote state just
+// pulled, or a snapshot about to be pushed).
+pub fn clear_state_lock_file(arena: *mem.Arena, path: str) {
+  _ = clear_state_lock_at(arena, path)
+}
+
+fn clear_state_lock_at(arena: *mem.Arena, path: str) bool {
+  db: sq.Database
+  if !open_lock_conn(arena, path, &db) { return false }
+  defer sq.close(db)
+  // Written only when there is a row: an untouched file stays byte for byte.
+  has := sq.prepare(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state_lock'") catch { return false }
+  found := sq.next(&has.statement) catch false
+  sq.finalize(&has.statement)
+  if !found { return true }
+  rows := sq.prepare(db, "SELECT 1 FROM state_lock LIMIT 1") catch { return false }
+  any := sq.next(&rows.statement) catch false
+  sq.finalize(&rows.statement)
+  if !any { return true }
+  prep := sq.prepare(db, "DELETE FROM state_lock WHERE id = 1") catch { return false }
+  defer sq.finalize(&prep.statement)
+  _ = sq.step(&prep.statement) catch { return false }
+  return true
 }
 
 fn vacuum_into(arena: *mem.Arena, db: sq.Database, out_path: str) bool {

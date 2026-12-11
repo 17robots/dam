@@ -20,6 +20,13 @@
 #      at once, an expired lease); with a remote backend the state is pushed after
 #      each wave, so a SIGKILLed apply loses at most the operation in flight;
 #      `dam state lock-test` checks If-Match
+#   7. a holder stopped (SIGSTOP) past its lease while another host takes the lock
+#      over and pushes: resumed, it starts no operation, pushes nothing, leaves the
+#      new owner's lock alone and exits 1; a takeover on an endpoint that ignores
+#      If-Match is refused; leases are judged by the endpoint's clock (Date); a
+#      forced stop pushes a state without the run's lock row
+#   8. a command ending just as the forced stop begins prints one run_end and one
+#      result; a signal that cut nothing short leaves the exit code alone
 #
 # PostgreSQL is in smoke_pg.sh, section 5.
 #
@@ -93,9 +100,12 @@ for e in map(json.loads, open(sys.argv[1])):
     if e["type"] == "resource_op_end": open_ops.discard(e["address"])
 print(" ".join(sorted(open_ops)))' "$1"
 }
-# check_api EVENTS: the events, then the result, validate against schemas/api.
+# check_api EVENTS: the events, then the result, validate against schemas/api;
+# exactly one run_end and one result (the command's end has one owner).
 check_api() {
   cat "$1" "$1.out" | python3 -I "$ROOT/scripts/lib/api_check.py" "$SCHEMAS" --result-last || fail "output of $1 breaks schemas/api"
+  [[ "$(grep -c '"type":"run_end"' "$1")" == 1 ]] || fail "$1 has $(grep -c '"type":"run_end"' "$1") run_end events"
+  [[ "$(grep -c '"schema":"dam.result/v1"' "$1.out")" == 1 ]] || fail "$1.out has $(grep -c '"schema":"dam.result/v1"' "$1.out") results"
 }
 # result_field EVENTS EXPR: a Python expression over the result `r`.
 result_field() { python3 -I -c 'import json,sys; r=json.loads(open(sys.argv[2]).read().strip().splitlines()[-1]); print(eval(sys.argv[1]))' "$2" "$1.out"; }
@@ -167,7 +177,7 @@ deleted="$(ended_ok "$TMP/e3")"
 left="$(state_addrs stack.dcf)"
 for a in $deleted; do [[ " $left" != *" $a "* ]] || fail "$a was deleted but is still in state"; done
 [[ "$(($(wc -w <<<"$deleted") + $(wc -w <<<"$left")))" == 4 ]] || fail "deleted '$deleted' + left '$left' is not the 4 resources"
-expect_ok 'destroyed' "$DAM" destroy stack.dcf
+out="$("$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 destroy after a forced stop failed"; }
 
 echo "==> 4. SIGKILL leaves the lock; the next run on this host takes it over"
 rm -rf .dam
@@ -214,19 +224,19 @@ sql "INSERT INTO state_lock (id, holder, acquired_at) VALUES (1, 'dam-pid-4242',
 expect_fail 'locked by another dam process: dam-pid-4242 since 1970-01-01.*force-unlock' "$DAM" apply stack.dcf
 expect_ok 'force-unlocked state' "$DAM" state force-unlock stack.dcf
 expect_ok '0 create' "$DAM" plan stack.dcf
-# The heartbeat renews the lease of a run that outlives it (10 s, the shortest).
+# The heartbeat renews the lease (every quarter of it) while a run lasts.
 cat >long.dcf <<'EOF'
 name = long
 resources {
-  z { kind = local.exec, create_cmd = ["sh", "-c", "sleep 13; echo z"] }
+  z { kind = local.exec, create_cmd = ["sh", "-c", "sleep 9; echo z"] }
 }
 EOF
-export DAM_LOCK_LEASE=10
+export DAM_LOCK_LEASE=20
 start_dam "$TMP/e5" apply long.dcf --state "$W/long.db"
 unset DAM_LOCK_LEASE
 wait_for '"type":"resource_op_start"' "$TMP/e5"
 first_lease="$(lock_field "$W/long.db" lease_until)"
-sleep 11
+sleep 7
 [[ "$(lock_field "$W/long.db" lease_until)" -gt "$first_lease" ]] || fail "the lease was not renewed during a long apply"
 finish "$DPID"
 [[ "$rc" == 0 ]] || fail "the long apply failed ($rc)"
@@ -304,5 +314,120 @@ expect_ok 'stale If-Match: HTTP 412' "$DAM" state lock-test stack.dcf
 ctl "$P_S3" '{"ignore_if_match": true}'
 expect_fail 'ignores If-Match' "$DAM" state lock-test stack.dcf
 ctl "$P_S3" '{"ignore_if_match": false}'
+
+echo "==> 7. S3: a run that lost its lock stops and pushes nothing; takeovers need If-Match and go by the endpoint's clock"
+# remote_lock_rows URL: the state_lock rows in the (unencrypted) remote state at URL.
+remote_lock_rows() {
+  curl -sS "$1" | python3 -I -c '
+import base64, os, sqlite3, sys, tempfile
+raw = base64.b64decode(sys.stdin.buffer.read())
+fd, path = tempfile.mkstemp()
+os.write(fd, raw)
+os.close(fd)
+print(sqlite3.connect(path).execute("select count(*) from state_lock").fetchone()[0])
+os.remove(path)'
+}
+# A holder stopped (SIGSTOP) past its lease; meanwhile another host takes the
+# lock over and pushes. Resumed, the holder starts nothing and pushes nothing.
+SW="$TMP/stall"
+mkdir -p "$SW"
+cd "$SW"
+chain stack.dcf stall "state {
+  driver = s3
+  bucket = st
+  key = stall/state.db
+  endpoint = \"http://127.0.0.1:$P_S3\"
+}"
+STALL_LOCK="http://127.0.0.1:$P_S3/st/stall/state.db.lock"
+STALL_STATE="http://127.0.0.1:$P_S3/st/stall/state.db"
+export DAM_LOCK_LEASE=20
+start_dam "$TMP/h1" apply stack.dcf
+unset DAM_LOCK_LEASE
+wait_for '"type":"resource_op_start".*"address":"b"' "$TMP/h1"
+kill -STOP "$DPID"
+sleep 21
+now="$(python3 -c 'import time; print(int(time.time()))')"
+curl -sS -X PUT --data-binary "{\"holder\":\"dam-pid-88\",\"ts\":$now,\"host\":\"taker\",\"boot\":\"y\",\"pidns\":\"\",\"pid\":88,\"started\":\"1\",\"token\":\"taker\",\"lease_until\":$((now + 600))}" "$STALL_LOCK" >/dev/null
+curl -sS -X PUT --data-binary 'taker-state' "$STALL_STATE" >/dev/null
+kill -CONT "$DPID"
+finish "$DPID"
+[[ "$rc" == 1 ]] || { cat "$TMP/h1.err" >&2; fail "the stalled run exited $rc, want 1"; }
+check_api "$TMP/h1"
+grep -qE 'could not renew its state lock in time|no longer this run' "$TMP/h1.err" || { cat "$TMP/h1.err" >&2; fail "the stalled run did not say it lost its lock"; }
+if grep -qE '"type":"resource_op_start".*"address":"(c|d)"' "$TMP/h1"; then fail "the stalled run started an operation after it lost its lock"; fi
+[[ "$(curl -sS "$STALL_STATE")" == taker-state ]] || fail "the stalled run overwrote the newer state"
+curl -sS "$STALL_LOCK" | grep -q '"token":"taker"' || fail "the stalled run touched the new owner's lock"
+
+# Takeover on an endpoint that ignores If-Match: refused; the probe object is gone.
+cd "$S3W"
+now="$(python3 -c 'import time; print(int(time.time()))')"
+put_lock $((now - 1))
+ctl "$P_S3" '{"ignore_if_match": true}'
+expect_fail 'its lease expired .*but the endpoint ignores If-Match' "$DAM" plan stack.dcf
+ctl "$P_S3" '{"ignore_if_match": false}'
+if curl -sS "http://127.0.0.1:$P_S3/_keys" | grep -q 'probe-'; then fail "the If-Match probe object was left behind"; fi
+expect_ok 'took over the S3 state lock .*its lease expired' "$DAM" plan stack.dcf
+# Leases go by the endpoint's clock (its Date header), not this host's.
+put_lock $((now + 600))
+ctl "$P_S3" '{"date_offset": 1200}'
+expect_ok 'took over the S3 state lock .* of dam-pid-77 on host elsewhere .*its lease expired' "$DAM" plan stack.dcf
+put_lock $((now - 1))
+ctl "$P_S3" '{"date_offset": -1200}'
+expect_fail 'S3 remote state is locked by dam-pid-77 on host elsewhere .*its lease runs until' "$DAM" plan stack.dcf
+ctl "$P_S3" '{"date_offset": 0}'
+curl -sS -X DELETE "$LOCK_URL" >/dev/null
+
+# A forced stop pushes a state without the run's lock row, and drops the lock.
+out="$("$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 apply failed"; }
+[[ "$(remote_lock_rows "http://127.0.0.1:$P_S3/st/slow/state.db")" == 0 ]] || fail "the pushed state carries a lock row"
+start_dam "$TMP/h3" destroy stack.dcf
+wait_for '"type":"resource_op_end".*"ok":true' "$TMP/h3"
+kill -INT "$DPID"
+wait_for '"type":"run_interrupted"' "$TMP/h3"
+kill -INT "$DPID"
+finish "$DPID"
+[[ "$rc" == 130 ]] || fail "forced S3 destroy: exit $rc"
+check_api "$TMP/h3"
+if has_lock; then fail "a forced stop left the S3 lock behind"; fi
+[[ "$(remote_lock_rows "http://127.0.0.1:$P_S3/st/slow/state.db")" == 0 ]] || fail "the pushed state carries a lock row"
+out="$("$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 destroy after a forced stop failed"; }
+[[ "$(remote_lock_rows "http://127.0.0.1:$P_S3/st/slow/state.db")" == 0 ]] || fail "the pushed state carries a lock row"
+
+echo "==> 8. one result when the command ends as the forced stop begins; exit codes a signal did not cause"
+cd "$W"
+cat >race.dcf <<'EOF2'
+name = race
+resources {
+  r { kind = local.exec, create_cmd = ["sh", "-c", "sleep 1; echo r"] }
+}
+EOF2
+export DAM_INTERRUPT_GRACE=1
+for i in 1 2 3 4; do
+  rm -f "$W/race.db"
+  start_dam "$TMP/f$i" apply race.dcf --state "$W/race.db"
+  wait_for '"type":"resource_op_start"' "$TMP/f$i"
+  kill -INT "$DPID"
+  finish "$DPID"
+  [[ "$rc" == 0 || "$rc" == 130 ]] || fail "race $i: exit $rc"
+  check_api "$TMP/f$i"
+  [[ "$(lock_rows "$W/race.db")" == 0 ]] || fail "race $i left the lock behind"
+done
+unset DAM_INTERRUPT_GRACE
+# The signal came while the last operation ran, and that operation failed: the
+# apply was not cut short, so it exits 1 (the failure), not 130.
+cat >failing.dcf <<'EOF2'
+name = failing
+resources {
+  x { kind = local.exec, create_cmd = ["sh", "-c", "sleep 1.5; exit 3"] }
+}
+EOF2
+start_dam "$TMP/x1" apply failing.dcf --state "$W/failing.db"
+wait_for '"type":"resource_op_start"' "$TMP/x1"
+kill -INT "$DPID"
+finish "$DPID"
+[[ "$rc" == 1 ]] || { cat "$TMP/x1.err" >&2; fail "a failed apply that a signal did not cut short exited $rc, want 1"; }
+check_api "$TMP/x1"
+[[ "$(result_field "$TMP/x1" 'r["exit_code"], r["interrupted"]["signal"]')" == "(1, 'SIGINT')" ]] || fail "result: $(cat "$TMP/x1.out")"
+grep -q 'apply failed' "$TMP/x1.err" || fail "no apply failure message: $(cat "$TMP/x1.err")"
 
 echo "PASS: smoke_interrupt"

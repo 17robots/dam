@@ -20,7 +20,8 @@
 #      session, the next run takes over the owner row it left and finds every wave
 #      that finished; a live run's lock is refused; a session stuck holding the lock
 #      for a run on another host is ended once that run's lease has expired, not
-#      before.
+#      before; a run whose session the server ends (as a takeover does) starts no
+#      further operation, pushes nothing and exits 1 at once.
 #
 # dam runs with HOME set to a directory of the suite's (so a ~/.postgresql/root.crt
 # of your own does not count); podman keeps the real one.
@@ -312,5 +313,28 @@ expect_ok 'took over the PostgreSQL state lock of dam-pid-77 on host elsewhere .
 reap "$SPID"
 [[ "$(lock_rows)" == 0 ]] || fail "the owner row was left behind"
 expect_ok 'destroyed' pi destroy chain.dcf
+
+# A run whose session the server ends (as a takeover does) stops at once: it
+# starts no further operation, pushes nothing and exits 1.
+{
+  printf 'name = pg-slow\nresources {\n'
+  printf '  a { kind = local.exec, create_cmd = ["sh", "-c", "sleep 1; echo a"] }\n'
+  printf '  b { kind = local.exec, create_cmd = ["sh", "-c", "sleep 3; echo b-${ref.a.stdout}"] }\n'
+  printf '  c { kind = local.exec, create_cmd = ["sh", "-c", "sleep 1; echo c-${ref.b.stdout}"] }\n'
+  printf '}\n'
+} >"$P5/slow.dcf"
+bg "$P5/e4" apply slow.dcf
+wait_ev '"type":"resource_op_start".*"address":"b"' "$P5/e4"
+pushed="$(pq "SELECT md5(db_b64) FROM dam_remote_state WHERE stack_key = 'pg-slow'")"
+pq "SELECT pg_terminate_backend(backend_pid::int) FROM dam_state_locks WHERE stack_key = 'pg-slow'" >/dev/null
+t0="$(date +%s)"
+reap "$DPID"
+[[ "$rc" == 1 ]] || { cat "$P5/e4.err" >&2; fail "a run whose session ended exited $rc, want 1"; }
+(($(date +%s) - t0 <= 8)) || fail "a run whose session ended took $(($(date +%s) - t0))s to stop"
+grep -q 'session holding the state lock has ended' "$P5/e4.err" || { cat "$P5/e4.err" >&2; fail "the run did not say its session ended"; }
+if grep -q '"type":"resource_op_start".*"address":"c"' "$P5/e4"; then fail "a run whose session ended started another operation"; fi
+[[ "$(pq "SELECT md5(db_b64) FROM dam_remote_state WHERE stack_key = 'pg-slow'")" == "$pushed" ]] || fail "a run whose session ended pushed its state"
+out="$(pi destroy slow.dcf 2>&1)" || { echo "$out" >&2; fail "the destroy after an ended session failed"; }
+grep -q 'its session has ended' <<<"$out" || { echo "$out" >&2; fail "no takeover of the ended session's lock"; }
 
 echo "smoke_pg: all checks passed"

@@ -8,11 +8,16 @@
 // The first signal sets a flag. The engines check it (run_stopping) before
 // they start a resource operation, so no new one starts; the ones running
 // finish and are written to state, the command releases its lock the usual
-// way, and the CLI exits 130 (SIGINT) or 143 (SIGTERM). The watcher gives
-// that DAM_INTERRUPT_GRACE seconds (default 20). A second signal, or the end
-// of the grace period, stops at once: the watcher pushes what the state
-// records to a remote backend, releases the locks (lease.dyn), prints the
-// result and exits; provider calls still running are abandoned.
+// way, and the CLI exits 130 (SIGINT) or 143 (SIGTERM) when the signal cut
+// the command short (run_cut_short; a command that had already finished keeps
+// its own exit code). The watcher gives that DAM_INTERRUPT_GRACE seconds
+// (default 20); cleanup that must finish (interrupt_hold, dam test's) gets
+// DAM_INTERRUPT_CLEANUP_GRACE more (default 120). A second signal, or the end
+// of the grace period, stops at once: the watcher takes over the command's
+// end (api_claim_finish), and within ForcedStopSecs pushes what the state
+// records to a remote backend and releases the locks (lease.dyn, on a worker
+// it does not wait for past that), prints the result and exits; provider
+// calls still running are abandoned.
 
 use atomic "core/sync/atomic"
 use "heap/mem"
@@ -24,11 +29,22 @@ use "std/thread/posix"
 use "std/time"
 
 pub const DefaultInterruptGraceSecs: i64 = 20
+pub const DefaultCleanupGraceSecs: i64 = 120
+// How long the forced stop may take, from its start to the exit: a second for
+// a state write in progress, then the push and the release. Whatever SIGKILLs
+// dam should allow DAM_INTERRUPT_GRACE plus this (the SDKs allow a second more).
+pub const ForcedStopSecs: i64 = 5
 
 struct InterruptState {
   watch: signal.Watch,
   grace_secs: i64,
+  cleanup_secs: i64,
   forced: bool,
+}
+
+struct ForcedRelease {
+  deadline_ns: i64,
+  done: atomic.AtomicU32,
 }
 
 g_int := InterruptState{}
@@ -37,6 +53,9 @@ g_int_signal: atomic.AtomicU32
 // While above zero, run_stopping ignores the signal (dam test's cleanup).
 g_int_hold: atomic.AtomicU32
 g_int_forced: atomic.AtomicU32
+// When the current hold began (monotonic ns), and whether a stop skipped work.
+g_int_hold_since: atomic.AtomicU64
+g_int_cut: atomic.AtomicU32
 
 // Watches SIGINT and SIGTERM from now on. Call on the main thread before any
 // other thread starts.
@@ -44,6 +63,7 @@ pub fn interrupt_install() {
   w := signal.watch(signal.Set{ interrupt: true, terminate: true }) catch { return }
   g_int.watch = w
   g_int.grace_secs = interrupt_grace_secs()
+  g_int.cleanup_secs = env_secs("DAM_INTERRUPT_CLEANUP_GRACE", DefaultCleanupGraceSecs)
   arena := mem.arena_alloc(0)
   mem.arena_label(arena, "interrupt")
   mem.arena_lives_for_program(arena)
@@ -53,14 +73,18 @@ pub fn interrupt_install() {
 
 // DAM_INTERRUPT_GRACE: whole seconds, 0 to stop at once.
 pub fn interrupt_grace_secs() i64 {
+  return env_secs("DAM_INTERRUPT_GRACE", DefaultInterruptGraceSecs)
+}
+
+fn env_secs(name: str, def: i64) i64 {
   scratch := mem.arena_alloc(256)
   defer mem.arena_release(scratch)
   empty: []u8
-  raw := trim_ascii(process.environment(scratch, "DAM_INTERRUPT_GRACE") catch empty)
-  if raw.len == 0 { return DefaultInterruptGraceSecs }
+  raw := trim_ascii(process.environment(scratch, name) catch empty)
+  if raw.len == 0 { return def }
   v: i64 = 0
   for c in raw {
-    if c < '0' || c > '9' { return DefaultInterruptGraceSecs }
+    if c < '0' || c > '9' { return def }
     v = v * 10 + (c - '0')
     if v > 86400 { return 86400 }
   }
@@ -89,11 +113,20 @@ pub fn interrupt_exit_code() i32 {
 }
 
 // Whether the engines must not start another resource operation: a signal
-// came (outside interrupt_hold), or a heartbeat found the lock taken over.
+// came (outside interrupt_hold), or this run's lock is lost (lease.dyn). Call
+// it only where work would otherwise start: a true answer records that the
+// command was cut short.
 pub fn run_stopping() bool {
-  if lock_lost() { return true }
-  if atomic.load_u32(&g_int_hold, atomic.SeqCst) > 0 { return false }
-  return interrupted()
+  lease_preflight()
+  stop := lock_lost()
+  if !stop && atomic.load_u32(&g_int_hold, atomic.SeqCst) == 0 { stop = interrupted() }
+  if stop { atomic.store_u32(&g_int_cut, 1, atomic.SeqCst) }
+  return stop
+}
+
+// Whether a stop (a signal, a lost lock) left work undone.
+pub fn run_cut_short() bool {
+  return atomic.load_u32(&g_int_cut, atomic.SeqCst) != 0
 }
 
 // Why run_stopping is true, for the error the engine returns.
@@ -105,7 +138,9 @@ pub fn stop_reason(arena: *mem.Arena) str {
 // Lets the engines run on after a signal (cleanup that must finish, such as
 // dam test destroying what its runs made); a second signal still stops at once.
 pub fn interrupt_hold() {
-  _ = atomic.fetch_add_u32(&g_int_hold, 1, atomic.SeqCst)
+  if atomic.fetch_add_u32(&g_int_hold, 1, atomic.SeqCst) == 0 {
+    atomic.store_u64(&g_int_hold_since, #cast(u64, time.monotonic_ns()), atomic.SeqCst)
+  }
 }
 
 pub fn interrupt_release() {
@@ -139,9 +174,19 @@ fn interrupt_watcher(st: *InterruptState) {
     errln("note: {}: stopping; no new resource operations start, and the running ones get up to {}s to finish (send {} again to stop at once)", name, grace, name)
   }
   api_emit(arena, "run_interrupted", strings.format(arena, ",\"signal\":\"{}\",\"stage\":\"stopping\",\"grace_ms\":{}", name, grace * 1000))
-  deadline := time.monotonic_ns() + grace * time.Second
+  signalled := time.monotonic_ns()
+  deadline := signalled + grace * time.Second
   second := signal.Kind.None
-  for time.monotonic_ns() < deadline {
+  for true {
+    now := time.monotonic_ns()
+    if now >= deadline {
+      // Cleanup under interrupt_hold gets its own budget, from when it began
+      // (or from the signal, if it began before).
+      if atomic.load_u32(&g_int_hold, atomic.SeqCst) == 0 { break }
+      since := #cast(i64, atomic.load_u64(&g_int_hold_since, atomic.SeqCst))
+      if since < signalled { since = signalled }
+      if now >= since + st.cleanup_secs * time.Second { break }
+    }
     k := signal.poll(&st.watch) catch signal.Kind.None
     if k == .Interrupt || k == .Terminate {
       second = k
@@ -155,11 +200,40 @@ fn interrupt_watcher(st: *InterruptState) {
   } else if grace == 0 {
     why = "DAM_INTERRUPT_GRACE=0"
   }
+  // The command may be ending on its own: then it prints the result and exits.
+  if !api_claim_finish(FinishBySignal) { return }
   atomic.store_u32(&g_int_forced, 1, atomic.SeqCst)
+  atomic.store_u32(&g_int_cut, 1, atomic.SeqCst)
   errln("error: {}: stopping at once ({}); provider calls still running are abandoned, and what they did is not in state", name, why)
   api_emit(arena, "run_interrupted", strings.format(arena, ",\"signal\":\"{}\",\"stage\":\"forced\"", name))
-  lease_release_all_for_exit(arena)
+  // The push and the release run on a worker; past ForcedStopSecs dam exits
+  // without them (the locks then wait for a takeover).
+  fr := mem.push<ForcedRelease>(arena)
+  fr.deadline_ns = time.monotonic_ns() + ForcedStopSecs * time.Second
+  no_t: *posix.Thread = nil
+  th := posix.spawn<ForcedRelease>(arena, forced_release, fr, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+  if th == nil {
+    forced_release(fr)
+  }
+  for atomic.load_u32(&fr.done, atomic.SeqCst) == 0 && time.monotonic_ns() < fr.deadline_ns {
+    time.sleep(20 * time.Millisecond)
+  }
+  if atomic.load_u32(&fr.done, atomic.SeqCst) == 0 {
+    errln("error: the state push and lock release did not finish within {}s; stopping anyway (the next run takes the lock over)", ForcedStopSecs)
+  }
   code := 128 + #cast(i32, sig)
   api_finish(arena, code)
   process.exit(code)
+}
+
+fn forced_release(fr: *ForcedRelease) {
+  arena := mem.arena_alloc(0)
+  lease_release_all_for_exit(arena, fr.deadline_ns - 200 * time.Millisecond)
+  atomic.store_u32(&fr.done, 1, atomic.SeqCst)
+}
+
+// The command reached its end while the signal watcher was stopping it at once
+// (api_claim_finish failed): the watcher prints the result and exits.
+pub fn wait_for_forced_exit() {
+  for true { time.sleep(time.Second) }
 }

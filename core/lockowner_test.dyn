@@ -194,6 +194,55 @@ fn test_state_lock_takeover_and_lease() {
   release_lock(&store)
 }
 
+fn test_lock_fence_and_timeouts() {
+  // Three quarters of the lease, on both clocks.
+  f := lock_fence(1000 * 1000000000, 5000, 120)
+  testing.expect(f.mono_ns == 1090 * 1000000000 && f.wall == 5090, "the fence is 90s into a 120s lease")
+  testing.expect(!lock_fence_passed(&f, 1089 * 1000000000, 5089), "before the fence")
+  testing.expect(lock_fence_passed(&f, 1090 * 1000000000, 5000), "the monotonic clock passed it (a stopped process)")
+  testing.expect(lock_fence_passed(&f, 1001 * 1000000000, 5090), "the wall clock passed it (a machine that slept)")
+  testing.expect(lock_fence_left_secs(&f, 1030 * 1000000000, 5010) == 60, "the nearer of the two counts")
+  testing.expect(lock_fence_left_secs(&f, 1100 * 1000000000, 5010) == 0, "none left once passed")
+  // Requests: an eighth of the lease, at least 2s; three of them still land
+  // before the fence even after a quarter lease's wait.
+  testing.expect(lock_request_timeout_secs(120) == 15 && lock_request_timeout_secs(20) == 2 && lock_request_timeout_secs(8) == 2, "request timeouts")
+  for lease in [20, 30, 120, 600] {
+    testing.expect(lease / 4 + 3 * lock_request_timeout_secs(lease) < lease - lease / 4, "a hung renewal and the next beat fit before the fence")
+  }
+  testing.expect(MinLockLeaseSecs >= 3 * 3 * lock_request_timeout_secs(MinLockLeaseSecs), "the minimum lease holds three hung renewals")
+}
+
+fn test_http_date_unix() {
+  testing.expect(http_date_unix("Sun, 06 Nov 1994 08:49:37 GMT") == 784111777, "RFC 9110's example")
+  testing.expect(http_date_unix("Thu, 10 Dec 2026 20:08:49 GMT") == 1796933329, "a date after 2000, in December")
+  testing.expect(http_date_unix("Tue, 29 Feb 2028 00:00:00 GMT") == 1835395200, "a leap day")
+  testing.expect(http_date_unix("") == 0 && http_date_unix("yesterday") == 0 && http_date_unix("Sun, 06 Foo 1994 08:49:37 GMT") == 0, "not a date: 0")
+}
+
+fn test_takeover_loses_to_a_renewal() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  path := tmp_path(arena, "/tmp/dam-race/state.db")
+  store := open_sqlite_store(arena, path) catch {
+    testing.expect(false, "open the state")
+    return
+  }
+  defer close_store(&store)
+  now := now_unix_secs()
+  far := HostId{ host: "elsewhere", boot: "x", pidns: "" }
+  expired := owner_on(arena, &far, 77, "1", now - 1)
+  put_lock_row(&store, &expired)
+  // The holder renews between a taker's read and its write.
+  testing.expect(renew_state_lock_at(arena, path, expired.token, now + 600) == 1, "the holder renewed")
+  me := new_lock_owner(arena, 120)
+  testing.expect(!take_over_lock_row(&store, &expired, &me), "the takeover of the lease it judged fails")
+  testing.expect(bytes.equal(row_token(arena, &store), expired.token), "the holder keeps its lock")
+  e := take_state_lock(arena, &store)
+  testing.expect(bytes.contains(e, "lease runs until"), e)
+}
+
 fn test_snapshot_store_is_consistent() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -207,6 +256,7 @@ fn test_snapshot_store_is_consistent() {
   defer close_store(&store)
   rec := ResourceState{ address: "a", kind: "local.file", provider: "local", provider_id: "p", props_dcf: "", props_hash: "h", outputs_dcf: "", status: "ready", updated_at: 1 }
   put_resource(&store, &rec) catch {}
+  testing.expect(take_state_lock(arena, &store).len == 0, "locked")
   copy := tmp_path(arena, "/tmp/dam-snap/copy.db")
   testing.expect(snapshot_store(arena, &store, copy), "snapshot written")
   other := open_sqlite_store(arena, copy) catch {
@@ -216,4 +266,8 @@ fn test_snapshot_store_is_consistent() {
   defer close_store(&other)
   got := list_resources(arena, &other) catch []
   testing.expect(got.len == 1 && bytes.equal(got[0].address, "a"), "the snapshot holds the committed row (from the WAL too)")
+  none := LockOwner{}
+  testing.expect(!read_state_lock(arena, &other, &none), "the snapshot carries no lock row")
+  testing.expect(held_lock_token(&store).len > 0 && row_token(arena, &store).len > 0, "the store keeps its own lock")
+  release_lock(&store)
 }

@@ -165,9 +165,24 @@ command. On the first signal dam:
    `interrupted` field and the counts so far (an `apply` result has `stack`,
    `created`, `updated`, `destroyed`), exiting 130 (`SIGINT`) or 143 (`SIGTERM`).
 
-A second signal, or the grace running out, emits `run_interrupted` (`stage`
-`forced`) and stops at once, with `interrupted.forced` true: dam still pushes what
-finished and releases the lock, but the provider calls still running are abandoned.
+The exit code becomes 130 or 143 only when the signal cut the command short. A
+command that had already done all its work keeps its own code (1 for an apply whose
+last operation failed, 2 for changes, 3 for a policy denial), and its result still
+carries `interrupted`. `dam test` gives the cleanup of what its runs made
+`DAM_INTERRUPT_CLEANUP_GRACE` seconds (default 120) on top of the grace.
+
+A second signal, or the grace running out, stops at once (`run_interrupted` with
+`stage` `forced`, and `interrupted.forced` true). The guarantees then:
+
+- dam exits within **5 seconds**. It waits up to a second for a state write in
+  progress, then pushes what the state records and releases the lock with the time
+  that is left. A backend that does not answer in time keeps the lock until the next
+  run takes it over; the state pushed after the last finished wave is there.
+- the provider calls still running are abandoned, and an object one of them was
+  creating may exist without being in the state (`dam import` adopts it).
+- there is exactly one `run_end` event and one result: the command and the forced
+  stop never both write them.
+
 The next `plan` shows only what is left to do.
 
 Only `SIGKILL` (or a crash) leaves the lock behind. Each operation is committed to
@@ -176,11 +191,16 @@ little is lost; the next run takes the lock over (at once on the same machine, a
 its lease elsewhere): see [the lock](state.md#the-lock-who-holds-it-stale-locks-cancelling).
 `dam state force-unlock` is needed only for a lock an older dam release left.
 
-The SDKs cancel this way: on cancellation or timeout they send `SIGINT`, wait a
+A run that loses its lock stops the same way, with exit code 1. This happens when it
+was stopped or cut off for most of its lease and another run took the lock over. It
+starts nothing more and pushes nothing, so it never overwrites the newer state. Its
+error says where its own copy of the state is.
+
+**Whatever sends SIGKILL** should allow `DAM_INTERRUPT_GRACE` plus 5 seconds after
+the first signal. The SDKs do: on cancellation or timeout they send `SIGINT`, wait a
 grace period (10 seconds by default) for the clean result above, and only then send
-`SIGKILL`. Keep `DAM_INTERRUPT_GRACE` below the SDK's grace (or a runner's) so dam
-has time to push and unlock; the SDKs set it to their grace minus 2 seconds when it
-is not set.
+`SIGKILL`. Unless `DAM_INTERRUPT_GRACE` is set already, they set it to their grace
+minus 6 seconds (4 by default).
 
 ## The SDKs
 

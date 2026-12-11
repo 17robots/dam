@@ -101,9 +101,10 @@ rm -rf "$TMP/s3work/.dam"
 (cd "$TMP/s3work" && expect_ok '0 create, 0 update, 0 drift, 0 destroy, 2 unchanged' "$DAM" plan stack.dcf)
 # dam state pull | push
 (cd "$TMP/s3work" && expect_ok 'pulled s3://st/fixes/state.db to ' "$DAM" state pull stack.dcf --out "$TMP/pulled.db")
-expect_ok 'second' "$DAM" state list --state "$TMP/pulled.db"
 (cd "$TMP/s3work" && "$DAM" state pull stack.dcf --out -) >"$TMP/pulled-stdout.db"
+# Before anything opens it (opening a state file switches it to WAL mode).
 cmp -s "$TMP/pulled.db" "$TMP/pulled-stdout.db" || fail "state pull --out - differs from state pull --out FILE"
+expect_ok 'second' "$DAM" state list --state "$TMP/pulled.db"
 cp "$TMP/pulled.db" "$TMP/stale.db"
 "$DAM" state rm second --state "$TMP/pulled.db" >/dev/null
 # The pulled copy descends from the remote: pushed, and the lock is released.

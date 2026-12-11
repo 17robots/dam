@@ -10,6 +10,7 @@
 
 use "core/bytes"
 use "core/io"
+use atomic "core/sync/atomic"
 use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -264,7 +265,7 @@ fn api_write_event_locked(line: str) {
 pub fn api_emit(arena: *mem.Arena, kind: str, fields: str) {
   if !g_api.events { return }
   sync.lock(g_api.lock)
-  api_write_event_locked(api_event_line(arena, kind, fields))
+  if g_api.events { api_write_event_locked(api_event_line(arena, kind, fields)) }
   sync.unlock(g_api.lock)
 }
 
@@ -430,8 +431,25 @@ fn api_ok(exit_code: i32, changes: bool, payload_set: bool) bool {
   return exit_code == 0 || (exit_code == 2 && changes && payload_set)
 }
 
-// Ends the command: the `run_end` event and, in JSON mode, the result.
+// Who ends the command (api_claim_finish): the command itself, or the signal
+// watcher stopping it at once.
+pub const FinishByCommand: u32 = 1
+pub const FinishBySignal: u32 = 2
+g_api_finish_owner: atomic.AtomicU32
+g_api_finished: atomic.AtomicU32
+
+// Claims the command's end for `owner`: true when it is owner's (now or
+// already), false when the other one has it. The one that has it prints the
+// result and exits; the other must not.
+pub fn api_claim_finish(owner: u32) bool {
+  if atomic.compare_exchange_u32(&g_api_finish_owner, 0, owner, atomic.SeqCst) { return true }
+  return atomic.load_u32(&g_api_finish_owner, atomic.SeqCst) == owner
+}
+
+// Ends the command: the `run_end` event and, in JSON mode, the result. Only
+// the first call does anything; later events are dropped.
 pub fn api_finish(arena: *mem.Arena, exit_code: i32) {
+  if atomic.exchange_u32(&g_api_finished, 1, atomic.SeqCst) != 0 { return }
   if !g_api.on { return }
   ok := api_ok(exit_code, g_api.changes, g_api.payload_set)
   if g_api.stacks.items.len > 0 {
@@ -442,13 +460,17 @@ pub fn api_finish(arena: *mem.Arena, exit_code: i32) {
   if g_api.events {
     api_emit(arena, "run_end", strings.format(arena, ",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(arena, g_api.command), ok, exit_code, duration))
   }
+  sync.lock(g_api.lock)
   if g_api.json {
-    line := api_result_line(arena, exit_code, ok, duration)
-    sync.lock(g_api.lock)
-    console.println("{}", line)
-    sync.unlock(g_api.lock)
+    // Under the lock: other threads may still record diagnostics.
+    console.println("{}", api_result_line(arena, exit_code, ok, duration))
   }
-  if g_api.has_events_file { fs.close(&g_api.events_file) }
+  g_api.events = false
+  if g_api.has_events_file {
+    fs.close(&g_api.events_file)
+    g_api.has_events_file = false
+  }
+  sync.unlock(g_api.lock)
 }
 
 fn api_result_line(arena: *mem.Arena, exit_code: i32, ok: bool, duration: i64) str {

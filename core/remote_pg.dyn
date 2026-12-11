@@ -5,16 +5,15 @@ use "core/bytes"
 use "core/parse"
 use "heap/encoding/base64"
 use "heap/mem"
-use urlenc "heap/net/url"
 use "heap/strings"
 use pgdb "std/db/postgres"
 use "std/fs"
 use "std/net"
-use "std/net/dns"
 use "std/net/socket"
 use "std/process"
 use "std/time"
 use dcf "../deps/dcf"
+use kitpg "../deps/kit/pg"
 
 pub const DamStateLockId: i64 = 7357002
 
@@ -204,260 +203,43 @@ pub struct PgRemoteConn {
   stack_key: str,
   conn: net.Connection,
   client: pgdb.Client,
-  tls_sess: *PgTlsSession,
+  tls_sess: *kitpg.TlsSession,
   // The dam_state_locks row this run wrote ("" when it holds no lock), and
   // the fence of that lock (lease.dyn).
   token: str,
   fence: LockFence,
 }
 
-struct ParsedPgUrl {
-  user: str,
-  password: str,
-  host: str,
-  sni_host: str,
-  port: u16,
-  database: str,
-  sslmode: str,
-  ok: bool,
-  // Why ok is false, naming the part but never its text (it may be the password).
-  why: str,
-}
+type PgTlsVerify = kitpg.TlsVerify
 
-// One URL component with its %XX escapes decoded (RFC 3986, as libpq does; '+' stays
-// literal). A malformed escape, or %00 (the startup message is NUL-terminated), is false.
-fn pg_url_decode(arena: *mem.Arena, text: str, out: *str) bool {
-  decoded := urlenc.percent_decode(arena, text) catch { return false }
-  for b in decoded {
-    if b == 0 { return false }
-  }
-  out.* = decoded
-  return true
-}
-
-fn pg_url_error(why: str) ParsedPgUrl {
-  return ParsedPgUrl{ ok: false, why: why }
-}
-
-// The decoded value of query parameter key (the last one; found says whether there is
-// one). Every key and value is decoded, so a malformed escape anywhere in the query is
-// false, as in libpq.
-fn parse_pg_query_param(arena: *mem.Arena, query: str, key: str, out: *str, found: *bool) bool {
-  out.* = ""
-  found.* = false
-  pos: usize = 0
-  for pos < query.len {
-    amp := pos
-    for amp < query.len && query[amp] != '&' { amp += 1 }
-    pair := query[pos..amp]
-    eq := pair.len
-    for i in 0..pair.len {
-      if pair[i] == '=' {
-        eq = i
-        break
-      }
-    }
-    k: str = ""
-    v: str = ""
-    if !pg_url_decode(arena, pair[..eq], &k) { return false }
-    if eq < pair.len && !pg_url_decode(arena, pair[eq + 1..], &v) { return false }
-    if eq < pair.len && bytes.equal(k, key) {
-      out.* = v
-      found.* = true
-    }
-    pos = amp + 1
-  }
-  return true
-}
-
-// Splits a postgres:// URL. The user, password, database and query parameters are
-// percent-decoded, so a password holding '/', '?', '#' or '%' is written %2F, %3F, %23, %25.
-fn parse_dam_pg_url(arena: *mem.Arena, url: str) ParsedPgUrl {
-  rest: str = ""
-  if bytes.starts_with(url, "postgres://") {
-    rest = url[11..]
-  } else if bytes.starts_with(url, "postgresql://") {
-    rest = url[13..]
-  } else {
-    return pg_url_error("the scheme must be postgres:// or postgresql://")
-  }
-  q := rest.len
-  for i in 0..rest.len {
-    if rest[i] == '?' {
-      q = i
-      break
-    }
-  }
-  sslmode: str = ""
-  has_sslmode := false
-  if q + 1 < rest.len {
-    if !parse_pg_query_param(arena, rest[q + 1..], "sslmode", &sslmode, &has_sslmode) {
-      return pg_url_error("a malformed percent-escape in the query parameters (want %XX, two hex digits, not %00)")
-    }
-  }
-  if bytes.equal(sslmode, "allow") {
-    return pg_url_error("sslmode=allow is not supported (dam cannot retry with TLS); use disable, prefer, require, verify-ca or verify-full")
-  }
-  if !pg_sslmode_supported(sslmode) || (has_sslmode && sslmode.len == 0) {
-    return pg_url_error("sslmode must be disable, prefer, require, verify-ca or verify-full")
-  }
-  rest = rest[..q]
-  // The user info ends at the last '@' before the path, so a password may hold an '@'.
-  path_at := rest.len
-  for i in 0..rest.len {
-    if rest[i] == '/' {
-      path_at = i
-      break
-    }
-  }
-  at := rest.len
-  for i in 0..path_at {
-    if rest[i] == '@' { at = i }
-  }
-  user: str = "postgres"
-  pass: str = ""
-  host_part := rest
-  if at < rest.len {
-    ui := rest[..at]
-    host_part = rest[at + 1..]
-    c := ui.len
-    for i in 0..ui.len {
-      if ui[i] == ':' {
-        c = i
-        break
-      }
-    }
-    if !pg_url_decode(arena, ui[..c], &user) {
-      return pg_url_error("a malformed percent-escape in the user name (want %XX, two hex digits, not %00)")
-    }
-    if c + 1 <= ui.len && !pg_url_decode(arena, ui[c + 1..], &pass) {
-      return pg_url_error("a malformed percent-escape in the password (want %XX, two hex digits, not %00)")
-    }
-  }
-  slash := host_part.len
-  for i in 0..host_part.len {
-    if host_part[i] == '/' {
-      slash = i
-      break
-    }
-  }
-  auth := host_part[..slash]
-  db: str = "postgres"
-  if slash + 1 < host_part.len && !pg_url_decode(arena, host_part[slash + 1..], &db) {
-    return pg_url_error("a malformed percent-escape in the database name (want %XX, two hex digits, not %00)")
-  }
-  col := auth.len
-  for i in 0..auth.len {
-    if auth[i] == ':' {
-      col = i
-      break
-    }
-  }
-  sni_host := auth[..col]
-  host := sni_host
-  if host.len == 0 || bytes.equal(host, "localhost") { host = "127.0.0.1" }
-  if sni_host.len == 0 { sni_host = "localhost" }
-  port: u16 = 5432
-  if col + 1 < auth.len {
-    port = parse.value<u16>(auth[col + 1..]) catch { return pg_url_error("the port must be a number from 0 to 65535") }
-  }
-  return ParsedPgUrl{ user: user, password: pass, host: host, sni_host: sni_host, port: port, database: db, sslmode: sslmode, ok: true }
-}
-
-// The sslmode values dam honours, as libpq does; none means the default (see
-// pg_effective_sslmode). allow (plaintext, then TLS if the server insists) is not one of them.
-fn pg_sslmode_supported(sslmode: str) bool {
-  return sslmode.len == 0 || bytes.equal(sslmode, "disable") || pg_wants_tls(sslmode)
+fn parse_dam_pg_url(arena: *mem.Arena, url: str) kitpg.ParsedUrl {
+  return kitpg.parse_url(arena, url)
 }
 
 fn pg_wants_tls(sslmode: str) bool {
-  return bytes.equal(sslmode, "prefer") || bytes.equal(sslmode, "require") || bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "verify-full")
+  return kitpg.wants_tls(sslmode)
 }
 
-// The sslmode to connect with, as libpq picks it: the URL's, else PGSSLMODE (env_mode),
-// else prefer. Writes it to out and returns "", or returns why PGSSLMODE is refused.
 fn pg_effective_sslmode(url_mode: str, env_mode: str, out: *str) str {
-  out.* = url_mode
-  if url_mode.len > 0 { return "" }
-  if env_mode.len == 0 {
-    out.* = "prefer"
-    return ""
-  }
-  if bytes.equal(env_mode, "allow") {
-    return "PGSSLMODE=allow is not supported (dam cannot retry with TLS); use disable, prefer, require, verify-ca or verify-full"
-  }
-  if !pg_sslmode_supported(env_mode) {
-    return "PGSSLMODE must be disable, prefer, require, verify-ca or verify-full"
-  }
-  out.* = env_mode
-  return ""
+  return kitpg.effective_sslmode(url_mode, env_mode, out)
 }
 
-// The CA file for the certificate check, as libpq finds it: PGSSLROOTCERT (env_root:
-// a file, or "system") when it is set, else the default file (~/.postgresql/root.crt)
-// when it exists, else "".
 fn pg_root_cert(env_root: str, default_path: str, default_exists: bool) str {
-  if env_root.len > 0 { return env_root }
-  if default_path.len > 0 && default_exists { return default_path }
-  return ""
+  return kitpg.root_cert(env_root, default_path, default_exists)
 }
 
-// ~/.postgresql/root.crt, or "" without a HOME.
 fn pg_default_root_cert(arena: *mem.Arena, home: str) str {
-  if home.len == 0 { return "" }
-  return strings.format(arena, "{}/.postgresql/root.crt", home)
+  return kitpg.default_root_cert(arena, home)
 }
 
-// How the server's TLS certificate is checked.
-enum PgTlsVerify {
-  // Encrypt only: prefer, and require without a CA file.
-  None,
-  // The chain against the CA file alone, not the host name: verify-ca, and require
-  // with a CA file (as libpq does when a root certificate is present).
-  Chain,
-  // The chain (against the CA file, or the system roots) and the host name: verify-full.
-  ChainAndHost,
-}
-
-// The check for sslmode, given PGSSLROOTCERT (root_cert: a CA file, "system" or "").
-// Writes it to out and returns "", or returns why the combination is refused.
-fn pg_tls_verify_mode(sslmode: str, root_cert: str, out: *PgTlsVerify) str {
-  out.* = .None
-  ca_file := root_cert.len > 0 && !bytes.equal(root_cert, "system")
-  if bytes.equal(sslmode, "verify-full") {
-    out.* = .ChainAndHost
-    return ""
-  }
-  if bytes.equal(root_cert, "system") && (bytes.equal(sslmode, "verify-ca") || bytes.equal(sslmode, "require")) {
-    // Any publicly trusted certificate would pass without the host name check.
-    return "PGSSLROOTCERT=system needs sslmode=verify-full"
-  }
-  if bytes.equal(sslmode, "verify-ca") {
-    if !ca_file { return "sslmode=verify-ca needs a CA file to check the server certificate against: PGSSLROOTCERT, or ~/.postgresql/root.crt" }
-    out.* = .Chain
-    return ""
-  }
-  if bytes.equal(sslmode, "require") && ca_file { out.* = .Chain }
-  return ""
+fn pg_tls_verify_mode(sslmode: str, root_cert: str, out: *kitpg.TlsVerify) str {
+  return kitpg.tls_verify_mode(sslmode, root_cert, out)
 }
 
 // A TCP connection to the server, or false with the error printed.
-fn pg_dial(arena: *mem.Arena, parsed: *const ParsedPgUrl, out: *net.Connection) bool {
-  addr := strings.format(arena, "{}:{}", parsed.host, parsed.port)
-  sa := socket.parse_ipv4(addr) catch {
-    ips := dns.lookup_ipv4(arena, parsed.host, 5 * time.Second) catch {
-      errln("error: cannot resolve Postgres host '{}'", parsed.host)
-      return false
-    }
-    if ips.len == 0 {
-      errln("error: DNS lookup returned no IPv4 address for '{}'", parsed.host)
-      return false
-    }
-    ip := ips[0]
-    break socket.ipv4(ip.a, ip.b, ip.c, ip.d, parsed.port)
-  }
-  out.* = net.connect_tcp_ipv4(&sa) catch {
-    errln("error: cannot connect to Postgres at {}", addr)
+fn pg_dial(arena: *mem.Arena, parsed: *const kitpg.ParsedUrl, out: *net.Connection) bool {
+  out.* = kitpg.dial_tcp(arena, parsed) catch {
+    errln("error: cannot connect to Postgres at {}:{}", parsed.host, parsed.port)
     return false
   }
   return true
@@ -488,7 +270,7 @@ pub fn remote_pg_pull(
     errln("error: {}", mode_why)
     return false
   }
-  verify := PgTlsVerify.None
+  verify := kitpg.TlsVerify.None
   env_root := process.environment(arena, "PGSSLROOTCERT") catch empty_env
   default_root := pg_default_root_cert(arena, process.environment(arena, "HOME") catch empty_env)
   root_cert := pg_root_cert(env_root, default_root, default_root.len > 0 && fs.exists(default_root))
@@ -517,7 +299,7 @@ pub fn remote_pg_pull(
   out_conn.tls_sess = nil
   use_tls := pg_wants_tls(parsed.sslmode)
   if use_tls {
-    sess := pg_tls_connect(&out_conn.conn, parsed.sni_host, verify, root_cert) catch err {
+    sess := kitpg.tls_connect(&out_conn.conn, parsed.sni_host, verify, root_cert) catch err {
       net.connection_close(&out_conn.conn)
       if bytes.equal(parsed.sslmode, "prefer") {
         // As libpq: TLS if it works, else a new plaintext connection.
@@ -537,13 +319,13 @@ pub fn remote_pg_pull(
     out_conn.tls_sess = sess
   }
   if use_tls {
-    out_conn.client = pgdb.client(pg_tls_reader(out_conn.tls_sess), pg_tls_writer(out_conn.tls_sess))
+    out_conn.client = pgdb.client(kitpg.tls_reader(out_conn.tls_sess), kitpg.tls_writer(out_conn.tls_sess))
   } else {
     out_conn.client = pgdb.client(net.connection_reader(&out_conn.conn), net.connection_writer(&out_conn.conn))
   }
   pgdb.startup(&out_conn.client, arena, parsed.user, parsed.database, parsed.password) catch {
     if out_conn.tls_sess != nil {
-      pg_tls_close(out_conn.tls_sess)
+      kitpg.tls_close(out_conn.tls_sess)
       out_conn.tls_sess = nil
     }
     net.connection_close(&out_conn.conn)
@@ -710,7 +492,7 @@ fn pg_session_ended(msg: str) bool {
 fn pg_drop(rconn: *PgRemoteConn) {
   if !rconn.connected { return }
   if rconn.tls_sess != nil {
-    pg_tls_close(rconn.tls_sess)
+    kitpg.tls_close(rconn.tls_sess)
     rconn.tls_sess = nil
   }
   net.connection_close(&rconn.conn)

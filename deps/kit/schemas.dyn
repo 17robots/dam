@@ -1,0 +1,210 @@
+// `<tool> schemas`: install embedded DCF schemas and register the `$<tool>` prefix for `dcf lsp`.
+//
+// Shared by dam, desk, draw, door and deck through `dyn get` (`use kit "../deps/kit"`).
+// Handles `--help`/`-h` without side effects, rejects unknown `-flags` (so `--help` can never
+// be mistaken for a target directory), writes nested schema files and `.version`, and updates
+// `$XDG_CONFIG_HOME/dcf/prefixes.dcf` (or `$HOME/.config/dcf/prefixes.dcf`) in pure Dyn.
+
+use "core/bytes"
+use "core/io"
+use "heap/mem"
+use fspath "heap/path"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+
+pub struct SchemaFile {
+  rel_path: str,
+  content: []const u8,
+}
+
+fn schema_env(arena: *mem.Arena, name: str) str {
+  empty: []u8
+  return process.environment(arena, name) catch empty
+}
+
+/// Default directory where a tool installs its schemas (`$HOME/.<tool>/schemas`).
+pub fn default_schemas_dir(arena: *mem.Arena, tool: str) str {
+  home := schema_env(arena, "HOME")
+  if home.len > 0 { return strings.format(arena, "{}/.{}/schemas", home, tool) }
+  return strings.format(arena, ".{}/schemas", tool)
+}
+
+fn dcf_escape_string(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{ arena: arena }
+  for c in s {
+    if c == '\\' {
+      strings.push(&b, "\\\\")
+    } else if c == '"' {
+      strings.push(&b, "\\\"")
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
+  return strings.bytes(&b)
+}
+
+// Reads `<prefix> = "<value>"` lines from prefixes.dcf and upserts `prefix_name = "<schema_dir>"`.
+fn upsert_prefix_content(arena: *mem.Arena, existing: []const u8, prefix_name: str, schema_dir: str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "// Schema prefixes for dcf check & dcf lsp (usage: //@schema $<name>/<schema>)\n")
+  wrote := false
+  if existing.len > 0 {
+    lines := bytes.splitter(existing, "\n")
+    for bytes.next(&lines) {
+      raw_line := bytes.trim(lines.item)
+      if raw_line.len == 0 || bytes.starts_with(raw_line, "//") || bytes.starts_with(raw_line, "#") {
+        continue
+      }
+      eq := bytes.find_byte(raw_line, '=') catch { continue }
+      k := bytes.trim(raw_line[..eq])
+      if k.len == 0 { continue }
+      if bytes.equal(k, prefix_name) {
+        if !wrote {
+          strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, dcf_escape_string(arena, schema_dir)))
+          wrote = true
+        }
+      } else {
+        strings.push(&b, raw_line)
+        strings.push_byte(&b, '\n')
+      }
+    }
+  }
+  if !wrote {
+    strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, dcf_escape_string(arena, schema_dir)))
+  }
+  return strings.bytes(&b)
+}
+
+/// Registers `$<prefix_name>` -> `schema_dir` in `$XDG_CONFIG_HOME/dcf/prefixes.dcf`
+/// (or `$HOME/.config/dcf/prefixes.dcf`). Returns true when the file was written.
+pub fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) bool {
+  xdg := schema_env(arena, "XDG_CONFIG_HOME")
+  reg_dir: str = ""
+  if xdg.len > 0 {
+    reg_dir = strings.format(arena, "{}/dcf", xdg)
+  } else {
+    home := schema_env(arena, "HOME")
+    if home.len == 0 { return false }
+    reg_dir = strings.format(arena, "{}/.config/dcf", home)
+  }
+  return register_dcf_prefix_in(arena, reg_dir, prefix_name, schema_dir)
+}
+
+/// Registers `$<prefix_name>` in `<reg_dir>/prefixes.dcf` (exposed for testing).
+pub fn register_dcf_prefix_in(arena: *mem.Arena, reg_dir: str, prefix_name: str, schema_dir: str) bool {
+  fs.make_directory_all(reg_dir) catch { return false }
+  reg := strings.format(arena, "{}/prefixes.dcf", reg_dir)
+  empty: []u8
+  existing := fs.read_all(arena, reg, 256 * mem.KiB) catch empty
+  updated := upsert_prefix_content(arena, existing, prefix_name, schema_dir)
+  fs.write_all(reg, updated) catch { return false }
+  return true
+}
+
+/// Writes `files` into `dir` plus `.version` without touching global `prefixes.dcf`.
+pub fn write_schema_files(
+  arena: *mem.Arena,
+  dir: str,
+  version: str,
+  files: []const SchemaFile,
+) !io.IoErr {
+  try fs.make_directory_all(dir)
+  for f in files {
+    target := fspath.join(arena, dir, f.rel_path)
+    parent := fspath.dirname(target)
+    if parent.len > 0 && !bytes.equal(parent, ".") {
+      try fs.make_directory_all(parent)
+    }
+    try fs.write_all(target, f.content)
+  }
+  if version.len > 0 {
+    try fs.write_all(fspath.join(arena, dir, ".version"), version)
+  }
+}
+
+/// Writes `files` into `dir_override` (or `default_schemas_dir`) plus `.version`, and registers
+/// the `$<tool>` prefix for `dcf lsp`. Returns the directory schemas were written into.
+pub fn install_schemas(
+  arena: *mem.Arena,
+  tool: str,
+  version: str,
+  files: []const SchemaFile,
+  dir_override: str,
+) str!io.IoErr {
+  dir := dir_override
+  if dir.len == 0 { dir = default_schemas_dir(arena, tool) }
+  try write_schema_files(arena, dir, version, files)
+  _ = register_dcf_prefix(arena, tool, dir)
+  return dir
+}
+
+/// Installs schemas on first run or after a version bump (or if any declared schema file is
+/// missing on disk). Silent on failure so startup never aborts on a read-only HOME.
+pub fn ensure_schemas(arena: *mem.Arena, tool: str, version: str, files: []const SchemaFile) {
+  dir := default_schemas_dir(arena, tool)
+  stamp := fspath.join(arena, dir, ".version")
+  empty: []u8
+  cur := fs.read_all(arena, stamp, 64) catch empty
+  if version.len > 0 && bytes.equal(cur, version) {
+    all_present := true
+    for f in files {
+      if !fs.exists(fspath.join(arena, dir, f.rel_path)) {
+        all_present = false
+        break
+      }
+    }
+    if all_present { return }
+  }
+  _ = install_schemas(arena, tool, version, files, dir) catch ""
+}
+
+fn print_schemas_usage(tool: str, default_schema: str) {
+  console.println("usage: {} schemas [DIR]", tool)
+  console.println("  Writes embedded DCF schemas under $HOME/.{}/schemas (or DIR) and registers ${} for dcf lsp.", tool, tool)
+  console.println("  Then start files with: //@schema ${}/{}", tool, default_schema)
+}
+
+/// Complete `<tool> schemas` subcommand. Safe with `--help`/`-h` and rejects unknown flags.
+pub fn run_schemas_cmd(
+  arena: *mem.Arena,
+  tool: str,
+  version: str,
+  default_schema: str,
+  summary: str,
+  files: []const SchemaFile,
+  args: [][]const u8,
+) i32 {
+  dir_override: str = ""
+  for a in args {
+    if bytes.equal(a, "--help") || bytes.equal(a, "-h") || bytes.equal(a, "help") {
+      print_schemas_usage(tool, default_schema)
+      return 0
+    }
+    if bytes.starts_with(a, "-") {
+      console.eprintln("{}: unknown flag '{}' for schemas", tool, a)
+      print_schemas_usage(tool, default_schema)
+      return 2
+    }
+    if bytes.equal(a, "install") && dir_override.len == 0 { continue }
+    if dir_override.len > 0 {
+      console.eprintln("{}: unexpected argument '{}'", tool, a)
+      print_schemas_usage(tool, default_schema)
+      return 2
+    }
+    dir_override = a
+  }
+
+  dir := install_schemas(arena, tool, version, files, dir_override) catch {
+    console.eprintln("{}: failed to install schemas", tool)
+    return 1
+  }
+  if summary.len > 0 {
+    console.println("installed DCF schemas for dcf lsp -> ${}/{} ({}) [{}]", tool, default_schema, summary, dir)
+  } else {
+    console.println("installed DCF schemas for dcf lsp -> ${}/{} [{}]", tool, default_schema, dir)
+  }
+  console.println("add at top of file: //@schema ${}/{}", tool, default_schema)
+  return 0
+}

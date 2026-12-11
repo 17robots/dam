@@ -1,0 +1,217 @@
+// Shared static site builder entry point for 17robots documentation sites.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/path"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+
+const MaxPageBytes: usize = 4 << 20
+const SiteJsSrc: []const u8 = #load("assets/site.js")
+const SplitCssParts: [5][]const u8 = ["theme.css", "layout.css", "content.css", "home.css", "media.css"]
+
+fn make_dirs(scratch: *mem.Arena, base: []const u8, rel: []const u8) !io.IoErr {
+  dir := path.dirname(rel)
+  if dir.len == 0 || bytes.equal(dir, ".") { return }
+  current := base
+  parts := bytes.splitter(dir, "/")
+  for bytes.next(&parts) {
+    part := parts.item
+    if part.len == 0 { continue }
+    current = path.join(scratch, current, part)
+    try fs.make_directory(current)
+  }
+}
+
+fn first_line(text: []const u8) []const u8 {
+  line := bytes.trim(text[..(bytes.find_byte(text, '\n') catch text.len)])
+  if bytes.starts_with(line, "# ") { line = line[2..] }
+  return line
+}
+
+fn load_version(keep: *mem.Arena, scratch: *mem.Arena, root: []const u8, fallback: []const u8) []const u8 {
+  mark := mem.arena_mark(scratch)
+  defer mem.arena_rewind(scratch, mark)
+  text := fs.read_all(scratch, path.join(scratch, root, "core/VERSION"), MaxPageBytes) catch {
+    return fallback
+  }
+  ver := bytes.trim(text)
+  if ver.len > 0 && ver[0] == 'v' { ver = ver[1..] }
+  if ver.len == 0 { return fallback }
+  return strings.clone(keep, ver)
+}
+
+fn read_pages(keep: *mem.Arena, scratch: *mem.Arena, cfg: *const Config, root: []const u8) []Page!io.IoErr {
+  pages := array.make_borrowing<Page>(keep)
+  listing := try fs.read_all(keep, path.join(keep, root, "site/nav.txt"), MaxPageBytes)
+  group: []const u8 = ""
+  lines := bytes.splitter(listing, "\n")
+  for bytes.next(&lines) {
+    line := lines.item
+    if bytes.trim(line).len == 0 || bytes.starts_with(line, "//") { continue }
+    if line[0] != ' ' {
+      group = bytes.trim(line)
+      continue
+    }
+    entry := bytes.trim(line)
+    gap := bytes.find(entry, "  ") catch entry.len
+    source := entry[..gap]
+    label := bytes.trim(entry[gap..])
+
+    mark := mem.arena_mark(scratch)
+    text := try fs.read_all(scratch, path.join(scratch, root, source), MaxPageBytes)
+    title := strings.clone(keep, first_line(text))
+    mem.arena_rewind(scratch, mark)
+
+    if label.len == 0 { label = title }
+    array.push(&pages, Page{
+      source: source,
+      output: output_path(keep, cfg, source),
+      section: page_section(cfg, group),
+      group: group,
+      label: label,
+      title: title,
+    })
+  }
+  return pages.items
+}
+
+fn build_page(site: *Site, keep: *mem.Arena, scratch: *mem.Arena, index: usize) !io.IoErr {
+  mark := mem.arena_mark(scratch)
+  defer mem.arena_rewind(scratch, mark)
+  page := site.pages[index]
+  source := try fs.read_all(scratch, path.join(scratch, site.root, page.source), MaxPageBytes)
+  r := Render{
+    site: site,
+    page: index,
+    keep: keep,
+    scratch: scratch,
+    headings: array.make_borrowing<Heading>(scratch),
+    ids: array.make_in<[]const u8>(scratch),
+  }
+  add_entry(&r, "", page.title)
+  body := out(scratch)
+  markdown(&r, &body, source)
+  html := out(scratch)
+  page_frame(&r, &html, written(&body))
+  try make_dirs(scratch, site.output, page.output)
+  try fs.write_all(path.join(scratch, site.output, page.output), written(&html))
+}
+
+fn build_search(site: *Site, scratch: *mem.Arena) !io.IoErr {
+  mark := mem.arena_mark(scratch)
+  defer mem.arena_rewind(scratch, mark)
+  o := out(scratch)
+  raw(&o, "{\"pages\":[")
+  for index in 0..site.pages.len {
+    page := site.pages[index]
+    if index != 0 { raw(&o, ",\n") }
+    raw(&o, "[")
+    json_string(&o, page.label)
+    raw(&o, ",")
+    json_string(&o, page.output)
+    raw(&o, ",")
+    json_string(&o, page.group)
+    raw(&o, "]")
+  }
+  raw(&o, "],\n\"entries\":[")
+  for index in 0..site.entries.items.len {
+    entry := site.entries.items[index]
+    if index != 0 { raw(&o, ",\n") }
+    raw(&o, "[")
+    number(&o, entry.page)
+    raw(&o, ",")
+    json_string(&o, entry.anchor)
+    raw(&o, ",")
+    json_string(&o, entry.title)
+    raw(&o, ",")
+    json_string(&o, entry.excerpt)
+    raw(&o, "]")
+  }
+  raw(&o, "]}\n")
+  try fs.write_all(path.join(scratch, site.output, "search.json"), written(&o))
+}
+
+fn copy_assets(site: *const Site, scratch: *mem.Arena) !io.IoErr {
+  mark := mem.arena_mark(scratch)
+  defer mem.arena_rewind(scratch, mark)
+  buffer := mem.push_bytes(scratch, 64 * mem.KiB)
+  assets_dir := path.join(scratch, site.root, "site/assets")
+
+  // site.js is embedded in kit/site (override if the repo keeps a custom one).
+  custom_js := path.join(scratch, assets_dir, "site.js")
+  if fs.exists(custom_js) {
+    _ = try fs.copy_file(custom_js, path.join(scratch, site.output, "site.js"), buffer)
+  } else {
+    try fs.write_all(path.join(scratch, site.output, "site.js"), SiteJsSrc)
+  }
+
+  // favicon.svg
+  _ = try fs.copy_file(path.join(scratch, assets_dir, "favicon.svg"), path.join(scratch, site.output, "favicon.svg"), buffer)
+
+  // site.css: single file, or concatenated split css/ parts (as used by desk).
+  single_css := path.join(scratch, assets_dir, "site.css")
+  if fs.exists(single_css) {
+    _ = try fs.copy_file(single_css, path.join(scratch, site.output, "site.css"), buffer)
+  } else {
+    css_dir := path.join(scratch, assets_dir, "css")
+    merged := strings.Builder{ arena: scratch }
+    for part in SplitCssParts {
+      chunk := try fs.read_all(scratch, path.join(scratch, css_dir, part), MaxPageBytes)
+      strings.push(&merged, chunk)
+      strings.push_byte(&merged, '\n')
+    }
+    try fs.write_all(path.join(scratch, site.output, "site.css"), strings.bytes(&merged))
+  }
+}
+
+fn report(tool: []const u8, where: []const u8, err: io.IoErr) i32 {
+  console.eprintln("{}-site: {}: {}", tool, where, err)
+  return 1
+}
+
+/// Runs the full documentation site build (`<tool>-site ROOT OUTPUT`).
+pub fn run(cfg: *const Config, render_home: fn(*Out, *const Site)) i32 {
+  program := process.start()
+  if program.args.len != 3 {
+    console.eprintln("usage: {}-site ROOT OUTPUT", cfg.tool)
+    return 2
+  }
+  root := program.args[1]
+  output := program.args[2]
+  keep := program.arena
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+
+  version := load_version(keep, scratch, root, cfg.default_version)
+  pages := read_pages(keep, scratch, cfg, root) catch err { return report(cfg.tool, "site/nav.txt", err) }
+  site := Site{
+    cfg: cfg,
+    root: root,
+    output: output,
+    version: version,
+    pages: pages,
+    entries: array.make_borrowing<Entry>(keep),
+  }
+  fs.make_directory(output) catch err { return report(cfg.tool, output, err) }
+  docs_dir := path.join(keep, output, "docs")
+  fs.make_directory(docs_dir) catch err { return report(cfg.tool, docs_dir, err) }
+  for index in 0..pages.len {
+    build_page(&site, keep, scratch, index) catch err { return report(cfg.tool, pages[index].source, err) }
+  }
+  mark := mem.arena_mark(scratch)
+  html := out(scratch)
+  render_home(&html, &site)
+  fs.write_all(path.join(scratch, output, "index.html"), written(&html)) catch err {
+    return report(cfg.tool, "index.html", err)
+  }
+  mem.arena_rewind(scratch, mark)
+  build_search(&site, scratch) catch err { return report(cfg.tool, "search.json", err) }
+  copy_assets(&site, scratch) catch err { return report(cfg.tool, "site/assets", err) }
+  console.println("{} v{}: {} pages, {} search entries -> {}", cfg.brand, version, pages.len + 1, site.entries.items.len, output)
+  return 0
+}

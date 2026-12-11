@@ -36,29 +36,36 @@ test('timeoutMs ends a hanging plan, and dam is gone', { skip: skipNoDam }, asyn
   const stack = await hangingStack(t);
   const events = [];
   const started = Date.now();
-  const err = await stack.plan({ timeoutMs: 1000, onEvent: (ev) => events.push(ev) })
+  // graceMs 3000 gives dam DAM_INTERRUPT_GRACE=1: it waits 1 s for the hanging read,
+  // then stops and prints its result.
+  const err = await stack.plan({ timeoutMs: 1000, graceMs: 3000, onEvent: (ev) => events.push(ev) })
     .then(() => assert.fail('the plan finished'), (e) => e);
   const took = Date.now() - started;
   assert.ok(err instanceof DamTimeoutError, `${err}`);
   assert.ok(err instanceof DamCancelledError);
   assert.ok(err instanceof DamError);
   assert.equal(err.reason, 'timeout');
-  assert.equal(err.signal, 'SIGINT');
+  assert.equal(err.signal, null);
+  assert.equal(err.exitCode, 130);
+  assert.equal(err.result?.interrupted?.signal, 'SIGINT');
   assert.equal(err.command, 'plan');
   assert.equal(typeof err.stderr, 'string');
   assert.ok(took >= 900 && took < 5000, `took ${took} ms`);
   assert.equal(events[0]?.type, 'run_start', 'events arrive while dam runs');
+  assert.ok(events.some((ev) => ev.type === 'run_interrupted'), 'events after the cancel arrive');
   assert.equal(alive(err.pid), false, 'the dam process is gone');
 });
 
 test('an AbortSignal cancels a hanging plan', { skip: skipNoDam }, async (t) => {
   const stack = await hangingStack(t);
+  stack.env.DAM_INTERRUPT_GRACE = '0'; // the caller's setting wins: dam stops at once
   const ac = new AbortController();
   const p = stack.plan({ signal: ac.signal, onEvent: (ev) => { if (ev.type === 'run_start') setTimeout(() => ac.abort(), 200); } });
   const err = await p.then(() => assert.fail('the plan finished'), (e) => e);
   assert.ok(err instanceof DamCancelledError);
   assert.ok(!(err instanceof DamTimeoutError));
   assert.equal(err.reason, 'abort');
+  assert.equal(err.result?.interrupted?.signal, 'SIGINT');
   assert.equal(alive(err.pid), false);
 });
 
@@ -71,6 +78,7 @@ test('an aborted signal never starts dam', async () => {
 
 test('DamRun.cancel stops a streamed plan', { skip: skipNoDam }, async (t) => {
   const stack = await hangingStack(t);
+  stack.env.DAM_INTERRUPT_GRACE = '0';
   const r = stack.stream('plan');
   const types = [];
   await assert.rejects(async () => {
@@ -79,7 +87,8 @@ test('DamRun.cancel stops a streamed plan', { skip: skipNoDam }, async (t) => {
       if (ev.type === 'run_start') r.cancel();
     }
   }, DamCancelledError);
-  assert.deepEqual(types, ['run_start']);
+  assert.equal(types[0], 'run_start');
+  assert.ok(types.includes('run_interrupted'), `${types}`);
   await assert.rejects(r.result, DamCancelledError);
 });
 
@@ -95,6 +104,52 @@ exec sleep 30`);
   assert.equal(err.signal, 'SIGKILL');
   assert.ok(Date.now() - started < 5000);
   assert.equal(alive(err.pid), false);
+});
+
+test('a dam that stops cleanly on SIGINT: the error carries its result', async (t) => {
+  const dir = tmpdir(t);
+  const bin = fakeDam(dir, 'clean', `sleep 30 </dev/null >/dev/null 2>&1 &
+pid=$!
+trap 'kill $pid
+echo "{\\"schema\\":\\"dam.event/v1\\",\\"seq\\":2,\\"type\\":\\"run_interrupted\\",\\"signal\\":\\"SIGINT\\",\\"stage\\":\\"stopping\\",\\"grace_ms\\":$((DAM_INTERRUPT_GRACE * 1000))}"
+echo "{\\"schema\\":\\"dam.result/v1\\",\\"command\\":\\"apply\\",\\"ok\\":false,\\"exit_code\\":130,\\"dam_version\\":\\"x\\",\\"duration_ms\\":1,\\"diagnostics\\":[],\\"stack\\":\\"s\\",\\"created\\":1,\\"updated\\":0,\\"destroyed\\":0,\\"interrupted\\":{\\"signal\\":\\"SIGINT\\",\\"forced\\":false}}"
+exit 130' INT
+echo '{"schema":"dam.event/v1","seq":1,"type":"run_start"}'
+wait`);
+  const stack = new Stack({ file: 's.dcf', dir, damBin: bin });
+  const events = [];
+  const err = await stack.apply({ timeoutMs: 300, onEvent: (ev) => events.push(ev) })
+    .then(() => assert.fail('finished'), (e) => e);
+  assert.ok(err instanceof DamTimeoutError, `${err}`);
+  assert.equal(err.exitCode, 130);
+  assert.equal(err.signal, null);
+  assert.equal(err.result.created, 1);
+  assert.deepEqual(err.result.interrupted, { signal: 'SIGINT', forced: false });
+  assert.deepEqual(events.map((ev) => ev.type), ['run_start', 'run_interrupted']);
+  assert.equal(events[1].grace_ms, 8000, 'DAM_INTERRUPT_GRACE is the grace less 2 s');
+});
+
+test('DAM_INTERRUPT_GRACE: the grace less 2 s, unless it is set', async (t) => {
+  const dir = tmpdir(t);
+  const bin = fakeDam(dir, 'grace', `printf '{"schema":"dam.result/v1","command":"state list","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[],"resources":[],"g":"%s"}\\n' "$DAM_INTERRUPT_GRACE"`);
+  const g = async (stackOpts, callOpts = {}) =>
+    (await new Stack({ dir, damBin: bin, ...stackOpts }).stateList(callOpts)).g;
+  const saved = process.env.DAM_INTERRUPT_GRACE;
+  delete process.env.DAM_INTERRUPT_GRACE;
+  try {
+    assert.equal(await g({}), '8');
+    assert.equal(await g({ graceMs: 30_000 }), '28');
+    assert.equal(await g({ graceMs: 300 }), '0');
+    assert.equal(await g({ graceMs: 30_000 }, { graceMs: 5_500 }), '3');
+    assert.equal(await g({ env: { DAM_INTERRUPT_GRACE: '5' } }), '5');
+    process.env.DAM_INTERRUPT_GRACE = '4';
+    assert.equal(await g({}), '4');
+    assert.equal((await run(['state', 'list'], { damBin: bin, cwd: dir })).g, '4');
+    delete process.env.DAM_INTERRUPT_GRACE;
+    assert.equal((await run(['state', 'list'], { damBin: bin, cwd: dir, graceMs: 4_000 })).g, '2');
+  } finally {
+    if (saved === undefined) delete process.env.DAM_INTERRUPT_GRACE; else process.env.DAM_INTERRUPT_GRACE = saved;
+  }
 });
 
 test('an unknown result schema is a DamProtocolError', async (t) => {

@@ -49,7 +49,7 @@ printing the events (`DAM_BIN=../../build/dam python3 examples/local_file.py`).
 | `vars` | Inputs, JSON-able values (lists, ints, objects ...), passed as `--vars-json`. |
 | `env` | Added to this process's environment for dam. |
 | `state` | `--state PATH`, on every command that takes it. |
-| `grace_period` | Seconds between SIGINT and SIGKILL on cancel or timeout. |
+| `grace_period` | Seconds between SIGINT and SIGKILL on cancel or timeout (see [Cancelling](#cancelling-and-timeouts)). |
 
 | Method | dam command | Returns |
 | --- | --- | --- |
@@ -85,8 +85,8 @@ Callbacks run on the calling thread. An exception raised by a callback stops dam
 
 Every result has the envelope `schema`, `command`, `ok`, `exit_code`,
 `dam_version`, `duration_ms`, `diagnostics` (`Diagnostic(severity, message,
-address)`), `policy` (the report, when run with `policy=`), and `raw`, the object
-dam printed: fields the SDK does not model are in `result.raw` / `result.get(name)`.
+address)`), `policy` (the report, when run with `policy=`), `interrupted` (set when a
+signal stopped dam), and `raw`, the object dam printed: fields the SDK does not model are in `result.raw` / `result.get(name)`.
 Planned resources are `PlannedResource(address, kind, action, summary,
 unknown_values, sensitive, diffs)`.
 
@@ -100,7 +100,7 @@ for the known types, a subclass with typed fields: `RunStart`, `RunEnd`,
 `ResourcePlanned`, `ResourceOpStart`, `ResourceOpProgress`, `ResourceOpEnd`,
 `DiagnosticEvent`, `CheckWarning`, `Summary` (`phase`, `counts`),
 `PolicyResultEvent`, `CostResultEvent` (`report`), `OutputsEvent`,
-`TestResultEvent`. Event types the SDK does not know arrive as a plain `Event`.
+`TestResultEvent`, `RunInterrupted` (`signal`, `stage`, `grace_ms`). Event types the SDK does not know arrive as a plain `Event`.
 (`ResourceOpProgress` and `ResourceOpEnd` subclass `ResourceOpStart`: test
 `ev.type` to tell them apart.)
 
@@ -122,7 +122,7 @@ If the call fails, the iteration raises its error after the last event. Leaving 
 | --- | --- |
 | `DamError` | The result says `ok: false` (except the returned reports above), or dam printed no result (it crashed or was killed). Carries `command`, `argv`, `exit_code` (negative: the signal that ended dam), `result` (or None), `diagnostics`, `stderr` (the last 64 KiB) and `pid`. |
 | `PolicyDeniedError(DamError)` | `plan`/`apply`/`destroy` with `policy=` and a rule denied (exit code 3); the report is `e.result.policy`. |
-| `DamCancelledError(DamError)` | `cancel` was set. |
+| `DamCancelledError(DamError)` | `cancel` was set; `result` is dam's interrupted result (None if it was killed). |
 | `DamTimeoutError(DamCancelledError)` | `timeout` ran out. |
 | `DamVersionError(DamError)` | dam answered with a schema the SDK does not speak (`dam.result/v2`): the dam is newer than the SDK. |
 | `ValueError` | A call the SDK refuses before running dam (a stack command without a stack file, inputs with a saved plan). |
@@ -130,12 +130,16 @@ If the call fails, the iteration raises its error after the last event. Leaving 
 
 ## Cancelling and timeouts
 
-On cancel or timeout the SDK sends dam `SIGINT`, waits `grace_period` seconds
-(default 10), then `SIGKILL`s it, and raises `DamCancelledError` /
-`DamTimeoutError` with the stderr tail. dam has no SIGINT handler, so it stops at
-once: an operation in flight is cut off, and the state records what finished before
-(see [Cancelling](../../docs/automation.md#cancelling)). If dam had already printed
-its result when the cancel arrived, that result is returned (or raised) as usual.
+On cancel or timeout the SDK sends dam `SIGINT`. dam starts nothing new, lets the
+operations in flight finish, records them, releases the state lock and prints its
+result: exit code 130, `ok` False and `interrupted` (`Interrupted(signal, forced)`).
+The SDK raises `DamCancelledError` / `DamTimeoutError` carrying that result and the
+stderr tail. If dam is still running after `grace_period` seconds (default 10), it
+gets `SIGKILL` and `result` is None. Unless the environment sets
+`DAM_INTERRUPT_GRACE` (dam's own wait for the operations in flight), the SDK sets it
+to `grace_period` less 2 seconds, so dam has time to unlock (see
+[Cancelling](../../docs/automation.md#cancelling)). If dam had already printed an
+`ok` result when the cancel arrived, that result is returned.
 
 ## Compatibility
 

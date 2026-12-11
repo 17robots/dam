@@ -24,12 +24,23 @@ type Result struct {
 	Diagnostics []Diagnostic `json:"diagnostics"`
 	// Policy is the policy report when the command ran with --policy.
 	Policy *PolicyReport `json:"policy,omitempty"`
+	// Interrupted is set when SIGINT or SIGTERM stopped the command (exit
+	// code 130 or 143).
+	Interrupted *Interrupted `json:"interrupted,omitempty"`
 
 	// Raw is the whole result line, for fields this SDK does not model.
 	Raw json.RawMessage `json:"-"`
 }
 
 func (r *Result) base() *Result { return r }
+
+// Interrupted says which signal stopped dam. Forced: a second signal, or the
+// end of dam's grace, stopped it at once instead of after the operations in
+// flight finished.
+type Interrupted struct {
+	Signal string `json:"signal"` // "SIGINT" or "SIGTERM"
+	Forced bool   `json:"forced"`
+}
 
 // Lookup decodes the top-level field name of the raw result into v. It
 // reports whether the field was present.
@@ -326,6 +337,7 @@ const (
 	EventOutputs            = "outputs"
 	EventTestResult         = "test_result"
 	EventRunEnd             = "run_end"
+	EventRunInterrupted     = "run_interrupted"
 )
 
 // Event is one dam.event/v1 line. The base fields are always set; the others
@@ -354,7 +366,8 @@ type Event struct {
 	Diffs         []string `json:"diffs,omitempty"`
 	Op            string   `json:"op,omitempty"`
 	ProviderID    string   `json:"provider_id,omitempty"`
-	Phase         string   `json:"phase,omitempty"`
+	// summary: plan, drift, apply, applied, refresh, destroy or interrupted.
+	Phase string `json:"phase,omitempty"`
 
 	// resource_op_end, run_end, test_result
 	OK         bool   `json:"ok,omitempty"`
@@ -375,6 +388,12 @@ type Event struct {
 	File     string   `json:"file,omitempty"`
 	Run      string   `json:"run,omitempty"`
 	Failures []string `json:"failures,omitempty"`
+
+	// run_interrupted: Signal is "SIGINT" or "SIGTERM"; Stage is "stopping"
+	// (the operations in flight get GraceMS to finish) or "forced".
+	Signal  string `json:"signal,omitempty"`
+	Stage   string `json:"stage,omitempty"`
+	GraceMS int64  `json:"grace_ms,omitempty"`
 
 	Raw json.RawMessage `json:"-"`
 }

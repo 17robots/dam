@@ -98,14 +98,15 @@ Results are the objects dam printed, with dam's field names (`has_changes`,
 `exit_code`, `run_id`, ...), so fields a newer dam adds are there too; `index.d.ts`
 types the ones [the contract](../../docs/automation.md) lists. Each result and event
 also has a non-enumerable `raw` (the same object). Every result has `ok`,
-`exit_code`, `dam_version`, `duration_ms` and `diagnostics`.
+`exit_code`, `dam_version`, `duration_ms` and `diagnostics`, and `interrupted` when a
+signal stopped dam.
 
 ## Events
 
 Each event has `schema`, `seq` (1, 2, 3, ...), `time`, `elapsed_ms` and `type`
 (`run_start`, `resource_planned`, `summary`, `resource_op_start`, `resource_op_end`,
-`diagnostic`, `policy_result`, `cost_result`, `outputs`, `test_result`, `run_end`,
-...). Unknown types and fields are passed on as they are. `isEvent(ev, type)` narrows
+`diagnostic`, `policy_result`, `cost_result`, `outputs`, `test_result`,
+`run_interrupted`, `run_end`, ...). Unknown types and fields are passed on as they are. `isEvent(ev, type)` narrows
 an event to its typed form.
 
 With a callback:
@@ -149,7 +150,8 @@ try {
 crash). Its subclasses:
 
 - `DamCancelledError` (`reason: 'abort'`): the `signal` fired or `run.cancel()` was
-  called; `DamTimeoutError` (`reason: 'timeout'`), a subclass, for `timeoutMs`.
+  called; `DamTimeoutError` (`reason: 'timeout'`), a subclass, for `timeoutMs`. Its
+  `result` is dam's interrupted result (see Cancellation).
 - `DamProtocolError`: dam printed a schema this SDK does not speak (say
   `dam.result/v2`): the dam is newer than the SDK.
 
@@ -158,10 +160,14 @@ Argument mistakes (no stack file, `policyCheck` without a policy, `apply` with b
 
 ## Cancellation
 
-On `signal` abort or `timeoutMs`, the SDK sends dam `SIGINT`, waits `graceMs`
-(default 10 s) and then sends `SIGKILL`; the call rejects once dam is gone. dam has no
-SIGINT handler, so it stops at once: an operation in flight is cut off and the state
-records what finished before (see [Cancelling](../../docs/automation.md#cancelling)).
+On `signal` abort or `timeoutMs`, the SDK sends dam `SIGINT`. dam starts nothing new,
+lets the operations in flight finish, records them, releases the state lock and prints
+its result: exit 130, `ok: false` and `interrupted: {signal, forced}`. The call rejects
+with `DamCancelledError` (or `DamTimeoutError`) once dam is gone, its `result` that
+result (null if dam was killed). If dam is still running after `graceMs` (default
+10 s), it gets `SIGKILL`. Unless the environment sets `DAM_INTERRUPT_GRACE` (dam's own
+wait for the operations in flight), the SDK sets it to `graceMs` less 2 s, so dam has
+time to unlock. See [Cancelling](../../docs/automation.md#cancelling).
 
 ```ts
 const ac = new AbortController();

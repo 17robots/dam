@@ -6,11 +6,16 @@
 // workspace, inputs, environment, state path). Each method runs one dam
 // command and takes per-call Options: OnEvent, EventChannel, OnStderr,
 // Timeout, GracePeriod, ExtraArgs, ExtraVars and Bin. Cancel a call with its
-// context: dam gets SIGINT, then SIGKILL after the grace period.
+// context: dam gets SIGINT, lets the operations in flight finish, records
+// them, releases the state lock and prints a result with exit code 130 and
+// Interrupted set; it gets SIGKILL only if it still runs after the grace
+// period.
 //
 // A command that fails returns a *DamError carrying the result (when dam
 // printed one), its diagnostics and the tail of dam's stderr. The typed result
-// is returned alongside the error when there is one.
+// is returned alongside the error when there is one. A cancelled call's error
+// wraps context.Canceled (or context.DeadlineExceeded), with or without a
+// result.
 package dam
 
 import (

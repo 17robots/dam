@@ -207,6 +207,24 @@ def _opt_dict(v: Any) -> Optional[Dict[str, Any]]:
 
 
 @dataclass
+class Interrupted:
+    """Set when SIGINT or SIGTERM stopped the command (exit code 130 or 143).
+    ``forced``: a second signal, or the end of dam's grace, stopped it before the
+    operations in flight finished."""
+
+    signal: str
+    forced: bool = False
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> "Interrupted":
+        return cls(signal=_str(d.get("signal")), forced=bool(d.get("forced")))
+
+
+def _interrupted(v: Any) -> Optional[Interrupted]:
+    return Interrupted.from_dict(v) if isinstance(v, dict) else None
+
+
+@dataclass
 class Result:
     """The envelope every ``dam.result/v1`` carries, plus the raw object."""
 
@@ -219,6 +237,8 @@ class Result:
     diagnostics: List[Diagnostic] = field(default_factory=list)
     policy: Optional[Dict[str, Any]] = None
     """The policy report, when the command ran with ``--policy``."""
+    interrupted: Optional[Interrupted] = None
+    """Set when a signal stopped the command."""
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     # field name -> converter from the JSON value; fields not listed are converted
@@ -226,6 +246,7 @@ class Result:
     _converters: ClassVar[Dict[str, Callable[[Any], Any]]] = {
         "diagnostics": _objs(Diagnostic.from_dict),
         "policy": _opt_dict,
+        "interrupted": _interrupted,
     }
 
     @classmethod

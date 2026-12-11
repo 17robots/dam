@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import os
 import queue
 import signal
@@ -134,12 +135,16 @@ def run(
     events to ``on_event`` and its stderr lines to ``on_stderr`` (both called on this
     thread), and return what it left. Cancelling or timing out sends SIGINT, then
     SIGKILL after ``grace_period`` seconds. An exception from a callback (or a
-    KeyboardInterrupt) stops dam the same way and propagates."""
+    KeyboardInterrupt) stops dam the same way and propagates. ``env`` (None: this
+    process's) gets ``DAM_INTERRUPT_GRACE``, dam's wait for the operations in flight
+    after SIGINT, set to ``grace_period`` less 2 seconds unless it sets it."""
     argv = list(argv)
+    child_env = dict(os.environ if env is None else env)
+    child_env.setdefault("DAM_INTERRUPT_GRACE", str(max(0, math.floor(grace_period) - 2)))
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
-        env=dict(env) if env is not None else None,
+        env=child_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

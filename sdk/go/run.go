@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +25,9 @@ const (
 // DefaultGracePeriod is how long a cancelled dam has between SIGINT and
 // SIGKILL.
 const DefaultGracePeriod = 10 * time.Second
+
+// interruptGraceEnv is dam's own grace after SIGINT, in seconds.
+const interruptGraceEnv = "DAM_INTERRUPT_GRACE"
 
 const stderrTailMax = 64 << 10
 
@@ -59,7 +64,11 @@ func OnStderr(fn func(line string)) Option { return func(c *callConfig) { c.onSt
 func Timeout(d time.Duration) Option { return func(c *callConfig) { c.timeout = d } }
 
 // GracePeriod sets how long a cancelled dam has after SIGINT before SIGKILL
-// (default DefaultGracePeriod).
+// (default DefaultGracePeriod). On SIGINT dam lets the operations in flight
+// finish for DAM_INTERRUPT_GRACE seconds, then records them, releases the
+// state lock and prints its result; unless the environment sets
+// DAM_INTERRUPT_GRACE, the SDK sets it to the grace period less 2 seconds
+// (at least 0), so dam has time to do that before SIGKILL.
 func GracePeriod(d time.Duration) Option { return func(c *callConfig) { c.grace = d } }
 
 // ExtraArgs appends arguments to the dam command line.
@@ -115,8 +124,9 @@ type invocation struct {
 var testHookStarted func(*os.Process)
 
 // run runs dam, streams its events and returns the envelope of its result.
-// It returns a *DamError only when there is no usable result; whether a
-// result with ok=false is an error is the caller's call.
+// With a result it also returns a *DamError, whose Err is the context's error
+// when dam was cancelled; whether a result with ok=false is an error is the
+// caller's call.
 func run(ctx context.Context, inv invocation, c callConfig) (*Result, error) {
 	if c.timeout > 0 {
 		var cancel context.CancelFunc
@@ -133,8 +143,10 @@ func run(ctx context.Context, inv invocation, c callConfig) (*Result, error) {
 
 	cmd := exec.CommandContext(ctx, inv.bin, args...)
 	cmd.Dir = inv.dir
-	cmd.Env = inv.env
+	cmd.Env = withInterruptGrace(inv.env, c.grace)
+	var cancelled atomic.Bool
 	cmd.Cancel = func() error {
+		cancelled.Store(true)
 		if runtime.GOOS == "windows" {
 			return cmd.Process.Kill()
 		}
@@ -201,6 +213,10 @@ func run(ctx context.Context, inv invocation, c callConfig) (*Result, error) {
 	if res.Command == "" {
 		res.Command = inv.command
 	}
+	var cause error
+	if cancelled.Load() {
+		cause = ctx.Err() // dam stopped on SIGINT and printed what it did
+	}
 	return &res, &DamError{
 		Command:     res.Command,
 		Args:        args,
@@ -208,7 +224,26 @@ func run(ctx context.Context, inv invocation, c callConfig) (*Result, error) {
 		Result:      &res,
 		Diagnostics: res.Diagnostics,
 		Stderr:      tailStr,
+		Err:         cause,
 	}
+}
+
+// withInterruptGrace returns env (nil: the parent's) with DAM_INTERRUPT_GRACE
+// set to the grace period less 2 seconds, unless env sets it already.
+func withInterruptGrace(env []string, grace time.Duration) []string {
+	if env == nil {
+		env = os.Environ()
+	}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, interruptGraceEnv+"=") {
+			return env
+		}
+	}
+	secs := int64(grace/time.Second) - 2
+	if secs < 0 {
+		secs = 0
+	}
+	return append(env[:len(env):len(env)], interruptGraceEnv+"="+strconv.FormatInt(secs, 10))
 }
 
 // stdoutParser sorts stdout lines into events and the result.
@@ -322,8 +357,8 @@ func (t *tailBuffer) String() string {
 }
 
 // finish decodes raw into the command's result type. A result with ok=false
-// is a *DamError unless accept says it is a report to return; the typed
-// result is returned with the error too.
+// is a *DamError unless accept says it is a report to return (and dam was not
+// cancelled); the typed result is returned with the error too.
 func finish[T any, PT interface {
 	*T
 	base() *Result
@@ -341,7 +376,9 @@ func finish[T any, PT interface {
 		return nil, err
 	}
 	*out.base() = *env
-	if env.OK || (accept != nil && accept(env)) {
+	var de *DamError
+	stopped := errors.As(runErr, &de) && de.Err != nil
+	if env.OK || (accept != nil && accept(env) && !stopped) {
 		return out, nil
 	}
 	if de, ok := runErr.(*DamError); ok {

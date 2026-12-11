@@ -218,6 +218,74 @@ class FakeDamTest(TempDirCase):
             s.plan(timeout=0.5, grace_period=5)
         self.assertEqual(cm.exception.exit_code, -2)  # Python dies of SIGINT
 
+    def test_interrupted_result(self) -> None:
+        # A dam that stops cleanly on SIGINT: event, result with interrupted, exit 130.
+        s = self.stack(
+            """
+            import os, signal, sys, time
+            def stop(*_):
+                g = int(os.environ["DAM_INTERRUPT_GRACE"]) * 1000
+                print('{"schema":"dam.event/v1","seq":2,"time":"","elapsed_ms":0,'
+                      '"type":"run_interrupted","signal":"SIGINT","stage":"stopping",'
+                      '"grace_ms":%%d}' %% g)
+                print('{"schema":"dam.result/v1","command":"apply","ok":false,'
+                      '"exit_code":130,"dam_version":"x","duration_ms":1,"diagnostics":[],'
+                      '"stack":"s","created":1,"updated":0,"destroyed":0,"passed":0,'
+                      '"interrupted":{"signal":"SIGINT","forced":false}}', flush=True)
+                sys.exit(130)
+            signal.signal(signal.SIGINT, stop)
+            print('%s', flush=True)
+            time.sleep(30)
+            """ % (EV % (1, "run_start"))
+        )
+        events = []
+        with self.assertRaises(DamTimeoutError) as cm:
+            s.apply(timeout=0.5, on_event=events.append)
+        e = cm.exception
+        self.assertEqual(e.exit_code, 130)
+        self.assertIsInstance(e.result, dam.ApplyResult)
+        assert isinstance(e.result, dam.ApplyResult)
+        self.assertEqual(e.result.created, 1)
+        self.assertEqual(e.result.interrupted, dam.Interrupted(signal="SIGINT", forced=False))
+        self.assertEqual([ev.type for ev in events], ["run_start", "run_interrupted"])
+        ri = events[1]
+        assert isinstance(ri, dam.RunInterrupted)
+        self.assertEqual((ri.signal, ri.stage, ri.grace_ms), ("SIGINT", "stopping", 8000))
+
+        # A report the call returns (a test result) is an error when cancelled.
+        cancel = threading.Event()
+        with self.assertRaises(dam.DamCancelledError) as cm2:
+            s.test(cancel=cancel, on_event=lambda e: cancel.set())
+        self.assertNotIsInstance(cm2.exception, DamTimeoutError)
+        assert cm2.exception.result is not None
+        self.assertIsNotNone(cm2.exception.result.interrupted)
+
+    def test_interrupt_grace_env(self) -> None:
+        s = self.stack(
+            """
+            import os
+            print('{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,'
+                  '"dam_version":"x","duration_ms":0,"diagnostics":[],"g":"%s"}'
+                  % os.environ.get("DAM_INTERRUPT_GRACE", ""))
+            """
+        )
+        saved = os.environ.pop("DAM_INTERRUPT_GRACE", None)
+        try:
+            self.assertEqual(s.plan().get("g"), "8")
+            self.assertEqual(s.plan(grace_period=30).get("g"), "28")
+            self.assertEqual(s.plan(grace_period=2.5).get("g"), "0")
+            self.assertEqual(s.plan(grace_period=0.3).get("g"), "0")
+            s.env = {"DAM_INTERRUPT_GRACE": "5"}
+            self.assertEqual(s.plan().get("g"), "5")
+            s.env = {}
+            os.environ["DAM_INTERRUPT_GRACE"] = "4"
+            self.assertEqual(s.plan().get("g"), "4")
+        finally:
+            if saved is None:
+                os.environ.pop("DAM_INTERRUPT_GRACE", None)
+            else:
+                os.environ["DAM_INTERRUPT_GRACE"] = saved
+
     def test_callback_error_stops_dam(self) -> None:
         s = self.stack(
             """

@@ -184,8 +184,8 @@ class CheckWarning(Event):
 
 @dataclass
 class Summary(Event):
-    """Counts after a phase. ``phase`` is plan, drift, apply, applied, refresh or
-    destroy; ``counts`` holds the phase's numbers (``create``, ``has_changes``, ...
+    """Counts after a phase. ``phase`` is plan, drift, apply, applied, refresh,
+    destroy or interrupted; ``counts`` holds the phase's numbers (``create``, ``has_changes``, ...
     or ``run_id``, ``created``, ... or ``checked``, ``drifted``, ...)."""
 
     stack: str = ""
@@ -252,6 +252,25 @@ class TestResultEvent(Event):
         }
 
 
+@dataclass
+class RunInterrupted(Event):
+    """SIGINT or SIGTERM reached dam. ``stage`` is stopping (the operations in flight
+    get ``grace_ms`` to finish) or forced (dam stops at once)."""
+
+    signal: str = ""
+    stage: str = ""
+    grace_ms: Optional[int] = None
+
+    @classmethod
+    def _fields(cls, d: Mapping[str, Any]) -> Dict[str, Any]:
+        g = d.get("grace_ms")
+        return {
+            "signal": _s(d.get("signal")),
+            "stage": _s(d.get("stage")),
+            "grace_ms": g if isinstance(g, int) and not isinstance(g, bool) else None,
+        }
+
+
 EVENT_TYPES: Dict[str, Type[Event]] = {
     "run_start": RunStart,
     "run_end": RunEnd,
@@ -266,6 +285,7 @@ EVENT_TYPES: Dict[str, Type[Event]] = {
     "cost_result": CostResultEvent,
     "outputs": OutputsEvent,
     "test_result": TestResultEvent,
+    "run_interrupted": RunInterrupted,
 }
 
 

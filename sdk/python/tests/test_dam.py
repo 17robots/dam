@@ -331,7 +331,9 @@ class CancelTest(TempDirCase):
         rec = Recorder()
         t0 = time.monotonic()
         with self.assertRaises(DamTimeoutError) as cm:
-            self.stack.plan(timeout=1.5, on_event=rec.event)
+            # grace_period 3 gives dam DAM_INTERRUPT_GRACE=1: it waits 1 s for the
+            # hanging read, then stops and prints its result.
+            self.stack.plan(timeout=1.5, grace_period=3, on_event=rec.event)
         took = time.monotonic() - t0
         e = cm.exception
         self.assertIsInstance(e, DamCancelledError)
@@ -341,10 +343,11 @@ class CancelTest(TempDirCase):
         self.assertIsNotNone(e.pid)
         assert e.pid is not None
         self.assertTrue(pid_gone(e.pid))
-        self.assertIsNotNone(e.exit_code)
-        assert e.exit_code is not None
-        self.assertLess(e.exit_code, 0)  # ended by a signal
+        self.assertEqual(e.exit_code, 130)
+        assert e.result is not None and e.result.interrupted is not None
+        self.assertEqual(e.result.interrupted.signal, "SIGINT")
         self.assertEqual(rec.types()[:1], ["run_start"])
+        self.assertIn("run_interrupted", rec.types())
         self.assertIsInstance(e.stderr, str)
 
     def test_cancel(self) -> None:
@@ -352,15 +355,19 @@ class CancelTest(TempDirCase):
         timer = threading.Timer(1.0, cancel.set)
         timer.start()
         self.addCleanup(timer.cancel)
+        self.stack.env["DAM_INTERRUPT_GRACE"] = "0"  # the caller's wins: dam stops at once
         t0 = time.monotonic()
         with self.assertRaises(DamCancelledError) as cm:
             self.stack.plan(cancel=cancel)
         self.assertNotIsInstance(cm.exception, DamTimeoutError)
         self.assertLess(time.monotonic() - t0, 6)
+        assert cm.exception.result is not None
+        self.assertIsNotNone(cm.exception.result.interrupted)
         assert cm.exception.pid is not None
         self.assertTrue(pid_gone(cm.exception.pid))
 
     def test_stream_close_cancels(self) -> None:
+        self.stack.env["DAM_INTERRUPT_GRACE"] = "0"
         t0 = time.monotonic()
         run = dam.stream(self.stack.plan)
         first = next(iter(run))

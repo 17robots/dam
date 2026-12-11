@@ -30,8 +30,18 @@ export interface ResultEnvelope {
   diagnostics: Diagnostic[];
   /** The policy report, when the command ran with `--policy`. */
   policy?: PolicyReport;
+  /** Set when SIGINT or SIGTERM stopped the command (exit 130 or 143). */
+  interrupted?: Interrupted;
   readonly raw: Record<string, unknown>;
   [field: string]: unknown;
+}
+
+export type InterruptSignal = 'SIGINT' | 'SIGTERM' | (string & {});
+
+export interface Interrupted {
+  signal: InterruptSignal;
+  /** A second signal, or the end of dam's grace, stopped it before the operations in flight finished. */
+  forced: boolean;
 }
 
 export type PlannedAction =
@@ -273,7 +283,7 @@ export interface CheckWarningEvent extends EventBase {
 export interface SummaryEvent extends EventBase {
   type: 'summary';
   stack?: string;
-  phase: 'plan' | 'drift' | 'apply' | 'applied' | 'refresh' | 'destroy' | (string & {});
+  phase: 'plan' | 'drift' | 'apply' | 'applied' | 'refresh' | 'destroy' | 'interrupted' | (string & {});
   run_id?: number;
   created?: number;
   updated?: number;
@@ -352,6 +362,14 @@ export interface TestResultEvent extends EventBase {
   error?: string;
 }
 
+export interface RunInterruptedEvent extends EventBase {
+  type: 'run_interrupted';
+  signal: InterruptSignal;
+  /** stopping: the operations in flight get `grace_ms` to finish; forced: dam stops at once. */
+  stage: 'stopping' | 'forced' | (string & {});
+  grace_ms?: number;
+}
+
 /** The event types this SDK models, by `type`. */
 export interface EventMap {
   run_start: RunStartEvent;
@@ -367,6 +385,7 @@ export interface EventMap {
   cost_result: CostResultEvent;
   outputs: OutputsEvent;
   test_result: TestResultEvent;
+  run_interrupted: RunInterruptedEvent;
 }
 
 /**
@@ -411,7 +430,10 @@ export declare class DamError extends Error {
   pid: number | undefined;
 }
 
-/** Cancelled by an AbortSignal or `DamRun.cancel()`. */
+/**
+ * Cancelled by an AbortSignal or `DamRun.cancel()`. `result` is dam's result
+ * (`interrupted` set, exit 130) when it stopped cleanly, null when it was killed.
+ */
 export declare class DamCancelledError extends DamError {
   constructor(message: string, details?: DamErrorDetails & { reason?: 'abort' | 'timeout' });
   reason: 'abort' | 'timeout';
@@ -441,7 +463,10 @@ export interface CallOptions {
   signal?: AbortSignal;
   /** Cancels the call after this many milliseconds (DamTimeoutError). */
   timeoutMs?: number;
-  /** Time between SIGINT and SIGKILL on cancellation (default 10 000). */
+  /**
+   * Time between SIGINT and SIGKILL on cancellation (default 10 000). Unless the
+   * environment sets `DAM_INTERRUPT_GRACE`, dam gets it as this less 2 s, in seconds.
+   */
   graceMs?: number;
   /** Arguments added after the SDK's own. */
   extraArgs?: string[];

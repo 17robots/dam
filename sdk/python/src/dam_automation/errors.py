@@ -51,13 +51,15 @@ class PolicyDeniedError(DamError):
 
 
 class DamCancelledError(DamError):
-    """The call was cancelled: dam got SIGINT (then SIGKILL after the grace
-    period)."""
+    """The call was cancelled: dam got SIGINT. dam lets the operations in flight
+    finish, records them, releases the state lock and prints its result (exit code
+    130, ``result.interrupted`` set); if it still runs after the grace period it
+    gets SIGKILL, and ``result`` is None."""
 
 
 class DamTimeoutError(DamCancelledError):
-    """The call's timeout ran out: dam got SIGINT (then SIGKILL after the grace
-    period)."""
+    """The call's timeout ran out: dam was cancelled as by
+    :class:`DamCancelledError`."""
 
 
 class DamVersionError(DamError):

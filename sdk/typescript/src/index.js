@@ -17,7 +17,12 @@ import process from 'node:process';
 export const RESULT_SCHEMA = 'dam.result/v1';
 /** The event schema this SDK speaks. */
 export const EVENT_SCHEMA = 'dam.event/v1';
-/** How long dam gets after SIGINT before SIGKILL, unless `graceMs` says otherwise. */
+/**
+ * How long dam gets after SIGINT before SIGKILL, unless `graceMs` says otherwise. dam
+ * lets the operations in flight finish for `DAM_INTERRUPT_GRACE` seconds, then records
+ * them, unlocks and prints its result; the SDK sets it to the grace less 2 s unless the
+ * environment does.
+ */
 export const DEFAULT_GRACE_MS = 10_000;
 /** How much of dam's stderr an error keeps (the tail). */
 export const STDERR_TAIL_CHARS = 64 * 1024;
@@ -57,7 +62,10 @@ export class DamError extends Error {
   }
 }
 
-/** The call was cancelled (an AbortSignal or DamRun.cancel). */
+/**
+ * The call was cancelled (an AbortSignal or DamRun.cancel). `result` is dam's result
+ * (`interrupted` set, exit 130) when it stopped cleanly, null when it was killed.
+ */
 export class DamCancelledError extends DamError {
   /** @param {string} message @param {any} [details] */
   constructor(message, details = {}) {
@@ -104,6 +112,17 @@ function withRaw(obj) {
   return obj;
 }
 
+/**
+ * The environment with DAM_INTERRUPT_GRACE (dam's wait for the operations in flight
+ * after SIGINT) set to the grace less 2 s, so dam can unlock before SIGKILL, unless
+ * it is set already.
+ * @param {Record<string, string|undefined>} env @param {number} graceMs
+ */
+function withInterruptGrace(env, graceMs) {
+  if (env.DAM_INTERRUPT_GRACE !== undefined) return env;
+  return { ...env, DAM_INTERRUPT_GRACE: String(Math.max(0, Math.floor(graceMs / 1000) - 2)) };
+}
+
 /** @param {string} text */
 function lastLine(text) {
   const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -141,7 +160,9 @@ function execute(args, o) {
 
     let child;
     try {
-      child = spawn(o.bin, fullArgs, { cwd: o.cwd, env: o.env, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(o.bin, fullArgs, {
+        cwd: o.cwd, env: withInterruptGrace(o.env, graceMs), stdio: ['ignore', 'pipe', 'pipe'],
+      });
     } catch (e) {
       reject(new DamError(`cannot run dam (${o.bin}): ${/** @type {Error} */ (e).message}`, {
         command, args: fullArgs, cause: e,
@@ -203,7 +224,8 @@ function execute(args, o) {
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
       const schema = obj.schema;
       if (schema === EVENT_SCHEMA) {
-        if (!o.onEvent || stop) return;
+        // After a cancel dam's last events (run_interrupted, run_end) still come.
+        if (!o.onEvent || stop?.reason === 'callback') return;
         try {
           const r = o.onEvent(withRaw(obj));
           if (r && typeof (/** @type {any} */ (r)).then === 'function') {

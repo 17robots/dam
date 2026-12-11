@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -558,20 +559,23 @@ func TestTimeout(t *testing.T) {
 	procs := startedProcs(t)
 	start := time.Now()
 	rec := &recorder{}
-	_, err := s.Plan(context.Background(), PlanOptions{}, Timeout(1500*time.Millisecond), OnEvent(rec.on))
+	// A grace of 3 s gives dam DAM_INTERRUPT_GRACE=1: it waits 1 s for the hanging
+	// read, then stops and prints its result.
+	res, err := s.Plan(context.Background(), PlanOptions{}, Timeout(1500*time.Millisecond),
+		GracePeriod(3*time.Second), OnEvent(rec.on))
 	took := time.Since(start)
 	var de *DamError
 	if !errors.As(err, &de) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want a DamError wrapping DeadlineExceeded, got %v", err)
 	}
-	if de.Result != nil {
-		t.Fatalf("a killed dam has no result: %+v", de.Result)
+	if res == nil || de.Result == nil || res.Interrupted == nil || res.Interrupted.Signal != "SIGINT" || res.ExitCode != 130 {
+		t.Fatalf("want the interrupted result, got %+v (error %+v)", res, de)
 	}
 	if took > 5*time.Second {
 		t.Fatalf("the timeout took %v (SIGINT did not stop dam?)", took)
 	}
-	if len(rec.events) == 0 || rec.events[0].Type != EventRunStart {
-		t.Fatalf("events streamed before the timeout: %v", rec.types())
+	if len(rec.events) == 0 || rec.events[0].Type != EventRunStart || !strings.Contains(fmt.Sprint(rec.types()), EventRunInterrupted) {
+		t.Fatalf("events: %v", rec.types())
 	}
 	assertGone(t, procs())
 	select {
@@ -586,17 +590,25 @@ func TestCancel(t *testing.T) {
 		t.Skip("signals")
 	}
 	s, _ := slowStack(t)
+	s.Env = map[string]string{"DAM_INTERRUPT_GRACE": "0"} // the caller's setting wins: dam stops at once
 	procs := startedProcs(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Cancel once dam has started (its first event).
-	_, err := s.Plan(ctx, PlanOptions{}, OnEvent(func(e Event) {
+	start := time.Now()
+	res, err := s.Plan(ctx, PlanOptions{}, OnEvent(func(e Event) {
 		if e.Type == EventRunStart {
 			go func() { time.Sleep(300 * time.Millisecond); cancel() }()
 		}
 	}))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	if res == nil || res.Interrupted == nil || res.OK {
+		t.Fatalf("want the interrupted result, got %+v", res)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the cancel took %v", took)
 	}
 	assertGone(t, procs())
 }
@@ -608,7 +620,13 @@ func fakeDam(t *testing.T, script string) string {
 		t.Skip("shell script")
 	}
 	p := filepath.Join(t.TempDir(), "dam")
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+	// Hold off forks while the file is open for writing: a child forked then
+	// keeps it open until it execs, and exec of the script fails with "text
+	// file busy".
+	syscall.ForkLock.RLock()
+	err := os.WriteFile(p, []byte("#!/bin/sh\n"+script), 0o755)
+	syscall.ForkLock.RUnlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -632,6 +650,89 @@ func TestGraceThenKill(t *testing.T) {
 		t.Fatalf("DamError: %+v", de)
 	}
 	assertGone(t, procs())
+}
+
+// interruptedDam stands in for a dam that, on SIGINT, emits run_interrupted
+// and prints an interrupted apply result (exit 130).
+const interruptedDam = `sleep 30 </dev/null >/dev/null 2>&1 &
+pid=$!
+trap 'kill $pid
+echo "{\"schema\":\"dam.event/v1\",\"seq\":2,\"type\":\"run_interrupted\",\"signal\":\"SIGINT\",\"stage\":\"stopping\",\"grace_ms\":$((DAM_INTERRUPT_GRACE * 1000))}"
+echo "{\"schema\":\"dam.result/v1\",\"command\":\"apply\",\"ok\":false,\"exit_code\":130,\"dam_version\":\"x\",\"duration_ms\":1,\"diagnostics\":[],\"stack\":\"s\",\"created\":1,\"updated\":0,\"destroyed\":0,\"passed\":0,\"interrupted\":{\"signal\":\"SIGINT\",\"forced\":false}}"
+exit 130' INT
+echo '{"schema":"dam.event/v1","seq":1,"type":"run_start"}'
+wait
+`
+
+func TestInterruptedResult(t *testing.T) {
+	t.Parallel()
+	bin := fakeDam(t, interruptedDam)
+	s := &Stack{File: "s.dcf", Dir: t.TempDir(), Bin: bin}
+	rec := &recorder{}
+	res, err := s.Apply(context.Background(), ApplyOptions{}, Timeout(300*time.Millisecond), OnEvent(rec.on))
+	var de *DamError
+	if !errors.As(err, &de) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want a DamError wrapping DeadlineExceeded, got %v", err)
+	}
+	if res == nil || res.Created != 1 || res.Interrupted == nil || res.Interrupted.Signal != "SIGINT" || res.Interrupted.Forced {
+		t.Fatalf("want the interrupted apply result, got %+v", res)
+	}
+	if de.Result == nil || de.Result.Interrupted == nil || de.ExitCode != 130 {
+		t.Fatalf("DamError: %+v", de)
+	}
+	if len(rec.events) != 2 || rec.events[1].Type != EventRunInterrupted || rec.events[1].Stage != "stopping" || rec.events[1].GraceMS != 8000 {
+		t.Fatalf("events: %+v", rec.events)
+	}
+
+	// A report the call returns (a test result) is an error when dam was cancelled.
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	tr, err := s.Test(ctx, TestOptions{})
+	if !errors.Is(err, context.Canceled) || tr == nil || tr.Interrupted == nil {
+		t.Fatalf("want context.Canceled with the result, got %v, %+v", err, tr)
+	}
+}
+
+func TestInterruptGraceEnv(t *testing.T) {
+	// The fake prints the DAM_INTERRUPT_GRACE it got.
+	bin := fakeDam(t, `printf '{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[],"g":"%s"}\n' "$DAM_INTERRUPT_GRACE"`)
+	grace := func(r *Result) string {
+		var g string
+		if _, err := r.Lookup("g", &g); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	s := &Stack{File: "x.dcf", Dir: t.TempDir(), Bin: bin}
+	for _, c := range []struct {
+		opts []Option
+		env  map[string]string
+		want string
+	}{
+		{nil, nil, "8"},
+		{[]Option{GracePeriod(30 * time.Second)}, nil, "28"},
+		{[]Option{GracePeriod(2500 * time.Millisecond)}, nil, "0"},
+		{[]Option{GracePeriod(300 * time.Millisecond)}, nil, "0"},
+		{nil, map[string]string{"DAM_INTERRUPT_GRACE": "5"}, "5"},
+	} {
+		s.Env = c.env
+		res, err := s.Plan(ctxT(t), PlanOptions{}, c.opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g := grace(&res.Result); g != c.want {
+			t.Errorf("%+v: DAM_INTERRUPT_GRACE=%q, want %q", c, g, c.want)
+		}
+	}
+	// Set in the parent's environment: left alone (Version passes the parent's).
+	t.Setenv("DAM_INTERRUPT_GRACE", "3")
+	v, err := Version(ctxT(t), Bin(bin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := grace(&v.Result); g != "3" {
+		t.Errorf("parent env: DAM_INTERRUPT_GRACE=%q, want 3", g)
+	}
 }
 
 func TestForwardCompatibleEvents(t *testing.T) {

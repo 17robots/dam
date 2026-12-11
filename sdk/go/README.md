@@ -66,8 +66,9 @@ Every method takes per-call options: `OnEvent(fn)`, `EventChannel(ch)`,
 
 Every result type embeds `dam.Result`, the envelope: `OK`, `ExitCode`, `DamVersion`,
 `DurationMS`, `Diagnostics` (`Severity`, `Message`, `Address`), `Policy` (the report
-when `--policy` ran), and `Raw`, the whole line. `Lookup(name, &v)` reads a field the
-SDK does not model. Sensitive outputs read `"<sensitive>"`.
+when `--policy` ran), `Interrupted` (set when a signal stopped dam), and `Raw`, the
+whole line. `Lookup(name, &v)` reads a field the SDK does not model. Sensitive outputs
+read `"<sensitive>"`.
 
 Saved plans: `Plan` with `Out`, then `Apply` with `PlanFile`. Applying a saved plan
 passes no inputs (the plan records them), and `ExtraVars` is then an error.
@@ -81,9 +82,9 @@ close it yourself after the call returns.
 
 `Event` has the base fields (`Schema`, `Seq`, `Time`, `ElapsedMS`, `Type`), the common
 ones (`Command`, `Stack`, `Address`, `Kind`, `Action`, `Op`, `OK`, `DurationMS`,
-`Severity`, `Message`, `Outputs`, ...) and `Raw`. `Decode(&v)` reads the whole event;
-`PolicyReport()` and `CostReport()` decode the report of `policy_result` and
-`cost_result` events. Event types are constants (`dam.EventResourceOpEnd`, ...).
+`Severity`, `Message`, `Outputs`, `Signal`, `Stage`, ...) and `Raw`. `Decode(&v)` reads
+the whole event; `PolicyReport()` and `CostReport()` decode the report of
+`policy_result` and `cost_result` events. Event types are constants (`dam.EventResourceOpEnd`, ...).
 Unknown event types and fields are passed through.
 
 ## Errors
@@ -108,10 +109,15 @@ if errors.As(err, &de) {
 
 ## Cancellation
 
-Cancel the call's context, or pass `Timeout(d)`. The SDK sends dam `SIGINT`. dam has
-no handler for it and stops at once; work in flight is cut off, and state records
-what finished. If dam is still running after the grace period (`GracePeriod`, default
-10 s), it gets `SIGKILL`. On Windows the process is killed right away.
+Cancel the call's context, or pass `Timeout(d)`. The SDK sends dam `SIGINT`. dam
+starts nothing new, lets the operations in flight finish, records them, releases the
+state lock and prints its result: exit code 130, `OK` false and `Interrupted`
+(`Signal`, `Forced`) set. The call returns that result with a `*DamError` wrapping
+`context.Canceled` (or `context.DeadlineExceeded`). If dam is still running after the
+grace period (`GracePeriod`, default 10 s), it gets `SIGKILL`. Unless the environment
+sets `DAM_INTERRUPT_GRACE` (dam's own wait for the operations in flight), the SDK sets
+it to the grace period less 2 seconds, so dam has time to unlock. On Windows the
+process is killed right away. See [Cancelling](../../docs/automation.md#cancelling).
 
 ## Compatibility
 

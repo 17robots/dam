@@ -90,11 +90,12 @@ def _finish(cls: Type[R], command: str, out: Outcome, reports: Sequence[str] = (
         command=command, argv=out.argv, exit_code=out.exit_code, result=result,
         stderr=out.stderr, pid=out.pid,
     )
-    if result is None:
+    # Cancelled: dam either printed its interrupted result (exit 130) or was killed.
+    if out.stopped is not None and (result is None or not result.ok):
         if out.stopped == "timeout":
             raise DamTimeoutError("dam %s timed out" % command, **common)
-        if out.stopped == "cancel":
-            raise DamCancelledError("dam %s was cancelled" % command, **common)
+        raise DamCancelledError("dam %s was cancelled" % command, **common)
+    if result is None:
         raise DamError(
             "dam %s printed no result (exit code %s)" % (command, out.exit_code), **common
         )
@@ -169,7 +170,8 @@ class Stack:
     ``env`` is added to this process's environment; ``workspace`` sets
     ``DAM_WORKSPACE``; ``state`` is passed as ``--state``; ``dam_bin`` is the dam
     binary (else ``$DAM_BIN``, else ``dam`` on PATH); ``grace_period`` is how long a
-    cancelled dam gets between SIGINT and SIGKILL.
+    cancelled dam gets between SIGINT and SIGKILL (``DAM_INTERRUPT_GRACE`` is set to
+    it less 2 seconds unless the environment sets it).
 
     Every method takes, keyword-only: ``on_event`` (called with each
     :class:`~dam_automation.events.Event` while dam runs), ``on_stderr`` (each line

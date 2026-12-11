@@ -13,9 +13,10 @@
 #   4. SIGKILL leaves the lock with its owner; the next run on this host takes
 #      it over (the owner is gone) and finishes; a live run's lock is refused;
 #      of two runs started at once on a dead lock, exactly one takes it
-#   5. a lock from another host: refused while its lease runs, taken over once it
-#      expired; an older release's ownerless lock needs force-unlock; the lease
-#      is renewed while a run lasts longer than it
+#   5. a lock from another host on a local state file: refused, expired or not
+#      (its lease is by that host's clock), as an older release's ownerless lock
+#      is: both need force-unlock; the lease is renewed while a run lasts longer
+#      than it
 #   6. S3: the same for the lock object (SIGINT, SIGKILL then takeover, two runs
 #      at once, an expired lease); with a remote backend the state is pushed after
 #      each wave, so a SIGKILLed apply loses at most the operation in flight;
@@ -23,8 +24,13 @@
 #   7. a holder stopped (SIGSTOP) past its lease while another host takes the lock
 #      over and pushes: resumed, it starts no operation, pushes nothing, leaves the
 #      new owner's lock alone and exits 1; a takeover on an endpoint that ignores
-#      If-Match is refused; leases are judged by the endpoint's clock (Date); a
-#      forced stop pushes a state without the run's lock row
+#      If-Match is refused, but a dead owner's on this host is taken over without
+#      the If-Match probe; leases are judged by the endpoint's clock (Date), and
+#      without a Date header another host's lock is not taken over; a forced stop
+#      pushes a state without the run's lock row; an endpoint that rejects
+#      conditional requests gets a clear error, and DAM_S3_CONDITIONAL=off works
+#      without them; a state upload slower than the renewal interval, and one
+#      whose answer was lost, still end well
 #   8. a command ending just as the forced stop begins prints one run_end and one
 #      result; a signal that cut nothing short leaves the exit code alone
 #
@@ -213,18 +219,20 @@ wait "$R1" "$R2" || true
 grep -q 'state is locked by another dam process' "$TMP/r1" "$TMP/r2" || fail "the loser was not told the state is locked"
 expect_ok '0 create, 0 update, 0 drift, 0 destroy, 4 unchanged' "$DAM" plan stack.dcf
 
-echo "==> 5. another host's lock: its lease decides; an ownerless lock needs force-unlock"
+echo "==> 5. another host's lock on a local state file needs force-unlock, as an ownerless one does"
 sql() { python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit()' "$DB" "$1"; }
 now="$(python3 -c 'import time; print(int(time.time()))')"
 sql "INSERT INTO state_lock (id, holder, acquired_at, host, boot, pidns, pid, started, token, lease_until) VALUES (1, 'dam-pid-77', $((now - 600)), 'elsewhere', 'x', '', 77, '1', 'far-token', $((now + 600)))"
-expect_fail 'locked by another dam process: dam-pid-77 on host elsewhere .*its lease runs until .*once its lease expires' "$DAM" apply stack.dcf
+expect_fail 'locked by another dam process: dam-pid-77 on host elsewhere .*its lease runs until .*does not take over another host.s lock on a local state file.*force-unlock' "$DAM" apply stack.dcf
+# Its lease is by that host's clock, which this one cannot judge.
 sql "UPDATE state_lock SET lease_until = $((now - 1))"
-expect_ok 'took over the state lock of dam-pid-77 on host elsewhere .*its lease expired at' "$DAM" apply stack.dcf
+expect_fail 'locked by another dam process: dam-pid-77 on host elsewhere .*its lease expired at .*another host, whose clock .*force-unlock' "$DAM" apply stack.dcf
+sql "DELETE FROM state_lock"
 sql "INSERT INTO state_lock (id, holder, acquired_at) VALUES (1, 'dam-pid-4242', 1)"
 expect_fail 'locked by another dam process: dam-pid-4242 since 1970-01-01.*force-unlock' "$DAM" apply stack.dcf
 expect_ok 'force-unlocked state' "$DAM" state force-unlock stack.dcf
 expect_ok '0 create' "$DAM" plan stack.dcf
-# The heartbeat renews the lease (every quarter of it) while a run lasts.
+# The heartbeat renews the lease (every sixth of it) while a run lasts.
 cat >long.dcf <<'EOF'
 name = long
 resources {
@@ -365,7 +373,7 @@ put_lock $((now - 1))
 ctl "$P_S3" '{"ignore_if_match": true}'
 expect_fail 'its lease expired .*but the endpoint ignores If-Match' "$DAM" plan stack.dcf
 ctl "$P_S3" '{"ignore_if_match": false}'
-if curl -sS "http://127.0.0.1:$P_S3/_keys" | grep -q 'probe-'; then fail "the If-Match probe object was left behind"; fi
+if curl -sS "http://127.0.0.1:$P_S3/_keys" | grep -q 'probe'; then fail "the If-Match probe object was left behind"; fi
 expect_ok 'took over the S3 state lock .*its lease expired' "$DAM" plan stack.dcf
 # Leases go by the endpoint's clock (its Date header), not this host's.
 put_lock $((now + 600))
@@ -392,6 +400,75 @@ if has_lock; then fail "a forced stop left the S3 lock behind"; fi
 [[ "$(remote_lock_rows "http://127.0.0.1:$P_S3/st/slow/state.db")" == 0 ]] || fail "the pushed state carries a lock row"
 out="$("$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 destroy after a forced stop failed"; }
 [[ "$(remote_lock_rows "http://127.0.0.1:$P_S3/st/slow/state.db")" == 0 ]] || fail "the pushed state carries a lock row"
+
+# A dead owner on this host cannot renew: its lock is taken over without the
+# If-Match probe, so an endpoint that ignores If-Match still recovers it.
+start_dam "$TMP/h4" apply stack.dcf
+wait_for '"type":"resource_op_start"' "$TMP/h4"
+kill -KILL "$DPID"
+finish "$DPID"
+ctl "$P_S3" '{"ignore_if_match": true}'
+expect_ok 'took over the S3 state lock .*no longer running' "$DAM" plan stack.dcf
+ctl "$P_S3" '{"ignore_if_match": false}'
+# Another host's lease needs the endpoint's clock: no Date header, no takeover.
+now="$(python3 -c 'import time; print(int(time.time()))')"
+put_lock $((now - 1))
+ctl "$P_S3" '{"no_date": true}'
+expect_fail 'its lease expired .* by this host.s clock, but the endpoint sends no Date header' "$DAM" plan stack.dcf
+ctl "$P_S3" '{"no_date": false}'
+curl -sS -X DELETE "$LOCK_URL" >/dev/null
+# lock-test covers the conditional DELETE that releases the lock.
+expect_ok 'conditional DELETE with a stale If-Match: HTTP 412' "$DAM" state lock-test stack.dcf
+# An endpoint that rejects conditional requests: a clear error, and an opt-out.
+ctl "$P_S3" '{"reject_conditional": 501}'
+expect_fail 'rejected a conditional PUT \(If-None-Match\) \(HTTP 501\).*DAM_S3_CONDITIONAL=off' "$DAM" plan stack.dcf
+expect_fail 'rejected a conditional' "$DAM" state lock-test stack.dcf
+if has_lock; then fail "a rejected lock create left a lock"; fi
+out="$(DAM_S3_CONDITIONAL=off "$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "DAM_S3_CONDITIONAL=off: the destroy failed"; }
+if has_lock; then fail "DAM_S3_CONDITIONAL=off left the lock behind"; fi
+now="$(python3 -c 'import time; print(int(time.time()))')"
+put_lock $((now - 1))
+expect_fail 'with DAM_S3_CONDITIONAL=off dam takes over no lock by its lease' env DAM_S3_CONDITIONAL=off "$DAM" plan stack.dcf
+ctl "$P_S3" '{"reject_conditional": 0}'
+curl -sS -X DELETE "$LOCK_URL" >/dev/null
+
+# A state upload of 17 seconds, five renewal intervals and more than the fence
+# at a 20-second lease: the lock is renewed while it runs, and the run ends well.
+SL="$TMP/slowput"
+mkdir -p "$SL"
+cat >"$SL/stack.dcf" <<EOF2
+name = slowput
+state {
+  driver = s3
+  bucket = st
+  key = slowput/state.db
+  endpoint = "http://127.0.0.1:$P_S3"
+}
+resources {
+  s { kind = local.exec, create_cmd = ["sh", "-c", "echo s"] }
+}
+EOF2
+ctl "$P_S3" '{"put_delay": 17}'
+out="$(cd "$SL" && DAM_LOCK_LEASE=20 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply with slow state uploads failed"; }
+ctl "$P_S3" '{"put_delay": 0}'
+if grep -qiE 'lock|renew' <<<"$out"; then echo "$out" >&2; fail "an apply with slow state uploads had lock trouble"; fi
+[[ "$(cd "$SL" && rm -rf .dam && "$DAM" plan stack.dcf 2>&1 | grep -E '^Plan:')" == "Plan: 0 create, 0 update, 0 drift, 0 destroy, 1 unchanged" ]] || fail "the slow upload did not land"
+
+# A state upload that landed but whose answer was lost: the run reads the
+# state back, sees its own upload, and carries on.
+DR="$TMP/dropput"
+mkdir -p "$DR"
+cd "$DR"
+chain stack.dcf dropput "state {
+  driver = s3
+  bucket = st
+  key = dropput/state.db
+  endpoint = \"http://127.0.0.1:$P_S3\"
+}"
+ctl "$P_S3" '{"drop_put": 1}'
+out="$("$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply whose first upload answer was lost failed"; }
+[[ "$(rm -rf .dam && "$DAM" plan stack.dcf 2>&1 | grep -E '^Plan:')" == "Plan: 0 create, 0 update, 0 drift, 0 destroy, 4 unchanged" ]] || fail "the remote state lacks the apply after a lost upload answer"
+ctl "$P_S3" '{"drop_put": 0}'
 
 echo "==> 8. one result when the command ends as the forced stop begins; exit codes a signal did not cause"
 cd "$W"
@@ -427,7 +504,8 @@ kill -INT "$DPID"
 finish "$DPID"
 [[ "$rc" == 1 ]] || { cat "$TMP/x1.err" >&2; fail "a failed apply that a signal did not cut short exited $rc, want 1"; }
 check_api "$TMP/x1"
-[[ "$(result_field "$TMP/x1" 'r["exit_code"], r["interrupted"]["signal"]')" == "(1, 'SIGINT')" ]] || fail "result: $(cat "$TMP/x1.out")"
+[[ "$(result_field "$TMP/x1" 'r["exit_code"], r.get("interrupted")')" == "(1, None)" ]] || fail "result: $(cat "$TMP/x1.out")"
+grep -q '"type":"run_interrupted"' "$TMP/x1" || fail "no run_interrupted event"
 grep -q 'apply failed' "$TMP/x1.err" || fail "no apply failure message: $(cat "$TMP/x1.err")"
 
 echo "PASS: smoke_interrupt"

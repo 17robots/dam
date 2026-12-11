@@ -21,7 +21,9 @@
 #      that finished; a live run's lock is refused; a session stuck holding the lock
 #      for a run on another host is ended once that run's lease has expired, not
 #      before; a run whose session the server ends (as a takeover does) starts no
-#      further operation, pushes nothing and exits 1 at once.
+#      further operation, pushes nothing and exits 1 at once; a 16 MB state pulled
+#      over a slowed link (tests/slow_proxy.py) while the heartbeat runs comes
+#      back whole.
 #
 # dam runs with HOME set to a directory of the suite's (so a ~/.postgresql/root.crt
 # of your own does not count); podman keeps the real one.
@@ -336,5 +338,48 @@ if grep -q '"type":"resource_op_start".*"address":"c"' "$P5/e4"; then fail "a ru
 [[ "$(pq "SELECT md5(db_b64) FROM dam_remote_state WHERE stack_key = 'pg-slow'")" == "$pushed" ]] || fail "a run whose session ended pushed its state"
 out="$(pi destroy slow.dcf 2>&1)" || { echo "$out" >&2; fail "the destroy after an ended session failed"; }
 grep -q 'its session has ended' <<<"$out" || { echo "$out" >&2; fail "no takeover of the ended session's lock"; }
+
+# A large state pulled while the heartbeat runs (a 20-second lease renews every
+# few seconds), through a proxy that slows the server's answers so the pull
+# takes longer than a renewal interval: the pull has the session to itself, and
+# the state comes back whole.
+expect_ok 'created 3' pi apply chain.dcf
+pq "SELECT db_b64 FROM dam_remote_state WHERE stack_key = 'pg-chain'" >"$P5/small.b64"
+python3 -I - "$P5/small.b64" "$P5/big.sql" "$P5/big.md5" <<'PY'
+import base64, hashlib, os, sqlite3, sys, tempfile
+raw = base64.b64decode(open(sys.argv[1]).read().strip())
+fd, path = tempfile.mkstemp()
+os.write(fd, raw)
+os.close(fd)
+blob = os.urandom(12 * 1024 * 1024)
+c = sqlite3.connect(path)
+c.execute("CREATE TABLE ballast (b BLOB)")
+c.execute("INSERT INTO ballast VALUES (?)", (blob,))
+c.commit()
+c.close()
+b64 = base64.b64encode(open(path, "rb").read()).decode()
+os.remove(path)
+open(sys.argv[2], "w").write("UPDATE dam_remote_state SET db_b64 = '%s' WHERE stack_key = 'pg-chain';\n" % b64)
+open(sys.argv[3], "w").write(hashlib.md5(blob).hexdigest())
+PY
+podman exec -i "$CTR" psql -q -U dam -d "$DB" <"$P5/big.sql" >/dev/null
+PROXY="$(free_port)"
+start python3 "$ROOT/tests/slow_proxy.py" "$PROXY" "$PORT" 1500000
+wait_tcp "$PROXY"
+SLOW_URL="postgres://dam:$PASS_ENC@127.0.0.1:$PROXY/$DB_ENC"
+rm -rf "$P5/.dam"
+out="$(cd "$P5" && DAM_LOCK_LEASE=20 HOME="$TMP/home" "$DAM" apply chain.dcf --pg-url "$SLOW_URL" 2>&1)" || { echo "$out" >&2; fail "an apply pulling a large state over a slow link failed"; }
+grep -q '0 create, 0 update, 0 drift, 0 destroy, 3 unchanged' <<<"$out" || { echo "$out" >&2; fail "the large state was not read whole"; }
+pq "SELECT db_b64 FROM dam_remote_state WHERE stack_key = 'pg-chain'" | python3 -I -c '
+import base64, hashlib, os, sqlite3, sys, tempfile
+raw = base64.b64decode(sys.stdin.read().strip())
+fd, path = tempfile.mkstemp()
+os.write(fd, raw)
+os.close(fd)
+print(hashlib.md5(sqlite3.connect(path).execute("SELECT b FROM ballast").fetchone()[0]).hexdigest())
+os.remove(path)' >"$P5/after.md5"
+[[ "$(cat "$P5/big.md5")" == "$(cat "$P5/after.md5")" ]] || fail "the large state did not round-trip intact"
+[[ "$(lock_rows)" == 0 ]] || fail "the apply over the slow link left the owner row"
+expect_ok 'destroyed' pi destroy chain.dcf
 
 echo "smoke_pg: all checks passed"

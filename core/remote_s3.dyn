@@ -40,8 +40,32 @@ pub struct S3StateConn {
   // with If-None-Match: *. Both empty/false: the endpoint sends no ETags.
   state_etag: str,
   state_missing: bool,
+  // The SHA-256 (hex) of a state this run uploaded without learning whether
+  // it landed (the answer was lost): a 412 next time may be that upload.
+  state_pending: str,
   // Seconds a request may take (0: 60).
   timeout_secs: i64,
+  // DAM_S3_CONDITIONAL=off: the endpoint takes no If-Match or If-None-Match,
+  // so dam sends none (and takes over no lock by its lease).
+  no_cond: bool,
+}
+
+// Whether DAM_S3_CONDITIONAL=off asks dam to send no conditional headers.
+pub fn s3_conditional_off(arena: *mem.Arena) bool {
+  empty: []u8
+  v := trim_ascii(process.environment(arena, "DAM_S3_CONDITIONAL") catch empty)
+  return bytes.equal(v, "off") || bytes.equal(v, "0") || bytes.equal(v, "false")
+}
+
+// Whether a status answers a conditional request the endpoint cannot do
+// (rather than ignores): S3 says 501 NotImplemented, others 400.
+fn s3_cond_rejected(status: u16) bool {
+  return status == 501 || status == 400
+}
+
+// The error for an endpoint that rejects conditional requests.
+fn s3_cond_hint(arena: *mem.Arena, what: str, status: u16) str {
+  return strings.format(arena, "the endpoint rejected a conditional {} (HTTP {}); dam's state lock needs If-None-Match and If-Match on PUT and If-Match on DELETE (`dam state lock-test` checks them); for an endpoint without them, set DAM_S3_CONDITIONAL=off, which sends none and never takes over another host's lock (see docs/state.md)", what, status)
 }
 
 // Resolves the 32-byte client-side AEAD key for S3 remote state encryption: `DAM_STATE_KEY`
@@ -282,7 +306,10 @@ pub fn http_header_value(raw: []const u8, name: str) str {
   return ""
 }
 
-fn s3_signed_request_cond(arena: *mem.Arena, c: *const S3StateConn, method: str, key: str, body: str, cond: S3Cond) S3Resp {
+fn s3_signed_request_cond(arena: *mem.Arena, c: *const S3StateConn, method: str, key: str, body0: str, cond0: S3Cond) S3Resp {
+  body := body0
+  cond := cond0
+  if c.no_cond { cond = S3Cond{} }
   url := s3_object_url(arena, c, key)
   host := s3_host_of(url)
   path := s3_path_of(url)
@@ -485,6 +512,7 @@ pub fn s3_remote_begin_report(arena: *mem.Arena, cfg: *const StateS3Config, work
     endpoint: cfg.endpoint,
     access_key: ak,
     secret_key: sk,
+    no_cond: s3_conditional_off(arena),
   }
 
   lock_uri := strings.format(arena, "s3://{}/{}", conn.bucket, conn.lock_key)
@@ -540,11 +568,13 @@ pub fn s3_remote_begin_report(arena: *mem.Arena, cfg: *const StateS3Config, work
 // object is there and its owner is gone or its lease expired (lockowner.dyn;
 // the lease by the endpoint's clock, its Date header), a conditional replace of
 // exactly the version read (`If-Match: <etag>`), so of two runs racing for a
-// stale lock one wins. A takeover first proves that the endpoint honours
-// If-Match (on a probe object next to the lock), and every write is read back:
-// a run whose token is not the one there lost the race. Without s3:ListBucket,
-// S3 answers 403 for a missing object, so a 403 on the read says nothing and
-// the create decides. Returns "" or why (a held lock says "locked by").
+// stale lock one wins. Every write is read back: a run whose token is not the
+// one there lost the race. Taking over by the lease (another host's lock)
+// first proves that the endpoint honours If-Match, on the probe object
+// `<lock>.probe`, and needs the endpoint's clock: without a Date header, or
+// with DAM_S3_CONDITIONAL=off, it is refused. Without s3:ListBucket, S3
+// answers 403 for a missing object, so a 403 on the read says nothing and the
+// create decides. Returns "" or why (a held lock says "locked by").
 fn s3_take_lock(arena: *mem.Arena, conn: *S3StateConn) str {
   lock_uri := strings.format(arena, "s3://{}/{}", conn.bucket, conn.lock_key)
   lease := lock_lease_secs()
@@ -567,16 +597,29 @@ fn s3_take_lock(arena: *mem.Arena, conn: *S3StateConn) str {
       if !lock_takeover_allowed(&j) {
         return strings.format(arena, "S3 remote state is locked by {} (lock object {}; {}); {}", describe_lock_owner(arena, &cur), lock_uri, j.why, lock_wait_hint(&cur, &j))
       }
-      if chk.etag.len == 0 {
+      if j.verdict == .Expired {
+        if lc.no_cond {
+          return strings.format(arena, "S3 remote state is locked by {} (lock object {}): {}, but with DAM_S3_CONDITIONAL=off dam takes over no lock by its lease (two runs could both take it); `dam state force-unlock` clears it once no dam run is active", describe_lock_owner(arena, &cur), lock_uri, j.why)
+        }
+        if chk.date <= 0 {
+          return strings.format(arena, "S3 remote state is locked by {} (lock object {}): {} by this host's clock, but the endpoint sends no Date header, so dam cannot judge the lease by the endpoint's clock; `dam state force-unlock` clears it once no dam run is active", describe_lock_owner(arena, &cur), lock_uri, j.why)
+        }
+      }
+      if chk.etag.len == 0 && !lc.no_cond {
         return strings.format(arena, "S3 remote state is locked by {} (lock object {}): {}, but the endpoint sent no ETag to replace it by; delete that object if no dam run is active", describe_lock_owner(arena, &cur), lock_uri, j.why)
       }
-      perr := s3_prove_if_match(arena, &lc, me.token)
-      if perr.len > 0 {
-        return strings.format(arena, "S3 remote state is locked by {} (lock object {}): {}, but {}; `dam state lock-test` checks the endpoint, and `dam state force-unlock` clears the lock once no dam run is active", describe_lock_owner(arena, &cur), lock_uri, j.why, perr)
+      // A dead owner on this host cannot renew; another host's run might, so
+      // replacing its lock needs If-Match to work.
+      if j.verdict == .Expired {
+        perr := s3_prove_if_match(arena, &lc)
+        if perr.len > 0 {
+          return strings.format(arena, "S3 remote state is locked by {} (lock object {}): {}, but {}; `dam state lock-test` checks the endpoint, and `dam state force-unlock` clears the lock once no dam run is active", describe_lock_owner(arena, &cur), lock_uri, j.why, perr)
+        }
       }
       put := s3_signed_request_cond(arena, &lc, "PUT", lc.lock_key, body, S3Cond{ name: "if-match", value: chk.etag })
       if put.status == 412 || put.status == 409 { continue }
       if !put.ok {
+        if s3_cond_rejected(put.status) && !lc.no_cond { return strings.format(arena, "cannot take over the S3 state lock {}: {}", lock_uri, s3_cond_hint(arena, "PUT (If-Match)", put.status)) }
         return strings.format(arena, "cannot take over the S3 state lock {}: HTTP {} (needs s3:PutObject)", lock_uri, put.status)
       }
       etag := ""
@@ -591,8 +634,12 @@ fn s3_take_lock(arena: *mem.Arena, conn: *S3StateConn) str {
     lk := s3_signed_request_cond(arena, &lc, "PUT", lc.lock_key, body, S3Cond{ name: "if-none-match", value: "*" })
     if lk.status == 412 || lk.status == 409 { continue }
     if !lk.ok {
+      if s3_cond_rejected(lk.status) && !lc.no_cond { return strings.format(arena, "cannot create the S3 state lock {}: {}", lock_uri, s3_cond_hint(arena, "PUT (If-None-Match)", lk.status)) }
       return strings.format(arena, "cannot create the S3 state lock {}: HTTP {} (needs s3:PutObject)", lock_uri, lk.status)
     }
+    // Without conditional writes, a run that wrote a moment later wins: give
+    // it the time to land before reading back.
+    if lc.no_cond { time.sleep(time.Second) }
     etag := ""
     if !s3_confirm_lock(arena, &lc, me.token, &etag) { continue }
     s3_note_held(arena, conn, &me, body, etag, fence)
@@ -614,18 +661,20 @@ fn s3_confirm_lock(arena: *mem.Arena, conn: *const S3StateConn, token: str, etag
 }
 
 // Whether the endpoint refuses a PUT whose If-Match names a stale ETag, tried
-// on a probe object next to the lock (`<lock>.probe-<token>`, deleted after).
-// "" when it does, else why not.
-fn s3_prove_if_match(arena: *mem.Arena, conn: *const S3StateConn, token: str) str {
-  probe := strings.format(arena, "{}.probe-{}", conn.lock_key, token)
-  p1 := s3_signed_request_cond(arena, conn, "PUT", probe, "dam if-match probe", S3Cond{ name: "if-none-match", value: "*" })
+// on the probe object `<lock>.probe` (one per lock, overwritten by every
+// probe, and deleted after it as far as the endpoint lets dam). "" when it
+// does, else why not.
+fn s3_prove_if_match(arena: *mem.Arena, conn: *const S3StateConn) str {
+  probe := strings.format(arena, "{}.probe", conn.lock_key)
+  p1 := s3_signed_request(arena, conn, "PUT", probe, "dam if-match probe")
   if !p1.ok {
-    return strings.format(arena, "the endpoint did not take the probe object {} that checks If-Match support (HTTP {}; needs s3:PutObject there)", probe, p1.status)
+    return strings.format(arena, "the endpoint did not take the probe object {} that checks If-Match support (HTTP {}; needs s3:PutObject and s3:DeleteObject there)", probe, p1.status)
   }
   p2 := s3_signed_request_cond(arena, conn, "PUT", probe, "dam if-match probe 2", S3Cond{ name: "if-match", value: "\"dam-stale-probe\"" })
   _ = s3_signed_request(arena, conn, "DELETE", probe, "")
   if p2.status == 412 { return "" }
   if p2.ok { return "the endpoint ignores If-Match, so two runs could both take over the lock" }
+  if s3_cond_rejected(p2.status) { return s3_cond_hint(arena, "PUT (If-Match)", p2.status) }
   return strings.format(arena, "the endpoint answered HTTP {} to a PUT with a stale If-Match, not 412", p2.status)
 }
 
@@ -637,15 +686,6 @@ fn s3_note_held(arena: *mem.Arena, conn: *S3StateConn, me: *const LockOwner, bod
   conn.fence = fence
 }
 
-// Whether the lock object still names this run's token.
-fn s3_lock_is_ours(arena: *mem.Arena, conn: *const S3StateConn) bool {
-  if conn.token.len == 0 { return true }
-  g := s3_signed_request(arena, conn, "GET", conn.lock_key, "")
-  if g.status != 200 { return false }
-  cur := lock_owner_from_json(arena, g.body)
-  return bytes.equal(cur.token, conn.token)
-}
-
 // Extends the lock's lease to lease_secs past the endpoint's clock, with
 // requests bounded by the lock's request timeout. 1 renewed (fence set to the
 // new fence), 0 the lock is no longer this run's, -1 the endpoint did not
@@ -654,6 +694,7 @@ pub fn s3_renew_lock(arena: *mem.Arena, conn: *S3StateConn, lease_secs: i64, fen
   if !conn.enabled || conn.token.len == 0 { return 1 }
   lc := conn.*
   lc.timeout_secs = lock_request_timeout_secs(lease_secs)
+  if conn.timeout_secs > 0 && conn.timeout_secs < lc.timeout_secs { lc.timeout_secs = conn.timeout_secs }
   start := fence_from_now(lease_secs)
   if lock_fence_passed(&conn.fence, time.monotonic_ns(), now_unix_secs()) { return 0 }
   g := s3_signed_request(arena, &lc, "GET", lc.lock_key, "")
@@ -677,11 +718,10 @@ pub fn s3_renew_lock(arena: *mem.Arena, conn: *S3StateConn, lease_secs: i64, fen
 }
 
 // Pushes the SQLite snapshot at path as the remote state, only while this run
-// holds the lock: renews it first (which confirms the token), gives the upload
-// no more time than is left before the fence, and writes with If-Match on the
-// state's last known ETag (If-None-Match: * when there was none), so a newer
-// state another run pushed is never overwritten. 1 pushed, 0 the lock is no
-// longer this run's (nothing written; lock_lost says why), -1 the upload
+// holds the lock: renews it first (which confirms the token), then uploads it
+// (s3_upload_state). For a connection the lease does not track (lease.dyn's
+// lease_push_s3 renews during the upload). 1 pushed, 0 the lock or the state
+// is no longer this run's (nothing written; lock_lost says why), -1 the upload
 // failed.
 pub fn s3_push_state_guarded(arena: *mem.Arena, conn: *S3StateConn, path: str, lease_secs: i64) i32 {
   if conn.token.len > 0 {
@@ -691,12 +731,24 @@ pub fn s3_push_state_guarded(arena: *mem.Arena, conn: *S3StateConn, path: str, l
       note_lock_lost(strings.format(arena, "the S3 state lock s3://{}/{} is no longer this run's (another run took it over)", conn.bucket, conn.lock_key))
       return 0
     }
+    if lock_fence_passed(&conn.fence, time.monotonic_ns(), now_unix_secs()) {
+      note_lock_lost(strings.format(arena, "this run could not renew the S3 state lock s3://{}/{} in time", conn.bucket, conn.lock_key))
+      return 0
+    }
   }
-  left := lock_fence_left_secs(&conn.fence, time.monotonic_ns(), now_unix_secs())
-  if conn.token.len > 0 && left < 1 {
-    note_lock_lost(strings.format(arena, "this run could not renew the S3 state lock s3://{}/{} in time", conn.bucket, conn.lock_key))
-    return 0
-  }
+  return s3_upload_state(arena, conn, path)
+}
+
+// Uploads the SQLite snapshot at path with If-Match on the state's last known
+// ETag (If-None-Match: * when there was none), so a newer state another run
+// pushed is never overwritten. An upload whose answer was lost (no answer, or
+// a 5xx) may have landed: the state is read back, and if it is what was sent,
+// its ETag is adopted. A 412 is a takeover only when the lock object names
+// another run; with the lock still this run's, the state there may be this
+// run's own earlier upload (state_pending), adopted likewise, else it was
+// changed by something other than a dam run holding the lock, and is left
+// alone. 1 pushed, 0 the lock is no longer this run's, -1 not pushed.
+pub fn s3_upload_state(arena: *mem.Arena, conn: *S3StateConn, path: str) i32 {
   raw := fs.read_all(arena, path, 32 * mem.MiB) catch { return -1 }
   payload: str = ""
   if conn.encrypt {
@@ -705,28 +757,81 @@ pub fn s3_push_state_guarded(arena: *mem.Arena, conn: *S3StateConn, path: str, l
   } else {
     payload = base64.encode(arena, raw)
   }
-  cond := S3Cond{}
-  if conn.state_etag.len > 0 {
-    cond = S3Cond{ name: "if-match", value: conn.state_etag }
-  } else if conn.state_missing {
-    cond = S3Cond{ name: "if-none-match", value: "*" }
+  mine := s3_sha256_hex(arena, payload)
+  for attempt in 0..2 {
+    _ = attempt
+    put := s3_signed_request_cond(arena, conn, "PUT", conn.key, payload, s3_state_cond(conn))
+    if put.ok {
+      s3_state_adopt(arena, conn, put.etag)
+      return 1
+    }
+    if put.status == 412 || put.status == 409 {
+      if conn.token.len > 0 {
+        lk := s3_signed_request(arena, conn, "GET", conn.lock_key, "")
+        if lk.status != 200 && lk.status != 404 { return -1 }
+        if lk.status == 404 || !bytes.equal(lock_owner_from_json(arena, lk.body).token, conn.token) {
+          note_lock_lost(strings.format(arena, "the S3 state lock s3://{}/{} is no longer this run's, and the remote state was changed by another run", conn.bucket, conn.lock_key))
+          return 0
+        }
+      }
+      there := ""
+      etag := ""
+      if !s3_state_hash(arena, conn, &there, &etag) { return -1 }
+      if bytes.equal(there, mine) {
+        s3_state_adopt(arena, conn, etag)
+        return 1
+      }
+      if conn.state_pending.len > 0 && bytes.equal(there, conn.state_pending) && etag.len > 0 {
+        // This run's earlier upload landed after all: push over it.
+        s3_state_adopt(arena, conn, etag)
+        continue
+      }
+      errln("error: the remote state s3://{}/{} was changed by something other than this run while it held the lock (`dam state push`, or a tool other than dam); not overwriting it", conn.bucket, conn.key)
+      return -1
+    }
+    if put.status == 0 || put.status >= 500 {
+      there := ""
+      etag := ""
+      if s3_state_hash(arena, conn, &there, &etag) && bytes.equal(there, mine) {
+        s3_state_adopt(arena, conn, etag)
+        return 1
+      }
+      conn.state_pending = mine
+      return -1
+    }
+    if s3_cond_rejected(put.status) && s3_state_cond(conn).name.len > 0 && !conn.no_cond {
+      errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cond_hint(arena, "PUT (If-Match)", put.status))
+    }
+    return -1
   }
-  pc := conn.*
-  if conn.token.len > 0 {
-    t := pc.timeout_secs
-    if t <= 0 { t = 60 }
-    if left < t { t = left }
-    pc.timeout_secs = t
-  }
-  put := s3_signed_request_cond(arena, &pc, "PUT", conn.key, payload, cond)
-  if put.status == 412 || put.status == 409 {
-    note_lock_lost(strings.format(arena, "the remote state s3://{}/{} was changed by another run", conn.bucket, conn.key))
-    return 0
-  }
-  if !put.ok { return -1 }
-  conn.state_etag = strings.clone(arena, put.etag)
+  return -1
+}
+
+fn s3_state_cond(conn: *const S3StateConn) S3Cond {
+  if conn.state_etag.len > 0 { return S3Cond{ name: "if-match", value: conn.state_etag } }
+  if conn.state_missing { return S3Cond{ name: "if-none-match", value: "*" } }
+  return S3Cond{}
+}
+
+fn s3_state_adopt(arena: *mem.Arena, conn: *S3StateConn, etag: str) {
+  conn.state_etag = strings.clone(arena, etag)
   conn.state_missing = false
-  return 1
+  conn.state_pending = ""
+}
+
+// The SHA-256 (hex) of the remote state object and its ETag ("" for both when
+// it is missing). False when it could not be read.
+fn s3_state_hash(arena: *mem.Arena, conn: *const S3StateConn, hash: *str, etag: *str) bool {
+  g := s3_signed_request(arena, conn, "GET", conn.key, "")
+  if g.status == 404 {
+    hash.* = ""
+    etag.* = ""
+    return true
+  }
+  if g.status != 200 { return false }
+  hash.* = s3_sha256_hex(arena, g.body)
+  etag.* = g.etag
+  return true
 }
 
 // Deletes the lock object if it is still this run's: reads it (token), then
@@ -749,6 +854,11 @@ pub fn s3_release_own_lock(arena: *mem.Arena, conn: *S3StateConn) bool {
     return true
   }
   d := s3_signed_request_cond(arena, &lc, "DELETE", lc.lock_key, "", S3Cond{ name: "if-match", value: g.etag })
+  if s3_cond_rejected(d.status) && !lc.no_cond {
+    // The token was read just now, and the lease is this run's.
+    errln("warning: {}; deleted the lock without it", s3_cond_hint(arena, "DELETE (If-Match)", d.status))
+    d = s3_signed_request(arena, &lc, "DELETE", lc.lock_key, "")
+  }
   return d.ok || d.status == 404
 }
 
@@ -759,19 +869,23 @@ pub fn s3_release_own_lock(arena: *mem.Arena, conn: *S3StateConn) bool {
 // PermissionDenied then.
 pub fn s3_remote_commit_and_unlock(arena: *mem.Arena, conn: *S3StateConn, local_db_path: str, push_changes: bool) !io.IoErr {
   if !conn.enabled { return }
-  lease_untrack_s3(conn, arena)
   if push_changes && fs.exists(local_db_path) {
     if lock_lost() {
+      lease_untrack_s3(conn, arena)
       conn.locked = false
       errln("error: this run lost the S3 state lock s3://{}/{} ({}), so the state was not pushed; this run's state is in {}", conn.bucket, conn.lock_key, lock_lost_reason(), local_db_path)
       fail .PermissionDenied
     }
     tmp := strings.format(arena, "{}.push-{}", local_db_path, process.process_id())
     if !snapshot_state_file(arena, local_db_path, tmp) {
+      lease_untrack_s3(conn, arena)
       _ = s3_release_own_lock(arena, conn)
       fail .InvalidInput
     }
-    r := s3_push_state_guarded(arena, conn, tmp, lock_lease_secs())
+    // While the lock is still tracked, the heartbeat renews it during the upload.
+    r := lease_push_s3_final(arena, conn, tmp)
+    lease_untrack_s3(conn, arena)
+    if r == -3 { r = s3_push_state_guarded(arena, conn, tmp, lock_lease_secs()) }
     fs.remove(tmp) catch {}
     if r == 0 {
       _ = s3_release_own_lock(arena, conn)
@@ -782,6 +896,8 @@ pub fn s3_remote_commit_and_unlock(arena: *mem.Arena, conn: *S3StateConn, local_
       _ = s3_release_own_lock(arena, conn)
       fail .InvalidInput
     }
+  } else {
+    lease_untrack_s3(conn, arena)
   }
   _ = s3_release_own_lock(arena, conn)
 }
@@ -871,6 +987,7 @@ pub fn s3_lock_test(arena: *mem.Arena, cfg: *const StateS3Config, workspace: str
   p1 := s3_signed_request_opts(arena, &conn, "PUT", test_key, first, true)
   if !p1.ok {
     out.error = strings.format(arena, "creating {} with If-None-Match: * failed: HTTP {} (needs s3:PutObject)", obj, p1.status)
+    if s3_cond_rejected(p1.status) { out.error = s3_cond_hint(arena, "PUT (If-None-Match)", p1.status) }
     if p1.status == 0 { out.error = strings.format(arena, "creating {} failed: {}", obj, p1.body) }
     array.push(&steps, strings.format(arena, "conditional PUT of a new object: HTTP {} (expected 2xx)", p1.status))
     // Nothing should exist; delete anyway in case the endpoint stored it.
@@ -917,7 +1034,36 @@ pub fn s3_lock_test(arena: *mem.Arena, cfg: *const StateS3Config, workspace: str
       out.error = strings.format(arena, "the endpoint answered HTTP {} to a PUT with a stale If-Match, not 412; taking over a stale lock needs 412", m.status)
     }
   }
-  d := s3_signed_request(arena, &conn, "DELETE", test_key, "")
+  // Releasing the lock deletes exactly the version read (If-Match), so a
+  // stale ETag must be refused there too, and the current one accepted.
+  d := S3Resp{}
+  if out.error.len == 0 && p1.etag.len > 0 {
+    sd := s3_signed_request_cond(arena, &conn, "DELETE", test_key, "", S3Cond{ name: "if-match", value: "\"dam-lock-test-stale\"" })
+    if sd.status == 412 {
+      array.push(&steps, "conditional DELETE with a stale If-Match: HTTP 412 (refused, as releasing the lock needs)")
+    } else if sd.ok {
+      array.push(&steps, strings.format(arena, "conditional DELETE with a stale If-Match: HTTP {} (accepted: the endpoint ignores If-Match on DELETE)", sd.status))
+      out.error = "the endpoint deleted an object although the DELETE's If-Match named a stale ETag, so a run could delete a lock another run had taken over"
+    } else if s3_cond_rejected(sd.status) {
+      array.push(&steps, strings.format(arena, "conditional DELETE with a stale If-Match: HTTP {} (rejected)", sd.status))
+      out.error = s3_cond_hint(arena, "DELETE (If-Match)", sd.status)
+    } else {
+      array.push(&steps, strings.format(arena, "conditional DELETE with a stale If-Match: HTTP {} (expected 412)", sd.status))
+      out.error = strings.format(arena, "the endpoint answered HTTP {} to a DELETE with a stale If-Match, not 412", sd.status)
+    }
+    if out.error.len == 0 {
+      d = s3_signed_request_cond(arena, &conn, "DELETE", test_key, "", S3Cond{ name: "if-match", value: p1.etag })
+      if d.ok {
+        array.push(&steps, strings.format(arena, "conditional DELETE with the current If-Match: HTTP {} (deleted)", d.status))
+      } else {
+        array.push(&steps, strings.format(arena, "conditional DELETE with the current If-Match: HTTP {} (expected 2xx)", d.status))
+        out.error = strings.format(arena, "the endpoint answered HTTP {} to a DELETE whose If-Match named the object's current ETag", d.status)
+      }
+    }
+  }
+  if !d.ok {
+    d = s3_signed_request(arena, &conn, "DELETE", test_key, "")
+  }
   out.cleaned = d.ok || d.status == 404
   if out.cleaned {
     array.push(&steps, strings.format(arena, "deleted the temporary object: HTTP {}", d.status))

@@ -3,7 +3,10 @@
 //
 // cli.run enables this for the long commands. Each lock a run takes (the SQLite
 // state file's row, the S3 lock object, the PostgreSQL lock row and session) is
-// tracked here, and a heartbeat thread renews their leases every quarter lease.
+// tracked here, and heartbeat threads renew their leases every sixth of the
+// lease: one thread per kind of lock, so a slow S3 request or a PostgreSQL push
+// never holds up another lock's renewal, and at least two renewals can fail
+// before the fence passes.
 //
 // The fence (lockowner.dyn's LockFence): a run counts its lock as lost once
 // three quarters of the lease have passed since the start of its last
@@ -18,15 +21,18 @@
 // With a remote backend the run's state lives in a local copy until the end.
 // state_checkpoint pushes a consistent snapshot after each wave of changes, so a
 // run that dies without warning loses at most the wave it was in. An S3 push
-// first renews the lock (which confirms its token), then writes the state with
+// first renews the lock (which confirms its token), then uploads the state with
 // If-Match on the ETag it last read or wrote, so a run that lost its lock never
-// overwrites a newer state. A PostgreSQL push goes over the session holding the
-// advisory lock, which a takeover ends first.
+// overwrites a newer state; the S3 heartbeat keeps renewing during the upload.
+// A PostgreSQL push goes over the session holding the advisory lock, which a
+// takeover ends first; every use of that session (the pull, pushes, renewals,
+// the release) holds pg_io, as the heartbeat shares it.
 //
 // Lock order: commit_mu (a resource's result being written to state; the final
-// push) before push_mu (one push at a time) before s3_mu (the S3 lock's
-// renewal) or pg_io (the PostgreSQL connection) before mu (this registry). mu
-// is never held across a network request.
+// push) before push_mu (one push at a time) before s3_mu (an S3 lock request:
+// a renewal, a release) or pg_io (the PostgreSQL connection) before mu (this
+// registry). mu is never held across a network request, and s3_mu never
+// across a state upload.
 
 use "core/bytes"
 use atomic "core/sync/atomic"
@@ -96,10 +102,20 @@ pub fn lease_enable() bool {
   g_lease.pg_io = new_mutex(arena)
   g_lease.lease_secs = lock_lease_secs()
   no_t: *posix.Thread = nil
-  th := posix.spawn<LeaseState>(arena, lease_heartbeat, &g_lease, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
-  if th == nil { return false }
+  for kind in 0..3 {
+    hb := mem.push<Heartbeat>(arena)
+    hb.kind = #cast(i32, kind)
+    th := posix.spawn<Heartbeat>(arena, lease_heartbeat, hb, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+    if th == nil { return false }
+  }
   g_lease.enabled = true
   return true
+}
+
+// One heartbeat thread: kind 0 renews the local state files' locks, 1 the S3
+// lock, 2 the PostgreSQL lock.
+struct Heartbeat {
+  kind: i32,
 }
 
 fn new_mutex(arena: *mem.Arena) *sync.Mutex {
@@ -227,6 +243,7 @@ pub fn lease_track_s3(conn: *const S3StateConn, db_path: str) {
   c.token = strings.clone(a, conn.token)
   c.etag = strings.clone(a, conn.etag)
   c.state_etag = strings.clone(a, conn.state_etag)
+  c.state_pending = strings.clone(a, conn.state_pending)
   c.owner_json = ""
   g_lease.s3 = c
   g_lease.s3_db = strings.clone(a, db_path)
@@ -249,6 +266,7 @@ pub fn lease_untrack_s3(conn: *S3StateConn, arena: *mem.Arena) {
     conn.etag = strings.clone(arena, g_lease.s3.etag)
     conn.state_etag = strings.clone(arena, g_lease.s3.state_etag)
     conn.state_missing = g_lease.s3.state_missing
+    conn.state_pending = strings.clone(arena, g_lease.s3.state_pending)
     conn.fence = g_lease.s3.fence
     g_lease.s3_active = false
   }
@@ -258,19 +276,33 @@ pub fn lease_untrack_s3(conn: *S3StateConn, arena: *mem.Arena) {
   sync.unlock(g_lease.push_mu)
 }
 
-pub fn lease_track_pg(conn: *PgRemoteConn, db_path: str, fence: LockFence) {
-  if !g_lease.enabled { return }
+// Tracks the PostgreSQL lock once the pull is done (until then the session is
+// the pull's alone): renews the lease first, as the pull may have taken a
+// while. False when the lock is no longer this run's (lock_lost says why).
+pub fn lease_track_pg(conn: *PgRemoteConn, db_path: str, fence: LockFence) bool {
+  if !g_lease.enabled { return true }
   sync.lock(g_lease.pg_io)
+  arena := mem.arena_alloc(0)
+  f := fence
+  start := fence_from_now(g_lease.lease_secs)
+  r := pg_renew_lock_locked(arena, conn, g_lease.lease_secs)
+  mem.arena_release(arena)
+  if r == 1 { f = start }
   sync.lock(g_lease.mu)
   g_lease.pg = conn
   g_lease.pg_db = strings.clone(g_lease.arena, db_path)
-  g_lease.pg_active = true
-  atomic.store_u32(&g_pg_on, 1, atomic.SeqCst)
-  g_lease.pg_fence = fence
+  g_lease.pg_active = r != 0 && r != -2
+  if g_lease.pg_active { atomic.store_u32(&g_pg_on, 1, atomic.SeqCst) }
+  g_lease.pg_fence = f
   fence_recompute()
   sync.unlock(g_lease.mu)
   sync.unlock(g_lease.pg_io)
   atomic.store_u64(&g_pg_checked, #cast(u64, time.monotonic_ns()), atomic.SeqCst)
+  if r == 0 || r == -2 {
+    pg_renewed(r, f)
+    return false
+  }
+  return true
 }
 
 pub fn lease_untrack_pg(conn: *const PgRemoteConn) {
@@ -340,22 +372,28 @@ pub fn lease_preflight() {
   sync.unlock(g_lease.pg_io)
 }
 
-fn lease_heartbeat(st: *LeaseState) {
+fn lease_heartbeat(hb: *Heartbeat) {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  interval := st.lease_secs * time.Second / 4
+  interval := g_lease.lease_secs * time.Second / 6
   for true {
     time.sleep(interval)
     if !g_lease.enabled { continue }
     mark := mem.arena_mark(arena)
-    lease_renew_all(arena)
+    if hb.kind == 0 {
+      lease_renew_locals(arena)
+    } else if hb.kind == 1 {
+      lease_renew_s3(arena)
+    } else {
+      lease_renew_pg(arena)
+    }
     mem.arena_rewind(arena, mark)
   }
 }
 
-fn lease_renew_all(arena: *mem.Arena) {
+// Local state files: each on its own connection, outside mu.
+fn lease_renew_locals(arena: *mem.Arena) {
   lease := g_lease.lease_secs
-  // Local state files: each on its own connection, outside mu.
   for i in 0..g_lease.locals.len {
     sync.lock(g_lease.mu)
     l := g_lease.locals[i]
@@ -378,30 +416,44 @@ fn lease_renew_all(arena: *mem.Arena) {
       note_lock_lost(strings.format(arena, "the state lock in {} was taken over by another run", l.db_path))
     }
   }
-  // S3: requests bounded by the lock's request timeout; a push in progress
-  // does not hold s3_mu.
-  sync.lock(g_lease.s3_mu)
-  if g_lease.s3_active && !lock_lost() {
-    fence := LockFence{}
-    r := s3_renew_lock(arena, &g_lease.s3, lease, &fence)
-    if r == 1 {
-      sync.lock(g_lease.mu)
-      g_lease.s3.fence = fence
-      fence_recompute()
-      sync.unlock(g_lease.mu)
-    } else if r == 0 {
-      note_lock_lost(strings.format(arena, "the S3 state lock s3://{}/{} was taken over by another run", g_lease.s3.bucket, g_lease.s3.lock_key))
-    }
-  }
+}
+
+// S3: skipped while another renewal (a push's) is under way; an upload in
+// progress does not hold s3_mu.
+fn lease_renew_s3(arena: *mem.Arena) {
+  if !sync.try_lock(g_lease.s3_mu) { return }
+  if g_lease.s3_active && !lock_lost() { _ = s3_renew_tracked(arena, 0) }
   sync.unlock(g_lease.s3_mu)
-  // PostgreSQL: one connection, so wait (a little) for a push using it.
-  if atomic.load_u32(&g_pg_on, atomic.SeqCst) != 0 && lock_within(g_lease.pg_io, lease / 8) {
-    if g_lease.pg_active && !lock_lost() {
-      fence := fence_from_now(lease)
-      pg_renewed(pg_renew_lock_locked(arena, g_lease.pg, lease), fence)
-    }
-    sync.unlock(g_lease.pg_io)
+}
+
+// Renews the tracked S3 lock (callers hold s3_mu); timeout_secs > 0 bounds
+// each request. 1 renewed, 0 lost (noted), -1 no answer.
+fn s3_renew_tracked(arena: *mem.Arena, timeout_secs: i64) i32 {
+  c := g_lease.s3
+  c.timeout_secs = timeout_secs
+  fence := LockFence{}
+  r := s3_renew_lock(arena, &c, g_lease.lease_secs, &fence)
+  if r == 1 {
+    sync.lock(g_lease.mu)
+    g_lease.s3.etag = strings.clone(g_lease.arena, c.etag)
+    g_lease.s3.fence = fence
+    fence_recompute()
+    sync.unlock(g_lease.mu)
+  } else if r == 0 {
+    note_lock_lost(strings.format(arena, "the S3 state lock s3://{}/{} was taken over by another run", g_lease.s3.bucket, g_lease.s3.lock_key))
   }
+  return r
+}
+
+// PostgreSQL: one connection, so wait (a little) for a push using it.
+fn lease_renew_pg(arena: *mem.Arena) {
+  lease := g_lease.lease_secs
+  if atomic.load_u32(&g_pg_on, atomic.SeqCst) == 0 || !lock_within(g_lease.pg_io, lease / 8) { return }
+  if g_lease.pg_active && !lock_lost() {
+    fence := fence_from_now(lease)
+    pg_renewed(pg_renew_lock_locked(arena, g_lease.pg, lease), fence)
+  }
+  sync.unlock(g_lease.pg_io)
 }
 
 // After a wave of changes was written to the store: pushes a snapshot of it
@@ -422,30 +474,61 @@ pub fn state_checkpoint(arena: *mem.Arena, store: *const StateStore) {
 }
 
 // Pushes snapshot `path` over the tracked S3 connection: renews the lock
-// first, then writes with If-Match. True when pushed. budget_secs > 0 bounds
-// every request (the forced stop).
-fn lease_push_s3(arena: *mem.Arena, path: str, budget_secs: i64) bool {
+// first (under s3_mu), then uploads with If-Match on the state's ETag while
+// the heartbeat goes on renewing. 1 pushed, 0 the lock or the state is no
+// longer this run's (lock_lost says why), -1 the upload failed, -3 no S3 lock
+// is tracked. budget_secs > 0 bounds every request (the forced stop).
+fn lease_push_s3(arena: *mem.Arena, path: str, budget_secs: i64) i32 {
   if budget_secs > 0 {
-    if !lock_within(g_lease.push_mu, budget_secs) { return false }
+    if !lock_within(g_lease.push_mu, budget_secs) { return -1 }
   } else {
     sync.lock(g_lease.push_mu)
   }
   defer sync.unlock(g_lease.push_mu)
   if budget_secs > 0 {
-    if !lock_within(g_lease.s3_mu, budget_secs) { return false }
+    if !lock_within(g_lease.s3_mu, budget_secs) { return -1 }
   } else {
     sync.lock(g_lease.s3_mu)
   }
-  defer sync.unlock(g_lease.s3_mu)
-  if !g_lease.s3_active || lock_lost() { return false }
-  saved := g_lease.s3.timeout_secs
-  if budget_secs > 0 { g_lease.s3.timeout_secs = budget_secs }
-  r := s3_push_state_guarded(arena, &g_lease.s3, path, g_lease.lease_secs)
-  g_lease.s3.timeout_secs = saved
+  if !g_lease.s3_active {
+    sync.unlock(g_lease.s3_mu)
+    return -3
+  }
+  if lock_lost() {
+    sync.unlock(g_lease.s3_mu)
+    return 0
+  }
+  // The renewal's requests get a quarter of the budget each: it makes three.
+  t: i64 = 0
+  if budget_secs > 0 {
+    t = budget_secs / 4
+    if t < 1 { t = 1 }
+  }
+  r := s3_renew_tracked(arena, t)
+  c := g_lease.s3
+  sync.unlock(g_lease.s3_mu)
+  if r == 0 || lock_lost() { return 0 }
+  c.timeout_secs = budget_secs
+  u := s3_upload_state(arena, &c, path)
+  // The state fields are written under push_mu and s3_mu (a renewal copies
+  // the connection under s3_mu), and read under either.
+  sync.lock(g_lease.s3_mu)
+  g_lease.s3.state_etag = strings.clone(g_lease.arena, c.state_etag)
+  g_lease.s3.state_missing = c.state_missing
+  g_lease.s3.state_pending = strings.clone(g_lease.arena, c.state_pending)
+  sync.unlock(g_lease.s3_mu)
+  return u
+}
+
+// The final push of a run's S3 state while its lock is still tracked (the
+// heartbeat renews during the upload); -3 when it is not tracked.
+pub fn lease_push_s3_final(arena: *mem.Arena, conn: *const S3StateConn, path: str) i32 {
+  if !g_lease.enabled { return -3 }
   sync.lock(g_lease.mu)
-  fence_recompute()
+  same := g_lease.s3_active && bytes.equal(g_lease.s3.bucket, conn.bucket) && bytes.equal(g_lease.s3.key, conn.key)
   sync.unlock(g_lease.mu)
-  return r == 1
+  if !same { return -3 }
+  return lease_push_s3(arena, path, 0)
 }
 
 // Pushes snapshot `path` over the tracked PostgreSQL session (and renews the
@@ -463,8 +546,10 @@ fn lease_push_pg(arena: *mem.Arena, path: str, budget_secs: i64) bool {
   }
   ok := false
   if g_lease.pg_active && !lock_lost() {
-    fence := fence_from_now(g_lease.lease_secs)
     ok = pg_push_file_locked(arena, g_lease.pg, path)
+    // The renewal after the upload proves the session (and so the lock) is
+    // still this run's: the fence runs from its start.
+    fence := fence_from_now(g_lease.lease_secs)
     if ok {
       pg_renewed(pg_renew_lock_locked(arena, g_lease.pg, g_lease.lease_secs), fence)
     } else if !g_lease.pg.connected {
@@ -510,14 +595,16 @@ pub fn lease_release_all_for_exit(arena: *mem.Arena, deadline_ns: i64) {
   if s3_on {
     tmp := strings.format(arena, "{}.final-{}", s3_db, process.process_id())
     if !lock_lost() && snapshot_state_file(arena, s3_db, tmp) {
-      if !lease_push_s3(arena, tmp, secs_left(deadline_ns)) && !lock_lost() {
+      if lease_push_s3(arena, tmp, secs_left(deadline_ns)) != 1 && !lock_lost() {
         errln("error: could not push the state to s3://{}/{} before stopping; the local copy is {}", g_lease.s3.bucket, g_lease.s3.key, s3_db)
       }
       fs.remove(tmp) catch {}
     }
     if lock_within(g_lease.s3_mu, secs_left(deadline_ns)) {
       if g_lease.s3_active {
-        g_lease.s3.timeout_secs = secs_left(deadline_ns)
+        t := secs_left(deadline_ns) / 2
+        if t < 1 { t = 1 }
+        g_lease.s3.timeout_secs = t
         _ = s3_release_own_lock(arena, &g_lease.s3)
         sync.lock(g_lease.mu)
         g_lease.s3_active = false

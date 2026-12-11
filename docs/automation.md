@@ -165,11 +165,16 @@ command. On the first signal dam:
    `interrupted` field and the counts so far (an `apply` result has `stack`,
    `created`, `updated`, `destroyed`), exiting 130 (`SIGINT`) or 143 (`SIGTERM`).
 
-The exit code becomes 130 or 143 only when the signal cut the command short. A
-command that had already done all its work keeps its own code (1 for an apply whose
-last operation failed, 2 for changes, 3 for a policy denial), and its result still
-carries `interrupted`. `dam test` gives the cleanup of what its runs made
-`DAM_INTERRUPT_CLEANUP_GRACE` seconds (default 120) on top of the grace.
+The exit code becomes 130 or 143, and the result carries `interrupted`, only when
+the signal cut the command short. A command that had already done all its work (the
+signal came during its last operation, or after it) keeps its own code (1 for an
+apply whose last operation failed, 2 for changes, 3 for a policy denial) and its own
+result, without `interrupted`; the `run_interrupted` event still reports the signal.
+
+`dam test` destroys what its runs made even after a signal: that cleanup may run
+until `DAM_INTERRUPT_CLEANUP_GRACE` seconds after the signal (default 120, never less
+than `DAM_INTERRUPT_GRACE`). Then, or on a second signal, dam stops at once as below,
+and what the cleanup had not destroyed yet is left behind.
 
 A second signal, or the grace running out, stops at once (`run_interrupted` with
 `stage` `forced`, and `interrupted.forced` true). The guarantees then:
@@ -197,10 +202,14 @@ starts nothing more and pushes nothing, so it never overwrites the newer state. 
 error says where its own copy of the state is.
 
 **Whatever sends SIGKILL** should allow `DAM_INTERRUPT_GRACE` plus 5 seconds after
-the first signal. The SDKs do: on cancellation or timeout they send `SIGINT`, wait a
-grace period (10 seconds by default) for the clean result above, and only then send
-`SIGKILL`. Unless `DAM_INTERRUPT_GRACE` is set already, they set it to their grace
-minus 6 seconds (4 by default).
+the first signal, and for `dam test` `DAM_INTERRUPT_CLEANUP_GRACE` plus 5 (the
+larger of the two). The SDKs do: on cancellation or timeout they send `SIGINT`, wait
+a grace period (10 seconds by default) for the clean result above, and only then
+send `SIGKILL`. Unless they are set already, they set both `DAM_INTERRUPT_GRACE` and
+`DAM_INTERRUPT_CLEANUP_GRACE` to their grace minus 6 seconds (4 by default), so dam
+stops, a test's cleanup included, before `SIGKILL`. To let a cancelled `test` finish
+its teardown, give it a grace period long enough for that (or set
+`DAM_INTERRUPT_CLEANUP_GRACE` and a grace period at least 6 seconds longer).
 
 ## The SDKs
 

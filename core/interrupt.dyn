@@ -11,8 +11,10 @@
 // way, and the CLI exits 130 (SIGINT) or 143 (SIGTERM) when the signal cut
 // the command short (run_cut_short; a command that had already finished keeps
 // its own exit code). The watcher gives that DAM_INTERRUPT_GRACE seconds
-// (default 20); cleanup that must finish (interrupt_hold, dam test's) gets
-// DAM_INTERRUPT_CLEANUP_GRACE more (default 120). A second signal, or the end
+// (default 20); cleanup that must finish (interrupt_hold, dam test's) may run
+// until DAM_INTERRUPT_CLEANUP_GRACE seconds after the signal (default 120, and
+// never less than the grace), so whatever waits for dam knows the bound: the
+// larger of the two, plus ForcedStopSecs. A second signal, or the end
 // of the grace period, stops at once: the watcher takes over the command's
 // end (api_claim_finish), and within ForcedStopSecs pushes what the state
 // records to a remote backend and releases the locks (lease.dyn, on a worker
@@ -53,8 +55,7 @@ g_int_signal: atomic.AtomicU32
 // While above zero, run_stopping ignores the signal (dam test's cleanup).
 g_int_hold: atomic.AtomicU32
 g_int_forced: atomic.AtomicU32
-// When the current hold began (monotonic ns), and whether a stop skipped work.
-g_int_hold_since: atomic.AtomicU64
+// Whether a stop skipped work (run_cut_short).
 g_int_cut: atomic.AtomicU32
 
 // Watches SIGINT and SIGTERM from now on. Call on the main thread before any
@@ -64,6 +65,7 @@ pub fn interrupt_install() {
   g_int.watch = w
   g_int.grace_secs = interrupt_grace_secs()
   g_int.cleanup_secs = env_secs("DAM_INTERRUPT_CLEANUP_GRACE", DefaultCleanupGraceSecs)
+  if g_int.cleanup_secs < g_int.grace_secs { g_int.cleanup_secs = g_int.grace_secs }
   arena := mem.arena_alloc(0)
   mem.arena_label(arena, "interrupt")
   mem.arena_lives_for_program(arena)
@@ -138,9 +140,7 @@ pub fn stop_reason(arena: *mem.Arena) str {
 // Lets the engines run on after a signal (cleanup that must finish, such as
 // dam test destroying what its runs made); a second signal still stops at once.
 pub fn interrupt_hold() {
-  if atomic.fetch_add_u32(&g_int_hold, 1, atomic.SeqCst) == 0 {
-    atomic.store_u64(&g_int_hold_since, #cast(u64, time.monotonic_ns()), atomic.SeqCst)
-  }
+  _ = atomic.fetch_add_u32(&g_int_hold, 1, atomic.SeqCst)
 }
 
 pub fn interrupt_release() {
@@ -148,10 +148,14 @@ pub fn interrupt_release() {
 }
 
 // `"interrupted":{...}` for the result object ("" when no signal came).
+// The result's `interrupted` field: only when the signal cut the command short
+// (its exit code is then 130 or 143); a signal that came after the command's
+// last operation leaves the result as the command made it.
 pub fn interrupt_result_field(arena: *mem.Arena) str {
   sig := interrupt_signal()
   if sig == 0 { return "" }
   forced := atomic.load_u32(&g_int_forced, atomic.SeqCst) != 0
+  if !forced && (!run_cut_short() || lock_lost()) { return "" }
   return strings.format(arena, ",\"interrupted\":{{\"signal\":\"{}\",\"forced\":{}}}", interrupt_signal_name(sig), forced)
 }
 
@@ -180,12 +184,10 @@ fn interrupt_watcher(st: *InterruptState) {
   for true {
     now := time.monotonic_ns()
     if now >= deadline {
-      // Cleanup under interrupt_hold gets its own budget, from when it began
-      // (or from the signal, if it began before).
+      // Cleanup under interrupt_hold may run until the cleanup grace after
+      // the signal.
       if atomic.load_u32(&g_int_hold, atomic.SeqCst) == 0 { break }
-      since := #cast(i64, atomic.load_u64(&g_int_hold_since, atomic.SeqCst))
-      if since < signalled { since = signalled }
-      if now >= since + st.cleanup_secs * time.Second { break }
+      if now >= signalled + st.cleanup_secs * time.Second { break }
     }
     k := signal.poll(&st.watch) catch signal.Kind.None
     if k == .Interrupt || k == .Terminate {

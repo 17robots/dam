@@ -580,5 +580,23 @@ check_api "$TMP/x1"
 [[ "$(result_field "$TMP/x1" 'r["exit_code"], r.get("interrupted")')" == "(1, None)" ]] || fail "result: $(cat "$TMP/x1.out")"
 grep -q '"type":"run_interrupted"' "$TMP/x1" || fail "no run_interrupted event"
 grep -q 'apply failed' "$TMP/x1.err" || fail "no apply failure message: $(cat "$TMP/x1.err")"
+# A consumer that cancels as soon as it reads run_start: dam already watches
+# signals by then, so it stops gracefully (run_interrupted and a result), never
+# dies of the signal; and the forced stop's result never races the command's
+# own diagnostics (it crashed in about one try in fifty before).
+rm -f "$W/race.db"
+DAM_INTERRUPT_GRACE=0 python3 -I - "$DAM" "$W/race.db" <<'PY2' || fail "a SIGINT right after run_start was not handled"
+import json, signal, subprocess, sys
+for i in range(200):
+    p = subprocess.Popen([sys.argv[1], "plan", "race.dcf", "--state", sys.argv[2], "--events", "jsonl"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    first = p.stdout.readline()
+    assert '"type":"run_start"' in first, first
+    p.send_signal(signal.SIGINT)
+    rest = p.stdout.read().splitlines()
+    rc = p.wait()
+    if rc not in (0, 2, 130) or not rest or "exit_code" not in json.loads(rest[-1]):
+        sys.exit("try %d: exit %d, output %r" % (i, rc, rest[-3:]))
+PY2
 
 echo "PASS: smoke_interrupt"

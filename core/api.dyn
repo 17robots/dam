@@ -65,14 +65,20 @@ g_api := ApiState{}
 // Sets up the interface for one command. `events` is "" (none), "jsonl" (to
 // stdout, unless `events_file` names a file to append to). "" or the error.
 pub fn api_init(arena: *mem.Arena, command: str, json_out: bool, events: str, events_file: str) str {
-  g_api.arena = arena
-  g_api.command = command
+  // Its own arena, used only under g_api.lock: the signal watcher and other
+  // threads record diagnostics and events while the main thread allocates
+  // from its own arena.
+  own := mem.arena_alloc(0)
+  mem.arena_label(own, "api")
+  mem.arena_lives_for_program(own)
+  g_api.arena = own
+  g_api.command = strings.clone(own, command)
   g_api.started = time.monotonic_now()
-  g_api.lock = mem.push<sync.Mutex>(arena)
+  g_api.lock = mem.push<sync.Mutex>(own)
   g_api.lock.* = sync.mutex()
-  g_api.extra = array.make_in<str>(arena)
-  g_api.diags = array.make_borrowing<ApiDiag>(arena)
-  g_api.stacks = array.make_borrowing<ApiStackResult>(arena)
+  g_api.extra = array.make_in<str>(own)
+  g_api.diags = array.make_borrowing<ApiDiag>(own)
+  g_api.stacks = array.make_borrowing<ApiStackResult>(own)
   g_api.json = json_out
   if events.len > 0 && !bytes.equal(events, "jsonl") {
     return strings.format(arena, "--events takes jsonl, not '{}'", events)
@@ -93,10 +99,17 @@ pub fn api_init(arena: *mem.Arena, command: str, json_out: bool, events: str, ev
     }
   }
   g_api.on = g_api.json || g_api.events
-  if g_api.events {
-    api_emit(arena, "run_start", strings.format(arena, ",\"command\":{},\"dam_version\":{}", json.write_string(arena, command), json.write_string(arena, dam_version())))
-  }
   return ""
+}
+
+// Emits run_start (with events on). Call once the signal watcher is installed:
+// a consumer may cancel the run as soon as it sees run_start, and a signal
+// before the watcher would end dam at once, without run_interrupted or a
+// result.
+pub fn api_run_start(arena: *mem.Arena) {
+  if g_api.events {
+    api_emit(arena, "run_start", strings.format(arena, ",\"command\":{},\"dam_version\":{}", json.write_string(arena, g_api.command), json.write_string(arena, dam_version())))
+  }
 }
 
 pub fn api_json() bool {
@@ -192,14 +205,18 @@ fn api_diag_fields(arena: *mem.Arena, severity: str, msg: str, addr: str) str {
 // The command's own result fields: a JSON object.
 pub fn api_set_result(payload: str) {
   if !g_api.on || g_api.arena == nil { return }
+  sync.lock(g_api.lock)
   g_api.payload = strings.clone(g_api.arena, payload)
   g_api.payload_set = true
+  sync.unlock(g_api.lock)
 }
 
 // An extra result field (`"policy": {...}`), its value JSON.
 pub fn api_add_field(key: str, value_json: str) {
   if !g_api.on || g_api.arena == nil { return }
+  sync.lock(g_api.lock)
   array.push(&g_api.extra, strings.format(g_api.arena, ",{}:{}", json.write_string(g_api.arena, key), api_compact(g_api.arena, value_json)))
+  sync.unlock(g_api.lock)
 }
 
 // JSON text on one line (re-encoded), or "null" when it does not parse.
@@ -224,12 +241,14 @@ pub fn api_stack_begin() {
 
 pub fn api_stack_end(key: str, exit_code: i32) {
   if !g_api.on || g_api.arena == nil { return }
+  sync.lock(g_api.lock)
   p: str = "{}"
   if g_api.payload_set { p = g_api.payload }
   array.push(&g_api.stacks, ApiStackResult{ key: strings.clone(g_api.arena, key), exit_code: exit_code, payload: p, changes: g_api.changes })
   g_api.payload = ""
   g_api.payload_set = false
   g_api.changes = false
+  sync.unlock(g_api.lock)
 }
 
 fn api_now_ms() i64 {

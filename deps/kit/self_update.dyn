@@ -10,12 +10,16 @@
 //   2. locates the running binary (/proc/self/exe on Linux, argv[0] or PATH
 //      elsewhere), follows symlinks, and refuses to touch installs owned by a
 //      package manager (mise, Nix, Homebrew, asdf) unless --force is given;
-//   3. downloads `<bin>-<ver>-<label>.tar.gz`, checks it against the release's
+//   3. downloads the release's SHA256SUMS.txt and its signature, SHA256SUMS.txt.minisig,
+//      and checks the signature against the keys in release_keys.txt
+//      (release_signature.dyn); releases from the tool's `min_signed` version on must be
+//      signed. Then downloads `<bin>-<ver>-<label>.tar.gz`, checks it against the signed
 //      SHA256SUMS.txt, and confirms the new binary reports the expected version;
 //   4. stages every file from the archive's bin/ beside the running binary and
 //      renames them into place, so a failure before the swap leaves nothing
 //      changed. Extra files (dam's provider plugins) land next to the binary.
 //
+// Set ROBOTS17_INSECURE_SKIP_SIGNATURE=1 to skip the signature check (emergencies only).
 // Needs curl, tar and sha256sum or shasum. Linux and macOS only.
 
 use "core/bytes"
@@ -41,6 +45,11 @@ pub struct SelfUpdate {
   path: str,
   /// Files written, one per line.
   installed: str,
+  /// Id of the release key that signed SHA256SUMS.txt, or "" when no signature was checked.
+  signed_by: str,
+  /// For stderr when not empty: the release was unsigned (older than min_signed) or the
+  /// signature check was skipped.
+  warning: str,
   error: str,
 }
 
@@ -159,8 +168,8 @@ fn su_sh(arena: *mem.Arena, script: str, timeout_secs: i64) process.Captured!io.
   )
 }
 
-fn su_run_install(arena: *mem.Arena, exe: str, bin: str, ver: str, asset: str, base: str) process.Captured!io.IoErr {
-  argv: [9][]const u8 = ["/bin/sh", "-c", InstallScript, "self-update", exe, bin, ver, asset, base]
+fn su_run_install(arena: *mem.Arena, exe: str, bin: str, ver: str, asset: str, base: str, digest: str) process.Captured!io.IoErr {
+  argv: [10][]const u8 = ["/bin/sh", "-c", InstallScript, "self-update", exe, bin, ver, asset, base, digest]
   return try process.capture(
     arena,
     "/bin/sh",
@@ -168,6 +177,31 @@ fn su_run_install(arena: *mem.Arena, exe: str, bin: str, ver: str, asset: str, b
     process.Options{ environment: su_env(arena), group: true },
     process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
   )
+}
+
+struct Fetched {
+  ok: bool,
+  body: []u8,
+}
+
+// Downloads url with curl; not ok on any failure (no curl, network, HTTP error, too big).
+fn su_fetch(arena: *mem.Arena, url: str) Fetched {
+  argv: [5][]const u8 = [
+    "/bin/sh",
+    "-c",
+    "command -v curl >/dev/null 2>&1 || exit 127; exec curl -fsSL --max-time 60 \"$1\"",
+    "self-update-fetch",
+    url,
+  ]
+  cap := process.capture(
+    arena,
+    "/bin/sh",
+    argv[..],
+    process.Options{ environment: su_env(arena), group: true },
+    process.CaptureOptions{ timeout: 90 * time.Second, output_limit: 256 * 1024, error_limit: 16 * 1024 },
+  ) catch { return Fetched{} }
+  if !cap.exit.finished || cap.exit.code != 0 || cap.timed_out || cap.limit_reached { return Fetched{} }
+  return Fetched{ ok: true, body: cap.output }
 }
 
 /// Newest release of `repo` (e.g. "17robots/desk") without the "v", or "" when the
@@ -259,7 +293,9 @@ fn su_label() str {
 
 /// Upgrades (or with an explicit `want`, re-pins) the running binary.
 /// `want` is "" / "latest" or a version like "1.2.3"; `check_only` stops after the lookup.
-pub fn self_update(arena: *mem.Arena, repo: str, bin: str, current: str, want: str, check_only: bool, force: bool) SelfUpdate {
+/// `min_signed` is the tool's first release with a signed SHA256SUMS.txt: that release and
+/// every later one is refused without a valid signature ("" means every release).
+pub fn self_update(arena: *mem.Arena, repo: str, bin: str, current: str, min_signed: str, want: str, check_only: bool, force: bool) SelfUpdate {
   res := SelfUpdate{ current: current }
   w := su_strip_v(want)
   latest := w.len == 0 || bytes.equal(w, "latest")
@@ -308,7 +344,32 @@ pub fn self_update(arena: *mem.Arena, repo: str, bin: str, current: str, want: s
   }
   asset := strings.format(arena, "{}-{}-{}", bin, res.target, label)
   base := strings.format(arena, "https://github.com/{}/releases/download/v{}", repo, res.target)
-  cap := su_run_install(arena, exe, bin, res.target, asset, base) catch {
+  sums_url := strings.format(arena, "{}/SHA256SUMS.txt", base)
+  sums := su_fetch(arena, sums_url)
+  if !sums.ok {
+    res.error = strings.format(arena, "download failed: {}", sums_url)
+    return res
+  }
+  sig := su_fetch(arena, strings.format(arena, "{}/{}", base, SignatureAsset))
+  skip := bytes.equal(process.environment_or(arena, SkipSignatureEnv, ""), "1")
+  keys := release_keys(arena)
+  if !keys.ok && !skip {
+    res.error = strings.format(arena, "this build's release keys are unusable: {}", keys.error)
+    return res
+  }
+  trust := release_trust(arena, sums.body, sig.ok, sig.body, keys.keys, repo, res.target, min_signed, skip)
+  res.warning = trust.warning
+  if !trust.ok {
+    res.error = trust.error
+    return res
+  }
+  res.signed_by = trust.signed_by
+  digest := release_sums_lookup(arena, sums.body, strings.format(arena, "{}.tar.gz", asset))
+  if digest.len == 0 {
+    res.error = strings.format(arena, "{}.tar.gz is missing from SHA256SUMS.txt", asset)
+    return res
+  }
+  cap := su_run_install(arena, exe, bin, res.target, asset, base, digest) catch {
     res.error = "failed to run the install script"
     return res
   }
@@ -325,7 +386,8 @@ pub fn self_update(arena: *mem.Arena, repo: str, bin: str, current: str, want: s
 
 /// Implements `<bin> self-update [VERSION | --version VERSION] [--check] [--force]`. `restart_note` is printed
 /// after a successful swap (e.g. to remind that running servers keep the old binary).
-pub fn run_self_update(arena: *mem.Arena, repo: str, bin: str, current: str, args: [][]const u8, restart_note: str) i32 {
+/// `min_signed` is the tool's first signed release; see self_update.
+pub fn run_self_update(arena: *mem.Arena, repo: str, bin: str, current: str, min_signed: str, args: [][]const u8, restart_note: str) i32 {
   want: str = ""
   check_only := false
   force := false
@@ -342,7 +404,8 @@ pub fn run_self_update(arena: *mem.Arena, repo: str, bin: str, current: str, arg
     } else if bytes.equal(a, "-h") || bytes.equal(a, "--help") {
       console.println("usage: {} self-update [VERSION | --version VERSION] [--check] [--force]", bin)
       console.println("  Replaces this {} binary with the latest GitHub release (or VERSION),", bin)
-      console.println("  verified against the release's SHA256SUMS.txt.")
+      console.println("  verified against the release's SHA256SUMS.txt and its Ed25519 signature")
+      console.println("  (SHA256SUMS.txt.minisig) by a 17robots release key.")
       console.println("  --version VERSION  same as VERSION: install that release (may be older)")
       console.println("  --check  only report whether a newer release exists")
       console.println("  --force  reinstall the same version, or overwrite a package-managed install")
@@ -355,7 +418,8 @@ pub fn run_self_update(arena: *mem.Arena, repo: str, bin: str, current: str, arg
     }
     i += 1
   }
-  res := self_update(arena, repo, bin, current, want, check_only, force)
+  res := self_update(arena, repo, bin, current, min_signed, want, check_only, force)
+  if res.warning.len > 0 { console.eprintln("{} self-update: {}", bin, res.warning) }
   if !res.ok {
     console.eprintln("{} self-update: {}", bin, res.error)
     return 1
@@ -389,6 +453,7 @@ pub fn run_self_update(arena: *mem.Arena, repo: str, bin: str, current: str, arg
     if line.len > 0 && !bytes.equal(line, res.path) { extra += 1 }
   }
   if extra > 0 { console.println("  plus {} companion file(s) in {}", extra, su_dir(res.path)) }
+  if res.signed_by.len > 0 { console.println("  SHA256SUMS.txt signed by release key {}", res.signed_by) }
   if restart_note.len > 0 { console.println("{}", restart_note) }
   return 0
 }

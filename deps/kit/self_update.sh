@@ -1,8 +1,16 @@
 # Install script for `<tool> self-update`, embedded by self_update.dyn.
-# Usage: sh -c "$script" self-update EXE BIN VERSION ASSET BASE_URL
+# Usage: sh -c "$script" self-update EXE BIN VERSION ASSET BASE_URL SHA256
 # Downloads, verifies and swaps in a release. Stdout lists the files written.
+# SHA256 is the archive's checksum from the release's SHA256SUMS.txt, which
+# self_update.dyn has downloaded and checked against its signature
+# (SHA256SUMS.txt.minisig) first; this script trusts only that value.
 set -e
-P=$1; B=$2; V=$3; A=$4; BASE=$5
+[ $# -eq 6 ] || { echo "usage: self-update EXE BIN VERSION ASSET BASE_URL SHA256" >&2; exit 2; }
+P=$1; B=$2; V=$3; A=$4; BASE=$5; WANT=$6
+case "$WANT" in
+  *[!0-9a-f]*) echo "not a SHA-256: $WANT" >&2; exit 2 ;;
+esac
+[ ${#WANT} -eq 64 ] || { echo "not a SHA-256: $WANT" >&2; exit 2; }
 D=$(dirname "$P")
 for c in curl tar; do
   command -v "$c" >/dev/null 2>&1 || { echo "$c not found" >&2; exit 1; }
@@ -12,10 +20,6 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"; rm -f "$D"/.*.self-update.$$' EXIT
 curl -fsSL --max-time 300 -o "$T/a.tgz" "$BASE/$A.tar.gz" ||
   { echo "download failed: $BASE/$A.tar.gz" >&2; exit 1; }
-curl -fsSL --max-time 60 -o "$T/sums" "$BASE/SHA256SUMS.txt" ||
-  { echo "download failed: $BASE/SHA256SUMS.txt" >&2; exit 1; }
-WANT=$(awk -v f="$A.tar.gz" '$2==f{print $1}' "$T/sums")
-[ -n "$WANT" ] || { echo "$A.tar.gz is missing from SHA256SUMS.txt" >&2; exit 1; }
 if command -v sha256sum >/dev/null 2>&1; then
   GOT=$(sha256sum "$T/a.tgz" | awk '{print $1}')
 else

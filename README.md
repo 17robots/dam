@@ -37,7 +37,7 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (Di
 # Build & install dam + all 6 plugins to ~/.local/bin (+ install schemas for dcf lsp)
 just install
 
-# Upgrade later to the newest release (SHA-256 verified; mise installs use `mise upgrade`)
+# Upgrade later to the newest release (signature and SHA-256 verified; mise installs use `mise upgrade`)
 dam self-update            # or: dam self-update --check, dam self-update 1.2.3
 
 # Scaffold a starter stack (podman | aws | gcp)
@@ -69,6 +69,31 @@ dam destroy infra.dcf
 - [Stacks](docs/stacks.md), [Providers](docs/providers.md), [State](docs/state.md), [Projects](docs/projects.md), [Policy and the cost gate](docs/policy.md), [Testing stacks](docs/testing.md)
 - [Migrating from Terraform / OpenTofu](docs/migrating.md)
 - Reference: [CLI](docs/cli.md), [configuration schema](docs/CONFIG.md), [architecture](ARCHITECTURE.md)
+
+## Verifying a release
+
+Releases from v0.32.2 on publish, beside the archives, `SHA256SUMS.txt`, its Ed25519
+signature `SHA256SUMS.txt.minisig`, and GitHub build provenance attestations for every
+archive and `SHA256SUMS.txt`.
+
+- `dam self-update` checks the signature against the 17robots release keys built into the
+  binary before it trusts `SHA256SUMS.txt`, and refuses a release from v0.32.2 on whose
+  signature is missing, does not verify, names another release or comes from an unknown key.
+  `scripts/install.sh` does the same with `minisign` or OpenSSL 3; with neither (a stock
+  Mac has only LibreSSL, which cannot) it refuses such a release: `brew install minisign`. mise (`github:17robots/dam`) checks the attestations on install.
+- By hand, next to the downloaded archive, `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`:
+
+  ```sh
+  minisign -Vm SHA256SUMS.txt -P RWRKdZ5kBBYIE4uzvPmLWJJbB97SPP7NxGiTYpUy3BJaouSl7H5vx/ix
+  sha256sum -c --ignore-missing SHA256SUMS.txt
+  gh attestation verify dam-VERSION-linux-x86_64.tar.gz -R 17robots/dam \
+    --signer-workflow 17robots/kit/.github/workflows/release.yml
+  ```
+
+The release key is `13081604649E754A`; [kit](https://github.com/17robots/kit#release-signing) holds
+the trusted keys and describes the format and key rotation. In an emergency (say, a release
+signed by a key this binary does not know yet) `ROBOTS17_INSECURE_SKIP_SIGNATURE=1` skips the
+signature check; the archive is still checked against `SHA256SUMS.txt`.
 
 ## Development
 

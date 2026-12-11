@@ -1,0 +1,257 @@
+// Offline tests for release_signature.dyn: minisign signatures over SHA256SUMS.txt.
+
+use "core/bytes"
+use "core/crypto/blake2b"
+use ed "core/crypto/ed25519"
+use "core/crypto/sha256"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+const TestSums: str = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  tool-1.2.3-linux-x86_64.tar.gz\n3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d  tool-1.2.3-macos-aarch64.tar.gz\n"
+
+// Made by `scripts/release_sign.sh sign` (OpenSSL) with a throwaway key, so the native
+// check is tested against the signer CI uses. Public key and signature of TestSums:
+const OpensslKey: str = "RWRmtf8cH3+3rlETRS3FByShzFnTI3T0/FbGEuM/nefdYqsdNkkeGf2r throwaway test key"
+const OpensslSig: str = "untrusted comment: signature from 17robots release key AEB77F1F1CFFB566\nRURmtf8cH3+3riX6PqBqox0/dE+8Gll4beOyCenWT4pBchbOANwT6jglwywU0DVi+4nZy0lLT7Wc1Qx/FgAA4N7BYpj31MJD0A4=\ntrusted comment: timestamp:1765400000\tfile:SHA256SUMS.txt\tprehashed\trelease:17robots/tool@v1.2.3\nL2cSdTn/BI7v6ZuCvIeSS264W72Tb0zkhTbIDopRqKNjfU9Cjc3Q+zjTs+EdAEp88/xOK/U06y8xgKWPCrh3BA==\n"
+
+const Comment: str = "timestamp:1\tfile:SHA256SUMS.txt\tprehashed\trelease:17robots/tool@v1.2.3"
+
+struct TestKey {
+  seed: [32]u8,
+  key: ReleaseKey,
+  /// The minisign public key line, as release_keys.txt holds it.
+  line: str,
+}
+
+// A deterministic key; its id is the first 8 bytes of SHA-256 over the public key, as
+// release_sign.sh derives it.
+fn make_test_key(arena: *mem.Arena, fill: u8) TestKey {
+  k := TestKey{}
+  for i in 0..32 {
+    k.seed[i] = fill + #cast(u8, i)
+  }
+  public := mem.push_bytes(arena, 32)
+  ed.public_key(public, k.seed[..]) catch { #panic("public_key") }
+  digest: [32]u8
+  _ = sha256.sum(digest[..], public)
+  raw := mem.push_bytes(arena, 42)
+  raw[0] = 'E'
+  raw[1] = 'd'
+  for i in 0..8 {
+    raw[2 + i] = digest[i]
+  }
+  for i in 0..32 {
+    raw[10 + i] = public[i]
+  }
+  k.key = ReleaseKey{ id: raw[2..10], public: raw[10..42] }
+  k.line = strings.format(arena, "{} test key", base64.encode(arena, raw))
+  return k
+}
+
+// A minisign signature by `seed` that claims key id `id`.
+fn sign_for_test(arena: *mem.Arena, seed: []const u8, id: []const u8, data: []const u8, comment: str, prehashed: bool) str {
+  hash: [64]u8
+  message: []const u8 = data
+  if prehashed {
+    _ = blake2b.sum(hash[..], data)
+    message = hash[..]
+  }
+  raw := mem.push_bytes(arena, 74)
+  raw[0] = 'E'
+  raw[1] = 'd'
+  if prehashed { raw[1] = 'D' }
+  for i in 0..8 {
+    raw[2 + i] = id[i]
+  }
+  ed.sign(raw[10..74], message, seed) catch { #panic("sign") }
+  global := mem.push_bytes(arena, 64)
+  ed.sign(global, strings.concat(arena, raw[10..74], comment), seed) catch { #panic("sign") }
+  return strings.format(
+    arena,
+    "untrusted comment: test\n{}\ntrusted comment: {}\n{}\n",
+    base64.encode(arena, raw),
+    comment,
+    base64.encode(arena, global),
+  )
+}
+
+fn one_key(arena: *mem.Arena, k: TestKey) []ReleaseKey {
+  keys := mem.push_array<ReleaseKey>(arena, 1)
+  keys[0] = k.key
+  return keys
+}
+
+fn test_release_keys_embedded() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  keys := release_keys(arena)
+  testing.expect(keys.ok, "the embedded release_keys.txt parses")
+  testing.expect(keys.keys.len >= 1, "at least one trusted key")
+  testing.expect(bytes.equal(release_key_id_hex(arena, keys.keys[0].id), "13081604649E754A"), "the 2026-12-11 release key")
+}
+
+fn test_release_keys_parse() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  a := make_test_key(arena, 1)
+  b := make_test_key(arena, 100)
+  text := strings.format(arena, "# comment\n\n{}\r\n  {}\n", a.line, b.line)
+  keys := release_keys_parse(arena, text)
+  testing.expect(keys.ok && keys.keys.len == 2, "two keys, comments and blank lines skipped")
+  testing.expect(bytes.equal(keys.keys[1].public, b.key.public), "second key")
+
+  testing.expect(!release_keys_parse(arena, "# nothing\n").ok, "an empty list is an error")
+  testing.expect(!release_keys_parse(arena, "not-base64!\n").ok, "garbage is an error")
+  // A base64 string of the wrong size (32 bytes, a bare key).
+  testing.expect(!release_keys_parse(arena, "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=\n").ok, "wrong length is an error")
+  bad := strings.format(arena, "{}\nAAAA\n", a.line)
+  testing.expect(!release_keys_parse(arena, bad).ok, "one bad line fails the list")
+}
+
+fn test_release_signature_good() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  k := make_test_key(arena, 1)
+  keys := one_key(arena, k)
+  sig := sign_for_test(arena, k.seed[..], k.key.id, TestSums, Comment, true)
+  check := release_signature_verify(arena, TestSums, sig, keys, "17robots/tool@v1.2.3")
+  testing.expect(check.ok, "a good prehashed signature verifies")
+  testing.expect(bytes.equal(check.key_id, release_key_id_hex(arena, k.key.id)), "reports the key id")
+  testing.expect(bytes.equal(check.trusted_comment, Comment), "reports the trusted comment")
+
+  // A legacy (Ed) signature by the trusted key, over the file itself: refused.
+  legacy := sign_for_test(arena, k.seed[..], k.key.id, TestSums, Comment, false)
+  old := release_signature_verify(arena, TestSums, legacy, keys, "17robots/tool@v1.2.3")
+  testing.expect(!old.ok && bytes.contains(old.error, "legacy"), "a legacy (Ed) signature is refused")
+
+  crlf := strings.replace(arena, sig, "\n", "\r\n")
+  testing.expect(release_signature_verify(arena, TestSums, crlf, keys, "17robots/tool@v1.2.3").ok, "CRLF line ends are fine")
+  testing.expect(release_signature_verify(arena, TestSums, sig, keys, "").ok, "no release binding asked for")
+}
+
+fn test_release_signature_openssl_fixture() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  keys := release_keys_parse(arena, OpensslKey)
+  testing.expect(keys.ok, "fixture key parses")
+  check := release_signature_verify(arena, TestSums, OpensslSig, keys.keys, "17robots/tool@v1.2.3")
+  testing.expect(check.ok, "a release_sign.sh signature verifies natively")
+  testing.expect(bytes.equal(check.key_id, "AEB77F1F1CFFB566"), "key id as minisign and release_sign.sh show it")
+  tampered := strings.replace(arena, TestSums, "ca97", "ca98")
+  testing.expect(!release_signature_verify(arena, tampered, OpensslSig, keys.keys, "17robots/tool@v1.2.3").ok, "tampered sums fail")
+}
+
+fn test_release_signature_bad() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  k := make_test_key(arena, 1)
+  keys := one_key(arena, k)
+  sig := sign_for_test(arena, k.seed[..], k.key.id, TestSums, Comment, true)
+
+  // The sums were changed after signing (an archive swapped for another).
+  tampered := strings.replace(arena, TestSums, "ca97", "0a97")
+  check := release_signature_verify(arena, tampered, sig, keys, "17robots/tool@v1.2.3")
+  testing.expect(!check.ok && bytes.contains(check.error, "does not match"), "tampered sums are refused")
+
+  // The trusted comment was edited (its own signature then fails).
+  edited := strings.replace(arena, sig, "release:17robots/tool@v1.2.3", "release:17robots/tool@v9.9.9")
+  check = release_signature_verify(arena, TestSums, edited, keys, "17robots/tool@v9.9.9")
+  testing.expect(!check.ok && bytes.contains(check.error, "trusted comment"), "an edited trusted comment is refused")
+
+  // A valid signature for another release.
+  check = release_signature_verify(arena, TestSums, sig, keys, "17robots/tool@v1.2.4")
+  testing.expect(!check.ok && bytes.contains(check.error, "not for 17robots/tool@v1.2.4"), "another version's signature is refused")
+  check = release_signature_verify(arena, TestSums, sig, keys, "17robots/other@v1.2.3")
+  testing.expect(!check.ok, "another repository's signature is refused")
+  partial := sign_for_test(arena, k.seed[..], k.key.id, TestSums, "release:17robots/tool@v1.2.30", true)
+  testing.expect(!release_signature_verify(arena, TestSums, partial, keys, "17robots/tool@v1.2.3").ok, "the release field must match whole")
+
+  // Malformed files.
+  testing.expect(!release_signature_verify(arena, TestSums, "", keys, "").ok, "empty")
+  testing.expect(!release_signature_verify(arena, TestSums, "untrusted comment: x\n!!!\ntrusted comment: x\nAAAA\n", keys, "").ok, "not base64")
+  short := strings.replace(arena, sig, "untrusted comment: test\n", "")
+  testing.expect(!release_signature_verify(arena, TestSums, short, keys, "").ok, "missing untrusted comment line")
+  no_tc := strings.replace(arena, sig, "trusted comment: ", "comment: ")
+  testing.expect(!release_signature_verify(arena, TestSums, no_tc, keys, "").ok, "missing trusted comment prefix")
+}
+
+fn test_release_signature_wrong_and_unknown_key() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  trusted := make_test_key(arena, 1)
+  other := make_test_key(arena, 100)
+  keys := one_key(arena, trusted)
+
+  // Signed by an untrusted key that claims the trusted key's id.
+  forged := sign_for_test(arena, other.seed[..], trusted.key.id, TestSums, Comment, true)
+  check := release_signature_verify(arena, TestSums, forged, keys, "17robots/tool@v1.2.3")
+  testing.expect(!check.ok && bytes.contains(check.error, "does not match"), "a wrong key under a trusted id is refused")
+
+  // Signed by a key this build does not know.
+  unknown := sign_for_test(arena, other.seed[..], other.key.id, TestSums, Comment, true)
+  check = release_signature_verify(arena, TestSums, unknown, keys, "17robots/tool@v1.2.3")
+  testing.expect(!check.ok && bytes.contains(check.error, "does not trust"), "an unknown key id is refused")
+  testing.expect(bytes.equal(check.key_id, release_key_id_hex(arena, other.key.id)), "the unknown id is named")
+
+  // Rotation: with both keys trusted, either one's signature verifies.
+  both := mem.push_array<ReleaseKey>(arena, 2)
+  both[0] = trusted.key
+  both[1] = other.key
+  testing.expect(release_signature_verify(arena, TestSums, unknown, both, "17robots/tool@v1.2.3").ok, "the new key verifies once listed")
+  old := sign_for_test(arena, trusted.seed[..], trusted.key.id, TestSums, Comment, true)
+  testing.expect(release_signature_verify(arena, TestSums, old, both, "17robots/tool@v1.2.3").ok, "the old key still verifies")
+}
+
+fn test_release_trust_policy() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  k := make_test_key(arena, 1)
+  keys := one_key(arena, k)
+  sig := sign_for_test(arena, k.seed[..], k.key.id, TestSums, Comment, true)
+
+  ok := release_trust(arena, TestSums, true, sig, keys, "17robots/tool", "1.2.3", "1.2.0", false)
+  testing.expect(ok.ok && ok.warning.len == 0, "signed release is trusted")
+  testing.expect(bytes.equal(ok.signed_by, release_key_id_hex(arena, k.key.id)), "signed_by names the key")
+
+  // Missing signature at or after min_signed: refused.
+  missing := release_trust(arena, TestSums, false, "", keys, "17robots/tool", "1.2.3", "1.2.3", false)
+  testing.expect(!missing.ok && bytes.contains(missing.error, "refusing an unsigned release"), "missing signature at min_signed is refused")
+  later := release_trust(arena, TestSums, false, "", keys, "17robots/tool", "1.10.0", "1.2.3", false)
+  testing.expect(!later.ok, "missing signature after min_signed is refused")
+  strict := release_trust(arena, TestSums, false, "", keys, "17robots/tool", "0.0.1", "", false)
+  testing.expect(!strict.ok, "with no min_signed every release must be signed")
+
+  // Missing signature before min_signed: allowed, with a warning.
+  older := release_trust(arena, TestSums, false, "", keys, "17robots/tool", "1.2.2", "1.2.3", false)
+  testing.expect(older.ok && bytes.contains(older.warning, "predates signed releases"), "an older unsigned release installs with a warning")
+  testing.expect(older.signed_by.len == 0, "nothing was signed")
+
+  // A signature that is there must verify, even before min_signed.
+  bad := release_trust(arena, "tampered", true, sig, keys, "17robots/tool", "1.2.3", "9.0.0", false)
+  testing.expect(!bad.ok && bytes.contains(bad.error, SignatureAsset), "a bad signature is refused before min_signed too")
+
+  // The emergency override accepts anything, loudly.
+  skipped := release_trust(arena, "tampered", true, sig, keys, "17robots/tool", "1.2.3", "1.0.0", true)
+  testing.expect(skipped.ok && bytes.contains(skipped.warning, SkipSignatureEnv), "the override skips the check with a warning")
+  skipped_missing := release_trust(arena, TestSums, false, "", keys, "17robots/tool", "1.2.3", "1.0.0", true)
+  testing.expect(skipped_missing.ok && skipped_missing.warning.len > 0, "the override accepts a missing signature")
+}
+
+fn test_release_sums_lookup() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(
+    bytes.equal(release_sums_lookup(arena, TestSums, "tool-1.2.3-macos-aarch64.tar.gz"), "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d"),
+    "finds the archive",
+  )
+  testing.expect(release_sums_lookup(arena, TestSums, "tool-1.2.3-linux-aarch64.tar.gz").len == 0, "absent archive")
+  testing.expect(release_sums_lookup(arena, TestSums, "tool-1.2.3-linux-x86_64.tar").len == 0, "names match whole")
+  binary := "CA978112CA1BBDCAFAC231B39A23DC4DA786EFF8147C4E72B9807785AFEE48BB *a.tar.gz\r\n"
+  testing.expect(
+    bytes.equal(release_sums_lookup(arena, binary, "a.tar.gz"), "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"),
+    "binary-mode marker, upper case and CRLF",
+  )
+  testing.expect(release_sums_lookup(arena, "abc  a.tar.gz\n", "a.tar.gz").len == 0, "short hashes are ignored")
+}

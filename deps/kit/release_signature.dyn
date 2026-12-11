@@ -1,0 +1,283 @@
+// Release signatures: whether a release's SHA256SUMS.txt can be trusted.
+//
+// kit's release workflow signs SHA256SUMS.txt with scripts/release_sign.sh and publishes
+// SHA256SUMS.txt.minisig beside it, in minisign's format:
+//
+//   untrusted comment: <anything>
+//   base64("ED" | key id (8 bytes) | Ed25519 signature of BLAKE2b-512(file) (64 bytes))
+//   trusted comment: timestamp:<unix>\tfile:SHA256SUMS.txt\tprehashed\trelease:<repo>@v<version>
+//   base64(Ed25519 signature of (the 64 signature bytes | the trusted comment))
+//
+// Only "ED" is accepted: a legacy "Ed" signature (over the file itself) is refused, so the
+// same key's signature cannot be read under the other scheme. The key must be one of
+// release_keys.txt, embedded here; a signature from any other key id is
+// refused, so a key is rotated by adding the new one to that list first (README.md).
+// The trusted comment must name the release being installed, so a signature cannot be
+// replayed onto another repository or version.
+
+use "core/bytes"
+use "core/crypto/blake2b"
+use ed "core/crypto/ed25519"
+use "heap/container/array"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+
+/// The signature published next to SHA256SUMS.txt.
+pub const SignatureAsset: str = "SHA256SUMS.txt.minisig"
+
+/// Set to 1 to install a release without checking its signature. For emergencies only:
+/// it trusts whatever the download serves, checked against SHA256SUMS.txt alone.
+pub const SkipSignatureEnv: str = "ROBOTS17_INSECURE_SKIP_SIGNATURE"
+
+const EmbeddedReleaseKeys: []const u8 = #load("release_keys.txt")
+
+const TrustedCommentPrefix: str = "trusted comment: "
+const UntrustedCommentPrefix: str = "untrusted comment: "
+
+pub struct ReleaseKey {
+  /// The 8-byte key id, as signatures carry it.
+  id: []const u8,
+  /// The 32-byte Ed25519 public key.
+  public: []const u8,
+}
+
+pub struct ReleaseKeys {
+  ok: bool,
+  keys: []ReleaseKey,
+  error: str,
+}
+
+/// Parses release_keys.txt: one minisign public key per line (base64 of "Ed", the key id
+/// and the key), optionally followed by a comment; blank lines and '#' lines are skipped.
+/// Any malformed line fails the whole list.
+pub fn release_keys_parse(arena: *mem.Arena, text: []const u8) ReleaseKeys {
+  res := ReleaseKeys{}
+  list := array.make_borrowing<ReleaseKey>(arena)
+  number: usize = 0
+  for raw in strings.split(arena, text, "\n") {
+    number += 1
+    line := bytes.trim(raw)
+    if line.len == 0 || line[0] == '#' { continue }
+    token := line
+    for i in 0..line.len {
+      if line[i] == ' ' || line[i] == '\t' {
+        token = line[..i]
+        break
+      }
+    }
+    decoded := base64.decode(arena, token) catch {
+      res.error = strings.format(arena, "release key on line {} is not base64", number)
+      return res
+    }
+    if decoded.len != 42 || decoded[0] != 'E' || decoded[1] != 'd' || !ed.valid_public_key(decoded[10..42]) {
+      res.error = strings.format(arena, "release key on line {} is not an Ed25519 minisign public key", number)
+      return res
+    }
+    array.push(&list, ReleaseKey{ id: decoded[2..10], public: decoded[10..42] })
+  }
+  res.keys = array.slice(&list)
+  if res.keys.len == 0 {
+    res.error = "no release keys"
+    return res
+  }
+  res.ok = true
+  return res
+}
+
+/// The release keys this build trusts (release_keys.txt).
+pub fn release_keys(arena: *mem.Arena) ReleaseKeys {
+  return release_keys_parse(arena, EmbeddedReleaseKeys)
+}
+
+/// A key id as minisign shows it: its 8 bytes read as a little-endian number, in upper-case hex.
+pub fn release_key_id_hex(arena: *mem.Arena, id: []const u8) str {
+  digits: str = "0123456789ABCDEF"
+  out := mem.push_bytes(arena, id.len * 2)
+  for i in 0..id.len {
+    b := id[id.len - 1 - i]
+    out[2 * i] = digits[b >> 4]
+    out[2 * i + 1] = digits[b & 15]
+  }
+  return out
+}
+
+pub struct SignatureCheck {
+  ok: bool,
+  /// The signing key's id (see release_key_id_hex), once the signature parses.
+  key_id: str,
+  trusted_comment: str,
+  error: str,
+}
+
+fn rs_line(s: []const u8) []const u8 {
+  if s.len > 0 && s[s.len - 1] == '\r' { return s[..s.len - 1] }
+  return s
+}
+
+/// Checks `signature` (a .minisig file) over `data` against `keys`. When `release` is not
+/// empty ("17robots/desk@v1.2.3"), the trusted comment must hold the field `release:<release>`.
+pub fn release_signature_verify(arena: *mem.Arena, data: []const u8, signature: []const u8, keys: []ReleaseKey, release: str) SignatureCheck {
+  res := SignatureCheck{}
+  lines := strings.split(arena, signature, "\n")
+  if lines.len < 4 || !bytes.starts_with(rs_line(lines[0]), UntrustedCommentPrefix) {
+    res.error = "malformed signature file"
+    return res
+  }
+  sig := base64.decode(arena, bytes.trim(lines[1])) catch {
+    res.error = "malformed signature: not base64"
+    return res
+  }
+  if sig.len != 74 {
+    res.error = "malformed signature: wrong length"
+    return res
+  }
+  if sig[0] == 'E' && sig[1] == 'd' {
+    res.error = "legacy (not prehashed) minisign signature; only prehashed (ED) signatures are accepted"
+    return res
+  }
+  if sig[0] != 'E' || sig[1] != 'D' {
+    res.error = "unsupported signature algorithm (not prehashed Ed25519)"
+    return res
+  }
+  res.key_id = release_key_id_hex(arena, sig[2..10])
+  key := ReleaseKey{}
+  found := false
+  for k in keys {
+    if bytes.equal(k.id, sig[2..10]) {
+      key = k
+      found = true
+      break
+    }
+  }
+  if !found {
+    res.error = strings.format(arena, "signed by key {}, which this build does not trust", res.key_id)
+    return res
+  }
+  hash: [64]u8
+  if blake2b.sum(hash[..], data).len != 64 {
+    res.error = "BLAKE2b failed"
+    return res
+  }
+  if !ed.verify(sig[10..74], hash[..], key.public) {
+    res.error = strings.format(arena, "signature by key {} does not match", res.key_id)
+    return res
+  }
+  comment_line := rs_line(lines[2])
+  if !bytes.starts_with(comment_line, TrustedCommentPrefix) {
+    res.error = "malformed signature: no trusted comment"
+    return res
+  }
+  comment := comment_line[TrustedCommentPrefix.len..]
+  global := base64.decode(arena, bytes.trim(lines[3])) catch {
+    res.error = "malformed signature: trusted comment signature is not base64"
+    return res
+  }
+  if global.len != 64 || !ed.verify(global, strings.concat(arena, sig[10..74], comment), key.public) {
+    res.error = strings.format(arena, "trusted comment signature by key {} does not match", res.key_id)
+    return res
+  }
+  res.trusted_comment = strings.clone(arena, comment)
+  if release.len > 0 {
+    want := strings.format(arena, "release:{}", release)
+    named := false
+    for field in strings.split(arena, comment, "\t") {
+      if bytes.equal(field, want) { named = true }
+    }
+    if !named {
+      res.error = strings.format(arena, "signature is not for {} (trusted comment: {})", release, comment)
+      return res
+    }
+  }
+  res.ok = true
+  return res
+}
+
+pub struct ReleaseTrust {
+  ok: bool,
+  /// Id of the key whose signature was checked, or "" when none was.
+  signed_by: str,
+  /// For stderr when not empty: an unsigned older release, or the check skipped.
+  warning: str,
+  error: str,
+}
+
+/// Whether to trust `sums` (SHA256SUMS.txt) of release `version` of `repo`.
+/// `signature` is SHA256SUMS.txt.minisig; `has_signature` is false when it could not be
+/// downloaded. A signature that is there must verify. A release at or after `min_signed`
+/// must have one ("" means every release must); an older one may lack it, with a warning.
+/// `skip` (SkipSignatureEnv=1) accepts the release without checking, with a loud warning.
+pub fn release_trust(
+  arena: *mem.Arena,
+  sums: []const u8,
+  has_signature: bool,
+  signature: []const u8,
+  keys: []ReleaseKey,
+  repo: str,
+  version: str,
+  min_signed: str,
+  skip: bool,
+) ReleaseTrust {
+  res := ReleaseTrust{}
+  release := strings.format(arena, "{}@v{}", repo, version)
+  if skip {
+    res.ok = true
+    res.warning = strings.format(
+      arena,
+      "WARNING: {}=1 is set: NOT checking the signature of {} (SHA256SUMS.txt is trusted as downloaded)",
+      SkipSignatureEnv,
+      release,
+    )
+    return res
+  }
+  if has_signature {
+    check := release_signature_verify(arena, sums, signature, keys, release)
+    if !check.ok {
+      res.error = strings.format(arena, "{} of {}: {}; refusing to install it", SignatureAsset, release, check.error)
+      return res
+    }
+    res.ok = true
+    res.signed_by = check.key_id
+    return res
+  }
+  if min_signed.len == 0 || self_update_compare(version, min_signed) >= 0 {
+    res.error = strings.format(arena, "{} has no {} (could not download it); refusing an unsigned release", release, SignatureAsset)
+    return res
+  }
+  res.ok = true
+  res.warning = strings.format(
+    arena,
+    "{} predates signed releases ({} and later are signed); checked against SHA256SUMS.txt only",
+    release,
+    min_signed,
+  )
+  return res
+}
+
+fn rs_is_hex(s: []const u8) bool {
+  for c in s {
+    if !bytes.ascii_is_hex_digit(c) { return false }
+  }
+  return true
+}
+
+/// The SHA-256 (lower-case hex) that `sums`, in sha256sum's format, gives for `name`, or "".
+pub fn release_sums_lookup(arena: *mem.Arena, sums: []const u8, name: str) str {
+  for raw in strings.split(arena, sums, "\n") {
+    line := bytes.trim(raw)
+    split := line.len
+    for i in 0..line.len {
+      if line[i] == ' ' || line[i] == '\t' {
+        split = i
+        break
+      }
+    }
+    hash := line[..split]
+    file := bytes.trim(line[split..])
+    if file.len > 0 && file[0] == '*' { file = file[1..] }
+    if hash.len == 64 && rs_is_hex(hash) && bytes.equal(file, name) {
+      return strings.ascii_lower(arena, hash)
+    }
+  }
+  return ""
+}

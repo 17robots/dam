@@ -465,7 +465,7 @@ export interface CallOptions {
   timeoutMs?: number;
   /**
    * Time between SIGINT and SIGKILL on cancellation (default 10 000). Unless the
-   * environment sets `DAM_INTERRUPT_GRACE`, dam gets it as this less 2 s, in seconds.
+   * environment sets `DAM_INTERRUPT_GRACE`, dam gets it as this less 6 s, in seconds.
    */
   graceMs?: number;
   /** Arguments added after the SDK's own. */

@@ -36,9 +36,9 @@ test('timeoutMs ends a hanging plan, and dam is gone', { skip: skipNoDam }, asyn
   const stack = await hangingStack(t);
   const events = [];
   const started = Date.now();
-  // graceMs 3000 gives dam DAM_INTERRUPT_GRACE=1: it waits 1 s for the hanging read,
+  // graceMs 7000 gives dam DAM_INTERRUPT_GRACE=1: it waits 1 s for the hanging read,
   // then stops and prints its result.
-  const err = await stack.plan({ timeoutMs: 1000, graceMs: 3000, onEvent: (ev) => events.push(ev) })
+  const err = await stack.plan({ timeoutMs: 1000, graceMs: 7000, onEvent: (ev) => events.push(ev) })
     .then(() => assert.fail('the plan finished'), (e) => e);
   const took = Date.now() - started;
   assert.ok(err instanceof DamTimeoutError, `${err}`);
@@ -126,10 +126,10 @@ wait`);
   assert.equal(err.result.created, 1);
   assert.deepEqual(err.result.interrupted, { signal: 'SIGINT', forced: false });
   assert.deepEqual(events.map((ev) => ev.type), ['run_start', 'run_interrupted']);
-  assert.equal(events[1].grace_ms, 8000, 'DAM_INTERRUPT_GRACE is the grace less 2 s');
+  assert.equal(events[1].grace_ms, 4000, 'DAM_INTERRUPT_GRACE is the grace less 6 s');
 });
 
-test('DAM_INTERRUPT_GRACE: the grace less 2 s, unless it is set', async (t) => {
+test('DAM_INTERRUPT_GRACE: the grace less 6 s, unless it is set', async (t) => {
   const dir = tmpdir(t);
   const bin = fakeDam(dir, 'grace', `printf '{"schema":"dam.result/v1","command":"state list","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[],"resources":[],"g":"%s"}\\n' "$DAM_INTERRUPT_GRACE"`);
   const g = async (stackOpts, callOpts = {}) =>
@@ -137,16 +137,17 @@ test('DAM_INTERRUPT_GRACE: the grace less 2 s, unless it is set', async (t) => {
   const saved = process.env.DAM_INTERRUPT_GRACE;
   delete process.env.DAM_INTERRUPT_GRACE;
   try {
-    assert.equal(await g({}), '8');
-    assert.equal(await g({ graceMs: 30_000 }), '28');
+    assert.equal(await g({}), '4');
+    assert.equal(await g({ graceMs: 30_000 }), '24');
+    assert.equal(await g({ graceMs: 6_500 }), '0');
     assert.equal(await g({ graceMs: 300 }), '0');
-    assert.equal(await g({ graceMs: 30_000 }, { graceMs: 5_500 }), '3');
+    assert.equal(await g({ graceMs: 30_000 }, { graceMs: 9_500 }), '3');
     assert.equal(await g({ env: { DAM_INTERRUPT_GRACE: '5' } }), '5');
     process.env.DAM_INTERRUPT_GRACE = '4';
     assert.equal(await g({}), '4');
     assert.equal((await run(['state', 'list'], { damBin: bin, cwd: dir })).g, '4');
     delete process.env.DAM_INTERRUPT_GRACE;
-    assert.equal((await run(['state', 'list'], { damBin: bin, cwd: dir, graceMs: 4_000 })).g, '2');
+    assert.equal((await run(['state', 'list'], { damBin: bin, cwd: dir, graceMs: 8_000 })).g, '2');
   } finally {
     if (saved === undefined) delete process.env.DAM_INTERRUPT_GRACE; else process.env.DAM_INTERRUPT_GRACE = saved;
   }

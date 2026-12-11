@@ -137,7 +137,8 @@ The SDK raises `DamCancelledError` / `DamTimeoutError` carrying that result and 
 stderr tail. If dam is still running after `grace_period` seconds (default 10), it
 gets `SIGKILL` and `result` is None. Unless the environment sets
 `DAM_INTERRUPT_GRACE` (dam's own wait for the operations in flight), the SDK sets it
-to `grace_period` less 2 seconds, so dam has time to unlock (see
+to `grace_period` less 6 seconds (dam's forced stop takes at most 5), so dam has time
+to push the state and unlock (see
 [Cancelling](../../docs/automation.md#cancelling)). If dam had already printed an
 `ok` result when the cancel arrived, that result is returned.
 

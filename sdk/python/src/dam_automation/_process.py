@@ -57,6 +57,11 @@ class Outcome:
     stray_stdout: List[str] = field(default_factory=list)
 
 
+# What the SDK leaves dam after its own grace (DAM_INTERRUPT_GRACE): dam's forced
+# stop, which pushes the state and releases the lock, takes at most 5 seconds.
+INTERRUPT_GRACE_MARGIN = 6.0
+
+
 def find_dam(explicit: Optional[str] = None) -> str:
     """The dam binary: ``explicit``, else ``$DAM_BIN``, else ``dam`` (on PATH). A
     relative path (one with a directory part) is made absolute against this
@@ -137,10 +142,11 @@ def run(
     SIGKILL after ``grace_period`` seconds. An exception from a callback (or a
     KeyboardInterrupt) stops dam the same way and propagates. ``env`` (None: this
     process's) gets ``DAM_INTERRUPT_GRACE``, dam's wait for the operations in flight
-    after SIGINT, set to ``grace_period`` less 2 seconds unless it sets it."""
+    after SIGINT, set to ``grace_period`` less 6 seconds (dam's forced stop takes at
+    most 5) unless it sets it."""
     argv = list(argv)
     child_env = dict(os.environ if env is None else env)
-    child_env.setdefault("DAM_INTERRUPT_GRACE", str(max(0, math.floor(grace_period) - 2)))
+    child_env.setdefault("DAM_INTERRUPT_GRACE", str(max(0, math.floor(grace_period - INTERRUPT_GRACE_MARGIN))))
     proc = subprocess.Popen(
         argv,
         cwd=cwd,

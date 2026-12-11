@@ -29,6 +29,10 @@ const DefaultGracePeriod = 10 * time.Second
 // interruptGraceEnv is dam's own grace after SIGINT, in seconds.
 const interruptGraceEnv = "DAM_INTERRUPT_GRACE"
 
+// interruptGraceMargin is what the SDK leaves dam after its own grace: dam's
+// forced stop (pushing the state and releasing the lock) takes at most 5 s.
+const interruptGraceMargin = 6 * time.Second
+
 const stderrTailMax = 64 << 10
 
 // Option configures one call.
@@ -67,7 +71,7 @@ func Timeout(d time.Duration) Option { return func(c *callConfig) { c.timeout = 
 // (default DefaultGracePeriod). On SIGINT dam lets the operations in flight
 // finish for DAM_INTERRUPT_GRACE seconds, then records them, releases the
 // state lock and prints its result; unless the environment sets
-// DAM_INTERRUPT_GRACE, the SDK sets it to the grace period less 2 seconds
+// DAM_INTERRUPT_GRACE, the SDK sets it to the grace period less 6 seconds
 // (at least 0), so dam has time to do that before SIGKILL.
 func GracePeriod(d time.Duration) Option { return func(c *callConfig) { c.grace = d } }
 
@@ -229,7 +233,7 @@ func run(ctx context.Context, inv invocation, c callConfig) (*Result, error) {
 }
 
 // withInterruptGrace returns env (nil: the parent's) with DAM_INTERRUPT_GRACE
-// set to the grace period less 2 seconds, unless env sets it already.
+// set to the grace period less interruptGraceMargin, unless env sets it already.
 func withInterruptGrace(env []string, grace time.Duration) []string {
 	if env == nil {
 		env = os.Environ()
@@ -239,7 +243,7 @@ func withInterruptGrace(env []string, grace time.Duration) []string {
 			return env
 		}
 	}
-	secs := int64(grace/time.Second) - 2
+	secs := int64((grace - interruptGraceMargin) / time.Second)
 	if secs < 0 {
 		secs = 0
 	}

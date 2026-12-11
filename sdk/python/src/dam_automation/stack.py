@@ -171,7 +171,7 @@ class Stack:
     ``DAM_WORKSPACE``; ``state`` is passed as ``--state``; ``dam_bin`` is the dam
     binary (else ``$DAM_BIN``, else ``dam`` on PATH); ``grace_period`` is how long a
     cancelled dam gets between SIGINT and SIGKILL (``DAM_INTERRUPT_GRACE`` is set to
-    it less 2 seconds unless the environment sets it).
+    it less 6 seconds unless the environment sets it).
 
     Every method takes, keyword-only: ``on_event`` (called with each
     :class:`~dam_automation.events.Event` while dam runs), ``on_stderr`` (each line

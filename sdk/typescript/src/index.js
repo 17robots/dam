@@ -20,7 +20,7 @@ export const EVENT_SCHEMA = 'dam.event/v1';
 /**
  * How long dam gets after SIGINT before SIGKILL, unless `graceMs` says otherwise. dam
  * lets the operations in flight finish for `DAM_INTERRUPT_GRACE` seconds, then records
- * them, unlocks and prints its result; the SDK sets it to the grace less 2 s unless the
+ * them, unlocks and prints its result; the SDK sets it to the grace less 6 s unless the
  * environment does.
  */
 export const DEFAULT_GRACE_MS = 10_000;
@@ -114,13 +114,16 @@ function withRaw(obj) {
 
 /**
  * The environment with DAM_INTERRUPT_GRACE (dam's wait for the operations in flight
- * after SIGINT) set to the grace less 2 s, so dam can unlock before SIGKILL, unless
+ * after SIGINT) set to the grace less 6 s (dam's forced stop takes at most 5 s), so
+ * dam can push and unlock before SIGKILL, unless
  * it is set already.
  * @param {Record<string, string|undefined>} env @param {number} graceMs
  */
+const INTERRUPT_GRACE_MARGIN_MS = 6000;
+
 function withInterruptGrace(env, graceMs) {
   if (env.DAM_INTERRUPT_GRACE !== undefined) return env;
-  return { ...env, DAM_INTERRUPT_GRACE: String(Math.max(0, Math.floor(graceMs / 1000) - 2)) };
+  return { ...env, DAM_INTERRUPT_GRACE: String(Math.max(0, Math.floor((graceMs - INTERRUPT_GRACE_MARGIN_MS) / 1000))) };
 }
 
 /** @param {string} text */

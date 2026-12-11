@@ -166,7 +166,7 @@ its result: exit 130, `ok: false` and `interrupted: {signal, forced}`. The call 
 with `DamCancelledError` (or `DamTimeoutError`) once dam is gone, its `result` that
 result (null if dam was killed). If dam is still running after `graceMs` (default
 10 s), it gets `SIGKILL`. Unless the environment sets `DAM_INTERRUPT_GRACE` (dam's own
-wait for the operations in flight), the SDK sets it to `graceMs` less 2 s, so dam has
+wait for the operations in flight), the SDK sets it to `graceMs` less 6 s (dam's forced stop takes at most 5 s), so dam has
 time to unlock. See [Cancelling](../../docs/automation.md#cancelling).
 
 ```ts

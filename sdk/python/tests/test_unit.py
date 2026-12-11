@@ -250,7 +250,7 @@ class FakeDamTest(TempDirCase):
         self.assertEqual([ev.type for ev in events], ["run_start", "run_interrupted"])
         ri = events[1]
         assert isinstance(ri, dam.RunInterrupted)
-        self.assertEqual((ri.signal, ri.stage, ri.grace_ms), ("SIGINT", "stopping", 8000))
+        self.assertEqual((ri.signal, ri.stage, ri.grace_ms), ("SIGINT", "stopping", 4000))
 
         # A report the call returns (a test result) is an error when cancelled.
         cancel = threading.Event()
@@ -271,8 +271,9 @@ class FakeDamTest(TempDirCase):
         )
         saved = os.environ.pop("DAM_INTERRUPT_GRACE", None)
         try:
-            self.assertEqual(s.plan().get("g"), "8")
-            self.assertEqual(s.plan(grace_period=30).get("g"), "28")
+            self.assertEqual(s.plan().get("g"), "4")
+            self.assertEqual(s.plan(grace_period=30).get("g"), "24")
+            self.assertEqual(s.plan(grace_period=6.5).get("g"), "0")
             self.assertEqual(s.plan(grace_period=2.5).get("g"), "0")
             self.assertEqual(s.plan(grace_period=0.3).get("g"), "0")
             s.env = {"DAM_INTERRUPT_GRACE": "5"}

@@ -559,10 +559,10 @@ func TestTimeout(t *testing.T) {
 	procs := startedProcs(t)
 	start := time.Now()
 	rec := &recorder{}
-	// A grace of 3 s gives dam DAM_INTERRUPT_GRACE=1: it waits 1 s for the hanging
+	// A grace of 7 s gives dam DAM_INTERRUPT_GRACE=1: it waits 1 s for the hanging
 	// read, then stops and prints its result.
 	res, err := s.Plan(context.Background(), PlanOptions{}, Timeout(1500*time.Millisecond),
-		GracePeriod(3*time.Second), OnEvent(rec.on))
+		GracePeriod(7*time.Second), OnEvent(rec.on))
 	took := time.Since(start)
 	var de *DamError
 	if !errors.As(err, &de) || !errors.Is(err, context.DeadlineExceeded) {
@@ -680,7 +680,7 @@ func TestInterruptedResult(t *testing.T) {
 	if de.Result == nil || de.Result.Interrupted == nil || de.ExitCode != 130 {
 		t.Fatalf("DamError: %+v", de)
 	}
-	if len(rec.events) != 2 || rec.events[1].Type != EventRunInterrupted || rec.events[1].Stage != "stopping" || rec.events[1].GraceMS != 8000 {
+	if len(rec.events) != 2 || rec.events[1].Type != EventRunInterrupted || rec.events[1].Stage != "stopping" || rec.events[1].GraceMS != 4000 {
 		t.Fatalf("events: %+v", rec.events)
 	}
 
@@ -709,8 +709,9 @@ func TestInterruptGraceEnv(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{nil, nil, "8"},
-		{[]Option{GracePeriod(30 * time.Second)}, nil, "28"},
+		{nil, nil, "4"},
+		{[]Option{GracePeriod(30 * time.Second)}, nil, "24"},
+		{[]Option{GracePeriod(6500 * time.Millisecond)}, nil, "0"},
 		{[]Option{GracePeriod(2500 * time.Millisecond)}, nil, "0"},
 		{[]Option{GracePeriod(300 * time.Millisecond)}, nil, "0"},
 		{nil, map[string]string{"DAM_INTERRUPT_GRACE": "5"}, "5"},

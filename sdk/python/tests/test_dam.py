@@ -331,9 +331,9 @@ class CancelTest(TempDirCase):
         rec = Recorder()
         t0 = time.monotonic()
         with self.assertRaises(DamTimeoutError) as cm:
-            # grace_period 3 gives dam DAM_INTERRUPT_GRACE=1: it waits 1 s for the
+            # grace_period 7 gives dam DAM_INTERRUPT_GRACE=1: it waits 1 s for the
             # hanging read, then stops and prints its result.
-            self.stack.plan(timeout=1.5, grace_period=3, on_event=rec.event)
+            self.stack.plan(timeout=1.5, grace_period=7, on_event=rec.event)
         took = time.monotonic() - t0
         e = cm.exception
         self.assertIsInstance(e, DamCancelledError)

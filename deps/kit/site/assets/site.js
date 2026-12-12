@@ -53,9 +53,11 @@
     });
   }
 
-  // Hero code tab switcher (app.dcf / app.schema.dcf)
+  // Hero code tab switcher (optional data-cmd / data-out updates hero terminal strip)
   var heroTabs = Array.prototype.slice.call(doc.querySelectorAll(".hero-tab"));
   var heroPanes = Array.prototype.slice.call(doc.querySelectorAll(".hero-pane"));
+  var termCmd = doc.getElementById("hero-term-cmd");
+  var termOut = doc.getElementById("hero-term-out");
   heroTabs.forEach(function (tab) {
     tab.addEventListener("click", function () {
       var key = tab.getAttribute("data-tab");
@@ -67,6 +69,8 @@
       heroPanes.forEach(function (pane) {
         pane.hidden = pane.getAttribute("data-pane") !== key;
       });
+      if (termCmd && tab.getAttribute("data-cmd")) termCmd.textContent = tab.getAttribute("data-cmd");
+      if (termOut && tab.getAttribute("data-out")) termOut.textContent = tab.getAttribute("data-out");
     });
   });
 
@@ -167,10 +171,15 @@
   var footEl = doc.getElementById("dcf-search-foot");
   if (!input || !panel || !list) return;
   var index = null, loading = null, shown = [], selected = -1, activeTab = "All";
-  var tabNames = ["All", "Guide", "SDKs & Editors", "Reference"];
+  var tabNames = ["All"];
 
   function load() {
     if (!loading) loading = fetch(base + "search.json").then(function (r) { return r.json(); }).then(function (data) {
+      var seen = { All: true };
+      tabNames = ["All"];
+      data.pages.forEach(function (p) {
+        if (p[2] && !seen[p[2]]) { seen[p[2]] = true; tabNames.push(p[2]); }
+      });
       index = data.entries.map(function (e) {
         var page = data.pages[e[0]];
         return {
@@ -286,7 +295,7 @@
     if (!query || !index) { panel.hidden = !query; return; }
     var words = query.split(/\s+/);
     var matched = [];
-    var counts = { All: 0, Guide: 0, "SDKs & Editors": 0, Reference: 0 };
+    var counts = { All: 0 };
     for (var i = 0; i < index.length; i++) {
       var s = score(index[i], words);
       if (s > 0) {

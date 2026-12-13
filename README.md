@@ -33,6 +33,27 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (Di
 
 ## Quickstart
 
+### 5-Line Bare-Minimum Quickstart
+
+Zero cloud accounts or plugins needed — write `stack.dcf`:
+
+```dcf
+//@schema $dam/stack
+name = hello
+resources {
+  hello { kind = local.file, path = "./hello.txt", content = "hello from dam\n" }
+}
+```
+
+Plan, apply, and tear down with an exact saved destroy plan:
+
+```bash
+dam plan stack.dcf --out plan.json && dam apply plan.json
+dam plan stack.dcf --destroy --out destroy.plan && dam apply destroy.plan
+```
+
+### Full Workflow
+
 ```bash
 # Build & install dam + all 6 plugins to ~/.local/bin (+ install schemas for dcf lsp)
 just install

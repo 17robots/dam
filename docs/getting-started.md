@@ -17,6 +17,27 @@ On first run (and automatically after every upgrade), Dam installs its DCF schem
 
 ## Quickstart
 
+### 5-Line Bare-Minimum Quickstart
+
+Try Dam locally with zero cloud credentials or external plugins — save `stack.dcf`:
+
+```dcf
+//@schema $dam/stack
+name = hello
+resources {
+  hello { kind = local.file, path = "./hello.txt", content = "hello from dam\n" }
+}
+```
+
+Plan, apply, and tear down with an exact saved destroy plan:
+
+```bash
+dam plan stack.dcf --out plan.json && dam apply plan.json
+dam plan stack.dcf --destroy --out destroy.plan && dam apply destroy.plan
+```
+
+### Starter Stack (`dam init`)
+
 Scaffold a starter stack (supports `--cloud podman|aws|gcp`):
 
 ```bash

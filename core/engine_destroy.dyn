@@ -85,24 +85,33 @@ pub fn destroy_stack_opts(arena: *mem.Arena, store: *const StateStore, stack: *c
   return destroy_stack_full(arena, store, stack, [], nil, opts)
 }
 
-// Deletes this stack's tracked resources, dependents first. The order comes
-// from the dependency edges recorded in state plus the stack's graph, built
-// both from the declared resources and, when the inputs resolve, from the
-// expanded `count`/`for_each` instances.
-pub fn destroy_stack_full(
+struct DestroyPrep {
+  victims: []ResourceState,
+  edges: []GraphEdge,
+  foreign: usize,
+  kept_legacy: usize,
+  ambiguous: bool,
+  ok: bool,
+  error: str,
+}
+
+// Resolves which resources a destroy targets, enforces `lifecycle.prevent_destroy`
+// before anything is planned or deleted, and collects dependency edges for reverse
+// DAG ordering (both from state and from the stack / expanded dynamic instances).
+fn prepare_destroy(
   arena: *mem.Arena,
   store: *const StateStore,
   stack: *const StackSpec,
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
-) DestroyResult {
-  lock_err := take_state_lock(arena, store)
-  if lock_err.len > 0 { return DestroyResult{ ok: false, error: lock_err } }
-  defer release_lock(store)
-
+) DestroyPrep {
+  if opts.replace.len > 0 {
+    return DestroyPrep{ ok: false, error: "--replace cannot be combined with --destroy" }
+  }
   all_states := list_resources(arena, store) catch []
-  owned := split_by_stack(arena, all_states, stack.name, opts.allow_other_stacks).owned
+  split := split_by_stack(arena, all_states, stack.name, opts.allow_other_stacks)
+  owned := split.owned
 
   for t in opts.targets {
     found := false
@@ -110,19 +119,24 @@ pub fn destroy_stack_full(
       if address_matches(t, st.address) { found = true }
     }
     if !found {
-      return DestroyResult{ ok: false, error: strings.format(arena, "unknown --target address '{}' (not tracked in state for stack '{}')", t, stack.name) }
+      return DestroyPrep{ ok: false, error: strings.format(arena, "unknown --target address '{}' (not tracked in state for stack '{}')", t, stack.name) }
     }
   }
   ambiguous := ambiguous_legacy_rows(store, stack.name, opts)
   victims_arr := array.make_borrowing<ResourceState>(arena)
+  kept_legacy: usize = 0
   for st in owned {
     if opts.targets.len > 0 && !targeted(opts.targets, st.address) { continue }
-    if !declared_in(stack, st.address) && legacy_unclaimed(&st, ambiguous) { continue }
+    if !declared_in(stack, st.address) && legacy_unclaimed(&st, ambiguous) {
+      kept_legacy += 1
+      continue
+    }
     array.push(&victims_arr, st)
   }
   victims := victims_arr.items
 
-  // Enforce lifecycle.prevent_destroy BEFORE deleting any resource (including expanded `addr[idx]` instances).
+  // Enforce lifecycle.prevent_destroy BEFORE planning or deleting any resource
+  // (including expanded `addr[idx]` instances).
   for st in victims {
     sp := find_resource_spec(stack, st.address)
     if sp == nil {
@@ -130,26 +144,10 @@ pub fn destroy_stack_full(
       if br < st.address.len { sp = find_resource_spec(stack, st.address[..br]) }
     }
     if sp != nil && sp.lifecycle.prevent_destroy {
-      return DestroyResult{
+      return DestroyPrep{
         ok: false,
         error: strings.format(arena, "refusing to destroy '{}': lifecycle.prevent_destroy is true", st.address),
       }
-    }
-  }
-
-  // Change rules (`changes { forbid = ["destroy"] }`, teardown_stacks) see
-  // every destroy before any happens: one deny destroys nothing.
-  pol_rep := PolicyReport{}
-  pol_checked := false
-  if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
-    changes := array.make_borrowing<PolicyChange>(arena)
-    for st in victims {
-      array.push(&changes, PolicyChange{ address: st.address, kind: st.kind, action: "destroy", props: parse_stored_dcf(arena, prev_full_props(arena, store, &st)) })
-    }
-    pol_rep = evaluate_change_policy(arena, stack.name, changes.items, opts.change_policy)
-    pol_checked = true
-    if !pol_rep.ok {
-      return DestroyResult{ ok: false, error: "rejected by policy change rules; nothing was destroyed", policy: pol_rep, policy_checked: true }
     }
   }
 
@@ -172,12 +170,102 @@ pub fn destroy_stack_full(
     }
   }
 
+  return DestroyPrep{
+    victims: victims,
+    edges: edges.items,
+    foreign: split.foreign.len,
+    kept_legacy: kept_legacy,
+    ambiguous: ambiguous,
+    ok: true,
+  }
+}
+
+// Plans destruction of every managed resource of `stack` in reverse DAG order.
+fn plan_destroy_stack(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  opts: *const EngineOptions,
+) StackPlan {
+  prep := prepare_destroy(arena, store, stack, cli_vars, vars_file, opts)
+  if !prep.ok {
+    return StackPlan{ stack_name: stack.name, destroy: true, ok: false, error: prep.error }
+  }
+  items := array.make_borrowing<ResourcePlanItem>(arena)
+  destroys: usize = 0
+  for layer in destroy_layers_for(arena, prep.victims, prep.edges) {
+    for vi in layer {
+      st := &prep.victims[vi]
+      destroys += 1
+      sp := find_resource_spec(stack, st.address)
+      if sp == nil {
+        br := bytes.find(st.address, "[") catch st.address.len
+        if br < st.address.len { sp = find_resource_spec(stack, st.address[..br]) }
+      }
+      sens: []str
+      prev_text := st.props_dcf
+      if sp != nil {
+        sens = sp.sensitive
+        prev_text = without_credentials_text(arena, provider_replace_rules(stack, sp.provider_name), st.kind, st.props_dcf)
+      }
+      d_diffs := array.make_in<str>(arena)
+      old_v := parse_stored_dcf(arena, prev_text)
+      if dcf.kind(old_v) == .Table {
+        diff_dcf_values(arena, old_v, make_table_val(arena), "", sens, &d_diffs)
+      }
+      summary := strings.format(arena, "destroy {}", st.kind)
+      if bytes.equal(st.status, DeposedStatus) {
+        summary = strings.format(arena, "destroy deposed {} '{}' (left behind by a create_before_destroy replace)", st.kind, st.provider_id)
+      }
+      array.push(&items, ResourcePlanItem{
+        kind: .Destroy,
+        address: st.address,
+        resource_kind: st.kind,
+        summary: summary,
+        diffs: d_diffs.items,
+        old_hash: st.props_hash,
+      })
+    }
+  }
+  return StackPlan{
+    stack_name: stack.name,
+    items: items.items,
+    creates: 0,
+    updates: 0,
+    moves: 0,
+    drifts: 0,
+    destroys: destroys,
+    unchanged: 0,
+    foreign: prep.foreign + prep.kept_legacy,
+    has_changes: destroys > 0,
+    destroy: true,
+    unrefreshed: opts.no_refresh,
+    from_snapshot: opts.from_snapshot,
+    snapshot: opts.snapshot,
+    ok: true,
+  }
+}
+
+// Executes the parallel reverse-DAG delete waves under an already-held state lock,
+// clears outputs when untargeted, and records the destroy run.
+fn run_destroy_waves(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  prep: *const DestroyPrep,
+  opts: *const EngineOptions,
+  pol_rep: PolicyReport,
+  pol_checked: bool,
+) DestroyResult {
+  victims := prep.victims
   if victims.len > 0 {
     _ = create_state_snapshot(store, stack.name, "pre-destroy") catch 0
   }
 
   destroyed: usize = 0
-  for layer in destroy_layers_for(arena, victims, edges.items) {
+  for layer in destroy_layers_for(arena, victims, prep.edges) {
     // After a signal, no delete of this wave starts; nor when the remote
     // state changed under this run.
     lease_wave_check()
@@ -259,8 +347,46 @@ pub fn destroy_stack_full(
   }
 
   if opts.targets.len == 0 {
-    clear_outputs(store, stack.name, !ambiguous) catch {}
+    clear_outputs(store, stack.name, !prep.ambiguous) catch {}
   }
   run_id := record_run(store, stack.name, "destroy", strings.format(arena, "destroyed={}", destroyed)) catch 0
   return DestroyResult{ destroyed: destroyed, run_id: run_id, ok: true, policy: pol_rep, policy_checked: pol_checked }
+}
+
+// Deletes this stack's tracked resources, dependents first. The order comes
+// from the dependency edges recorded in state plus the stack's graph, built
+// both from the declared resources and, when the inputs resolve, from the
+// expanded `count`/`for_each` instances.
+pub fn destroy_stack_full(
+  arena: *mem.Arena,
+  store: *const StateStore,
+  stack: *const StackSpec,
+  cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  opts: *const EngineOptions,
+) DestroyResult {
+  lock_err := take_state_lock(arena, store)
+  if lock_err.len > 0 { return DestroyResult{ ok: false, error: lock_err } }
+  defer release_lock(store)
+
+  prep := prepare_destroy(arena, store, stack, cli_vars, vars_file, opts)
+  if !prep.ok { return DestroyResult{ ok: false, error: prep.error } }
+
+  // Change rules (`changes { forbid = ["destroy"] }`, teardown_stacks) see
+  // every destroy before any happens: one deny destroys nothing.
+  pol_rep := PolicyReport{}
+  pol_checked := false
+  if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
+    changes := array.make_borrowing<PolicyChange>(arena)
+    for st in prep.victims {
+      array.push(&changes, PolicyChange{ address: st.address, kind: st.kind, action: "destroy", props: parse_stored_dcf(arena, prev_full_props(arena, store, &st)) })
+    }
+    pol_rep = evaluate_change_policy(arena, stack.name, changes.items, opts.change_policy)
+    pol_checked = true
+    if !pol_rep.ok {
+      return DestroyResult{ ok: false, error: "rejected by policy change rules; nothing was destroyed", policy: pol_rep, policy_checked: true }
+    }
+  }
+
+  return run_destroy_waves(arena, store, stack, &prep, opts, pol_rep, pol_checked)
 }

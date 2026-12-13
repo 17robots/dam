@@ -1,0 +1,241 @@
+// Unit tests for exact-plan destroy (`dam plan --destroy --out <plan>` -> `dam apply <plan>`):
+// empty state, reverse DAG order, saved-plan round-trip & stale rejection,
+// `lifecycle.prevent_destroy` refusal, policy change-rule denial/allow, and `--target`.
+
+use "core/bytes"
+use "heap/mem"
+use "std/fs"
+use "std/testing"
+
+fn test_destroy_plan_empty_state() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src := tmp_path(arena, "name = dplan-empty\nresources {\n  f {\n    kind = local.file\n    path = \"/tmp/dam-dplan-empty/f.txt\"\n    content = \"hello\"\n  }\n}\n")
+  loaded := parse_stack_source(arena, src, "empty.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  dopts := EngineOptions{ destroy: true }
+  plan := plan_stack_opts(arena, &store, &loaded.stack, [], nil, &dopts)
+  testing.expect(plan.ok, plan.error)
+  testing.expect(plan.destroy, "plan is marked as a destroy plan")
+  testing.expect(plan.destroys == 0 && !plan.has_changes && plan.items.len == 0, "empty state plans 0 destroys")
+
+  plan_path := tmp_path(arena, "/tmp/dam-dplan-empty/d.plan")
+  save_ok := true
+  save_plan_file(arena, plan_path, "empty.dcf", &loaded.stack, &store, [], nil, "", &dopts, &plan) catch { save_ok = false }
+  testing.expect(save_ok, "save_plan_file succeeded for empty destroy plan")
+  testing.expect(is_saved_plan_file(plan_path), "non-.json plan path detected by header")
+
+  pf := load_plan_file(arena, plan_path)
+  testing.expect(pf.ok && pf.destroy && pf.refreshed && pf.destroys == 0 && pf.actions.len == 0, pf.error)
+  testing.expect(verify_saved_plan(arena, &pf, &loaded.stack, &store).len == 0, "empty destroy plan verifies")
+
+  aopts := EngineOptions{ destroy: pf.destroy, expected_actions: pf.actions, check_expected: true }
+  ap := apply_stack_opts(arena, &store, &loaded.stack, [], nil, &aopts)
+  testing.expect(ap.ok && ap.destroyed == 0 && ap.created == 0, ap.error)
+}
+
+fn test_destroy_plan_reverse_dag_and_exact_apply() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  // `zz_dir` sorts last alphabetically, so naive reverse-address deletion would fail
+  // because `local.dir` refuses to remove a non-empty directory.
+  src := tmp_path(arena, "name = dplan-dag\nresources {\n  zz_dir {\n    kind = local.dir\n    path = \"/tmp/dam-dplan-dag\"\n  }\n  aa_file {\n    kind = local.file\n    count = 2\n    path = \"${ref.zz_dir.path}/f${each.index}.txt\"\n    content = \"item-${each.index}\"\n  }\n}\noutputs {\n  dir = \"${ref.zz_dir.path}\"\n}\n")
+  loaded := parse_stack_source(arena, src, "dag.dcf")
+  testing.expect(loaded.ok, loaded.error)
+
+  ap0 := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap0.ok && ap0.created == 3, ap0.error)
+  testing.expect(fs.exists(tmp_path(arena, "/tmp/dam-dplan-dag/f0.txt")), "f0 created")
+  testing.expect(fs.exists(tmp_path(arena, "/tmp/dam-dplan-dag/f1.txt")), "f1 created")
+
+  dopts := EngineOptions{ destroy: true }
+  dplan := plan_stack_opts(arena, &store, &loaded.stack, [], nil, &dopts)
+  testing.expect(dplan.ok && dplan.destroy && dplan.has_changes && dplan.destroys == 3 && dplan.items.len == 3, dplan.error)
+  // Reverse DAG: both files must appear before `zz_dir`.
+  testing.expect(bytes.equal(dplan.items[2].address, "zz_dir"), "destroy plan orders parent dir last")
+  for it in dplan.items {
+    testing.expect(it.kind == .Destroy, "every planned item is Destroy")
+  }
+  txt := format_plan(arena, &dplan)
+  testing.expect(bytes.contains(txt, "Mode: destroy") && bytes.contains(txt, "3 destroy"), txt)
+
+  plan_path := tmp_path(arena, "/tmp/dam-dplan-dag-out/destroy.plan")
+  save_ok := true
+  save_plan_file(arena, plan_path, "dag.dcf", &loaded.stack, &store, [], nil, "", &dopts, &dplan) catch { save_ok = false }
+  testing.expect(save_ok, "save_plan_file succeeded")
+
+  empty_b: []u8
+  raw := fs.read_all(arena, plan_path, mem.MiB) catch empty_b
+  testing.expect(bytes.contains(raw, "\"destroy\":true"), "saved plan file records \"destroy\":true")
+
+  pf := load_plan_file(arena, plan_path)
+  testing.expect(pf.ok && pf.destroy && pf.refreshed && pf.destroys == 3 && pf.actions.len == 3, pf.error)
+  testing.expect(bytes.equal(pf.actions[2].address, "zz_dir") && bytes.equal(pf.actions[2].action, "destroy"), "saved plan preserves reverse DAG order")
+  testing.expect(verify_saved_plan(arena, &pf, &loaded.stack, &store).len == 0, "saved destroy plan verifies")
+
+  // Stale stack hash is refused by verify_saved_plan.
+  src_mod := tmp_path(arena, "name = dplan-dag\nresources {\n  zz_dir {\n    kind = local.dir\n    path = \"/tmp/dam-dplan-dag\"\n  }\n}\n")
+  lmod := parse_stack_source(arena, src_mod, "dag.dcf")
+  testing.expect(lmod.ok, lmod.error)
+  testing.expect(bytes.contains(verify_saved_plan(arena, &pf, &lmod.stack, &store), "stale plan file"), "modified stack rejected")
+
+  // Tampered expected_actions is refused by apply_stack_opts without destroying anything.
+  bad_opts := EngineOptions{ destroy: true, expected_actions: pf.actions[..2], check_expected: true }
+  bad_ap := apply_stack_opts(arena, &store, &loaded.stack, [], nil, &bad_opts)
+  testing.expect(!bad_ap.ok && bytes.contains(bad_ap.error, "saved plan no longer matches"), "mismatched actions refused")
+  testing.expect(fs.exists(tmp_path(arena, "/tmp/dam-dplan-dag/f0.txt")), "refused apply deleted nothing")
+
+  // Exact saved destroy plan executes cleanly in reverse DAG order.
+  aopts := EngineOptions{ destroy: pf.destroy, expected_actions: pf.actions, check_expected: true }
+  ap := apply_stack_opts(arena, &store, &loaded.stack, [], nil, &aopts)
+  testing.expect(ap.ok && ap.destroyed == 3 && ap.created == 0 && ap.updated == 0, ap.error)
+  testing.expect(!fs.exists(tmp_path(arena, "/tmp/dam-dplan-dag")), "files and parent dir deleted")
+
+  rem := list_resources(arena, &store) catch []
+  testing.expect(rem.len == 0, "state is empty after exact destroy apply")
+  outs := list_outputs(arena, &store, "dplan-dag") catch []
+  testing.expect(outs.len == 0, "outputs cleared after exact destroy apply")
+}
+
+fn test_destroy_plan_prevent_destroy_refusal() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src := tmp_path(arena, "name = dplan-guard\nresources {\n  keep {\n    kind = local.file\n    lifecycle { prevent_destroy = true }\n    path = \"/tmp/dam-dplan-guard/keep.txt\"\n    content = \"precious\"\n  }\n}\n")
+  loaded := parse_stack_source(arena, src, "guard.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  ap0 := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap0.ok && ap0.created == 1, ap0.error)
+
+  dopts := EngineOptions{ destroy: true }
+  plan := plan_stack_opts(arena, &store, &loaded.stack, [], nil, &dopts)
+  testing.expect(!plan.ok && bytes.contains(plan.error, "lifecycle.prevent_destroy"), "plan --destroy refuses prevent_destroy resource")
+
+  ap := apply_stack_opts(arena, &store, &loaded.stack, [], nil, &dopts)
+  testing.expect(!ap.ok && bytes.contains(ap.error, "lifecycle.prevent_destroy"), "apply destroy refuses prevent_destroy resource")
+  testing.expect(fs.exists(tmp_path(arena, "/tmp/dam-dplan-guard/keep.txt")), "protected file remains on disk")
+  rem := list_resources(arena, &store) catch []
+  testing.expect(rem.len == 1, "protected resource remains in state")
+}
+
+fn test_destroy_plan_policy_denial_and_allow() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src := tmp_path(arena, "name = dplan-pol\nresources {\n  a {\n    kind = local.file\n    path = \"/tmp/dam-dplan-pol/a.txt\"\n    content = \"alpha\"\n  }\n  b {\n    kind = local.file\n    path = \"/tmp/dam-dplan-pol/b.txt\"\n    content = \"beta\"\n  }\n}\n")
+  loaded := parse_stack_source(arena, src, "pol.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  ap0 := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap0.ok && ap0.created == 2, ap0.error)
+
+  dopts := EngineOptions{ destroy: true }
+  dplan := plan_stack_opts(arena, &store, &loaded.stack, [], nil, &dopts)
+  testing.expect(dplan.ok && dplan.destroys == 2, dplan.error)
+
+  // Policy forbidding destroy denies at plan-check time.
+  ps := parse_policy_source(arena, "changes { forbid = [destroy] }\n", "deny.dcf")
+  testing.expect(ps.ok, ps.error)
+  pchanges := attach_change_props(arena, plan_policy_changes(arena, &dplan), &store, &loaded.stack, [], nil, &ps)
+  rep := evaluate_change_policy(arena, loaded.stack.name, pchanges, &ps)
+  testing.expect(!rep.ok && rep.denies == 2, "change policy denies both planned destroys")
+
+  // Save the destroy plan, then apply with the denying policy -> refused, nothing destroyed.
+  plan_path := tmp_path(arena, "/tmp/dam-dplan-pol/d.plan")
+  save_ok := true
+  save_plan_file(arena, plan_path, "pol.dcf", &loaded.stack, &store, [], nil, "", &dopts, &dplan) catch { save_ok = false }
+  testing.expect(save_ok, "save_plan_file succeeded")
+  pf := load_plan_file(arena, plan_path)
+  testing.expect(pf.ok && pf.destroy, pf.error)
+
+  denied_opts := EngineOptions{
+    destroy: pf.destroy,
+    expected_actions: pf.actions,
+    check_expected: true,
+    change_policy: &ps,
+  }
+  denied := apply_stack_opts(arena, &store, &loaded.stack, [], nil, &denied_opts)
+  testing.expect(!denied.ok && denied.policy_checked && !denied.policy.ok && denied.destroyed == 0, denied.error)
+  testing.expect(fs.exists(tmp_path(arena, "/tmp/dam-dplan-pol/a.txt")) && fs.exists(tmp_path(arena, "/tmp/dam-dplan-pol/b.txt")), "policy denial left both files intact")
+
+  // Policy with teardown_stacks allows the saved destroy plan to execute.
+  tps := parse_policy_source(arena, "changes { forbid = [destroy] }\nteardown_stacks = [\"dplan-pol\"]\n", "allow.dcf")
+  testing.expect(tps.ok, tps.error)
+  allowed_opts := EngineOptions{
+    destroy: pf.destroy,
+    expected_actions: pf.actions,
+    check_expected: true,
+    change_policy: &tps,
+  }
+  allowed := apply_stack_opts(arena, &store, &loaded.stack, [], nil, &allowed_opts)
+  testing.expect(allowed.ok && allowed.policy_checked && allowed.policy.ok && allowed.destroyed == 2, allowed.error)
+  testing.expect(!fs.exists(tmp_path(arena, "/tmp/dam-dplan-pol/a.txt")) && !fs.exists(tmp_path(arena, "/tmp/dam-dplan-pol/b.txt")), "teardown policy allowed exact destroy apply")
+}
+
+fn test_destroy_plan_targeted() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  store := open_sqlite_store(arena, ":memory:") catch {
+    testing.expect(false, "open_sqlite_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  src := tmp_path(arena, "name = dplan-tgt\nresources {\n  one {\n    kind = local.file\n    path = \"/tmp/dam-dplan-tgt/one.txt\"\n    content = \"1\"\n  }\n  two {\n    kind = local.file\n    path = \"/tmp/dam-dplan-tgt/two.txt\"\n    content = \"2\"\n  }\n}\n")
+  loaded := parse_stack_source(arena, src, "tgt.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  ap0 := apply_stack(arena, &store, &loaded.stack, [], nil)
+  testing.expect(ap0.ok && ap0.created == 2, ap0.error)
+
+  targets: [1]str = ["one"]
+  dopts := EngineOptions{ destroy: true, targets: targets[..] }
+  dplan := plan_stack_opts(arena, &store, &loaded.stack, [], nil, &dopts)
+  testing.expect(dplan.ok && dplan.destroy && dplan.destroys == 1 && bytes.equal(dplan.items[0].address, "one"), dplan.error)
+
+  plan_path := tmp_path(arena, "/tmp/dam-dplan-tgt/one.plan")
+  save_ok := true
+  save_plan_file(arena, plan_path, "tgt.dcf", &loaded.stack, &store, [], nil, "", &dopts, &dplan) catch { save_ok = false }
+  testing.expect(save_ok, "save_plan_file succeeded")
+  pf := load_plan_file(arena, plan_path)
+  testing.expect(pf.ok && pf.destroy && pf.targets.len == 1 && bytes.equal(pf.targets[0], "one"), pf.error)
+
+  aopts := EngineOptions{ destroy: pf.destroy, targets: pf.targets, expected_actions: pf.actions, check_expected: true }
+  ap := apply_stack_opts(arena, &store, &loaded.stack, [], nil, &aopts)
+  testing.expect(ap.ok && ap.destroyed == 1, ap.error)
+  testing.expect(!fs.exists(tmp_path(arena, "/tmp/dam-dplan-tgt/one.txt")), "targeted resource deleted")
+  testing.expect(fs.exists(tmp_path(arena, "/tmp/dam-dplan-tgt/two.txt")), "non-targeted resource preserved")
+  rem := list_resources(arena, &store) catch []
+  testing.expect(rem.len == 1 && bytes.equal(rem[0].address, "two"), "only non-targeted resource remains in state")
+}

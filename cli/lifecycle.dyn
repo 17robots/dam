@@ -99,6 +99,24 @@ fn run_change_gate(
   return 0
 }
 
+// Evaluates the change rules of `ps` against a destroy `plan` (static rules
+// check desired props and do not apply to a destroy). Returns 3 when a rule denies.
+fn run_destroy_change_gate(
+  arena: *mem.Arena,
+  store: *const core.StateStore,
+  stack: *const core.StackSpec,
+  plan: *const core.StackPlan,
+  ps: *const core.PolicySet,
+  json_out: bool,
+) i32 {
+  if core.policy_change_rule_count(ps) == 0 { return 0 }
+  changes := core.attach_change_props(arena, core.plan_policy_changes(arena, plan), store, stack, [], nil, ps)
+  crep := core.evaluate_change_policy(arena, stack.name, changes, ps)
+  print_gate_report(arena, &crep, json_out)
+  if !crep.ok { return 3 }
+  return 0
+}
+
 // Loads a saved plan for `dam policy check --plan` / `dam cost --plan`: it
 // must have been made from this stack as it is now. Unless --var/--vars-file
 // are given, the plan's own inputs are used (sealed ones need the state's
@@ -202,9 +220,19 @@ fn cmd_policy(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
+  usage: str = "usage: dam plan <stack.dcf> [--destroy] [--out plan.json] [--detailed-exitcode] [--policy p.dcf] [--target ADDR] [--replace ADDR] [--refresh=false] [--var k=v] [--vars-file f.dcf] [--state PATH] [--json]"
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
   path := first_positional(args)
   if path.len == 0 {
-    core.errln("usage: dam plan <stack.dcf> [--var k=v] [--vars-file f.dcf] [--state PATH]")
+    core.errln("{}", usage)
+    return 2
+  }
+  is_destroy := has_flag(args, "--destroy")
+  if is_destroy && has_flag(args, "--replace") {
+    core.errln("error: --replace cannot be combined with --destroy")
     return 2
   }
   no_refresh := false
@@ -262,8 +290,19 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   pol_set := core.PolicySet{}
   pol_static := core.PolicyReport{}
   if pol_paths.len > 0 {
-    pol_rc := run_policy_gate_ex(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"), true, &pol_set, &pol_static)
-    if pol_rc != 0 { return pol_rc }
+    if is_destroy {
+      pol_set = core.load_policy_files(arena, pol_paths)
+      if !pol_set.ok {
+        core.errln("policy error: {}", pol_set.error)
+        return 1
+      }
+      if core.policy_change_rule_count(&pol_set) == 0 {
+        core.errln("note: the policy has no change rules, so it allows every destroy")
+      }
+    } else {
+      pol_rc := run_policy_gate_ex(arena, &loaded.stack, cli_vars, vars_file, pol_paths, has_flag(args, "--policy-json"), true, &pol_set, &pol_static)
+      if pol_rc != 0 { return pol_rc }
+    }
   }
 
   db_path: str = ":memory:"
@@ -307,14 +346,15 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
 
   eng_opts := collect_engine_opts(arena, args)
   eng_opts.no_refresh = no_refresh
+  eng_opts.destroy = is_destroy
   if state_file.len > 0 {
     eng_opts.from_snapshot = true
     eng_opts.snapshot = snap.header
     eng_opts.snapshot_data = snap.data
   }
-  // --refresh=false reads nothing through providers, so none are started.
+  // --refresh=false and --destroy read nothing through providers, so none are started.
   plugins := core.PluginRuntime{ ok: true }
-  if !no_refresh {
+  if !no_refresh && !is_destroy {
     plugins = core.start_stack_plugins(arena, &loaded.stack)
     if !plugins.ok {
       core.errln("plugin error: {}", plugins.error)
@@ -330,7 +370,12 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   core.api_plan_events(arena, &plan, "plan")
   if pol_paths.len > 0 {
-    ch_rc := run_change_gate(arena, &store, &loaded.stack, cli_vars, vars_file, &plan, &pol_set, &pol_static, has_flag(args, "--policy-json"))
+    ch_rc: i32 = 0
+    if is_destroy {
+      ch_rc = run_destroy_change_gate(arena, &store, &loaded.stack, &plan, &pol_set, has_flag(args, "--policy-json"))
+    } else {
+      ch_rc = run_change_gate(arena, &store, &loaded.stack, cli_vars, vars_file, &plan, &pol_set, &pol_static, has_flag(args, "--policy-json"))
+    }
     if ch_rc != 0 {
       if !core.api_json() { core.out("{}", core.format_plan(arena, &plan)) }
       core.errln("plan rejected by policy change rules (no plan file written)")
@@ -348,6 +393,8 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
       core.outln("saved snapshot plan -> {} (for review, policy and cost; dam apply refuses it)", out_plan)
     } else if plan.unrefreshed {
       core.outln("saved unrefreshed plan -> {} (for review, policy and cost; dam apply refuses it)", out_plan)
+    } else if plan.destroy {
+      core.outln("saved verified destroy plan -> {} (apply with: dam apply {})", out_plan, out_plan)
     } else {
       core.outln("saved verified plan -> {} (apply with: dam apply {})", out_plan, out_plan)
     }
@@ -379,12 +426,14 @@ fn cmd_plan(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-// `,"warnings":[...]` when checks warned, and `,"snapshot":true,"snapshot_serial":N`
-// for a plan made from a snapshot.
+// `,"warnings":[...]` when checks warned, `,"snapshot":true,"snapshot_serial":N`
+// for a plan made from a snapshot, and `,"destroy_plan":true` for `plan --destroy`.
 fn plan_extra_json_fields(arena: *mem.Arena, plan: *const core.StackPlan) str {
-  w := warnings_json_field(arena, plan)
-  if !plan.from_snapshot { return w }
-  return strings.format(arena, "{}{}", w, snapshot_only_json_fields(arena, plan))
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, warnings_json_field(arena, plan))
+  if plan.from_snapshot { strings.push(&b, snapshot_only_json_fields(arena, plan)) }
+  if plan.destroy { strings.push(&b, ",\"destroy_plan\":true") }
+  return strings.bytes(&b)
 }
 
 fn warnings_json_field(arena: *mem.Arena, plan: *const core.StackPlan) str {
@@ -524,6 +573,7 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
       allow_other_stacks: eng_opts.allow_other_stacks,
       expected_actions: saved_plan.actions,
       check_expected: true,
+      destroy: saved_plan.destroy,
     }
   }
 
@@ -576,11 +626,24 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
     cli_vars = saved_plan.vars
     if saved_plan.vars_file != nil { vars_file = saved_plan.vars_file }
     if pol_paths.len > 0 {
-      pol_rc := run_policy_gate_ex(arena, &loaded.stack, cli_vars, vars_file, pol_paths, pol_json, true, &pol_set, &pol_static)
-      if pol_rc != 0 {
-        core.close_store(&store)
-        core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
-        return pol_rc
+      if saved_plan.destroy {
+        pol_set = core.load_policy_files(arena, pol_paths)
+        if !pol_set.ok {
+          core.close_store(&store)
+          core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
+          core.errln("policy error: {}", pol_set.error)
+          return 1
+        }
+        if core.policy_change_rule_count(&pol_set) == 0 {
+          core.errln("note: the policy has no change rules, so it allows every destroy")
+        }
+      } else {
+        pol_rc := run_policy_gate_ex(arena, &loaded.stack, cli_vars, vars_file, pol_paths, pol_json, true, &pol_set, &pol_static)
+        if pol_rc != 0 {
+          core.close_store(&store)
+          core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
+          return pol_rc
+        }
       }
     }
   }
@@ -606,8 +669,17 @@ fn cmd_apply(arena: *mem.Arena, args: [][]const u8) i32 {
   core.close_store(&store)
 
   if res.policy_checked {
-    merged := core.merge_policy_reports(arena, &pol_static, &res.policy)
-    print_gate_report(arena, &merged, pol_json)
+    if saved_plan.destroy {
+      print_gate_report(arena, &res.policy, pol_json)
+    } else {
+      merged := core.merge_policy_reports(arena, &pol_static, &res.policy)
+      print_gate_report(arena, &merged, pol_json)
+    }
+  }
+  if res.policy_checked && !res.policy.ok {
+    core.s3_remote_commit_and_unlock(arena, &s3conn, db_path, false) catch {}
+    core.errln("apply failed: {}", res.error)
+    return 3
   }
   // Push the state even when the apply failed part-way: whatever the providers
   // already created, changed or deleted is recorded locally and must reach the

@@ -1,0 +1,143 @@
+// Shared pure-Dyn native HTTP/HTTPS client for 17robots tools (zero `curl` subprocess).
+// Clones request inputs into a scratch arena so `http.client_fetch` never aliases the
+// caller's response arena, and follows up to 5 redirects while dropping `Authorization`
+// on cross-origin hops and refusing `https://` -> `http://` TLS downgrades.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/time"
+
+pub struct HttpResp {
+  status: u16,
+  raw: []u8,
+  body: []u8,
+  ok: bool,
+}
+
+/// Performs an HTTP/HTTPS request with redirect protection (max 5 hops, drops
+/// `Authorization` across origins, refuses `https` -> `http` downgrade).
+pub fn http_do(
+  arena: *mem.Arena,
+  method: str,
+  url: str,
+  headers: []const http.Header,
+  body: []const u8,
+  tls_verify: bool,
+  timeout_secs: i64,
+) HttpResp!io.IoErr {
+  req_arena := mem.arena_alloc(0)
+  defer mem.arena_release(req_arena)
+
+  url_copy := strings.clone(req_arena, url)
+  method_copy := strings.clone(req_arena, method)
+  body_copy: []const u8 = ""
+  if body.len > 0 {
+    b := mem.push_bytes(req_arena, body.len)
+    for i in 0..body.len { b[i] = body[i] }
+    body_copy = b
+  }
+  hdrs := array.make_borrowing<http.Header>(req_arena)
+  for h in headers {
+    array.push(&hdrs, http.Header{
+      name: strings.clone(req_arena, h.name),
+      value: strings.clone(req_arena, h.value),
+    })
+  }
+
+  t_ns := timeout_secs * time.Second
+  if t_ns <= 0 { t_ns = 30 * time.Second }
+  pool := http.ClientPool{
+    tls_insecure_skip_verify: !tls_verify,
+    timeout_ns: t_ns,
+  }
+  defer http.pool_close(&pool)
+
+  cur_url: str = url_copy
+  cur_method: str = method_copy
+  cur_body: []const u8 = body_copy
+  cur_hdrs: []const http.Header = hdrs.items
+  hop: u32 = 0
+  for {
+    resp := try http.client_fetch(arena, &pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
+    is_redir := resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308
+    loc := http.client_header(&resp, "Location") catch ""
+    if !is_redir || loc.len == 0 || hop >= 5 { return to_http_resp(&resp) }
+    next := resolve_location(req_arena, cur_url, loc)
+    if is_tls_downgrade(cur_url, next) { return to_http_resp(&resp) }
+    if !same_origin(cur_url, next) { cur_hdrs = without_authorization(req_arena, cur_hdrs) }
+    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && bytes.equal(cur_method, "POST")) {
+      cur_method = "GET"
+      cur_body = ""
+    }
+    cur_url = next
+    hop += 1
+  }
+  fail .InvalidInput
+}
+
+fn to_http_resp(resp: *const http.ClientResponse) HttpResp {
+  return HttpResp{
+    status: resp.status,
+    raw: resp.raw,
+    body: resp.body,
+    ok: resp.status >= 200 && resp.status < 300,
+  }
+}
+
+fn without_authorization(arena: *mem.Arena, headers: []const http.Header) []const http.Header {
+  out := array.make_borrowing<http.Header>(arena)
+  for h in headers {
+    if !bytes.equal_ascii_fold(h.name, "Authorization") { array.push(&out, h) }
+  }
+  return out.items
+}
+
+/// True when `a` and `b` have the same scheme, host (case-insensitive), and port.
+pub fn same_origin(a: str, b: str) bool {
+  ua := http.parse_url(a) catch { return false }
+  ub := http.parse_url(b) catch { return false }
+  return ua.secure == ub.secure && ua.port == ub.port && bytes.equal_ascii_fold(ua.host, ub.host)
+}
+
+/// True when moving from `from` to `to` drops TLS (`https` -> `http` or unparsable).
+pub fn is_tls_downgrade(from: str, to: str) bool {
+  uf := http.parse_url(from) catch { return false }
+  if !uf.secure { return false }
+  ut := http.parse_url(to) catch { return true }
+  return !ut.secure
+}
+
+fn url_origin(url: str) str {
+  sep := bytes.find(url, "://") catch url.len
+  if sep >= url.len { return "" }
+  end := sep + 3
+  for end < url.len && url[end] != '/' && url[end] != '?' && url[end] != '#' { end += 1 }
+  return url[..end]
+}
+
+/// Resolves a `Location` header value against `base`.
+pub fn resolve_location(arena: *mem.Arena, base: str, loc: str) str {
+  if bytes.contains(loc, "://") { return loc }
+  origin := url_origin(base)
+  if bytes.starts_with(loc, "//") {
+    sep := bytes.find(base, "://") catch 0
+    return strings.format(arena, "{}:{}", base[..sep], loc)
+  }
+  if loc.len > 0 && loc[0] == '/' { return strings.format(arena, "{}{}", origin, loc) }
+  path := base[origin.len..]
+  q := bytes.find_byte(path, '?') catch path.len
+  path = path[..q]
+  slash := bytes.find_last_byte(path, '/') catch path.len
+  if slash >= path.len { return strings.format(arena, "{}/{}", origin, loc) }
+  return strings.format(arena, "{}{}{}", origin, path[..slash + 1], loc)
+}
+
+/// Returns the value of response header `name` (case-insensitive), or `""` when absent.
+pub fn http_header(resp: *const HttpResp, name: str) str {
+  cr := http.ClientResponse{ raw: resp.raw, body: resp.body, status: resp.status }
+  return http.client_header(&cr, name) catch ""
+}

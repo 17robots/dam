@@ -63,7 +63,10 @@ to work on a subset, `--project FILE` (default `project.dcf`), `--var [KEY:]name
 | `dam rollback [id] [--list]` | List or restore automatic pre-apply/pre-destroy state snapshots (a restore replaces only the snapshot's stack's resources and outputs). |
 | `dam secret set\|get\|list\|rm ...` | Manage AEAD-encrypted stack secrets (or inject via `dial run` / `--secrets-file`). |
 | `dam plugin init <name> [dir]` | Scaffold a compilable pure-Dyn HTTP provider plugin. |
-| `dam schemas` | Reinstall `~/.dam/schemas` and register `$dam` in `~/.config/dcf/prefixes.dcf`. |
+| `dam schemas [DIR]` | Reinstall `~/.dam/schemas` (or `DIR`) and register `$dam` in `~/.config/dcf/prefixes.dcf`. |
+| `dam completions <bash\|zsh\|fish>` | Print a shell tab-completion script (`eval "$(dam completions bash)"`). |
+| `dam self-update [VERSION] [--check] [--force]` | Upgrade `dam` and its providers to the latest signed release. |
+| `dam version` (`--version`, `-V`) | Print the installed `dam` version. |
 
 ## Common Flags
 

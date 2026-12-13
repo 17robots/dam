@@ -4,7 +4,7 @@
 
 Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (DigitalOcean), `cloudflare`, `ssh`, and `dam-operator-bridge`) with typed inputs, parallel DAG waves, colored attribute-level plan diffs (`--json` for CI), external drift detection & repair, AEAD-encrypted secrets, resource `import`, shared PostgreSQL remote state locking, and full `dcf lsp` autocomplete.
 
-> Works **100% standalone** as a Terraform replacement — and integrates cleanly with [`desk`](../desk) via `local.template_dcf` or `dam-operator-bridge` whenever you want both.
+> Works **100% standalone** as a Terraform replacement — and integrates cleanly with [`desk`](https://github.com/17robots/desk) via `local.template_dcf` or `dam-operator-bridge` whenever you want both. See [`starter-stack`](https://github.com/17robots/starter-stack) for a 7-stage progressive walkthrough (including AWS + Cloudflare + SSH).
 
 ---
 
@@ -31,6 +31,19 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (Di
 
 ---
 
+## Install
+
+```bash
+# Homebrew (macOS Apple Silicon & Linux)
+brew tap 17robots/tap && brew install dam
+
+# Or mise (pinned & SLSA-attested)
+mise use -g github:17robots/dam@latest
+
+# Or verified one-shot installer (no brew or mise required)
+curl -fsSL https://17robots.github.io/install.sh | sh -s -- dam
+```
+
 ## Quickstart
 
 ### 5-Line Bare-Minimum Quickstart
@@ -55,10 +68,10 @@ dam plan stack.dcf --destroy --out destroy.plan && dam apply destroy.plan
 ### Full Workflow
 
 ```bash
-# Build & install dam + all 6 plugins to ~/.local/bin (+ install schemas for dcf lsp)
-just install
+# Register $dam schemas for dcf lsp autocomplete
+dam schemas
 
-# Upgrade later to the newest release (signature and SHA-256 verified; mise installs use `mise upgrade`)
+# Upgrade later to the newest release (signature and SHA-256 verified; mise/brew use their managers)
 dam self-update            # or: dam self-update --check, dam self-update 1.2.3
 
 # Scaffold a starter stack (podman | aws | gcp)

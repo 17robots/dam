@@ -145,6 +145,82 @@
     el.classList.remove("hidden");
   }
 
+  function openPanel(idOrEl) {
+    const el = typeof idOrEl === "string" ? document.getElementById(idOrEl) : idOrEl;
+    if (!el) return;
+    if (el.tagName === "DETAILS") el.open = true;
+    else el.classList.remove("hidden");
+    try { el.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_) {}
+    const input = el.querySelector("input:not([type=hidden]):not([disabled]), textarea:not([disabled]), select:not([disabled])");
+    if (input) setTimeout(function () { input.focus(); }, 20);
+  }
+
+  function closePanel(idOrEl) {
+    const el = typeof idOrEl === "string" ? document.getElementById(idOrEl) : idOrEl;
+    if (!el) return;
+    if (el.tagName === "DETAILS") el.open = false;
+    else el.classList.add("hidden");
+  }
+
+  function confirmInline(btn, confirmLabel, onConfirm) {
+    if (!btn) return;
+    if (btn.dataset.kitArmed === "1") {
+      clearTimeout(btn._kitArmTimer);
+      delete btn.dataset.kitArmed;
+      if (btn.dataset.kitOrigText !== undefined) btn.textContent = btn.dataset.kitOrigText;
+      if (btn.dataset.kitOrigClass !== undefined) btn.className = btn.dataset.kitOrigClass;
+      onConfirm();
+      return;
+    }
+    btn.dataset.kitArmed = "1";
+    btn.dataset.kitOrigText = btn.textContent;
+    btn.dataset.kitOrigClass = btn.className;
+    btn.textContent = confirmLabel || "Confirm?";
+    btn.classList.remove("ghost", "ghost-danger");
+    btn.classList.add("danger");
+    clearTimeout(btn._kitArmTimer);
+    btn._kitArmTimer = setTimeout(function () {
+      if (btn.dataset.kitArmed !== "1") return;
+      delete btn.dataset.kitArmed;
+      btn.textContent = btn.dataset.kitOrigText || "";
+      btn.className = btn.dataset.kitOrigClass || btn.className;
+    }, 4000);
+  }
+
+  function initShortcuts(opts) {
+    const cfg = opts || {};
+    if (document._kitShortcutsBound) return;
+    document._kitShortcutsBound = true;
+    document.addEventListener("keydown", function (ev) {
+      const t = ev.target;
+      const inField = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+      if (ev.key === "Escape") {
+        if (inField) {
+          t.blur();
+        }
+        const openPanels = document.querySelectorAll("details.panel[data-closable][open]");
+        openPanels.forEach(function (p) { p.open = false; });
+        if (typeof cfg.onEscape === "function") cfg.onEscape();
+        return;
+      }
+      if (inField || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (ev.key === "/") {
+        const inputs = document.querySelectorAll("input[data-shortcut-search], input[type='search']");
+        for (let i = 0; i < inputs.length; i++) {
+          if (inputs[i].offsetParent !== null) {
+            ev.preventDefault();
+            inputs[i].focus();
+            inputs[i].select();
+            return;
+          }
+        }
+      } else if ((ev.key === "r" || ev.key === "R") && typeof cfg.onRefresh === "function") {
+        ev.preventDefault();
+        cfg.onRefresh();
+      }
+    });
+  }
+
   global.KitUI = {
     esc: esc,
     fmtTime: fmtTime,
@@ -159,5 +235,9 @@
     setTheme: setTheme,
     initTheme: initTheme,
     renderSuiteLinks: renderSuiteLinks,
+    openPanel: openPanel,
+    closePanel: closePanel,
+    confirmInline: confirmInline,
+    initShortcuts: initShortcuts,
   };
 })(window);

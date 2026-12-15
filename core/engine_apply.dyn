@@ -1,14 +1,12 @@
 // apply_stack: executes a plan wave by wave under the state lock, including
 // replacements, deposed objects and orphan deletes, then writes the outputs.
 
-use "core/bytes"
 use "heap/container/array"
 use "heap/container/map"
 use "heap/mem"
 use "heap/strings"
 use "std/process"
 use "std/sync"
-use "std/thread"
 use "std/thread/posix"
 use dcf "../deps/dcf"
 
@@ -102,7 +100,7 @@ fn run_apply_task(t: *ApplyTask) {
   if t.is_replace && t.prev_state != nil {
     if t.create_before_destroy {
       cr := provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
-      if cr.ok && !bytes.equal(cr.provider_id, t.prev_state.provider_id) {
+      if cr.ok && cr.provider_id != t.prev_state.provider_id {
         del := provider_delete(t.worker_arena, t.stack, t.prev_state)
         if !del.ok {
           dep_err = del.error
@@ -121,8 +119,7 @@ fn run_apply_task(t: *ApplyTask) {
   } else if t.is_create {
     r = provider_create(t.worker_arena, t.stack, t.spec, t.desired_props)
   } else {
-    prev_private: str = ""
-    if t.prev_state != nil { prev_private = t.prev_state.private }
+    prev_private: str = if t.prev_state != nil { t.prev_state.private } else { "" }
     r = provider_update(t.worker_arena, t.stack, t.spec, t.prev_provider_id, t.desired_props, prev_private)
   }
   api_op_end(t.worker_arena, t.stack.name, t.address, t.spec.kind, op, op_started, r.ok, r.error, r.provider_id)
@@ -156,13 +153,11 @@ fn commit_apply_task(
 ) str {
   mem.arena_transfer(t.worker_arena)
   if !t.res.ok {
-    verb := "update"
-    if t.is_create { verb = "create" }
+    verb := if t.is_create { "create" } else { "update" }
     if t.is_replace { verb = "replace" }
     return strings.format(arena, "{} '{}': {}", verb, t.address, t.res.error)
   }
-  dep_err: str = ""
-  if t.deposed_err.len > 0 { dep_err = strings.clone(arena, t.deposed_err) }
+  dep_err: str = if t.deposed_err.len > 0 { strings.clone(arena, t.deposed_err) } else { "" }
   pid_copy := strings.format(arena, "{}", t.res.provider_id)
   // Persisted state gets ONLY non-ephemeral outputs (zero plaintext secrets in `.dam/state.db`).
   outs_dcf := dcf.format_value(arena, t.res.outputs)
@@ -173,10 +168,7 @@ fn commit_apply_task(
   if eph_dcf.len > 0 { eph_copy = parse_stored_dcf(arena, eph_dcf) }
 
   // Record the old object before the new record overwrites its encrypted props.
-  deposed_at: str = ""
-  if dep_err.len > 0 && t.prev_raw != nil {
-    deposed_at = keep_deposed(arena, store, t, stack_name)
-  }
+  deposed_at: str = if dep_err.len > 0 && t.prev_raw != nil { keep_deposed(arena, store, t, stack_name) } else { "" }
 
   rec := ResourceState{
     address: t.address,
@@ -223,7 +215,7 @@ fn commit_apply_task(
 
 fn plan_marks_replace(plan: *const StackPlan, addr: str) bool {
   for it in plan.items {
-    if it.kind != .Move && bytes.equal(it.address, addr) { return it.replace }
+    if it.kind != .Move && it.address == addr { return it.replace }
   }
   return false
 }
@@ -249,8 +241,7 @@ fn check_unplanned_replace(
   }
   if plan_marks_replace(plan, addr) { return "" }
   if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
-    ch: [1]PolicyChange = [PolicyChange{ address: addr, kind: spec.kind, action: "replace", props: old_props }]
-    rep := evaluate_change_policy(arena, stack_name, ch[..], opts.change_policy)
+    rep := evaluate_change_policy(arena, stack_name, [.{ address: addr, kind: spec.kind, action: "replace", props: old_props }], opts.change_policy)
     if !rep.ok {
       return strings.format(arena, "policy denied replacing '{}' ({}), which the plan did not show; nothing more was applied", addr, note)
     }
@@ -278,8 +269,7 @@ fn keep_deposed(arena: *mem.Arena, store: *const StateStore, t: *const ApplyTask
     stack: stack_name,
   }
   put_resource(store, &rec) catch { return "" }
-  full_old: str = ""
-  if t.prev_state != nil && !bytes.equal(t.prev_state.props_dcf, old.props_dcf) { full_old = t.prev_state.props_dcf }
+  full_old: str = if t.prev_state != nil && t.prev_state.props_dcf != old.props_dcf { t.prev_state.props_dcf } else { "" }
   if !save_internal_secret(arena, store, "props", addr, full_old) { return "" }
   if t.prev_state != nil && !save_internal_secret(arena, store, "private", addr, t.prev_state.private) { return "" }
   return addr
@@ -351,7 +341,7 @@ fn layer_postconditions(
     if r.failures.len == 0 { continue }
     done: str = ""
     for t in tasks.items {
-      if !bytes.equal(t.address, addr) { continue }
+      if t.address != addr { continue }
       done = "updated"
       if t.is_create { done = "created" }
       if t.is_replace { done = "replaced" }
@@ -387,16 +377,16 @@ pub fn apply_stack_opts(
   opts: *const EngineOptions,
 ) ApplyResult {
   lock_err := take_state_lock(arena, store)
-  if lock_err.len > 0 { return ApplyResult{ ok: false, error: lock_err } }
+  if lock_err.len > 0 { return .{ ok: false, error: lock_err } }
   defer release_lock(store)
 
   bundle := plan_stack_bundle(arena, store, stack_in, cli_vars, vars_file, opts, true)
   plan := bundle.plan
-  if !plan.ok { return ApplyResult{ ok: false, error: plan.error } }
+  if !plan.ok { return .{ ok: false, error: plan.error } }
   if opts.check_expected {
     mismatch := compare_plan_actions(arena, opts.expected_actions, &plan)
     if mismatch.len > 0 {
-      return ApplyResult{
+      return .{
         plan: plan,
         ok: false,
         error: strings.format(arena, "saved plan no longer matches what apply would do: {}; re-run `dam plan`", mismatch),
@@ -410,7 +400,7 @@ pub fn apply_stack_opts(
     pol_rep = evaluate_change_policy(arena, stack_in.name, pchanges, opts.change_policy)
     pol_checked = true
     if !pol_rep.ok {
-      return ApplyResult{ plan: plan, policy: pol_rep, policy_checked: true, ok: false, error: "policy denied the planned changes; nothing was applied" }
+      return .{ plan: plan, policy: pol_rep, policy_checked: true, ok: false, error: "policy denied the planned changes; nothing was applied" }
     }
   }
 
@@ -418,10 +408,10 @@ pub fn apply_stack_opts(
   if opts.destroy {
     prep := prepare_destroy(arena, store, stack_in, cli_vars, vars_file, opts)
     if !prep.ok {
-      return ApplyResult{ plan: plan, policy: pol_rep, policy_checked: pol_checked, ok: false, error: prep.error }
+      return .{ plan: plan, policy: pol_rep, policy_checked: pol_checked, ok: false, error: prep.error }
     }
     dres := run_destroy_waves(arena, store, stack_in, &prep, opts, pol_rep, pol_checked)
-    return ApplyResult{
+    return .{
       plan: plan,
       policy: pol_rep,
       policy_checked: pol_checked,
@@ -448,7 +438,7 @@ pub fn apply_stack_opts(
     graph = bundle.graph
   } else {
     in_res := resolve_inputs(arena, stack_in, cli_vars, vars_file)
-    if !in_res.ok { return ApplyResult{ ok: false, error: in_res.error } }
+    if !in_res.ok { return .{ ok: false, error: in_res.error } }
     inputs = in_res.inputs
   }
 
@@ -467,7 +457,7 @@ pub fn apply_stack_opts(
     }
     if has_from && !has_to {
       move_resource(arena, store, m.from_addr, m.to_addr) catch {
-        return ApplyResult{ plan: plan, ok: false, error: strings.format(arena, "failed to migrate moved resource '{}' -> '{}'", m.from_addr, m.to_addr) }
+        return .{ plan: plan, ok: false, error: strings.format(arena, "failed to migrate moved resource '{}' -> '{}'", m.from_addr, m.to_addr) }
       }
     }
   }
@@ -475,14 +465,14 @@ pub fn apply_stack_opts(
   // 0b. Evaluate read-only `data` sources & expand `when`/`count`/`for_each` (reused from plan when available).
   if !bundle.has_prep {
     ds_res := evaluate_data_sources(arena, stack_in, inputs, store)
-    if !ds_res.ok { return ApplyResult{ plan: plan, ok: false, error: ds_res.error } }
+    if !ds_res.ok { return .{ plan: plan, ok: false, error: ds_res.error } }
     ds_entries = ds_res.entries
     exp_res := expand_stack_dynamic(arena, stack_in, inputs, ds_entries, store)
-    if !exp_res.ok { return ApplyResult{ plan: plan, ok: false, error: exp_res.error } }
+    if !exp_res.ok { return .{ plan: plan, ok: false, error: exp_res.error } }
     stack = mem.push<StackSpec>(arena)
     stack.* = exp_res.stack
     graph = build_graph(arena, stack)
-    if !graph.ok { return ApplyResult{ plan: plan, ok: false, error: graph.error } }
+    if !graph.ok { return .{ plan: plan, ok: false, error: graph.error } }
   }
 
   spec_map := build_spec_map(arena, stack)
@@ -538,7 +528,7 @@ pub fn apply_stack_opts(
 
     for addr in layer {
       if run_stopping() {
-        return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
+        return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
       }
       if opts.targets.len > 0 && !targeted(opts.targets, addr) { continue }
       spec := map.get(&spec_map, addr) catch no_spec
@@ -546,7 +536,7 @@ pub fn apply_stack_opts(
 
       eval_res := eval_value(arena, spec.props, inputs, live_outs.items, store, false, false)
       if !eval_res.ok {
-        return ApplyResult{
+        return .{
           plan: plan,
           created: created,
           updated: updated,
@@ -558,14 +548,14 @@ pub fn apply_stack_opts(
       serr := check_resolved_props(arena, stack, spec, eval_res.value)
       if serr.len == 0 { serr = check_prop_limits(arena, stack, spec, eval_res.value) }
       if serr.len > 0 {
-        return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: serr }
+        return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: serr }
       }
       // Preconditions, now that what they wait on is applied (conditions.dyn).
       if spec.conditions != nil {
         cenv := CondEnv{ inputs: inputs, live: live_outs.items, store: store }
         pre := eval_conditions(arena, spec.conditions, "precondition", strings.format(arena, "resource '{}'", addr), "", &cenv)
         if pre.failures.len > 0 {
-          return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: join_lines(arena, pre.failures) }
+          return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: join_lines(arena, pre.failures) }
         }
       }
 
@@ -582,14 +572,13 @@ pub fn apply_stack_opts(
       if eval_res.has_sensitive {
         masked := eval_value(arena, spec.props, inputs, live_outs.items, store, false, true)
         if !masked.ok {
-          return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: strings.format(arena, "resource '{}': {}", addr, masked.error) }
+          return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: strings.format(arena, "resource '{}': {}", addr, masked.error) }
         }
         state_base = masked.value
       }
       props_for_state_dcf := dcf.format_value(arena, redacted_view(arena, state_base, prev, ignore))
       full_dcf := dcf.format_value(arena, effective_val)
-      full_props_dcf: str = ""
-      if !bytes.equal(props_for_state_dcf, full_dcf) { full_props_dcf = full_dcf }
+      full_props_dcf: str = if props_for_state_dcf != full_dcf { full_dcf } else { "" }
       desired_hash := desired_props_hash(arena, provider_replace_rules(stack, spec.provider_name), spec, effective_val, prev)
 
       forced_replace := prev != nil && targeted(opts.replace, addr)
@@ -598,11 +587,11 @@ pub fn apply_stack_opts(
       if prev != nil && !forced_replace {
         no_rc: *const PlanReadCache = nil
         hit := map.get(&plan_reads, addr) catch no_rc
-        if hit != nil && bytes.equal(hit.desired_hash, desired_hash) {
+        if hit != nil && hit.desired_hash == desired_hash {
           cached = hit
         } else {
           ridx = #cast(isize, wave_reads.items.len)
-          array.push(&wave_reads, ReadTask{
+          array.push(&wave_reads, .{
             stack: stack,
             state: state_with_private_cached(arena, &int_secrets, prev),
             desired_props: effective_val,
@@ -610,7 +599,7 @@ pub fn apply_stack_opts(
           })
         }
       }
-      array.push(&wave_evals, WaveEvalItem{
+      array.push(&wave_evals, .{
         addr: addr,
         spec: spec,
         prev: prev,
@@ -628,7 +617,7 @@ pub fn apply_stack_opts(
     if wave_reads.items.len > 0 {
       run_parallel_reads(arena, wave_reads.items)
       if run_stopping() {
-        return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
+        return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
       }
     }
 
@@ -658,7 +647,7 @@ pub fn apply_stack_opts(
           } else {
             rt := &wave_reads.items[#cast(usize, item.read_idx)]
             if !rt.res.ok {
-              return ApplyResult{
+              return .{
                 plan: plan,
                 created: created,
                 updated: updated,
@@ -675,17 +664,17 @@ pub fn apply_stack_opts(
           drift_hit := drift_counts(r_drifted, r_dkeys, ignore)
           if !r_exists {
             need_create = true
-          } else if drift_hit || !bytes.equal(prev.props_hash, item.desired_hash) || !bytes.equal(prev.kind, spec.kind) {
+          } else if drift_hit || prev.props_hash != item.desired_hash || prev.kind != spec.kind {
             rkeys: []str
             old_full := parse_stored_dcf(arena, prev_full_props_cached(&int_secrets, prev))
-            if bytes.equal(prev.kind, spec.kind) {
+            if prev.kind == spec.kind {
               rkeys = replacement_keys(arena, provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, item.effective_val, drift_hit, r_dkeys, ignore)
               rkeys = with_read_replace_keys(arena, rkeys, r_rkeys, ignore)
             }
             if rkeys.len > 0 {
               rep_err := check_unplanned_replace(arena, &plan, stack_in.name, spec, addr, rkeys, old_full, opts)
               if rep_err.len > 0 {
-                return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: rep_err }
+                return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: rep_err }
               }
               need_replace = true
             } else {
@@ -696,7 +685,7 @@ pub fn apply_stack_opts(
       }
 
       if need_create || need_update || need_replace {
-        array.push(&tasks, ApplyTask{
+        array.push(&tasks, .{
           stack: stack,
           spec: spec,
           address: addr,
@@ -720,7 +709,7 @@ pub fn apply_stack_opts(
     // state changed under this run.
     lease_wave_check()
     if run_stopping() {
-      return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
+      return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
     }
     layer_err: str = ""
     if tasks.items.len == 1 {
@@ -778,7 +767,7 @@ pub fn apply_stack_opts(
           tasks.items[ti].notify = notify
           sync.lock(tasks.items[ti].ready_lock)
           no_t: *posix.Thread = nil
-          th := posix.spawn<ApplyTask>(arena, run_apply_task, &tasks.items[ti], thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+          th := posix.spawn<ApplyTask>(arena, run_apply_task, &tasks.items[ti], .{ stack_size: 512 * mem.KiB }) catch no_t
           slot_thread[slot] = th
           slot_task[slot] = ti
           slots_busy[slot] = true
@@ -823,7 +812,7 @@ pub fn apply_stack_opts(
     }
     state_checkpoint(arena, store)
     if layer_err.len > 0 {
-      return ApplyResult{
+      return .{
         plan: plan,
         created: created,
         updated: updated,
@@ -837,7 +826,7 @@ pub fn apply_stack_opts(
     // the object itself stays in state, as it now exists.
     post_err := layer_postconditions(arena, &spec_map, layer, &tasks, inputs, live_outs.items, store, opts)
     if post_err.len > 0 {
-      return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: post_err }
+      return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: post_err }
     }
   }
 
@@ -857,20 +846,20 @@ pub fn apply_stack_opts(
   // only targeted ones and the orphans that depend on them), dependents before
   // what they depend on (edges recorded in state).
   osel := select_orphans(arena, stack, tracked, ambiguous, opts)
-  if osel.error.len > 0 { return ApplyResult{ plan: plan, created: created, updated: updated, ok: false, error: osel.error } }
+  if osel.error.len > 0 { return .{ plan: plan, created: created, updated: updated, ok: false, error: osel.error } }
   no_edges: []GraphEdge
   for layer in destroy_layers_for(arena, osel.items, no_edges) {
     lease_wave_check()
     for oi in layer {
       if run_stopping() {
-        return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
+        return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason(arena) }
       }
       st := &osel.items[oi]
       op_started := api_op_start(arena, stack.name, st.address, st.kind, "delete")
       del := provider_delete(arena, stack, state_for_delete_cached(arena, &int_secrets, st))
       api_op_end(arena, stack.name, st.address, st.kind, "delete", op_started, del.ok, del.error, st.provider_id)
       if !del.ok {
-        return ApplyResult{
+        return .{
           plan: plan,
           created: created,
           updated: updated,
@@ -894,7 +883,7 @@ pub fn apply_stack_opts(
   out_env := CondEnv{ inputs: inputs, live: live_outs.items, store: store }
   ofails := output_precondition_failures(arena, stack, &out_env)
   if ofails.len > 0 {
-    return ApplyResult{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: join_lines(arena, ofails) }
+    return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: join_lines(arena, ofails) }
   }
   eval_outs := mem.push_array<OutputWriteRow>(arena, stack.outputs.len)
   for out, oi in stack.outputs {
@@ -902,21 +891,18 @@ pub fn apply_stack_opts(
     // is absent: recorded with an empty value, which `dam output` reports as
     // absent and `dam output --dcf` leaves out (DCF has no null).
     if value_refs_switched_off(arena, stack, out.value) {
-      eval_outs[oi] = OutputWriteRow{ name: out.name, value: AbsentOutputValue, sensitive: false }
+      eval_outs[oi] = .{ name: out.name, value: AbsentOutputValue, sensitive: false }
       continue
     }
     ev := eval_value(arena, out.value, inputs, live_outs.items, store, false, false)
     if !ev.ok {
-      return ApplyResult{ ok: false, error: strings.format(arena, "output '{}': {}", out.name, ev.error) }
+      return .{ ok: false, error: strings.format(arena, "output '{}': {}", out.name, ev.error) }
     }
-    val_for_store := ev.value
-    if ev.has_sensitive {
-      val_for_store = make_string_val(arena, "<sensitive>")
-    }
+    val_for_store := if ev.has_sensitive { make_string_val(arena, "<sensitive>") } else { ev.value }
     tmp := make_table_val(arena)
     table_add(tmp, out.name, clone_dcf_node(arena, val_for_store))
     formatted := trim_ascii(dcf.format_value(arena, tmp))
-    eval_outs[oi] = OutputWriteRow{ name: out.name, value: formatted, sensitive: ev.has_sensitive }
+    eval_outs[oi] = .{ name: out.name, value: formatted, sensitive: ev.has_sensitive }
   }
   store_begin(store)
   clear_outputs(store, stack_in.name, !ambiguous) catch {}
@@ -930,7 +916,7 @@ pub fn apply_stack_opts(
   // The checks, against what this apply left: they warn, never fail.
   plan.warnings = eval_checks(arena, stack.checks, &out_env)
 
-  return ApplyResult{
+  return .{
     plan: plan,
     created: created,
     updated: updated,

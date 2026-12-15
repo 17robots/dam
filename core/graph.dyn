@@ -1,7 +1,9 @@
 // Dependency Graph (DAG) builder, cycle detector, and deterministic Kahn topological sorter for dam.
 
 use "core/bytes"
+use "core/sort"
 use "heap/container/array"
+use "heap/container/map"
 use "heap/mem"
 use "heap/strings"
 use dcf "../deps/dcf"
@@ -21,11 +23,21 @@ pub struct ResourceGraph {
   error: str,
 }
 
-fn index_of_address(resources: []const ResourceSpec, addr: str) isize {
-  for i in 0..resources.len {
-    if bytes.equal(resources[i].address, addr) { return #cast(isize, i) }
-  }
-  return -1
+fn edge_key(from: usize, to: usize) u64 {
+  return (#cast(u64, from) << 32) | #cast(u64, to)
+}
+
+struct ResourceSliceCtx {
+  resources: []const ResourceSpec,
+}
+
+fn resource_idx_less(a: usize, b: usize, ctx: *const ResourceSliceCtx) bool {
+  return str_less(ctx.resources[a].address, ctx.resources[b].address)
+}
+
+fn index_of_address_map(addr_idx: *const map.Map<str, usize>, addr: str) isize {
+  v := map.get(addr_idx, addr) catch { return -1 }
+  return #cast(isize, v)
 }
 
 // The base address of an instance address (`conn` for `conn[a]`), or "" when
@@ -46,38 +58,57 @@ pub fn instance_base(addr: str) str {
 // resource (`dam validate` graphs the stack as written, before count and
 // for_each expand); else, when the index is still a `${...}` expression,
 // every instance of the base. Empty when nothing matches.
-fn ref_targets(arena: *mem.Arena, resources: []const ResourceSpec, addr: str) []usize {
-  out := array.make_in<usize>(arena)
-  idx := index_of_address(resources, addr)
+fn ref_targets(
+  arena: *mem.Arena,
+  resources: []const ResourceSpec,
+  addr_idx: *const map.Map<str, usize>,
+  base_head: *const map.Map<str, usize>,
+  base_next: []const isize,
+  addr: str,
+) []usize {
+  idx := index_of_address_map(addr_idx, addr)
   if idx >= 0 {
-    array.push(&out, #cast(usize, idx))
-    return out.items
+    one := mem.push_array<usize>(arena, 1)
+    one[0] = #cast(usize, idx)
+    return one
   }
   base := instance_base(addr)
-  if base.len == 0 { return out.items }
-  bidx := index_of_address(resources, base)
+  if base.len == 0 { return [] }
+  bidx := index_of_address_map(addr_idx, base)
   if bidx >= 0 {
     br := &resources[#cast(usize, bidx)]
     if br.count_val != nil || br.for_each_val != nil {
-      array.push(&out, #cast(usize, bidx))
+      one := mem.push_array<usize>(arena, 1)
+      one[0] = #cast(usize, bidx)
+      return one
     }
-    return out.items
+    return []
   }
   if bytes.contains(addr[base.len..], "${") {
-    pfx := strings.format(arena, "{}[", base)
-    for u in 0..resources.len {
-      if bytes.starts_with(resources[u].address, pfx) && bytes.ends_with(resources[u].address, "]") {
-        array.push(&out, u)
-      }
+    head := map.get(base_head, base) catch { return [] }
+    count: usize = 0
+    cur: isize = #cast(isize, head)
+    for cur >= 0 {
+      count += 1
+      cur = base_next[#cast(usize, cur)]
     }
+    out := mem.push_array<usize>(arena, count)
+    k: usize = 0
+    cur = #cast(isize, head)
+    for cur >= 0 {
+      out[k] = #cast(usize, cur)
+      k += 1
+      cur = base_next[#cast(usize, cur)]
+    }
+    return out
   }
-  return out.items
+  return []
 }
 
 // The unexpanded resource `base` of a `base[*]` wildcard, when the stack
 // still holds it as written (count/for_each not expanded yet): -1 otherwise.
-fn unexpanded_base(resources: []const ResourceSpec, base: str) isize {
-  bidx := index_of_address(resources, base)
+fn unexpanded_base(resources: []const ResourceSpec, addr_idx: *const map.Map<str, usize>, base: str) isize {
+  bidx := index_of_address_map(addr_idx, base)
   if bidx < 0 { return -1 }
   br := &resources[#cast(usize, bidx)]
   if br.count_val != nil || br.for_each_val != nil { return bidx }
@@ -188,8 +219,38 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
   n := stack.resources.len
   if n == 0 { return ResourceGraph{ ok: true } }
 
-  // Adjacency matrix `adj[dep * n + target] = true` means `dep` must run before `target`.
-  adj := mem.push_array<bool>(arena, n * n)
+  // O(1) address lookup and per-base instance linked list (avoids O(N^2) scans and N*N matrix).
+  addr_idx := map.make_borrowing<str, usize>(arena)
+  defer map.release(&addr_idx)
+  map.reserve(&addr_idx, n)
+  base_head := map.make_borrowing<str, usize>(arena)
+  defer map.release(&base_head)
+  base_next := mem.push_array<isize>(arena, n)
+  for i in 0..n {
+    base_next[i] = -1
+    map.insert(&addr_idx, stack.resources[i].address, i)
+  }
+  // Walk backwards so each base's linked list preserves resource declaration order.
+  ri := n
+  for ri > 0 {
+    ri -= 1
+    base := instance_base(stack.resources[ri].address)
+    if base.len > 0 {
+      prev := map.get(&base_head, base) catch {
+        map.insert(&base_head, base, ri)
+        continue
+      }
+      base_next[ri] = #cast(isize, prev)
+      map.insert(&base_head, base, ri)
+    }
+  }
+
+  seen_edges := map.make_borrowing<u64, bool>(arena)
+  defer map.release(&seen_edges)
+  edge_u := array.make_in<usize>(arena)
+  defer array.release(&edge_u)
+  edge_v := array.make_in<usize>(arena)
+  defer array.release(&edge_v)
   indegree := mem.push_array<usize>(arena, n)
   edges := array.make_borrowing<GraphEdge>(arena)
 
@@ -199,29 +260,39 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
     // Explicit depends_on (supports wildcard `<base>[*]`)
     for dep in r.depends_on {
       if bytes.ends_with(dep, "[*]") && dep.len > 3 {
-        pfx := strings.format(arena, "{}[", dep[..dep.len - 3])
+        base_name := dep[..dep.len - 3]
         found_any := false
-        for u in 0..n {
-          if bytes.starts_with(stack.resources[u].address, pfx) && bytes.ends_with(stack.resources[u].address, "]") {
+        head_u := map.get(&base_head, base_name) catch n
+        if head_u < n {
+          cur: isize = #cast(isize, head_u)
+          for cur >= 0 {
+            u := #cast(usize, cur)
             found_any = true
             if u == i {
               return ResourceGraph{ ok: false, error: strings.format(arena, "resource '{}' cannot depend on itself", r.address) }
             }
-            if !adj[u * n + i] {
-              adj[u * n + i] = true
+            ek := edge_key(u, i)
+            if !map.contains(&seen_edges, ek) {
+              map.insert(&seen_edges, ek, true)
               indegree[i] += 1
+              array.push(&edge_u, u)
+              array.push(&edge_v, i)
               array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
             }
+            cur = base_next[u]
           }
         }
         if !found_any {
-          ub := unexpanded_base(stack.resources, dep[..dep.len - 3])
+          ub := unexpanded_base(stack.resources, &addr_idx, base_name)
           if ub >= 0 && #cast(usize, ub) != i {
             found_any = true
             u := #cast(usize, ub)
-            if !adj[u * n + i] {
-              adj[u * n + i] = true
+            ek := edge_key(u, i)
+            if !map.contains(&seen_edges, ek) {
+              map.insert(&seen_edges, ek, true)
               indegree[i] += 1
+              array.push(&edge_u, u)
+              array.push(&edge_v, i)
               array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
             }
           }
@@ -234,7 +305,7 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
         }
         continue
       }
-      dep_targets := ref_targets(arena, stack.resources, dep)
+      dep_targets := ref_targets(arena, stack.resources, &addr_idx, &base_head, base_next, dep)
       if dep_targets.len == 0 {
         return ResourceGraph{
           ok: false,
@@ -248,9 +319,12 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
             error: strings.format(arena, "resource '{}' cannot depend on itself", r.address),
           }
         }
-        if !adj[u * n + i] {
-          adj[u * n + i] = true
+        ek := edge_key(u, i)
+        if !map.contains(&seen_edges, ek) {
+          map.insert(&seen_edges, ek, true)
           indegree[i] += 1
+          array.push(&edge_u, u)
+          array.push(&edge_v, i)
           array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
         }
       }
@@ -269,29 +343,39 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
     refs := extract_resource_refs(arena, r.props)
     for dep in refs {
       if bytes.ends_with(dep, "[*]") && dep.len > 3 {
-        pfx := strings.format(arena, "{}[", dep[..dep.len - 3])
+        base_name := dep[..dep.len - 3]
         found_any := false
-        for u in 0..n {
-          if bytes.starts_with(stack.resources[u].address, pfx) && bytes.ends_with(stack.resources[u].address, "]") {
+        head_u := map.get(&base_head, base_name) catch n
+        if head_u < n {
+          cur: isize = #cast(isize, head_u)
+          for cur >= 0 {
+            u := #cast(usize, cur)
             found_any = true
             if u == i {
               return ResourceGraph{ ok: false, error: strings.format(arena, "resource '{}' cannot reference itself", r.address) }
             }
-            if !adj[u * n + i] {
-              adj[u * n + i] = true
+            ek := edge_key(u, i)
+            if !map.contains(&seen_edges, ek) {
+              map.insert(&seen_edges, ek, true)
               indegree[i] += 1
+              array.push(&edge_u, u)
+              array.push(&edge_v, i)
               array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
             }
+            cur = base_next[u]
           }
         }
         if !found_any {
-          ub := unexpanded_base(stack.resources, dep[..dep.len - 3])
+          ub := unexpanded_base(stack.resources, &addr_idx, base_name)
           if ub >= 0 && #cast(usize, ub) != i {
             found_any = true
             u := #cast(usize, ub)
-            if !adj[u * n + i] {
-              adj[u * n + i] = true
+            ek := edge_key(u, i)
+            if !map.contains(&seen_edges, ek) {
+              map.insert(&seen_edges, ek, true)
               indegree[i] += 1
+              array.push(&edge_u, u)
+              array.push(&edge_v, i)
               array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
             }
           }
@@ -304,7 +388,7 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
         }
         continue
       }
-      ref_us := ref_targets(arena, stack.resources, dep)
+      ref_us := ref_targets(arena, stack.resources, &addr_idx, &base_head, base_next, dep)
       if ref_us.len == 0 {
         return ResourceGraph{
           ok: false,
@@ -318,9 +402,12 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
             error: strings.format(arena, "resource '{}' cannot reference itself", r.address),
           }
         }
-        if !adj[u * n + i] {
-          adj[u * n + i] = true
+        ek := edge_key(u, i)
+        if !map.contains(&seen_edges, ek) {
+          map.insert(&seen_edges, ek, true)
           indegree[i] += 1
+          array.push(&edge_u, u)
+          array.push(&edge_v, i)
           array.push(&edges, GraphEdge{ from: stack.resources[u].address, to: r.address })
         }
       }
@@ -334,7 +421,7 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
     // Static validation of `${ref.<res>.<attr>}` attribute names for known built-in/provider resource kinds
     attr_refs := extract_resource_attr_refs(arena, r.props)
     for ar in attr_refs {
-      tidx := index_of_address(stack.resources, ar.resource)
+      tidx := index_of_address_map(&addr_idx, ar.resource)
       if tidx >= 0 {
         target_res := &stack.resources[#cast(usize, tidx)]
         if !known_output_attr_ok(target_res.kind, ar.attr) {
@@ -358,15 +445,9 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
       // An output naming a switched-off resource is absent, not an error.
       if ref_switched_off(stack, dep) { continue }
       if bytes.ends_with(dep, "[*]") && dep.len > 3 {
-        pfx := strings.format(arena, "{}[", dep[..dep.len - 3])
-        found_any := false
-        for u in 0..n {
-          if bytes.starts_with(stack.resources[u].address, pfx) && bytes.ends_with(stack.resources[u].address, "]") {
-            found_any = true
-            break
-          }
-        }
-        if !found_any && unexpanded_base(stack.resources, dep[..dep.len - 3]) >= 0 { found_any = true }
+        base_name := dep[..dep.len - 3]
+        found_any := map.contains(&base_head, base_name)
+        if !found_any && unexpanded_base(stack.resources, &addr_idx, base_name) >= 0 { found_any = true }
         if !found_any {
           return ResourceGraph{
             ok: false,
@@ -375,7 +456,7 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
         }
         continue
       }
-      if ref_targets(arena, stack.resources, dep).len == 0 {
+      if ref_targets(arena, stack.resources, &addr_idx, &base_head, base_next, dep).len == 0 {
         return ResourceGraph{
           ok: false,
           error: strings.format(arena, "output '{}' references unknown resource '{}'", out.name, dep),
@@ -384,7 +465,7 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
     }
     o_attr_refs := extract_resource_attr_refs(arena, out.value)
     for ar in o_attr_refs {
-      tidx := index_of_address(stack.resources, ar.resource)
+      tidx := index_of_address_map(&addr_idx, ar.resource)
       if tidx >= 0 {
         target_res := &stack.resources[#cast(usize, tidx)]
         if !known_output_attr_ok(target_res.kind, ar.attr) {
@@ -397,20 +478,34 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
     }
   }
 
-  // Deterministic level-by-level Kahn's topological sort so independent resources
-  // in the same wave can execute in parallel while preserving lexicographic order.
+  // Build CSR outgoing adjacency lists: adj_to[head[u]..head[u+1]] are targets depending on u.
+  head := mem.push_array<usize>(arena, n + 1)
+  for u in edge_u.items { head[u + 1] += 1 }
+  for u in 0..n { head[u + 1] += head[u] }
+  csr_fill := mem.push_array<usize>(arena, n)
+  adj_to := mem.push_array<usize>(arena, edge_u.items.len)
+  for ei in 0..edge_u.items.len {
+    u := edge_u.items[ei]
+    adj_to[head[u] + csr_fill[u]] = edge_v.items[ei]
+    csr_fill[u] += 1
+  }
+
+  // Deterministic level-by-level Kahn's topological sort in O((N + E) + N log N).
   visited := mem.push_array<bool>(arena, n)
   apply_order := mem.push_array<str>(arena, n)
   layers := array.make_borrowing<[]str>(arena)
   emitted: usize = 0
 
+  ready := array.make_in<usize>(arena)
+  defer array.release(&ready)
+  next_ready := array.make_in<usize>(arena)
+  defer array.release(&next_ready)
+  for i in 0..n {
+    if indegree[i] == 0 { array.push(&ready, i) }
+  }
+  sort_ctx := ResourceSliceCtx{ resources: stack.resources }
+
   for emitted < n {
-    ready := array.make_in<usize>(arena)
-    for i in 0..n {
-      if !visited[i] && indegree[i] == 0 {
-        array.push(&ready, i)
-      }
-    }
     if ready.items.len == 0 {
       // Cycle detected: report involved nodes.
       b := strings.Builder{ arena: arena }
@@ -425,17 +520,10 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
       }
       return ResourceGraph{ ok: false, error: strings.bytes(&b) }
     }
-    // Sort ready indices lexicographically by resource address.
-    for a in 1..ready.items.len {
-      key := ready.items[a]
-      j := a
-      for j > 0 && str_less(stack.resources[key].address, stack.resources[ready.items[j - 1]].address) {
-        ready.items[j] = ready.items[j - 1]
-        j -= 1
-      }
-      ready.items[j] = key
-    }
+    // Sort ready indices lexicographically by resource address in O(K log K).
+    sort.sort_by_ctx(ready.items, resource_idx_less, &sort_ctx)
     wave := mem.push_array<str>(arena, ready.items.len)
+    array.clear(&next_ready)
     for idx in 0..ready.items.len {
       u := ready.items[idx]
       visited[u] = true
@@ -444,13 +532,17 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
       emitted += 1
     }
     for u in ready.items {
-      for v in 0..n {
-        if adj[u * n + v] {
-          indegree[v] -= 1
+      for p in head[u]..head[u + 1] {
+        v := adj_to[p]
+        indegree[v] -= 1
+        if indegree[v] == 0 {
+          array.push(&next_ready, v)
         }
       }
     }
     array.push(&layers, wave)
+    array.clear(&ready)
+    for v in next_ready.items { array.push(&ready, v) }
   }
 
   destroy_order := mem.push_array<str>(arena, n)
@@ -478,36 +570,42 @@ pub fn build_graph(arena: *mem.Arena, stack: *const StackSpec) ResourceGraph {
 }
 
 pub fn format_graph_text(arena: *mem.Arena, stack: *const StackSpec, graph: *const ResourceGraph) str {
+  spec_map := build_spec_map(arena, stack)
+  defer map.release(&spec_map)
   b := strings.Builder{ arena: arena }
-  strings.push(&b, strings.format(arena, "Stack: {} ({} resource(s))\n", stack.name, graph.apply_order.len))
+  strings.push_format(&b, "Stack: {} ({} resource(s))\n", stack.name, graph.apply_order.len)
   strings.push(&b, "Apply order:\n")
+  no_sp: *const ResourceSpec = nil
   for i in 0..graph.apply_order.len {
     addr := graph.apply_order[i]
-    spec := find_resource_spec(stack, addr)
+    spec := map.get(&spec_map, addr) catch no_sp
     kind: str = ""
     if spec != nil { kind = spec.kind }
-    strings.push(&b, strings.format(arena, "  {}. {} ({})\n", i + 1, addr, kind))
+    strings.push_format(&b, "  {}. {} ({})\n", i + 1, addr, kind)
   }
   if graph.edges.len > 0 {
     strings.push(&b, "Edges:\n")
     for e in graph.edges {
-      strings.push(&b, strings.format(arena, "  {} -> {}\n", e.from, e.to))
+      strings.push_format(&b, "  {} -> {}\n", e.from, e.to)
     }
   }
   return strings.bytes(&b)
 }
 
 pub fn format_graph_dot(arena: *mem.Arena, stack: *const StackSpec, graph: *const ResourceGraph) str {
+  spec_map := build_spec_map(arena, stack)
+  defer map.release(&spec_map)
   b := strings.Builder{ arena: arena }
-  strings.push(&b, strings.format(arena, "digraph \"{}\" {{\n", stack.name))
+  strings.push_format(&b, "digraph \"{}\" {{\n", stack.name)
+  no_sp: *const ResourceSpec = nil
   for addr in graph.apply_order {
-    spec := find_resource_spec(stack, addr)
+    spec := map.get(&spec_map, addr) catch no_sp
     kind: str = ""
     if spec != nil { kind = spec.kind }
-    strings.push(&b, strings.format(arena, "  \"{}\" [label=\"{}\\n({})\"];\n", addr, addr, kind))
+    strings.push_format(&b, "  \"{}\" [label=\"{}\\n({})\"];\n", addr, addr, kind)
   }
   for e in graph.edges {
-    strings.push(&b, strings.format(arena, "  \"{}\" -> \"{}\";\n", e.from, e.to))
+    strings.push_format(&b, "  \"{}\" -> \"{}\";\n", e.from, e.to)
   }
   strings.push(&b, "}\n")
   return strings.bytes(&b)

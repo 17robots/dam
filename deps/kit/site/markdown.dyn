@@ -4,7 +4,9 @@
 // removed, and rendered as blocks of their own.
 
 use "core/bytes"
+use "core/slice"
 use "heap/container/array"
+use "heap/mem"
 use "heap/strings"
 
 struct Marker {
@@ -79,11 +81,11 @@ fn interrupts(line: []const u8) bool {
 }
 
 // The cells of a table row: split at | outside code spans and escapes.
-fn table_cells(r: *Render, row: []const u8) [][]const u8 {
+fn table_cells_into(cells: *array.Array<[]const u8>, row: []const u8) {
+  array.clear(cells)
   t := bytes.trim(row)
   if bytes.starts_with(t, "|") { t = t[1..] }
   if bytes.ends_with(t, "|") && !bytes.ends_with(t, "\\|") { t = t[..t.len - 1] }
-  cells := array.make_in<[]const u8>(r.scratch)
   start: usize = 0
   i: usize = 0
   for i < t.len {
@@ -99,15 +101,14 @@ fn table_cells(r: *Render, row: []const u8) [][]const u8 {
         i += run
       }
     } else if byte == '|' {
-      array.push(&cells, bytes.trim(t[start..i]))
+      array.push(cells, bytes.trim(t[start..i]))
       i += 1
       start = i
     } else {
       i += 1
     }
   }
-  array.push(&cells, bytes.trim(t[start..]))
-  return cells.items
+  array.push(cells, bytes.trim(t[start..]))
 }
 
 fn alignment(cell: []const u8) []const u8 {
@@ -120,26 +121,32 @@ fn alignment(cell: []const u8) []const u8 {
 
 // Renders the table starting at lines[at]; the line after it.
 fn table(r: *Render, o: *Out, lines: []const []const u8, at: usize) usize {
-  header := table_cells(r, lines[at])
-  aligns := table_cells(r, lines[at + 1])
+  header := array.make_borrowing<[]const u8>(r.scratch)
+  defer array.release(&header)
+  aligns := array.make_borrowing<[]const u8>(r.scratch)
+  defer array.release(&aligns)
+  cells := array.make_borrowing<[]const u8>(r.scratch)
+  defer array.release(&cells)
+  table_cells_into(&header, lines[at])
+  table_cells_into(&aligns, lines[at + 1])
   raw(o, "<div class=\"table\"><table>\n<thead><tr>")
-  for column in 0..header.len {
+  for column in 0..header.items.len {
     raw(o, "<th")
-    if column < aligns.len { raw(o, alignment(aligns[column])) }
+    if column < aligns.items.len { raw(o, alignment(aligns.items[column])) }
     raw(o, ">")
-    inline(r, o, header[column], false)
+    inline(r, o, header.items[column], false)
     raw(o, "</th>")
   }
   raw(o, "</tr></thead>\n<tbody>\n")
   i := at + 2
   for i < lines.len && bytes.starts_with(bytes.trim_left(lines[i]), "|") {
-    cells := table_cells(r, lines[i])
+    table_cells_into(&cells, lines[i])
     raw(o, "<tr>")
-    for column in 0..cells.len {
+    for column in 0..cells.items.len {
       raw(o, "<td")
-      if column < aligns.len { raw(o, alignment(aligns[column])) }
+      if column < aligns.items.len { raw(o, alignment(aligns.items[column])) }
       raw(o, ">")
-      inline(r, o, cells[column], false)
+      inline(r, o, cells.items[column], false)
       raw(o, "</td>")
     }
     raw(o, "</tr>\n")
@@ -156,16 +163,34 @@ fn fenced(r: *Render, o: *Out, lines: []const []const u8, at: usize) usize {
   indent := indentation(fence)
   info := bytes.trim(fence[indent + 3..])
   language := info[..(bytes.find_byte(info, ' ') catch info.len)]
-  body := array.make_in<[]const u8>(r.scratch)
-  i := at + 1
-  for i < lines.len && !is_fence(bytes.trim_left(lines[i])) {
-    line := lines[i]
+  end := at + 1
+  total: usize = 0
+  for end < lines.len && !is_fence(bytes.trim_left(lines[end])) {
+    line := lines[end]
     cut := indentation(line)
     if cut > indent { cut = indent }
-    array.push(&body, line[cut..])
-    i += 1
+    if end > at + 1 { total += 1 }
+    total += line.len - cut
+    end += 1
   }
-  code_block(r, o, language, strings.join(r.scratch, body.items, "\n"))
+  code_buf := mem.push_bytes(r.scratch, total)
+  pos: usize = 0
+  for idx in at + 1..end {
+    if idx > at + 1 {
+      code_buf[pos] = '\n'
+      pos += 1
+    }
+    line := lines[idx]
+    cut := indentation(line)
+    if cut > indent { cut = indent }
+    seg := line[cut..]
+    if seg.len > 0 {
+      _ = slice.copy(code_buf[pos..pos + seg.len], seg)
+      pos += seg.len
+    }
+  }
+  code_block(r, o, language, code_buf)
+  i := end
   if i < lines.len { i += 1 }
   return i
 }
@@ -194,18 +219,13 @@ fn heading(r: *Render, o: *Out, level: usize, source: []const u8, literal: bool)
     return
   }
   id := heading_id(r, title)
-  tag := strings.format(r.scratch, "h{}", level)
-  raw(o, "<")
-  raw(o, tag)
-  raw(o, " id=\"")
+  strings.push_format(&o.buffer, "<h{} id=\"", level)
   text(o, id)
   raw(o, "\">")
   piece_or_inline(r, o, source, literal)
   raw(o, "<a class=\"anchor\" href=\"#")
   text(o, id)
-  raw(o, "\" aria-label=\"Link to this section\"></a></")
-  raw(o, tag)
-  raw(o, ">\n")
+  strings.push_format(&o.buffer, "\" aria-label=\"Link to this section\"></a></h{}>\n", level)
   array.push(&r.headings, Heading{ level: level, id: id, title: title })
   if level <= 3 {
     add_entry(r, id, title)
@@ -222,25 +242,46 @@ fn piece_or_inline(r: *Render, o: *Out, source: []const u8, literal: bool) {
 
 // Paragraph lines from lines[at]; the line after them.
 fn paragraph(r: *Render, o: *Out, lines: []const []const u8, at: usize, tight: bool) usize {
-  parts := array.make_in<[]const u8>(r.scratch)
-  i := at
-  for i < lines.len && !is_blank(lines[i]) && (i == at || !interrupts(lines[i])) {
-    array.push(&parts, bytes.trim(lines[i]))
-    i += 1
+  end := at
+  total: usize = 0
+  for end < lines.len && !is_blank(lines[end]) && (end == at || !interrupts(lines[end])) {
+    seg := bytes.trim(lines[end])
+    if end > at { total += 1 }
+    total += seg.len
+    end += 1
   }
-  joined := strings.join(r.scratch, parts.items, "\n")
+  joined: []const u8 = ""
+  if end == at + 1 {
+    joined = bytes.trim(lines[at])
+  } else if total > 0 {
+    buf := mem.push_bytes(r.scratch, total)
+    pos: usize = 0
+    for idx in at..end {
+      if idx > at {
+        buf[pos] = '\n'
+        pos += 1
+      }
+      seg := bytes.trim(lines[idx])
+      if seg.len > 0 {
+        _ = slice.copy(buf[pos..pos + seg.len], seg)
+        pos += seg.len
+      }
+    }
+    joined = buf
+  }
   if !tight { raw(o, "<p>") }
   inline(r, o, joined, false)
   if !tight { raw(o, "</p>") }
   raw(o, "\n")
   plain := plain_text(r, joined)
   paragraph_words(r, plain)
-  return i
+  return end
 }
 
 // Lines that start with >, without it, rendered inside a quote.
 fn quote(r: *Render, o: *Out, lines: []const []const u8, at: usize) usize {
-  inner := array.make_in<[]const u8>(r.scratch)
+  inner := array.make_borrowing<[]const u8>(r.scratch)
+  defer array.release(&inner)
   i := at
   for i < lines.len && bytes.starts_with(bytes.trim_left(lines[i]), ">") {
     t := bytes.trim_left(lines[i])[1..]
@@ -277,6 +318,8 @@ fn list(r: *Render, o: *Out, lines: []const []const u8, at: usize) usize {
   } else {
     raw(o, "<ul>\n")
   }
+  item := array.make_borrowing<[]const u8>(r.scratch)
+  defer array.release(&item)
   i := at
   for i < lines.len {
     line := lines[i]
@@ -284,7 +327,7 @@ fn list(r: *Render, o: *Out, lines: []const []const u8, at: usize) usize {
     marker := list_marker(line[indent..])
     if indent != base || !marker.found || marker.ordered != first.ordered { break }
     content := indent + marker.width
-    item := array.make_in<[]const u8>(r.scratch)
+    array.clear(&item)
     array.push(&item, line[content..])
     loose := false
     i += 1

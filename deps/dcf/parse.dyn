@@ -1,6 +1,8 @@
 // The DCF parser: text to a Value tree, or the first syntax error.
 use "core/bytes"
+use cfmt "core/fmt"
 use "core/parse"
+use "core/slice"
 use "core/unicode/utf8"
 use "heap/mem"
 use "heap/strings"
@@ -13,6 +15,9 @@ struct Parser {
   at: usize,
   line: usize,
   line_start: usize,
+  col_line_start: usize,
+  col_at: usize,
+  col: usize,
   depth: usize,
   problem: *Problem,
   imp: *ImportContext,
@@ -48,7 +53,9 @@ pub fn parse_tree(arena: *mem.Arena, source: []const u8, problem: *Problem) *con
 pub fn parse_tree_with_loader(arena: *mem.Arena, source: []const u8, base_path: []const u8, loader: *const SchemaLoader, problem: *Problem) *const Value!Err {
   imp := ImportContext{ loader: loader }
   root := try parse_data_internal(arena, source, base_path, &imp, problem)
-  try resolve_all_refs(arena, root, problem)
+  if imp.has_refs {
+    try resolve_all_refs(arena, root, problem)
+  }
   return root
 }
 
@@ -67,7 +74,9 @@ fn parse_data_internal(arena: *mem.Arena, source: []const u8, current_path: []co
     fail err
   }
   root := node(&state, Kind.Table)
-  root.source_path = current_path
+  if current_path.len > 0 {
+    value_ensure_ext(arena, root).source_path = current_path
+  }
   members(&state, root, 0) catch err {
     if current_path.len > 0 { imp.depth -= 1 }
     fail err
@@ -77,31 +86,19 @@ fn parse_data_internal(arena: *mem.Arena, source: []const u8, current_path: []co
 }
 
 fn mark_value_imported(v: *Value, overridable: bool) {
-  v.from_use = true
-  v.overridable = overridable
-  v.dotted = false
-  v.uses = nil
-  v.use_path = ""
-  v.use_resolved = ""
+  value_set_flag(v, ValFlagFromUse, true)
+  value_set_flag(v, ValFlagOverridable, overridable)
+  value_set_flag(v, ValFlagDotted, false)
+  if v.ext != nil {
+    v.ext.uses = nil
+    v.ext.use_path = ""
+    v.ext.use_resolved = ""
+  }
   child := v.first
   for child != nil {
     mark_value_imported(child, overridable)
     child = child.next
   }
-}
-
-fn replace_member(table: *Value, existing: *Value, replacement: *Value) {
-  replacement.next = existing.next
-  if table.first == existing {
-    table.first = replacement
-  } else {
-    prev := table.first
-    for prev != nil && prev.next != existing {
-      prev = prev.next
-    }
-    if prev != nil { prev.next = replacement }
-  }
-  if table.last == existing { table.last = replacement }
 }
 
 // Strict `use`: inserts members of src into dst; fails on conflicts with non-overridable keys.
@@ -113,16 +110,16 @@ fn merge_use_strict_into(state: *Parser, dst: *Value, src: *const Value, use_lin
       added := clone_value(state.arena, m)
       added.key = strings.clone(state.arena, m.key)
       mark_value_imported(added, false)
-      link(dst, added)
-    } else if existing.overridable {
+      link_member(state.arena, dst, added)
+    } else if value_overridable(existing) {
       if existing.kind == Kind.Table && m.kind == Kind.Table {
         try merge_use_strict_into(state, existing, m, use_line, use_col)
-        existing.overridable = false
+        value_set_flag(existing, ValFlagOverridable, false)
       } else {
         replaced := clone_value(state.arena, m)
         replaced.key = strings.clone(state.arena, m.key)
         mark_value_imported(replaced, false)
-        replace_member(dst, existing, replaced)
+        _ = replace_member(existing, replaced)
       }
     } else {
       try failure_at(state, use_line, use_col, strings.format(state.arena, "imported key \"{}\" conflicts with an existing key", m.key))
@@ -140,33 +137,30 @@ fn merge_extend_into(arena: *mem.Arena, dst: *Value, src: *const Value) {
       added := clone_value(arena, m)
       added.key = strings.clone(arena, m.key)
       mark_value_imported(added, true)
-      link(dst, added)
+      link_member(arena, dst, added)
     } else if existing.kind == Kind.Table && m.kind == Kind.Table {
       merge_extend_into(arena, existing, m)
-    } else if existing.overridable {
-      replaced := clone_value(arena, m)
-      replaced.key = strings.clone(arena, m.key)
-      mark_value_imported(replaced, true)
-      replace_member(dst, existing, replaced)
     } else {
       replaced := clone_value(arena, m)
       replaced.key = strings.clone(arena, m.key)
       mark_value_imported(replaced, true)
-      replace_member(dst, existing, replaced)
+      _ = replace_member(existing, replaced)
     }
     m = m.next
   }
 }
 
 // Overlays local table `src` onto an existing overridable table `dst`, preserving untouched base keys.
-fn merge_local_table_into(dst: *Value, src: *Value) {
-  if src.uses != nil {
-    if dst.uses == nil {
-      dst.uses = src.uses
+fn merge_local_table_into(arena: *mem.Arena, dst: *Value, src: *Value) {
+  src_uses := value_uses(src)
+  if src_uses != nil {
+    dst_ext := value_ensure_ext(arena, dst)
+    if dst_ext.uses == nil {
+      dst_ext.uses = src_uses
     } else {
-      tail := dst.uses
+      tail := dst_ext.uses
       for tail.next != nil { tail = tail.next }
-      tail.next = src.uses
+      tail.next = src_uses
     }
   }
   m := src.first
@@ -175,20 +169,20 @@ fn merge_local_table_into(dst: *Value, src: *Value) {
     m.next = nil
     existing := member_named(dst, m.key)
     if existing == nil {
-      link(dst, m)
-    } else if existing.kind == Kind.Table && m.kind == Kind.Table && m.use_path.len == 0 {
-      merge_local_table_into(existing, m)
-      if !m.from_use {
-        existing.from_use = false
-        existing.overridable = false
-        existing.dotted = m.dotted
+      link_member(arena, dst, m)
+    } else if existing.kind == Kind.Table && m.kind == Kind.Table && value_use_path(m).len == 0 {
+      merge_local_table_into(arena, existing, m)
+      if !value_from_use(m) {
+        value_set_flag(existing, ValFlagFromUse, false)
+        value_set_flag(existing, ValFlagOverridable, false)
+        value_set_flag(existing, ValFlagDotted, value_dotted(m))
         existing.key_line = m.key_line
         existing.key_column = m.key_column
         existing.line = m.line
         existing.column = m.column
       }
     } else {
-      replace_member(dst, existing, m)
+      _ = replace_member(existing, m)
     }
     m = next_m
   }
@@ -240,7 +234,7 @@ fn parse_data_import_path(state: *Parser, kw_len: usize, kw_name: []const u8) []
   if word_start(state) {
     path := try word(state, 0)
     if path.len == 0 { try failure(state, strings.format(state.arena, "{} path cannot be empty", kw_name)) }
-    return strings.clone(state.arena, path)
+    return path
   }
   try failure(state, strings.format(state.arena, "expected a file path after \"{}\"", kw_name))
   return ""
@@ -290,8 +284,17 @@ fn begin(state: *Parser) !Err {
   }
 }
 
-fn column_of(state: *const Parser, offset: usize) usize {
-  return utf8.codepoint_count(state.source[state.line_start..offset]) + 1
+fn column_of(state: *Parser, offset: usize) usize {
+  if state.col == 0 || state.col_line_start != state.line_start || offset < state.col_at {
+    state.col_line_start = state.line_start
+    state.col_at = state.line_start
+    state.col = 1
+  }
+  if offset > state.col_at {
+    state.col += utf8.codepoint_count(state.source[state.col_at..offset])
+    state.col_at = offset
+  }
+  return state.col
 }
 
 fn failure(state: *Parser, message: []const u8) !Err {
@@ -309,8 +312,8 @@ fn failure_at(state: *Parser, line: usize, column: usize, message: []const u8) !
 fn node(state: *Parser, value_kind: Kind) *Value {
   value := mem.push<Value>(state.arena)
   value.kind = value_kind
-  value.line = state.line
-  value.column = column_of(state, state.at)
+  value.line = #cast(u32, state.line)
+  value.column = #cast(u32, column_of(state, state.at))
   return value
 }
 
@@ -428,11 +431,12 @@ fn members(state: *Parser, table: *Value, closing: u8) !Err {
       resolved: []const u8 = ""
       imported := try load_data_import(state, raw_path, use_line, use_col, &resolved)
       decl := mem.push<UseDecl>(state.arena)
-      decl.* = UseDecl{ path: raw_path, resolved_path: resolved, line: use_line, column: use_col, is_extend: is_ext }
-      if table.uses == nil {
-        table.uses = decl
+      decl.* = UseDecl{ path: raw_path, resolved_path: resolved, line: #cast(u32, use_line), column: #cast(u32, use_col), is_extend: is_ext }
+      table_ext := value_ensure_ext(state.arena, table)
+      if table_ext.uses == nil {
+        table_ext.uses = decl
       } else {
-        tail := table.uses
+        tail := table_ext.uses
         for tail.next != nil { tail = tail.next }
         tail.next = decl
       }
@@ -524,15 +528,6 @@ fn key_segment(state: *Parser) []const u8!Err {
   return state.source[start..state.at]
 }
 
-fn member_named(table: *Value, key: []const u8) *Value {
-  child := table.first
-  for child != nil {
-    if bytes.equal(child.key, key) { return child }
-    child = child.next
-  }
-  return nil
-}
-
 // The table a dotted key's segment names inside table, made on first use.
 // key_line and key_column are where the whole key starts.
 fn dotted_table(state: *Parser, table: *Value, key: []const u8, column: usize, key_line: usize, key_column: usize) *Value!Err {
@@ -541,40 +536,39 @@ fn dotted_table(state: *Parser, table: *Value, key: []const u8, column: usize, k
     try enter(state)
     child := mem.push<Value>(state.arena)
     child.kind = Kind.Table
-    child.dotted = true
+    value_set_flag(child, ValFlagDotted, true)
     child.key = key
-    child.line = key_line
-    child.column = column
-    child.key_line = key_line
-    child.key_column = column
-    link(table, child)
+    child.line = #cast(u32, key_line)
+    child.column = #cast(u32, column)
+    child.key_line = #cast(u32, key_line)
+    child.key_column = #cast(u32, column)
+    link_member(state.arena, table, child)
     return child
   }
-  if existing.kind == Kind.Table && (existing.dotted || existing.overridable) {
+  if existing.kind == Kind.Table && (value_dotted(existing) || value_overridable(existing)) {
     try enter(state)
-    if existing.overridable {
-      existing.from_use = false
-      existing.overridable = false
-      existing.dotted = true
-      existing.line = key_line
-      existing.column = column
-      existing.key_line = key_line
-      existing.key_column = column
+    if value_overridable(existing) {
+      value_set_flag(existing, ValFlagFromUse, false)
+      value_set_flag(existing, ValFlagOverridable, false)
+      value_set_flag(existing, ValFlagDotted, true)
+      existing.line = #cast(u32, key_line)
+      existing.column = #cast(u32, column)
+      existing.key_line = #cast(u32, key_line)
+      existing.key_column = #cast(u32, column)
     }
     return existing
   }
-  if existing.overridable {
+  if value_overridable(existing) {
     try enter(state)
     child := mem.push<Value>(state.arena)
     child.kind = Kind.Table
-    child.dotted = true
+    value_set_flag(child, ValFlagDotted, true)
     child.key = key
-    child.line = key_line
-    child.column = column
-    child.key_line = key_line
-    child.key_column = column
-    replace_member(table, existing, child)
-    return child
+    child.line = #cast(u32, key_line)
+    child.column = #cast(u32, column)
+    child.key_line = #cast(u32, key_line)
+    child.key_column = #cast(u32, column)
+    return replace_member(existing, child)
   }
   if existing.kind == Kind.Table {
     try failure_at(state, key_line, key_column,
@@ -599,9 +593,9 @@ fn member(state: *Parser, table: *Value) !Err {
     key = try key_segment(state)
   }
   existing := member_named(target, key)
-  if existing != nil && !existing.overridable {
+  if existing != nil && !value_overridable(existing) {
     message := strings.format(state.arena, "key \"{}\" appears twice", key)
-    if existing.kind == Kind.Table && existing.dotted {
+    if existing.kind == Kind.Table && value_dotted(existing) {
       message = strings.format(state.arena, "\"{}\" already has members from dotted keys on line {}", key, existing.key_line)
     }
     try failure_at(state, key_line, key_column, message)
@@ -623,23 +617,23 @@ fn member(state: *Parser, table: *Value) !Err {
   }
   state.depth -= levels
   value.key = key
-  value.key_line = key_line
-  value.key_column = segment_column
+  value.key_line = #cast(u32, key_line)
+  value.key_column = #cast(u32, segment_column)
   if existing != nil {
-    if existing.kind == Kind.Table && value.kind == Kind.Table && value.use_path.len == 0 {
-      merge_local_table_into(existing, value)
-      existing.from_use = false
-      existing.overridable = false
-      existing.dotted = false
-      existing.key_line = key_line
-      existing.key_column = segment_column
+    if existing.kind == Kind.Table && value.kind == Kind.Table && value_use_path(value).len == 0 {
+      merge_local_table_into(state.arena, existing, value)
+      value_set_flag(existing, ValFlagFromUse, false)
+      value_set_flag(existing, ValFlagOverridable, false)
+      value_set_flag(existing, ValFlagDotted, false)
+      existing.key_line = #cast(u32, key_line)
+      existing.key_column = #cast(u32, segment_column)
       existing.line = value.line
       existing.column = value.column
     } else {
-      replace_member(target, existing, value)
+      _ = replace_member(existing, value)
     }
   } else {
-    link(target, value)
+    link_member(state.arena, target, value)
   }
 }
 
@@ -661,11 +655,12 @@ fn read_value(state: *Parser) *Value!Err {
     raw_path := try parse_data_import_path(state, 3, "use")
     resolved: []const u8 = ""
     imported := try load_data_import(state, raw_path, use_line, use_col, &resolved)
-    imported.use_path = raw_path
-    imported.use_resolved = resolved
-    imported.line = use_line
-    imported.column = use_col
-    imported.from_use = false
+    imp_ext := value_ensure_ext(state.arena, imported)
+    imp_ext.use_path = raw_path
+    imp_ext.use_resolved = resolved
+    imported.line = #cast(u32, use_line)
+    imported.column = #cast(u32, use_col)
+    value_set_flag(imported, ValFlagFromUse, false)
     return imported
   }
   return try scalar(state, 0)
@@ -689,16 +684,17 @@ fn scalar(state: *Parser, extra: u8) *Value!Err {
       if control(peek(state)) { try failure(state, "control character in a raw string") }
       state.at += 1
     }
-    value.text = strings.clone(state.arena, state.source[start..state.at])
+    value.text = state.source[start..state.at]
     state.at += 1
     return value
   }
   if byte == '$' {
+    if state.imp != nil { state.imp.has_refs = true }
     if peek_at(state, 1) == '"' {
       value := node(state, Kind.String)
       state.at += 1
       value.text = try quoted(state)
-      value.is_interp = true
+      value_set_flag(value, ValFlagInterp, true)
       return value
     }
     return try parse_ref_value(state, extra)
@@ -712,7 +708,7 @@ fn scalar(state: *Parser, extra: u8) *Value!Err {
       value.boolean = text.len == 4
       return value
     }
-    value.text = strings.clone(state.arena, text)
+    value.text = text
     return value
   }
   if byte == '.' { try failure(state, "a float needs a digit before \".\", such as 0.5") }
@@ -788,16 +784,38 @@ fn escape(state: *Parser, output: []u8, length: usize) usize!Err {
   return length + 1
 }
 
-// A one-line quoted string, starting at its quote, decoded into the arena.
+// A one-line quoted string, starting at its quote, decoded into the arena
+// (or borrowed directly from state.source when it contains no escapes).
 fn quoted(state: *Parser) []const u8!Err {
   state.at += 1
-  end := state.at
-  for end < state.source.len && state.source[end] != '"' && state.source[end] != '\n' && state.source[end] != '\r' {
-    if state.source[end] == '\\' { end += 1 }
+  start := state.at
+  end := start
+  has_escape := false
+  for end < state.source.len {
+    ch := state.source[end]
+    if ch == '"' || ch == '\n' || ch == '\r' { break }
+    if ch == '\\' {
+      has_escape = true
+      end += 1
+      if end < state.source.len { end += 1 }
+      continue
+    }
+    if !has_escape && control(ch) {
+      state.at = end
+      try failure(state, "control character in a string: escape it")
+    }
     end += 1
   }
+  if !has_escape {
+    if end >= state.source.len || state.source[end] != '"' {
+      state.at = end
+      try failure(state, "unterminated string")
+    }
+    state.at = end + 1
+    return state.source[start..end]
+  }
   // Escapes only shrink, so the raw length bounds the decoded one.
-  output := mem.push_bytes(state.arena, end - state.at + 4)
+  output := mem.push_bytes(state.arena, end - start + 4)
   length: usize = 0
   for {
     byte := peek(state)
@@ -906,7 +924,7 @@ fn digit_in(byte: u8, base: u64) bool {
 
 // Digits of base with single underscores between them, appended to clean.
 // The number of digits.
-fn digits(state: *Parser, base: u64, clean: []u8, length: *usize) usize!Err {
+fn digits(state: *Parser, base: u64, clean: []u8, length: *usize, has_underscore: *bool) usize!Err {
   count: usize = 0
   for {
     byte := peek(state)
@@ -919,6 +937,7 @@ fn digits(state: *Parser, base: u64, clean: []u8, length: *usize) usize!Err {
     }
     if byte == '_' {
       if count == 0 || !digit_in(peek_at(state, 1), base) { try failure(state, "\"_\" must stand between two digits") }
+      has_underscore.* = true
       state.at += 1
       continue
     }
@@ -935,8 +954,13 @@ fn number(state: *Parser) *Value!Err {
       state.source[end] == '+') {
     end += 1
   }
-  clean := mem.push_bytes(state.arena, end - start + 1)
+  clean_stack: [128]u8
+  clean: []u8 = clean_stack[..]
+  if end - start + 1 > clean_stack.len {
+    clean = mem.push_bytes(state.arena, end - start + 1)
+  }
   length: usize = 0
+  has_underscore := false
   if peek(state) == '-' {
     value.negative = true
     clean[0] = '-'
@@ -949,7 +973,7 @@ fn number(state: *Parser) *Value!Err {
     if prefix == 'x' { base = 16 } else if prefix == 'o' { base = 8 } else { base = 2 }
     state.at += 2
     digits_start := length
-    if (try digits(state, base, clean, &length)) == 0 { try failure(state, "expected digits after the prefix") }
+    if (try digits(state, base, clean, &length, &has_underscore)) == 0 { try failure(state, "expected digits after the prefix") }
     magnitude: u64 = 0
     for i in digits_start..length {
       digit := #cast(u64, hex_value(clean[i]))
@@ -959,23 +983,25 @@ fn number(state: *Parser) *Value!Err {
       }
       magnitude = magnitude * base + digit
     }
-    return try finish_integer(state, value, magnitude, start)
+    return try finish_integer(state, value, magnitude, start, false)
   }
   integer_start := state.at
-  if (try digits(state, 10, clean, &length)) == 0 { try failure(state, "expected a digit") }
+  if (try digits(state, 10, clean, &length, &has_underscore)) == 0 { try failure(state, "expected a digit") }
   if state.source[integer_start] == '0' && state.at - integer_start > 1 {
     state.at = integer_start
     try failure(state, "a number cannot start with 0")
   }
   is_float := false
+  has_upper_e := false
   if peek(state) == '.' {
     is_float = true
     clean[length] = '.'
     length += 1
     state.at += 1
-    if (try digits(state, 10, clean, &length)) == 0 { try failure(state, "expected a digit after \".\"") }
+    if (try digits(state, 10, clean, &length, &has_underscore)) == 0 { try failure(state, "expected a digit after \".\"") }
   }
   if peek(state) == 'e' || peek(state) == 'E' {
+    if peek(state) == 'E' { has_upper_e = true }
     is_float = true
     clean[length] = 'e'
     length += 1
@@ -985,7 +1011,7 @@ fn number(state: *Parser) *Value!Err {
       length += 1
       state.at += 1
     }
-    if (try digits(state, 10, clean, &length)) == 0 { try failure(state, "expected a digit in the exponent") }
+    if (try digits(state, 10, clean, &length, &has_underscore)) == 0 { try failure(state, "expected a digit in the exponent") }
   }
   suffix: []const u8 = ""
   unit_kind := Kind.Integer
@@ -1003,11 +1029,11 @@ fn number(state: *Parser) *Value!Err {
     if factor == 0 { state.at = suffix_start }
   }
   if word_byte(peek(state)) { try bad_number_char(state, start) }
-  value.text = clean[..length]
+  clean_text := clean[..length]
   if is_float {
     value.kind = Kind.Float
     value.negative = false
-    value.float = parse.value<f64>(value.text) catch {
+    value.float = parse.value<f64>(clean_text) catch {
       state.at = start
       try failure(state, "invalid float")
       return value
@@ -1016,9 +1042,14 @@ fn number(state: *Parser) *Value!Err {
       state.at = start
       try failure(state, "float is out of range")
     }
+    if !has_underscore && !has_upper_e {
+      value.text = state.source[start..state.at]
+    } else {
+      value.text = strings.clone(state.arena, clean_text)
+    }
     return value
   }
-  digits_text := value.text
+  digits_text := clean_text
   if value.negative { digits_text = digits_text[1..] }
   magnitude := parse.value<u64>(digits_text) catch {
     state.at = start
@@ -1037,10 +1068,17 @@ fn number(state: *Parser) *Value!Err {
     }
     value.kind = unit_kind
     value.magnitude = magnitude * factor
-    value.text = strings.format(state.arena, "{}{}", magnitude, suffix)
+    if !has_underscore {
+      value.text = state.source[start..state.at]
+    } else {
+      out := mem.push_bytes(state.arena, length + suffix.len)
+      _ = slice.copy(out, clean_text)
+      _ = slice.copy(out[length..], suffix)
+      value.text = out
+    }
     return value
   }
-  return try finish_integer(state, value, magnitude, start)
+  return try finish_integer(state, value, magnitude, start, !has_underscore)
 }
 
 fn unit_factor(suffix: []const u8, kind_out: *Kind) u64 {
@@ -1116,18 +1154,27 @@ fn bad_number_char(state: *Parser, start: usize) !Err {
   try failure(state, strings.format(state.arena, "unexpected character in a number: quote \"{}\" if it is a string", preview))
 }
 
-fn finish_integer(state: *Parser, value: *Value, magnitude: u64, start: usize) *Value!Err {
+fn finish_integer(state: *Parser, value: *Value, magnitude: u64, start: usize, borrow_decimal: bool) *Value!Err {
   if word_byte(peek(state)) { try bad_number_char(state, start) }
   if value.negative && magnitude > 0x8000000000000000 {
     state.at = start
     try failure(state, "integer is out of range")
   }
   value.magnitude = magnitude
-  if value.negative && magnitude == 0 { value.negative = false }
+  was_neg_zero := value.negative && magnitude == 0
+  if was_neg_zero { value.negative = false }
+  if borrow_decimal && !was_neg_zero {
+    value.text = state.source[start..state.at]
+    return value
+  }
+  num_buf: [32]u8
   if value.negative {
-    value.text = strings.format(state.arena, "-{}", magnitude)
+    num_buf[0] = '-'
+    d := cfmt.u64_decimal_to(num_buf[1..], magnitude)
+    value.text = strings.clone(state.arena, num_buf[..1 + d.len])
   } else {
-    value.text = strings.format(state.arena, "{}", magnitude)
+    d := cfmt.u64_decimal_to(num_buf[..], magnitude)
+    value.text = strings.clone(state.arena, d)
   }
   return value
 }
@@ -1154,8 +1201,8 @@ fn parse_ref_value(state: *Parser, extra: u8) *Value!Err {
   if !ended(state) && stop != ' ' && stop != '\t' && stop != '\n' && stop != '\r' && stop != ',' && stop != ']' && stop != '}' && stop != extra && !(stop == '/' && peek_at(state, 1) == '/') {
     try failure(state, "unexpected character in reference path")
   }
-  value.text = strings.clone(state.arena, state.source[start..state.at])
-  value.is_ref = true
+  value.text = state.source[start..state.at]
+  value_set_flag(value, ValFlagRef, true)
   return value
 }
 
@@ -1217,7 +1264,7 @@ fn scalar_ref_text(v: *const Value) []const u8 {
 
 fn resolve_node_refs(r: *RefResolver, v: *Value) !Err {
   if v == nil { return }
-  if v.is_ref {
+  if value_is_ref(v) {
     for k in 0..r.depth {
       if r.stack[k] == v {
         try ref_fail(r, v.line, v.column, strings.format(r.arena, "reference \"${}\" creates a cycle", v.text))
@@ -1251,12 +1298,12 @@ fn resolve_node_refs(r: *RefResolver, v: *Value) !Err {
     v.key_column = saved_kc
     v.line = saved_l
     v.column = saved_c
-    v.is_ref = false
-    v.is_interp = false
+    value_set_flag(v, ValFlagRef, false)
+    value_set_flag(v, ValFlagInterp, false)
     return
   }
 
-  if v.is_interp {
+  if value_is_interp(v) {
     for k in 0..r.depth {
       if r.stack[k] == v {
         try ref_fail(r, v.line, v.column, "interpolated string creates a reference cycle")
@@ -1270,13 +1317,17 @@ fn resolve_node_refs(r: *RefResolver, v: *Value) !Err {
     out := strings.Builder{ arena: r.arena }
     src := v.text
     i: usize = 0
+    run_start: usize = 0
     for i < src.len {
       if src[i] == '$' && i + 1 < src.len && src[i + 1] == '$' {
+        if i > run_start { strings.push(&out, src[run_start..i]) }
         strings.push(&out, "$")
         i += 2
+        run_start = i
         continue
       }
       if src[i] == '$' && i + 1 < src.len && src[i + 1] == '{' {
+        if i > run_start { strings.push(&out, src[run_start..i]) }
         j := i + 2
         for j < src.len && src[j] != '}' { j += 1 }
         if j >= src.len {
@@ -1303,15 +1354,15 @@ fn resolve_node_refs(r: *RefResolver, v: *Value) !Err {
         }
         strings.push(&out, scalar_ref_text(target))
         i = j + 1
+        run_start = i
         continue
       }
-      single: [1]u8 = [src[i]]
-      strings.push(&out, single[..])
       i += 1
     }
+    if src.len > run_start { strings.push(&out, src[run_start..]) }
     r.depth -= 1
     v.text = strings.bytes(&out)
-    v.is_interp = false
+    value_set_flag(v, ValFlagInterp, false)
     return
   }
 

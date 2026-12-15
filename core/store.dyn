@@ -5,8 +5,10 @@
 // - Run audit log & ChaCha20-Poly1305 AEAD-encrypted secrets
 
 use "core/bytes"
+use cfmt "core/fmt"
 use "core/io"
 use "heap/container/array"
+use "heap/container/map"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
@@ -162,6 +164,8 @@ fn migrate_schema(arena: *mem.Arena, db: sq.Database) !io.IoErr {
   for col in StateLockOwnerColumns {
     try add_column_if_missing(arena, db, "state_lock", col.name, col.decl)
   }
+  idx_sql := "CREATE INDEX IF NOT EXISTS idx_runs_stack_name ON runs(stack_name); CREATE INDEX IF NOT EXISTS idx_resources_stack ON resources(stack);"
+  sq.execute(db, idx_sql, mem.push_bytes(arena, idx_sql.len + 1)) catch {}
   try migrate_outputs(arena, db)
 }
 
@@ -303,11 +307,36 @@ pub fn get_resource(arena: *mem.Arena, store: *const StateStore, address: str) R
   return scan_resource(arena, &prep.statement)
 }
 
+fn format_internal_secret_buf(buf: []u8, kind: str, address: str) str {
+  out := cfmt.buffer(buf)
+  cfmt.write(&out, InternalSecretPrefix)
+  cfmt.write(&out, kind)
+  cfmt.write(&out, ":")
+  cfmt.write(&out, address)
+  if cfmt.overflowed(&out) { return "" }
+  return buf[..out.length]
+}
+
 pub fn delete_resource(store: *const StateStore, address: str) !io.IoErr {
   prep := try sq.prepare(store.db, "DELETE FROM resources WHERE address = ?")
   defer sq.finalize(&prep.statement)
   try sq.bind_text(&prep.statement, 1, address)
   _ = try sq.step(&prep.statement)
+  b1: [512]u8
+  b2: [512]u8
+  b3: [512]u8
+  n1 := format_internal_secret_buf(b1[..], "ephemeral", address)
+  n2 := format_internal_secret_buf(b2[..], "props", address)
+  n3 := format_internal_secret_buf(b3[..], "private", address)
+  if n1.len > 0 && n2.len > 0 && n3.len > 0 {
+    sp := sq.prepare(store.db, "DELETE FROM secrets WHERE name IN (?, ?, ?)") catch { return }
+    defer sq.finalize(&sp.statement)
+    sq.bind_text(&sp.statement, 1, n1) catch { return }
+    sq.bind_text(&sp.statement, 2, n2) catch { return }
+    sq.bind_text(&sp.statement, 3, n3) catch { return }
+    _ = sq.step(&sp.statement) catch { return }
+    return
+  }
   delete_internal_secret(store, "ephemeral", address)
   delete_internal_secret(store, "props", address)
   delete_internal_secret(store, "private", address)
@@ -341,9 +370,43 @@ pub fn get_internal_secret(arena: *mem.Arena, store: *const StateStore, kind: st
 }
 
 pub fn delete_internal_secret(store: *const StateStore, kind: str, address: str) {
+  buf: [512]u8
+  name := format_internal_secret_buf(buf[..], kind, address)
+  if name.len > 0 {
+    delete_secret(store, name) catch {}
+    return
+  }
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
   delete_secret(store, internal_secret_name(scratch, kind, address)) catch {}
+}
+
+// Loads and decrypts all `dam-internal:*` secrets in a single SQLite query,
+// eliminating N+1 queries during plan/apply/refresh/destroy.
+pub fn list_internal_secrets(arena: *mem.Arena, store: *const StateStore) map.Map<str, str> {
+  out := map.make_borrowing<str, str>(arena)
+  if store == nil || !store.open { return #take(&out) }
+  prep := sq.prepare(store.db, "SELECT name, ciphertext FROM secrets WHERE name LIKE 'dam-internal:%'") catch {
+    return #take(&out)
+  }
+  defer sq.finalize(&prep.statement)
+  for sq.next(&prep.statement) catch false {
+    name := sq.text(arena, &prep.statement, 0)
+    cipher := sq.text(arena, &prep.statement, 1)
+    plain := decrypt_secret(arena, &store.master_key, secret_aad(arena, name), cipher) catch { continue }
+    map.insert(&out, name, plain)
+  }
+  return #take(&out)
+}
+
+pub fn lookup_internal_secret(secrets: *const map.Map<str, str>, kind: str, address: str) str {
+  if secrets == nil || map.is_empty(secrets) { return "" }
+  buf: [512]u8
+  key := format_internal_secret_buf(buf[..], kind, address)
+  if key.len > 0 { return map.get_or(secrets, key, "") }
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  return map.get_or(secrets, internal_secret_name(scratch, kind, address), "")
 }
 
 pub fn move_resource(arena: *mem.Arena, store: *const StateStore, old_addr: str, new_addr: str) !io.IoErr {

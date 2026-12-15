@@ -34,7 +34,7 @@ use curlcfg "../curlcfg"
 use schemas "../../schemas"
 
 struct AwsApp {
-  curl_bin: str,
+  _unused: u8,
 }
 
 const ProviderSchema: []const u8 = schemas.AwsProviderSchemaSrc
@@ -106,16 +106,6 @@ fn url_encode(arena: *mem.Arena, s: []const u8) str {
   return strings.bytes(&b)
 }
 
-fn inherit_env(arena: *mem.Arena) [][]const u8 {
-  list := array.make_in<[]const u8>(arena)
-  keys: [4]str = ["PATH", "HOME", "USER", "TMPDIR"]
-  for k in keys {
-    val := process.environment(arena, k) catch { continue }
-    array.push(&list, strings.format(arena, "{}={}", k, val))
-  }
-  return list.items
-}
-
 fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
   empty: []u8
   v := process.environment(arena, key) catch empty
@@ -165,19 +155,6 @@ fn pad4(arena: *mem.Arena, v: i64) str {
   return strings.format(arena, "{}", v)
 }
 
-fn extract_host_from_url(url: str) str {
-  rest := url
-  if bytes.starts_with(rest, "https://") {
-    rest = rest[8..]
-  } else if bytes.starts_with(rest, "http://") {
-    rest = rest[7..]
-  }
-  for i in 0..rest.len {
-    if rest[i] == '/' { return rest[..i] }
-  }
-  return rest
-}
-
 fn extract_path_from_url(url: str) str {
   rest := url
   if bytes.starts_with(rest, "https://") {
@@ -210,10 +187,9 @@ struct AwsHttpResp {
   ok: bool,
 }
 
-// Signs an HTTP request using pure-Dyn AWS Signature Version 4 (HMAC-SHA256) and executes via curl.
+// Signs an HTTP request using pure-Dyn AWS Signature Version 4 (HMAC-SHA256) and executes natively.
 fn aws_signed_request(
   arena: *mem.Arena,
-  curl_bin: str,
   creds: *const AwsCreds,
   service: str,
   method: str,
@@ -221,12 +197,11 @@ fn aws_signed_request(
   content_type: str,
   body: str,
 ) AwsHttpResp {
-  return aws_signed_request_target(arena, curl_bin, creds, service, method, url, content_type, "", body)
+  return aws_signed_request_target(arena, creds, service, method, url, content_type, "", body)
 }
 
 fn aws_signed_request_target(
   arena: *mem.Arena,
-  curl_bin: str,
   creds: *const AwsCreds,
   service: str,
   method: str,
@@ -239,7 +214,7 @@ fn aws_signed_request_target(
   date_stamp := strings.format(arena, "{}{}{}", pad4(arena, dt.year), pad2(arena, dt.month), pad2(arena, dt.day))
   amz_date := strings.format(arena, "{}T{}{}{}Z", date_stamp, pad2(arena, dt.hour), pad2(arena, dt.minute), pad2(arena, dt.second))
 
-  host := extract_host_from_url(url)
+  host := curlcfg.request_host(url)
   canon_uri := extract_path_from_url(url)
   canon_query := extract_query_from_url(url)
   payload_hash := sha256_hex(arena, body)
@@ -274,45 +249,27 @@ fn aws_signed_request_target(
   _ = hmac.sha256(sig_bytes[..], k_signing[..], string_to_sign)
   sig_hex := hex_encode(arena, sig_bytes[..])
 
-  auth_hdr := strings.format(
+  auth_val := strings.format(
     arena,
-    "Authorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+    "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
     creds.access_key,
     scope,
     signed_headers,
     sig_hex,
   )
 
-  // Headers (the signature, the session token) and the body go to curl on
-  // stdin, never in its argv.
-  cfg := curlcfg.Config{ b: strings.Builder{ arena: arena } }
-  curlcfg.header(arena, &cfg, auth_hdr)
-  curlcfg.header(arena, &cfg, strings.format(arena, "x-amz-date: {}", amz_date))
-  curlcfg.header(arena, &cfg, strings.format(arena, "x-amz-content-sha256: {}", payload_hash))
-  if amz_target.len > 0 { curlcfg.header(arena, &cfg, strings.format(arena, "x-amz-target: {}", amz_target)) }
-  if creds.session_token.len > 0 { curlcfg.header(arena, &cfg, strings.format(arena, "x-amz-security-token: {}", creds.session_token)) }
-  if content_type.len > 0 { curlcfg.header(arena, &cfg, strings.format(arena, "Content-Type: {}", content_type)) }
-  if body.len > 0 { curlcfg.data(arena, &cfg, body) }
-  args: [6][]const u8 = ["-sS", "-w", "\n__HTTP_STATUS__:%{http_code}", "-X", method, url]
-  cap := curlcfg.capture(
-    arena,
-    curl_bin,
-    args[..],
-    &cfg,
-    inherit_env(arena),
-    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 512 * 1024, error_limit: 64 * 1024 },
-  ) catch {
-    return AwsHttpResp{ ok: false, status: 0, body: "curl invocation failed" }
+  hdrs := array.make_borrowing<http.Header>(arena)
+  array.push(&hdrs, http.Header{ name: "Authorization", value: auth_val })
+  array.push(&hdrs, http.Header{ name: "x-amz-date", value: amz_date })
+  array.push(&hdrs, http.Header{ name: "x-amz-content-sha256", value: payload_hash })
+  if amz_target.len > 0 { array.push(&hdrs, http.Header{ name: "x-amz-target", value: amz_target }) }
+  if creds.session_token.len > 0 { array.push(&hdrs, http.Header{ name: "x-amz-security-token", value: creds.session_token }) }
+  if content_type.len > 0 { array.push(&hdrs, http.Header{ name: "Content-Type", value: content_type }) }
+
+  resp := curlcfg.request(arena, method, url, hdrs.items, body, curlcfg.default_options()) catch err {
+    return AwsHttpResp{ ok: false, status: 0, body: io.text(err) }
   }
-  out := cap.output
-  marker := "\n__HTTP_STATUS__:"
-  upos := bytes.find(out, marker) catch {
-    return AwsHttpResp{ ok: false, status: 0, body: trim_ascii(out) }
-  }
-  resp_body := out[..upos]
-  code_str := trim_ascii(out[upos + marker.len..])
-  code := parse.value<i64>(code_str) catch 0
-  return AwsHttpResp{ ok: code >= 200 && code < 300, status: code, body: resp_body }
+  return AwsHttpResp{ ok: resp.ok, status: resp.status, body: resp.body }
 }
 
 fn extract_xml_tag(xml: []const u8, open_tag: str, close_tag: str) str {
@@ -382,21 +339,21 @@ fn ec2_endpoint(arena: *mem.Arena, creds: *const AwsCreds, ep: str) str {
   return strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
 }
 
-fn ec2_call(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, form: str) AwsHttpResp {
-  return aws_signed_request(arena, curl_bin, creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+fn ec2_call(arena: *mem.Arena, creds: *const AwsCreds, url: str, form: str) AwsHttpResp {
+  return aws_signed_request(arena, creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
 }
 
 // One EC2 call that must succeed: "" or the error text.
-fn ec2_must(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, what: str, form: str) str {
-  r := ec2_call(arena, curl_bin, creds, url, form)
+fn ec2_must(arena: *mem.Arena, creds: *const AwsCreds, url: str, what: str, form: str) str {
+  r := ec2_call(arena, creds, url, form)
   if r.ok { return "" }
   return strings.format(arena, "{} failed: {}", what, aws_failure_detail(arena, &r))
 }
 
-fn sg_describe(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, gid: str, r: *AwsHttpResp) SgLive {
+fn sg_describe(arena: *mem.Arena, creds: *const AwsCreds, url: str, gid: str, r: *AwsHttpResp) SgLive {
   form: str = "Action=DescribeSecurityGroups&Version=2016-11-15"
   if gid.len > 0 { form = strings.format(arena, "Action=DescribeSecurityGroups&GroupId.1={}&Version=2016-11-15", url_encode(arena, gid)) }
-  r.* = ec2_call(arena, curl_bin, creds, url, form)
+  r.* = ec2_call(arena, creds, url, form)
   if !r.ok {
     none: []SgRule
     return SgLive{ found: false, group_id: "", vpc_id: "", ingress: none, egress: none }
@@ -404,18 +361,18 @@ fn sg_describe(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: st
   return sg_live_from_describe(arena, r.body)
 }
 
-fn sg_apply_diff(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, gid: str, dir: str, want: []const SgRule, have: []const SgRule) str {
+fn sg_apply_diff(arena: *mem.Arena, creds: *const AwsCreds, url: str, gid: str, dir: str, want: []const SgRule, have: []const SgRule) str {
   // Revoke first: if authorizing then fails, the group is left narrower, not wider.
   extra := sg_rules_minus(arena, have, want)
   if extra.len > 0 {
     action := strings.format(arena, "RevokeSecurityGroup{}", dir)
-    e := ec2_must(arena, curl_bin, creds, url, strings.format(arena, "{} on {}", action, gid), sg_permissions_form(arena, action, gid, extra))
+    e := ec2_must(arena, creds, url, strings.format(arena, "{} on {}", action, gid), sg_permissions_form(arena, action, gid, extra))
     if e.len > 0 { return e }
   }
   missing := sg_rules_minus(arena, want, have)
   if missing.len > 0 {
     action := strings.format(arena, "AuthorizeSecurityGroup{}", dir)
-    e := ec2_must(arena, curl_bin, creds, url, strings.format(arena, "{} on {}", action, gid), sg_permissions_form(arena, action, gid, missing))
+    e := ec2_must(arena, creds, url, strings.format(arena, "{} on {}", action, gid), sg_permissions_form(arena, action, gid, missing))
     if e.len > 0 { return e }
   }
   return ""
@@ -423,18 +380,18 @@ fn sg_apply_diff(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: 
 
 // Brings a group's rules to the declared ones; a direction that is not
 // managed is left alone. "" or the error text.
-fn sg_sync(arena: *mem.Arena, curl_bin: str, creds: *const AwsCreds, url: str, gid: str, ingress: *const SgDecl, egress: *const SgDecl) str {
+fn sg_sync(arena: *mem.Arena, creds: *const AwsCreds, url: str, gid: str, ingress: *const SgDecl, egress: *const SgDecl) str {
   if !ingress.declared && !egress.declared { return "" }
   dr := AwsHttpResp{ ok: false, status: 0, body: "" }
-  live := sg_describe(arena, curl_bin, creds, url, gid, &dr)
+  live := sg_describe(arena, creds, url, gid, &dr)
   if !dr.ok { return strings.format(arena, "DescribeSecurityGroups {} failed: {}", gid, aws_failure_detail(arena, &dr)) }
   if !live.found { return strings.format(arena, "security group {} not found", gid) }
   if ingress.declared {
-    e := sg_apply_diff(arena, curl_bin, creds, url, gid, "Ingress", ingress.rules, live.ingress)
+    e := sg_apply_diff(arena, creds, url, gid, "Ingress", ingress.rules, live.ingress)
     if e.len > 0 { return e }
   }
   if egress.declared {
-    e := sg_apply_diff(arena, curl_bin, creds, url, gid, "Egress", egress.rules, live.egress)
+    e := sg_apply_diff(arena, creds, url, gid, "Egress", egress.rules, live.egress)
     if e.len > 0 { return e }
   }
   return ""
@@ -489,12 +446,8 @@ fn main() i32 {
     i += 1
   }
 
-  empty: []u8
-  found_curl := process.find_executable(arena, "curl") catch empty
-  curl_bin: str = found_curl
-  if curl_bin.len == 0 { curl_bin = "curl" }
-
-  app := AwsApp{ curl_bin: curl_bin }
+  defer curlcfg.close_pools()
+  app := AwsApp{}
   spawner := posix.spawner()
   router := http.router(aws_routes[..], &app)
   router.fallback = handle_fallback
@@ -509,10 +462,10 @@ fn main() i32 {
   // receive buffer hands bigger ones to an upload block.
   config.upload_size = 1 * mem.MiB + 64 * mem.KiB
   config.upload_count = 2
-  config.request_arena_size = 16 * mem.MiB
+  config.request_arena_size = 4 * mem.MiB
   config.on_too_large = handle_too_large
 
-  workers: [1]evented.Worker
+  workers: [8]evented.Worker
   srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
   defer mem.arena_release(srv_arena)
 

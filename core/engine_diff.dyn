@@ -15,13 +15,45 @@ fn compute_props_hash(arena: *mem.Arena, spec: *const ResourceSpec, props: *cons
   strings.push(&b, "\n")
   strings.push(&b, dcf.format_value(arena, props))
   for tr in spec.triggers {
-    strings.push(&b, strings.format(arena, "\ntrigger:{}={}", tr.key, tr.value))
+    strings.push_format(&b, "\ntrigger:{}={}", tr.key, tr.value)
   }
   return short_hash(arena, strings.bytes(&b))
 }
 
+// Fast structural equality for scalar/list DCF values to avoid cloning + formatting unchanged props.
+fn dcf_values_equal(a: *const dcf.Value, b: *const dcf.Value) bool {
+  if a == b { return true }
+  ka := dcf.kind(a)
+  kb := dcf.kind(b)
+  if ka != kb { return false }
+  case ka {
+    .Missing => return true
+    .String => return bytes.equal(a.text, b.text)
+    .Bool => return a.boolean == b.boolean
+    .Integer => return a.negative == b.negative && a.magnitude == b.magnitude
+    .Float => return a.text.len > 0 && b.text.len > 0 && bytes.equal(a.text, b.text)
+    .Duration, .Size => return a.negative == b.negative && a.magnitude == b.magnitude && bytes.equal(a.text, b.text)
+    .List => {
+      if a.count != b.count { return false }
+      ai := a.first
+      bi := b.first
+      for ai != nil && bi != nil {
+        if !dcf_values_equal(ai, bi) { return false }
+        ai = ai.next
+        bi = bi.next
+      }
+      return ai == nil && bi == nil
+    }
+    _ => return false
+  }
+}
+
 fn format_inline_val(arena: *mem.Arena, v: *const dcf.Value) str {
   if v == nil || dcf.is_missing(v) { return "<none>" }
+  if v.kind == .Bool {
+    if v.boolean { return "true" }
+    return "false"
+  }
   tmp := make_table_val(arena)
   table_add(tmp, "v", clone_dcf_node(arena, v))
   s := trim_ascii(dcf.format_value(arena, tmp))
@@ -53,10 +85,12 @@ fn diff_dcf_values(
           array.push(out, strings.format(arena, "+ {} = {}", kpath, format_inline_val(arena, nc)))
         }
       } else if sens {
-        old_s := format_inline_val(arena, oc)
-        new_s := format_inline_val(arena, nc)
-        if !bytes.equal(old_s, new_s) {
-          array.push(out, strings.format(arena, "~ {}: <sensitive> -> <sensitive>", kpath))
+        if !dcf_values_equal(oc, nc) {
+          old_s := format_inline_val(arena, oc)
+          new_s := format_inline_val(arena, nc)
+          if !bytes.equal(old_s, new_s) {
+            array.push(out, strings.format(arena, "~ {}: <sensitive> -> <sensitive>", kpath))
+          }
         }
       } else {
         diff_dcf_values(arena, oc, nc, kpath, sensitive_keys, out)
@@ -79,6 +113,7 @@ fn diff_dcf_values(
     }
     return
   }
+  if dcf_values_equal(old_v, new_v) { return }
   old_s := format_inline_val(arena, old_v)
   new_s := format_inline_val(arena, new_v)
   if !bytes.equal(old_s, new_s) {
@@ -113,8 +148,12 @@ const MaxTextDiffCells: usize = 4000000
 // lines that changed: `~ prop: R removed, N added (A -> B lines)`, then a
 // `@@ line K` header per run of changes and its `- old` / `+ new` lines.
 fn push_text_diff(arena: *mem.Arena, prop: str, old_v: *const dcf.Value, new_v: *const dcf.Value, out: *array.Array<str>) {
-  a := text_lines(arena, old_v)
-  b := text_lines(arena, new_v)
+  // Allocate line splits and the temporary LCS DP table (up to 16 MiB) in a scratch arena
+  // that is immediately released so it never leaks into the long-lived caller arena.
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  a := text_lines(scratch, old_v)
+  b := text_lines(scratch, new_v)
   n := a.len
   m := b.len
   if (n + 1) * (m + 1) > MaxTextDiffCells {
@@ -123,8 +162,7 @@ fn push_text_diff(arena: *mem.Arena, prop: str, old_v: *const dcf.Value, new_v: 
   }
   // lcs[i * (m + 1) + j]: the longest common subsequence of a[i..] and b[j..].
   w := m + 1
-  lcs := mem.push_array<u32>(arena, (n + 1) * w)
-  for k in 0..lcs.len { lcs[k] = 0 }
+  lcs := mem.push_array<u32>(scratch, (n + 1) * w)
   i := n
   for i > 0 {
     i -= 1
@@ -140,9 +178,10 @@ fn push_text_diff(arena: *mem.Arena, prop: str, old_v: *const dcf.Value, new_v: 
       }
     }
   }
-  lines := array.make_in<str>(arena)
+  lines := array.make_borrowing<str>(scratch)
   removed: usize = 0
   added: usize = 0
+  total_diff_lines: usize = 0
   in_run := false
   i = 0
   j: usize = 0
@@ -154,28 +193,34 @@ fn push_text_diff(arena: *mem.Arena, prop: str, old_v: *const dcf.Value, new_v: 
       continue
     }
     if !in_run {
-      array.push(&lines, strings.format(arena, "    @@ line {}", j + 1))
+      if lines.items.len < MaxTextDiffLines {
+        array.push(&lines, strings.format(arena, "    @@ line {}", j + 1))
+      }
+      total_diff_lines += 1
       in_run = true
     }
     if j >= m || (i < n && lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) {
-      array.push(&lines, strings.format(arena, "    - {}", a[i]))
+      if lines.items.len < MaxTextDiffLines {
+        array.push(&lines, strings.format(arena, "    - {}", a[i]))
+      }
+      total_diff_lines += 1
       i += 1
       removed += 1
     } else {
-      array.push(&lines, strings.format(arena, "    + {}", b[j]))
+      if lines.items.len < MaxTextDiffLines {
+        array.push(&lines, strings.format(arena, "    + {}", b[j]))
+      }
+      total_diff_lines += 1
       j += 1
       added += 1
     }
   }
   array.push(out, strings.format(arena, "~ {}: {} removed, {} added ({} -> {} lines)", prop, removed, added, n, m))
-  shown: usize = 0
   for l in lines.items {
-    if shown >= MaxTextDiffLines {
-      array.push(out, strings.format(arena, "    ... {} more diff lines", lines.items.len - shown))
-      break
-    }
     array.push(out, l)
-    shown += 1
+  }
+  if total_diff_lines > lines.items.len {
+    array.push(out, strings.format(arena, "    ... {} more diff lines", total_diff_lines - lines.items.len))
   }
 }
 
@@ -186,7 +231,7 @@ fn compute_prop_diffs(
   sensitive_keys: []const str,
 ) []str {
   old_val := parse_stored_dcf(arena, prev_props_dcf)
-  out := array.make_in<str>(arena)
+  out := array.make_borrowing<str>(arena)
   diff_dcf_values(arena, old_val, new_props, "", sensitive_keys, &out)
   return out.items
 }
@@ -225,12 +270,12 @@ pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
   }
 
   b := strings.Builder{ arena: arena }
-  strings.push(&b, strings.format(arena, "Stack: {}\n", plan.stack_name))
+  strings.push_format(&b, "Stack: {}\n", plan.stack_name)
   if plan.destroy {
     strings.push(&b, "Mode: destroy\n")
   }
   if plan.from_snapshot {
-    strings.push(&b, strings.format(arena, "Snapshot plan: against a redacted state snapshot ({}), not the live state. Not authoritative; dam apply refuses it.\n", snapshot_label(arena, &plan.snapshot)))
+    strings.push_format(&b, "Snapshot plan: against a redacted state snapshot ({}), not the live state. Not authoritative; dam apply refuses it.\n", snapshot_label(arena, &plan.snapshot))
   }
   for item in plan.items {
     sym: str = "="
@@ -265,7 +310,7 @@ pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
       sym = "-/+"
       col = c_red
     }
-    strings.push(&b, strings.format(arena, "  {}{} {}: {}{}\n", col, sym, item.address, item.summary, c_reset))
+    strings.push_format(&b, "  {}{} {}: {}{}\n", col, sym, item.address, item.summary, c_reset)
     for d in item.diffs {
       dcol := c_yellow
       // A text diff's lines are indented under their prop.
@@ -273,53 +318,44 @@ pub fn format_plan(arena: *mem.Arena, plan: *const StackPlan) str {
       if bytes.starts_with(dt, "+") { dcol = c_green }
       if bytes.starts_with(dt, "-") { dcol = c_red }
       if bytes.starts_with(dt, "@@") || bytes.starts_with(dt, "...") { dcol = c_dim }
-      strings.push(&b, strings.format(arena, "      {}{}{}\n", dcol, d, c_reset))
+      strings.push_format(&b, "      {}{}{}\n", dcol, d, c_reset)
     }
   }
   if plan.moves > 0 {
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-        arena,
-        "Plan: {} create, {} update, {} move, {} drift, {} destroy, {} unchanged\n",
-        plan.creates,
-        plan.updates,
-        plan.moves,
-        plan.drifts,
-        plan.destroys,
-        plan.unchanged,
-      ),
+      "Plan: {} create, {} update, {} move, {} drift, {} destroy, {} unchanged\n",
+      plan.creates,
+      plan.updates,
+      plan.moves,
+      plan.drifts,
+      plan.destroys,
+      plan.unchanged,
     )
   } else {
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-        arena,
-        "Plan: {} create, {} update, {} drift, {} destroy, {} unchanged\n",
-        plan.creates,
-        plan.updates,
-        plan.drifts,
-        plan.destroys,
-        plan.unchanged,
-      ),
+      "Plan: {} create, {} update, {} drift, {} destroy, {} unchanged\n",
+      plan.creates,
+      plan.updates,
+      plan.drifts,
+      plan.destroys,
+      plan.unchanged,
     )
   }
   for w in plan.warnings {
-    strings.push(&b, strings.format(arena, "{}Warning:{} {}\n", c_yellow, c_reset, w))
+    strings.push_format(&b, "{}Warning:{} {}\n", c_yellow, c_reset, w)
   }
   if plan.from_snapshot {
-    strings.push(&b, strings.format(arena, "Note: snapshot plan from serial {} (--state-file): no backend, provider or secret store was read; drift, and changes to values the snapshot redacted or dam can't know without credentials, may not show. Plan in a trusted job before applying.\n", plan.snapshot.serial))
+    strings.push_format(&b, "Note: snapshot plan from serial {} (--state-file): no backend, provider or secret store was read; drift, and changes to values the snapshot redacted or dam can't know without credentials, may not show. Plan in a trusted job before applying.\n", plan.snapshot.serial)
   } else if plan.unrefreshed {
     strings.push(&b, "Note: not refreshed (--refresh=false): diffed against state only, with no provider reads, so drift and provider-side replacements are not shown. This plan can't be applied.\n")
   }
   if plan.foreign > 0 {
-    strings.push(
+    strings.push_format(
       &b,
-      strings.format(
-        arena,
-        "Note: {} resource(s) in this state belong to other stacks, or predate per-stack ownership while other stacks share this state, and are left untouched (see `dam state list`; --allow-other-stacks treats them as this stack's).\n",
-        plan.foreign,
-      ),
+      "Note: {} resource(s) in this state belong to other stacks, or predate per-stack ownership while other stacks share this state, and are left untouched (see `dam state list`; --allow-other-stacks treats them as this stack's).\n",
+      plan.foreign,
     )
   }
   return strings.bytes(&b)

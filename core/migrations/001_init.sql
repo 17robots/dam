@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS runs (
   created_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_runs_stack_name ON runs(stack_name);
+
 CREATE TABLE IF NOT EXISTS secrets (
   name TEXT PRIMARY KEY,
   ciphertext TEXT NOT NULL,

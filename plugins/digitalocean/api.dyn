@@ -1,17 +1,20 @@
 // HTTP access to the DigitalOcean API and to Spaces (S3-compatible).
 //
-// Requests run through curl with every secret (the bearer token, the SigV4
-// Authorization header) and every request body in a curl config on stdin
-// (plugins/curlcfg), never in curl's argv. A 429 answer is retried after its
-// Retry-After delay, a few times and with a capped wait; anything else that
-// is not 2xx is returned to the caller as a failure.
+// Requests run natively in-process via pooled HTTP/HTTPS connections
+// (plugins/curlcfg), so secrets (the bearer token, the SigV4 Authorization
+// header) and request bodies never leave the process. A 429 answer is retried
+// after its Retry-After delay, a few times and with a capped wait; anything
+// else that is not 2xx is returned to the caller as a failure.
 
 use "core/bytes"
+use "core/io"
 use "core/parse"
+use "core/slice"
 use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
+use "std/net/http"
 use "std/process"
 use "std/time"
 use curlcfg "../curlcfg"
@@ -19,7 +22,6 @@ use curlcfg "../curlcfg"
 pub const DefaultEndpoint: str = "https://api.digitalocean.com"
 
 pub struct Ctx {
-  curl_bin: str,
   token: str,
   endpoint: str,
   spaces_access_key: str,
@@ -53,16 +55,6 @@ pub fn resp_detail(arena: *mem.Arena, r: *const Resp) str {
   return strings.format(arena, "HTTP {}: {}", r.status, body)
 }
 
-fn curl_env(arena: *mem.Arena) [][]const u8 {
-  list := array.make_in<[]const u8>(arena)
-  keys: [10]str = ["PATH", "HOME", "USER", "TMPDIR", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "CURL_CA_BUNDLE"]
-  for k in keys {
-    val := process.environment(arena, k) catch { continue }
-    array.push(&list, strings.format(arena, "{}={}", k, val))
-  }
-  return list.items
-}
-
 fn env_int(arena: *mem.Arena, key: str, fallback: i64) i64 {
   empty: []u8
   v := process.environment(arena, key) catch empty
@@ -85,51 +77,26 @@ pub fn ctx_tuning(arena: *mem.Arena, c: *Ctx) {
   if c.poll_ms < 10 { c.poll_ms = 10 }
 }
 
-const StatusMarker: str = "\n__DAM_HTTP__:"
-
-// One curl run. `headers` and `body` go into the stdin config.
-pub fn curl_once(arena: *mem.Arena, curl_bin: str, method: str, url: str, headers: []const str, body: []const u8, send_body: bool) Resp {
-  cfg := curlcfg.Config{ b: strings.Builder{ arena: arena } }
-  for h in headers { curlcfg.header(arena, &cfg, h) }
-  if send_body { curlcfg.data(arena, &cfg, body) }
-  args: [10][]const u8 = ["-sS", "--connect-timeout", "15", "--max-time", "300", "-w", "\n__DAM_HTTP__:%{http_code}:%header{retry-after}", "-X", method, url]
-  cap := curlcfg.capture(
-    arena,
-    curl_bin,
-    args[..],
-    &cfg,
-    curl_env(arena),
-    process.CaptureOptions{ timeout: 320 * time.Second, output_limit: 8 * 1024 * 1024, error_limit: 64 * 1024 },
-  ) catch {
-    return Resp{ status: 0, body: "could not run curl", ok: false }
+// One native pooled HTTP/HTTPS request.
+pub fn http_once(arena: *mem.Arena, method: str, url: str, headers: []const http.Header, body: []const u8, send_body: bool) Resp {
+  req_body: []const u8 = ""
+  if send_body { req_body = body }
+  opts := curlcfg.RequestOptions{ timeout_secs: 300, max_redirects: 0, tls_insecure: false }
+  resp := curlcfg.request(arena, method, url, headers, req_body, opts) catch err {
+    return Resp{ status: 0, body: io.text(err), ok: false }
   }
-  upos := bytes.find_last(cap.output, StatusMarker) catch {
-    msg := trim_ascii(cap.errors)
-    if msg.len == 0 { msg = "no response" }
-    return Resp{ status: 0, body: msg, ok: false }
-  }
-  tail := trim_ascii(cap.output[upos + StatusMarker.len..])
-  colon := bytes.find_byte(tail, ':') catch tail.len
-  code := parse.value<i64>(tail[..colon]) catch 0
   ra: i64 = -1
-  if colon < tail.len {
-    rs := trim_ascii(tail[colon + 1..])
-    if is_digits(rs) { ra = parse.value<i64>(rs) catch -1 }
-  }
-  if code == 0 {
-    msg := trim_ascii(cap.errors)
-    if msg.len == 0 { msg = "connection failed" }
-    return Resp{ status: 0, body: msg, ok: false }
-  }
-  return Resp{ status: code, body: cap.output[..upos], retry_after: ra, ok: code >= 200 && code < 300 }
+  rs := trim_ascii(curlcfg.resp_header(&resp, "Retry-After"))
+  if is_digits(rs) { ra = parse.value<i64>(rs) catch -1 }
+  return Resp{ status: resp.status, body: resp.body, retry_after: ra, ok: resp.ok }
 }
 
 // Retries 429 (rate limited) answers: waits Retry-After seconds (1 when it is
 // missing), capped at ctx.max_retry_wait, up to ctx.max_attempts tries.
-fn with_retries(arena: *mem.Arena, c: *const Ctx, method: str, url: str, headers: []const str, body: []const u8, send_body: bool) Resp {
+fn with_retries(arena: *mem.Arena, c: *const Ctx, method: str, url: str, headers: []const http.Header, body: []const u8, send_body: bool) Resp {
   attempt: i64 = 1
   for true {
-    r := curl_once(arena, c.curl_bin, method, url, headers, body, send_body)
+    r := http_once(arena, method, url, headers, body, send_body)
     if r.status != 429 || attempt >= c.max_attempts { return r }
     wait := r.retry_after
     if wait < 1 { wait = 1 }
@@ -142,7 +109,10 @@ fn with_retries(arena: *mem.Arena, c: *const Ctx, method: str, url: str, headers
 
 // A DigitalOcean API call. `path` starts with /v2/.
 pub fn api(arena: *mem.Arena, c: *const Ctx, method: str, path: str, body: []const u8) Resp {
-  hdrs: [2]str = [strings.format(arena, "Authorization: Bearer {}", c.token), "Content-Type: application/json"]
+  hdrs: [2]http.Header = [
+    http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", c.token) },
+    http.Header{ name: "Content-Type", value: "application/json" },
+  ]
   send := body.len > 0 || bytes.equal(method, "POST") || bytes.equal(method, "PUT") || bytes.equal(method, "PATCH")
   b := body
   if send && b.len == 0 { b = "{}" }
@@ -230,17 +200,37 @@ pub fn wait_action(arena: *mem.Arena, c: *const Ctx, r: *Resp, what: str) Resp {
   act := body_member(arena, r, "action")
   if act == nil { return r.* }
   id := json_id(act, "id")
-  st := prop_str(act, "status")
+  init_st := prop_str(act, "status")
+  action_path := strings.format(arena, "/v2/actions/{}", id)
+  st_buf: [64]u8
+  st_len := init_st.len
+  if st_len > st_buf.len { st_len = st_buf.len }
+  _ = slice.copy(st_buf[..st_len], init_st[..st_len])
   deadline := time.deadline_after(c.wait_secs * time.Second)
+  poll_mark := mem.arena_mark(arena)
   for true {
-    if bytes.equal(st, "completed") { return Resp{ status: 200, ok: true } }
-    if bytes.equal(st, "errored") { return fail_resp(strings.format(arena, "{}: action {} errored", what, id)) }
-    if time.deadline_expired(&deadline) { return fail_resp(strings.format(arena, "{}: action {} still '{}' after {}s", what, id, st, c.wait_secs)) }
+    st := st_buf[..st_len]
+    if bytes.equal(st, "completed") {
+      mem.arena_rewind(arena, poll_mark)
+      return Resp{ status: 200, ok: true }
+    }
+    if bytes.equal(st, "errored") {
+      mem.arena_rewind(arena, poll_mark)
+      return fail_resp(strings.format(arena, "{}: action {} errored", what, id))
+    }
+    if time.deadline_expired(&deadline) {
+      mem.arena_rewind(arena, poll_mark)
+      return fail_resp(strings.format(arena, "{}: action {} still '{}' after {}s", what, id, st, c.wait_secs))
+    }
     time.sleep(c.poll_ms * time.Millisecond)
+    mem.arena_rewind(arena, poll_mark)
     pr := Resp{}
-    a2 := api_get(arena, c, strings.format(arena, "/v2/actions/{}", id), "action", &pr)
+    a2 := api_get(arena, c, action_path, "action", &pr)
     if a2 == nil { return pr }
-    st = prop_str(a2, "status")
+    next_st := prop_str(a2, "status")
+    st_len = next_st.len
+    if st_len > st_buf.len { st_len = st_buf.len }
+    _ = slice.copy(st_buf[..st_len], next_st[..st_len])
   }
   return fail_resp("unreachable")
 }
@@ -259,17 +249,6 @@ pub fn spaces_base(arena: *mem.Arena, c: *const Ctx, region: str) str {
   return strings.format(arena, "https://{}.digitaloceanspaces.com", region)
 }
 
-fn host_of(url: []const u8) str {
-  rest := url
-  if bytes.starts_with(rest, "https://") {
-    rest = rest[8..]
-  } else if bytes.starts_with(rest, "http://") {
-    rest = rest[7..]
-  }
-  slash := bytes.find_byte(rest, '/') catch rest.len
-  return rest[..slash]
-}
-
 // A path-style request to /<bucket>[?<query>]. `acl` sets x-amz-acl and
 // `md5` Content-MD5 when not empty.
 pub fn spaces(arena: *mem.Arena, c: *const Ctx, region: str, method: str, bucket: str, query: str, body: []const u8, acl: str, md5: str) Resp {
@@ -281,21 +260,21 @@ pub fn spaces(arena: *mem.Arena, c: *const Ctx, region: str, method: str, bucket
   payload_hash := sha256_hex(arena, body)
   sh := array.make_borrowing<SigHeader>(arena)
   if md5.len > 0 { array.push(&sh, SigHeader{ name: "content-md5", value: md5 }) }
-  array.push(&sh, SigHeader{ name: "host", value: host_of(base) })
+  array.push(&sh, SigHeader{ name: "host", value: curlcfg.request_host(base) })
   if acl.len > 0 { array.push(&sh, SigHeader{ name: "x-amz-acl", value: acl }) }
   array.push(&sh, SigHeader{ name: "x-amz-content-sha256", value: payload_hash })
   array.push(&sh, SigHeader{ name: "x-amz-date", value: amz_date })
   sig_region := region
   if sig_region.len == 0 { sig_region = "us-east-1" }
   auth := sigv4_authorization(arena, method, path, canonical_query(arena, query), sh.items, payload_hash, amz_date, sig_region, "s3", c.spaces_access_key, c.spaces_secret_key)
-  hdrs := array.make_in<str>(arena)
-  array.push(&hdrs, strings.format(arena, "Authorization: {}", auth))
-  array.push(&hdrs, strings.format(arena, "x-amz-date: {}", amz_date))
-  array.push(&hdrs, strings.format(arena, "x-amz-content-sha256: {}", payload_hash))
-  if acl.len > 0 { array.push(&hdrs, strings.format(arena, "x-amz-acl: {}", acl)) }
-  if md5.len > 0 { array.push(&hdrs, strings.format(arena, "Content-MD5: {}", md5)) }
+  hdrs := array.make_borrowing<http.Header>(arena)
+  array.push(&hdrs, http.Header{ name: "Authorization", value: auth })
+  array.push(&hdrs, http.Header{ name: "x-amz-date", value: amz_date })
+  array.push(&hdrs, http.Header{ name: "x-amz-content-sha256", value: payload_hash })
+  if acl.len > 0 { array.push(&hdrs, http.Header{ name: "x-amz-acl", value: acl }) }
+  if md5.len > 0 { array.push(&hdrs, http.Header{ name: "Content-MD5", value: md5 }) }
   send := bytes.equal(method, "PUT") || bytes.equal(method, "POST")
-  if send { array.push(&hdrs, "Content-Type: application/xml") }
+  if send { array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/xml" }) }
   return with_retries(arena, c, method, url, hdrs.items, body, send)
 }
 

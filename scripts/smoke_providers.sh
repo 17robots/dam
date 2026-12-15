@@ -6,7 +6,7 @@
 #      not-found reads as missing; failed deletes keep the object in state
 #   2. podman: an unreachable podman is an error, never "object is gone"
 #   3. aws.route53_record deletes really delete; unhandled deletes are errors
-#   4. plugins keep tokens and request bodies out of curl's argv
+#   4. cloud plugins run native HTTP with zero curl subprocesses
 #   5. `dam schemas` installs the built-in schemas and those of a third-party
 #      dam-provider-* found on PATH; each plugin answers --schema
 #   6. `dcf check` accepts typed, third-party and fallback kinds, locals and for_each,
@@ -30,8 +30,7 @@ echo "==> 1. provider plugins: API errors are errors, only not-found is missing"
 for p in cloudflare aws gcp; do
   [[ -x "$BIN_DIR/dam-provider-$p" ]] || fail "missing $BIN_DIR/dam-provider-$p (build the plugins next to dam)"
 done
-# The plugins run curl through a wrapper that records curl's argv and stdin
-# (section 4 checks that no token or request body is in an argv).
+# A curl wrapper on PATH verifies the cloud plugins never spawn curl subprocesses.
 fake_curl
 PATH="$TMP/fakecurl:$PATH" start "$BIN_DIR/dam-provider-cloudflare" --port "$P_CF"
 PATH="$TMP/fakecurl:$PATH" AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST AWS_SESSION_TOKEN=aws-sess-t0ken \
@@ -183,14 +182,8 @@ for req in \
   [[ "$code" != 200 ]] || fail "delete must fail, got HTTP 200 for: $req"
 done
 
-echo "==> 4. provider plugins keep tokens and request bodies out of curl's argv"
-[[ -s "$TMP/curl-argv.log" ]] || fail "the curl wrapper recorded nothing"
-for secret in cf-t0ken gcp-t0ken aws-sess-t0ken Authorization 'Action=' '<ChangeResourceRecordSetsRequest'; do
-  if grep -F -- "$secret" "$TMP/curl-argv.log" >/dev/null; then fail "'$secret' found in a curl argv"; fi
-done
-for secret in cf-t0ken gcp-t0ken aws-sess-t0ken 'Action=' '<Action>DELETE</Action>'; do
-  grep -F -- "$secret" "$TMP/curl-stdin.log" >/dev/null || fail "'$secret' never reached curl (on stdin)"
-done
+echo "==> 4. cloud provider plugins use native HTTP with zero curl subprocesses"
+[[ ! -s "$TMP/curl-argv.log" ]] || fail "cloud provider plugins invoked curl subprocesses (expected native HTTP): $(head -n 3 "$TMP/curl-argv.log")"
 
 mkdir -p "$TMP/home" "$TMP/bin" "$TMP/work"
 

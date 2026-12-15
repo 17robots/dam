@@ -6,6 +6,7 @@ use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use "std/sync"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
@@ -259,9 +260,23 @@ fn embedded_schema_loader_fn(arena: *mem.Arena, _user: rawptr, _base_path: []con
   }
 }
 
-fn load_embedded_stack_schema(arena: *mem.Arena, problem: *dcf.Problem) *const dcf.Schema!dcf.Err {
+embedded_schema_mu: sync.Mutex
+embedded_schema_cached: *const dcf.Schema = nil
+
+fn load_embedded_stack_schema(_arena: *mem.Arena, problem: *dcf.Problem) *const dcf.Schema!dcf.Err {
+  sync.lock(&embedded_schema_mu)
+  defer sync.unlock(&embedded_schema_mu)
+  if embedded_schema_cached != nil { return embedded_schema_cached }
+  cache_arena := mem.arena_alloc(512 * mem.KiB)
+  mem.arena_label(cache_arena, "embedded_stack_schema")
   loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
-  return try dcf.schema_with_loader(arena, schemas.StackSchemaSrc, "embedded/stack.schema.dcf", &loader, problem)
+  sch := dcf.schema_with_loader(cache_arena, schemas.StackSchemaSrc, "embedded/stack.schema.dcf", &loader, problem) catch err {
+    mem.arena_release(cache_arena)
+    fail err
+  }
+  mem.arena_lives_for_program(cache_arena)
+  embedded_schema_cached = sch
+  return sch
 }
 
 /// Loads a stack on its own: no project types or state (load_stack_file_in).
@@ -542,7 +557,7 @@ fn rewrite_module_chain(arena: *mem.Arena, expr: str, mod_name: str, input_kvs: 
     strings.push(&b, expr[last..at])
     last = pos
     if bytes.starts_with(op, "ref.") && !bytes.contains(op, "/") {
-      strings.push(&b, strings.format(arena, "ref.{}/{}", mod_name, op[4..]))
+      strings.push_format(&b, "ref.{}/{}", mod_name, op[4..])
     } else if bytes.starts_with(op, "input.") && mod_has_kv(input_kvs, trim_ascii(op[6..])) {
       bound := trim_ascii(mod_find_kv(input_kvs, trim_ascii(op[6..])))
       body := whole_token_body(bound)
@@ -552,9 +567,9 @@ fn rewrite_module_chain(arena: *mem.Arena, expr: str, mod_name: str, input_kvs: 
       } else if lk == FallbackNumber || lk == FallbackBool {
         strings.push(&b, bound)
       } else if !bytes.contains(bound, "\"") {
-        strings.push(&b, strings.format(arena, "\"{}\"", bound))
+        strings.push_format(&b, "\"{}\"", bound)
       } else if !bytes.contains(bound, "'") {
-        strings.push(&b, strings.format(arena, "'{}'", bound))
+        strings.push_format(&b, "'{}'", bound)
       } else {
         strings.push(&b, op)
       }
@@ -570,10 +585,10 @@ fn rewrite_module_chain(arena: *mem.Arena, expr: str, mod_name: str, input_kvs: 
 fn rewrite_module_str(arena: *mem.Arena, text: str, mod_name: str, input_kvs: []const KvPair) str {
   if !bytes.contains(text, "${") { return text }
   out := strings.Builder{ arena: arena }
+  seg_start: usize = 0
   i: usize = 0
   for i < text.len {
     if is_escaped_token(text, i) {
-      strings.push(&out, "$${")
       i += 3
       continue
     }
@@ -583,10 +598,12 @@ fn rewrite_module_str(arena: *mem.Arena, text: str, mod_name: str, input_kvs: []
       if full_close < text.len {
         fexpr := trim_ascii(text[i + 2..full_close])
         if is_extended_expr(fexpr) {
+          if i > seg_start { strings.push(&out, text[seg_start..i]) }
           strings.push(&out, "${")
           strings.push(&out, rewrite_module_chain(arena, fexpr, mod_name, input_kvs))
           strings.push(&out, "}")
           i = full_close + 1
+          seg_start = i
           continue
         }
       }
@@ -597,24 +614,28 @@ fn rewrite_module_str(arena: *mem.Arena, text: str, mod_name: str, input_kvs: []
         if bytes.starts_with(expr, "input.") {
           k := trim_ascii(expr[6..])
           if mod_has_kv(input_kvs, k) {
+            if i > seg_start { strings.push(&out, text[seg_start..i]) }
             strings.push(&out, mod_find_kv(input_kvs, k))
             i = close + 1
+            seg_start = i
             continue
           }
         } else if bytes.starts_with(expr, "ref.") {
           rest := trim_ascii(expr[4..])
           if !bytes.contains(rest, "/") {
-            strings.push(&out, strings.format(arena, "${{ref.{}/{}}}", mod_name, rest))
+            if i > seg_start { strings.push(&out, text[seg_start..i]) }
+            strings.push_format(&out, "${{ref.{}/{}}}", mod_name, rest)
             i = close + 1
+            seg_start = i
             continue
           }
         }
       }
     }
-    ch: [1]u8 = [text[i]]
-    strings.push(&out, ch[..])
     i += 1
   }
+  if seg_start == 0 { return text }
+  if seg_start < text.len { strings.push(&out, text[seg_start..]) }
   return strings.bytes(&out)
 }
 
@@ -675,10 +696,10 @@ fn rewrite_module_dcf(
 fn rewrite_parent_module_refs_str(arena: *mem.Arena, text: str, mod_outs: []const ModOutputBinding) str {
   if !bytes.contains(text, "${module.") { return text }
   out := strings.Builder{ arena: arena }
+  seg_start: usize = 0
   i: usize = 0
   for i < text.len {
     if is_escaped_token(text, i) {
-      strings.push(&out, "$${")
       i += 3
       continue
     }
@@ -700,6 +721,7 @@ fn rewrite_parent_module_refs_str(arena: *mem.Arena, text: str, mod_outs: []cons
           matched := false
           for mo in mod_outs {
             if bytes.equal(mo.mod_name, mn) && bytes.equal(mo.out_name, on) {
+              if i > seg_start { strings.push(&out, text[seg_start..i]) }
               strings.push(&out, value_to_interp_text(arena, mo.value))
               matched = true
               break
@@ -707,15 +729,16 @@ fn rewrite_parent_module_refs_str(arena: *mem.Arena, text: str, mod_outs: []cons
           }
           if matched {
             i = close + 1
+            seg_start = i
             continue
           }
         }
       }
     }
-    ch: [1]u8 = [text[i]]
-    strings.push(&out, ch[..])
     i += 1
   }
+  if seg_start == 0 { return text }
+  if seg_start < text.len { strings.push(&out, text[seg_start..]) }
   return strings.bytes(&out)
 }
 

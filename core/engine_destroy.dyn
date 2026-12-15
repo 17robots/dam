@@ -2,13 +2,13 @@
 
 use "core/bytes"
 use "heap/container/array"
+use "heap/container/map"
 use "heap/mem"
 use "heap/strings"
 use "std/process"
 use "std/sync"
 use "std/thread"
 use "std/thread/posix"
-use "std/time"
 use dcf "../deps/dcf"
 
 // Queries every tracked resource's provider in parallel and refreshes its live state / drift status.
@@ -30,9 +30,11 @@ pub fn refresh_stack(arena: *mem.Arena, store: *const StateStore, stack: *const 
   drifted: usize = 0
   missing: usize = 0
 
+  int_secrets := list_internal_secrets(arena, store)
+  defer map.release(&int_secrets)
   tasks := mem.push_array<ReadTask>(arena, tracked.len)
   for i in 0..tracked.len {
-    full := state_for_delete(arena, store, &tracked[i])
+    full := state_for_delete_cached(arena, &int_secrets, &tracked[i])
     applied := parse_stored_dcf(arena, full.props_dcf)
     tasks[i] = ReadTask{
       stack: stack,
@@ -137,11 +139,14 @@ fn prepare_destroy(
 
   // Enforce lifecycle.prevent_destroy BEFORE planning or deleting any resource
   // (including expanded `addr[idx]` instances).
+  spec_map := build_spec_map(arena, stack)
+  defer map.release(&spec_map)
+  no_spec: *const ResourceSpec = nil
   for st in victims {
-    sp := find_resource_spec(stack, st.address)
+    sp := map.get(&spec_map, st.address) catch no_spec
     if sp == nil {
       br := bytes.find(st.address, "[") catch st.address.len
-      if br < st.address.len { sp = find_resource_spec(stack, st.address[..br]) }
+      if br < st.address.len { sp = map.get(&spec_map, st.address[..br]) catch no_spec }
     }
     if sp != nil && sp.lifecycle.prevent_destroy {
       return DestroyPrep{
@@ -193,16 +198,19 @@ fn plan_destroy_stack(
   if !prep.ok {
     return StackPlan{ stack_name: stack.name, destroy: true, ok: false, error: prep.error }
   }
+  spec_map := build_spec_map(arena, stack)
+  defer map.release(&spec_map)
+  no_spec: *const ResourceSpec = nil
   items := array.make_borrowing<ResourcePlanItem>(arena)
   destroys: usize = 0
   for layer in destroy_layers_for(arena, prep.victims, prep.edges) {
     for vi in layer {
       st := &prep.victims[vi]
       destroys += 1
-      sp := find_resource_spec(stack, st.address)
+      sp := map.get(&spec_map, st.address) catch no_spec
       if sp == nil {
         br := bytes.find(st.address, "[") catch st.address.len
-        if br < st.address.len { sp = find_resource_spec(stack, st.address[..br]) }
+        if br < st.address.len { sp = map.get(&spec_map, st.address[..br]) catch no_spec }
       }
       sens: []str
       prev_text := st.props_dcf
@@ -210,7 +218,7 @@ fn plan_destroy_stack(
         sens = sp.sensitive
         prev_text = without_credentials_text(arena, provider_replace_rules(stack, sp.provider_name), st.kind, st.props_dcf)
       }
-      d_diffs := array.make_in<str>(arena)
+      d_diffs := array.make_borrowing<str>(arena)
       old_v := parse_stored_dcf(arena, prev_text)
       if dcf.kind(old_v) == .Table {
         diff_dcf_values(arena, old_v, make_table_val(arena), "", sens, &d_diffs)
@@ -264,7 +272,21 @@ fn run_destroy_waves(
     _ = create_state_snapshot(store, stack.name, "pre-destroy") catch 0
   }
 
+  int_secrets := list_internal_secrets(arena, store)
+  defer map.release(&int_secrets)
   destroyed: usize = 0
+  // Reusable worker arenas across all destroy waves (capped at MaxWaveWorkers).
+  worker_arenas: [16]*mem.Arena
+  for i in 0..MaxWaveWorkers { worker_arenas[i] = nil }
+  defer {
+    for i in 0..MaxWaveWorkers {
+      if worker_arenas[i] != nil {
+        mem.arena_transfer(worker_arenas[i])
+        mem.arena_release(worker_arenas[i])
+      }
+    }
+  }
+
   for layer in destroy_layers_for(arena, victims, prep.edges) {
     // After a signal, no delete of this wave starts; nor when the remote
     // state changed under this run.
@@ -273,66 +295,119 @@ fn run_destroy_waves(
       return DestroyResult{ destroyed: destroyed, ok: false, error: stop_reason(arena), policy: pol_rep, policy_checked: pol_checked }
     }
     tasks := array.make_borrowing<DestroyTask>(arena)
+    defer array.release(&tasks)
     for vi in layer {
       array.push(&tasks, DestroyTask{
         stack: stack,
-        state: state_for_delete(arena, store, &victims[vi]),
-        worker_arena: mem.arena_alloc(0),
+        state: state_for_delete_cached(arena, &int_secrets, &victims[vi]),
         ready_lock: new_ready_lock(arena),
       })
     }
-    threads := mem.push_array<*posix.Thread>(arena, tasks.items.len)
-    if tasks.items.len == 1 {
-      threads[0] = nil
-      run_destroy_task(&tasks.items[0])
-    } else if tasks.items.len > 1 {
-      for i in 0..tasks.items.len {
-        sync.lock(tasks.items[i].ready_lock)
-        no_t: *posix.Thread = nil
-        th := posix.spawn<DestroyTask>(arena, run_destroy_task, &tasks.items[i], thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
-        threads[i] = th
-        sync.unlock(tasks.items[i].ready_lock)
-        if th == nil {
-          run_destroy_task(&tasks.items[i])
-        }
-      }
-    }
-    // Each delete is written to state as soon as it finishes.
     layer_err: str = ""
-    committed := mem.push_array<bool>(arena, tasks.items.len)
-    for i in 0..tasks.items.len { committed[i] = false }
-    remaining := tasks.items.len
-    for remaining > 0 {
-      progressed := false
-      for i in 0..tasks.items.len {
-        if committed[i] || !destroy_task_done(&tasks.items[i]) { continue }
-        if threads[i] != nil {
-          posix.join(threads[i]) catch {}
-        }
-        committed[i] = true
-        remaining -= 1
-        progressed = true
-        t := &tasks.items[i]
-        mem.arena_transfer(t.worker_arena)
-        if t.skipped {
-          mem.arena_release(t.worker_arena)
-          if layer_err.len == 0 { layer_err = stop_reason(arena) }
-          continue
-        }
-        if !t.res.ok {
-          if layer_err.len == 0 {
-            layer_err = strings.format(arena, "destroy '{}': {}", t.state.address, t.res.error)
-          }
-          mem.arena_release(t.worker_arena)
-          continue
-        }
-        mem.arena_release(t.worker_arena)
+    if tasks.items.len == 1 {
+      if worker_arenas[0] == nil {
+        worker_arenas[0] = mem.arena_alloc(0)
+      } else {
+        mem.arena_transfer(worker_arenas[0])
+        mem.arena_reset(worker_arenas[0])
+      }
+      t := &tasks.items[0]
+      t.worker_arena = worker_arenas[0]
+      run_destroy_task(t)
+      mem.arena_transfer(t.worker_arena)
+      if t.skipped {
+        layer_err = stop_reason(arena)
+      } else if !t.res.ok {
+        layer_err = strings.format(arena, "destroy '{}': {}", t.state.address, t.res.error)
+      } else {
         state_write_begin()
         delete_resource(store, t.state.address) catch {}
         state_write_end()
         destroyed += 1
       }
-      if !progressed { time.sleep(5 * time.Millisecond) }
+    } else if tasks.items.len > 1 {
+      notify := mem.push<WaveNotify>(arena)
+      notify.mu = sync.mutex()
+      notify.cond = sync.condition()
+      notify.completed_count = 0
+      slots_busy: [16]bool
+      slot_task: [16]usize
+      slot_thread: [16]*posix.Thread
+      for s in 0..MaxWaveWorkers {
+        slots_busy[s] = false
+        slot_thread[s] = nil
+      }
+      next_to_launch: usize = 0
+      in_flight: usize = 0
+      remaining := tasks.items.len
+      for remaining > 0 {
+        for in_flight < MaxWaveWorkers && next_to_launch < tasks.items.len {
+          slot: usize = 0
+          for s in 0..MaxWaveWorkers {
+            if !slots_busy[s] {
+              slot = s
+              break
+            }
+          }
+          if worker_arenas[slot] == nil {
+            worker_arenas[slot] = mem.arena_alloc(0)
+          } else {
+            mem.arena_transfer(worker_arenas[slot])
+            mem.arena_reset(worker_arenas[slot])
+          }
+          ti := next_to_launch
+          next_to_launch += 1
+          tasks.items[ti].worker_arena = worker_arenas[slot]
+          tasks.items[ti].notify = notify
+          sync.lock(tasks.items[ti].ready_lock)
+          no_t: *posix.Thread = nil
+          th := posix.spawn<DestroyTask>(arena, run_destroy_task, &tasks.items[ti], thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+          slot_thread[slot] = th
+          slot_task[slot] = ti
+          slots_busy[slot] = true
+          in_flight += 1
+          sync.unlock(tasks.items[ti].ready_lock)
+          if th == nil {
+            run_destroy_task(&tasks.items[ti])
+          }
+        }
+        sync.lock(&notify.mu)
+        for notify.completed_count == 0 {
+          sync.condition_wait(&notify.cond, &notify.mu)
+        }
+        sync.unlock(&notify.mu)
+        for s in 0..MaxWaveWorkers {
+          if !slots_busy[s] { continue }
+          ti := slot_task[s]
+          if !destroy_task_done(&tasks.items[ti]) { continue }
+          if slot_thread[s] != nil {
+            posix.join(slot_thread[s]) catch {}
+            slot_thread[s] = nil
+          }
+          sync.lock(&notify.mu)
+          notify.completed_count -= 1
+          sync.unlock(&notify.mu)
+          slots_busy[s] = false
+          in_flight -= 1
+          remaining -= 1
+          t := &tasks.items[ti]
+          mem.arena_transfer(t.worker_arena)
+          if t.skipped {
+            if layer_err.len == 0 { layer_err = stop_reason(arena) }
+            continue
+          }
+          if !t.res.ok {
+            if layer_err.len == 0 {
+              layer_err = strings.format(arena, "destroy '{}': {}", t.state.address, t.res.error)
+            }
+            continue
+          }
+          state_write_begin()
+          delete_resource(store, t.state.address) catch {}
+          state_write_end()
+          destroyed += 1
+        }
+      }
     }
     state_checkpoint(arena, store)
     if layer_err.len > 0 {
@@ -377,11 +452,13 @@ pub fn destroy_stack_full(
   pol_rep := PolicyReport{}
   pol_checked := false
   if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
-    changes := array.make_borrowing<PolicyChange>(arena)
-    for st in prep.victims {
-      array.push(&changes, PolicyChange{ address: st.address, kind: st.kind, action: "destroy", props: parse_stored_dcf(arena, prev_full_props(arena, store, &st)) })
+    p_secrets := list_internal_secrets(arena, store)
+    defer map.release(&p_secrets)
+    changes := mem.push_array<PolicyChange>(arena, prep.victims.len)
+    for st, i in prep.victims {
+      changes[i] = PolicyChange{ address: st.address, kind: st.kind, action: "destroy", props: parse_stored_dcf(arena, prev_full_props_cached(&p_secrets, &st)) }
     }
-    pol_rep = evaluate_change_policy(arena, stack.name, changes.items, opts.change_policy)
+    pol_rep = evaluate_change_policy(arena, stack.name, changes, opts.change_policy)
     pol_checked = true
     if !pol_rep.ok {
       return DestroyResult{ ok: false, error: "rejected by policy change rules; nothing was destroyed", policy: pol_rep, policy_checked: true }

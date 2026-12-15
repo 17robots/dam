@@ -61,6 +61,7 @@ struct LeaseState {
   s3_mu: *sync.Mutex,
   pg_io: *sync.Mutex,
   lease_secs: i64,
+  started: [3]bool,
   locals: [16]LeaseLocal,
   // The run's S3 connection while tracked (its lock and state ETags, its
   // fence): s3_mu guards the lock fields, push_mu the state's.
@@ -101,15 +102,19 @@ pub fn lease_enable() bool {
   g_lease.s3_mu = new_mutex(arena)
   g_lease.pg_io = new_mutex(arena)
   g_lease.lease_secs = lock_lease_secs()
-  no_t: *posix.Thread = nil
-  for kind in 0..3 {
-    hb := mem.push<Heartbeat>(arena)
-    hb.kind = #cast(i32, kind)
-    th := posix.spawn<Heartbeat>(arena, lease_heartbeat, hb, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
-    if th == nil { return false }
-  }
   g_lease.enabled = true
   return true
+}
+
+// Lazily starts the heartbeat thread for `kind` (0: local, 1: S3, 2: PG) only
+// when a lock of that kind is actually tracked. Callers hold g_lease.mu.
+fn ensure_heartbeat_locked(kind: usize) {
+  if kind >= 3 || g_lease.started[kind] { return }
+  hb := mem.push<Heartbeat>(g_lease.arena)
+  hb.kind = #cast(i32, kind)
+  no_t: *posix.Thread = nil
+  th := posix.spawn<Heartbeat>(g_lease.arena, lease_heartbeat, hb, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+  if th != nil { g_lease.started[kind] = true }
 }
 
 // One heartbeat thread: kind 0 renews the local state files' locks, 1 the S3
@@ -216,6 +221,7 @@ pub fn lease_track_local(db_path: str, token: str, fence: LockFence) {
       break
     }
   }
+  ensure_heartbeat_locked(0)
   fence_recompute()
   sync.unlock(g_lease.mu)
 }
@@ -254,6 +260,7 @@ pub fn lease_track_s3(conn: *const S3StateConn, db_path: str) {
   g_lease.s3 = c
   g_lease.s3_db = strings.clone(a, db_path)
   g_lease.s3_active = true
+  ensure_heartbeat_locked(1)
   fence_recompute()
   sync.unlock(g_lease.mu)
   sync.unlock(g_lease.s3_mu)
@@ -298,7 +305,10 @@ pub fn lease_track_pg(conn: *PgRemoteConn, db_path: str, fence: LockFence) bool 
   g_lease.pg = conn
   g_lease.pg_db = strings.clone(g_lease.arena, db_path)
   g_lease.pg_active = r != 0 && r != -2
-  if g_lease.pg_active { atomic.store_u32(&g_pg_on, 1, atomic.SeqCst) }
+  if g_lease.pg_active {
+    atomic.store_u32(&g_pg_on, 1, atomic.SeqCst)
+    ensure_heartbeat_locked(2)
+  }
   g_lease.pg_fence = f
   fence_recompute()
   sync.unlock(g_lease.mu)
@@ -380,6 +390,7 @@ pub fn lease_preflight() {
 
 fn lease_heartbeat(hb: *Heartbeat) {
   arena := mem.arena_alloc(0)
+  mem.arena_lives_for_program(arena)
   defer mem.arena_release(arena)
   interval := g_lease.lease_secs * time.Second / 6
   for true {

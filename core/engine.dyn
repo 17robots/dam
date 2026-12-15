@@ -10,6 +10,7 @@
 
 use "core/bytes"
 use "heap/container/array"
+use "heap/container/map"
 use "core/sort"
 use "heap/mem"
 use "heap/strings"
@@ -214,6 +215,58 @@ fn validate_address_options(arena: *mem.Arena, stack: *const StackSpec, tracked:
   return ""
 }
 
+// O(1) lookup maps for stacks, states, and dependency lists (avoids O(N^2) linear scans).
+fn build_spec_map(arena: *mem.Arena, stack: *const StackSpec) map.Map<str, *const ResourceSpec> {
+  m := map.make_borrowing<str, *const ResourceSpec>(arena)
+  map.reserve(&m, stack.resources.len)
+  for i in 0..stack.resources.len {
+    map.insert(&m, stack.resources[i].address, &stack.resources[i])
+  }
+  return #take(&m)
+}
+
+fn build_state_map(arena: *mem.Arena, states: []const ResourceState) map.Map<str, *const ResourceState> {
+  m := map.make_borrowing<str, *const ResourceState>(arena)
+  map.reserve(&m, states.len)
+  for i in 0..states.len {
+    map.insert(&m, states[i].address, &states[i])
+  }
+  return #take(&m)
+}
+
+fn build_deps_map(arena: *mem.Arena, graph: *const ResourceGraph) map.Map<str, str> {
+  out := map.make_borrowing<str, str>(arena)
+  if graph.edges.len == 0 { return #take(&out) }
+  head := map.make_borrowing<str, usize>(arena)
+  defer map.release(&head)
+  next_e := mem.push_array<isize>(arena, graph.edges.len)
+  for i in 0..graph.edges.len { next_e[i] = -1 }
+  ei := graph.edges.len
+  for ei > 0 {
+    ei -= 1
+    to := graph.edges[ei].to
+    prev := map.get(&head, to) catch {
+      map.insert(&head, to, ei)
+      continue
+    }
+    next_e[ei] = #cast(isize, prev)
+    map.insert(&head, to, ei)
+  }
+  for entry in map.walk(&head) {
+    b := strings.Builder{ arena: arena }
+    cur: isize = #cast(isize, entry.value)
+    first := true
+    for cur >= 0 {
+      if !first { strings.push(&b, "\n") }
+      strings.push(&b, graph.edges[#cast(usize, cur)].from)
+      first = false
+      cur = next_e[#cast(usize, cur)]
+    }
+    map.insert(&out, entry.key, strings.bytes(&b))
+  }
+  return #take(&out)
+}
+
 // Addresses `addr` depends on in `graph`, one per line (the form kept in state).
 fn deps_for_state(arena: *mem.Arena, graph: *const ResourceGraph, addr: str) str {
   b := strings.Builder{ arena: arena }
@@ -256,7 +309,9 @@ fn destroy_layers_for(arena: *mem.Arena, states: []const ResourceState, extra_ed
   out := array.make_borrowing<[]usize>(arena)
   if n == 0 { return out.items }
   exact_arr := array.make_borrowing<KeyIndex>(arena)
+  defer array.release(&exact_arr)
   pattern_arr := array.make_borrowing<KeyIndex>(arena)
+  defer array.release(&pattern_arr)
   for i in 0..n {
     a := states[i].address
     array.push(&exact_arr, KeyIndex{ key: a, idx: i })
@@ -275,7 +330,9 @@ fn destroy_layers_for(arena: *mem.Arena, states: []const ResourceState, extra_ed
 
   // (i, j) pairs, duplicates included: i may be deleted only after j (j depends on i).
   pair_i := array.make_in<usize>(arena)
+  defer array.release(&pair_i)
   pair_j := array.make_in<usize>(arena)
+  defer array.release(&pair_j)
   for j in 0..n {
     deps := states[j].depends_on
     start: usize = 0
@@ -408,10 +465,12 @@ struct OrphanSelection {
 }
 
 fn select_orphans(arena: *mem.Arena, stack: *const StackSpec, tracked: []const ResourceState, ambiguous: bool, opts: *const EngineOptions) OrphanSelection {
+  spec_map := build_spec_map(arena, stack)
+  defer map.release(&spec_map)
   cands := array.make_borrowing<ResourceState>(arena)
   kept: usize = 0
   for st in tracked {
-    if find_resource_spec(stack, st.address) != nil { continue }
+    if map.contains(&spec_map, st.address) { continue }
     if legacy_unclaimed(&st, ambiguous) {
       if opts.targets.len == 0 || targeted(opts.targets, st.address) { kept += 1 }
       continue
@@ -478,6 +537,20 @@ fn drift_counts(drifted: bool, drifted_keys: []const str, ignore_keys: []const s
     if !str_in_slice(ignore_keys, k) { return true }
   }
   return false
+}
+
+fn applied_props_of_cached(arena: *mem.Arena, secrets: *const map.Map<str, str>, prev: *const ResourceState) *const dcf.Value {
+  if prev == nil { return nil }
+  text := prev_full_props_cached(secrets, prev)
+  if text.len == 0 { return nil }
+  return parse_stored_dcf(arena, text)
+}
+
+fn prev_full_props_cached(secrets: *const map.Map<str, str>, prev: *const ResourceState) str {
+  if prev == nil { return "" }
+  full := lookup_internal_secret(secrets, "props", prev.address)
+  if full.len > 0 { return full }
+  return prev.props_dcf
 }
 
 // The props `prev` was last applied with (real secret values), for a provider
@@ -612,6 +685,28 @@ fn save_internal_secret(arena: *mem.Arena, store: *const StateStore, kind: str, 
   return true
 }
 
+fn state_for_delete_cached(arena: *mem.Arena, secrets: *const map.Map<str, str>, st: *const ResourceState) *const ResourceState {
+  if st == nil { return st }
+  full := lookup_internal_secret(secrets, "props", st.address)
+  private := lookup_internal_secret(secrets, "private", st.address)
+  if full.len == 0 && private.len == 0 { return st }
+  cp := mem.push<ResourceState>(arena)
+  cp.* = st.*
+  if full.len > 0 { cp.props_dcf = full }
+  cp.private = private
+  return cp
+}
+
+fn state_with_private_cached(arena: *mem.Arena, secrets: *const map.Map<str, str>, st: *const ResourceState) *const ResourceState {
+  if st == nil { return st }
+  private := lookup_internal_secret(secrets, "private", st.address)
+  if private.len == 0 { return st }
+  cp := mem.push<ResourceState>(arena)
+  cp.* = st.*
+  cp.private = private
+  return cp
+}
+
 // State keeps a redacted props snapshot when secrets were involved; delete calls
 // need the real values (tokens etc.), which live encrypted in the secrets table.
 fn state_for_delete(arena: *mem.Arena, store: *const StateStore, st: *const ResourceState) *const ResourceState {
@@ -645,14 +740,12 @@ fn private_for_commit(arena: *mem.Arena, store: *const StateStore, address: str,
   return ""
 }
 
-fn build_live_outputs_map(arena: *mem.Arena, store: *const StateStore, states: []const ResourceState) array.Array<ResourceOutputsEntry> {
+fn build_live_outputs_map_cached(arena: *mem.Arena, secrets: *const map.Map<str, str>, states: []const ResourceState) array.Array<ResourceOutputsEntry> {
   out := array.make_borrowing<ResourceOutputsEntry>(arena)
   for st in states {
     eph: *const dcf.Value = nil
-    if store != nil {
-      eph_dcf := get_internal_secret(arena, store, "ephemeral", st.address)
-      if eph_dcf.len > 0 { eph = parse_stored_dcf(arena, eph_dcf) }
-    }
+    eph_dcf := lookup_internal_secret(secrets, "ephemeral", st.address)
+    if eph_dcf.len > 0 { eph = parse_stored_dcf(arena, eph_dcf) }
     array.push(&out, ResourceOutputsEntry{
       address: st.address,
       outputs: parse_stored_dcf(arena, st.outputs_dcf),
@@ -660,6 +753,34 @@ fn build_live_outputs_map(arena: *mem.Arena, store: *const StateStore, states: [
     })
   }
   return #take(&out)
+}
+
+fn build_live_outputs_map(arena: *mem.Arena, store: *const StateStore, states: []const ResourceState) array.Array<ResourceOutputsEntry> {
+  secrets := list_internal_secrets(arena, store)
+  defer map.release(&secrets)
+  return build_live_outputs_map_cached(arena, &secrets, states)
+}
+
+fn upsert_live_output_with_ephemeral_indexed(
+  list: *array.Array<ResourceOutputsEntry>,
+  index: *map.Map<str, usize>,
+  address: str,
+  outputs: *const dcf.Value,
+  ephemeral_outputs: *const dcf.Value,
+) {
+  pos := map.get(index, address) catch list.items.len
+  if pos < list.items.len {
+    list.items[pos].outputs = outputs
+    list.items[pos].ephemeral_outputs = ephemeral_outputs
+    return
+  }
+  new_pos := list.items.len
+  array.push(list, ResourceOutputsEntry{
+    address: address,
+    outputs: outputs,
+    ephemeral_outputs: ephemeral_outputs,
+  })
+  map.insert(index, address, new_pos)
 }
 
 fn upsert_live_output_with_ephemeral(

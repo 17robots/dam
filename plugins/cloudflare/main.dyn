@@ -5,7 +5,6 @@
 use "core/bytes"
 use "core/io"
 use "core/parse"
-use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -15,12 +14,11 @@ use "std/net/http/evented"
 use "std/net/socket"
 use "std/process"
 use "std/thread/posix"
-use "std/time"
 use curlcfg "../curlcfg"
 use schemas "../../schemas"
 
 struct CfApp {
-  curl_bin: str,
+  _unused: u8,
 }
 
 const ProviderSchema: []const u8 = schemas.CloudflareProviderSchemaSrc
@@ -60,16 +58,6 @@ fn cf_token(arena: *mem.Arena, props: *const json.Value) str {
   return process.environment(arena, "CLOUDFLARE_API_TOKEN") catch empty
 }
 
-fn inherit_env(arena: *mem.Arena) [][]const u8 {
-  list := array.make_in<[]const u8>(arena)
-  keys: [4]str = ["PATH", "HOME", "USER", "TMPDIR"]
-  for k in keys {
-    val := process.environment(arena, k) catch { continue }
-    array.push(&list, strings.format(arena, "{}={}", k, val))
-  }
-  return list.items
-}
-
 fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
   try http.respond(res, body, http.ResponseOptions{
     status: status,
@@ -83,56 +71,34 @@ fn json_err(arena: *mem.Arena, msg: str) str {
 
 fn cf_api_call(
   arena: *mem.Arena,
-  curl_bin: str,
   method: str,
   url: str,
   token: str,
   body: str,
-) process.Captured!io.IoErr {
-  // The token and body go to curl on stdin, never in its argv.
-  cfg := curlcfg.Config{ b: strings.Builder{ arena: arena } }
-  curlcfg.header(arena, &cfg, strings.format(arena, "Authorization: Bearer {}", token))
-  curlcfg.header(arena, &cfg, "Content-Type: application/json")
-  if body.len > 0 { curlcfg.data(arena, &cfg, body) }
-  args: [4][]const u8 = ["-sS", "-X", method, url]
-  return try curlcfg.capture(
-    arena,
-    curl_bin,
-    args[..],
-    &cfg,
-    inherit_env(arena),
-    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
-  )
+) curlcfg.HttpResp!io.IoErr {
+  hdrs: [2]http.Header = [
+    http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) },
+    http.Header{ name: "Content-Type", value: "application/json" },
+  ]
+  return try curlcfg.request(arena, method, url, hdrs[..], body, curlcfg.default_options())
 }
 
 struct CfResp {
-  // HTTP status, or 0 when no HTTP response arrived (curl failed, timeout).
+  // HTTP status, or 0 when no HTTP response arrived (connection error, timeout).
   status: u16,
   body: str,
 }
 
 // Like `cf_api_call`, also returning the HTTP status so callers can tell a
 // definite 404 from an outage, an auth failure or a rate limit.
-fn cf_api_status(arena: *mem.Arena, curl_bin: str, method: str, url: str, token: str) CfResp {
-  cfg := curlcfg.Config{ b: strings.Builder{ arena: arena } }
-  curlcfg.header(arena, &cfg, strings.format(arena, "Authorization: Bearer {}", token))
-  args: [6][]const u8 = ["-sS", "-X", method, "-w", "\n%{http_code}", url]
-  cap := curlcfg.capture(
-    arena,
-    curl_bin,
-    args[..],
-    &cfg,
-    inherit_env(arena),
-    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
-  ) catch {
+fn cf_api_status(arena: *mem.Arena, method: str, url: str, token: str) CfResp {
+  hdrs: [1]http.Header = [
+    http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) },
+  ]
+  resp := curlcfg.request(arena, method, url, hdrs[..], "", curlcfg.default_options()) catch {
     return CfResp{ status: 0, body: "" }
   }
-  out := cap.output
-  nl := out.len
-  for nl > 0 && out[nl - 1] != '\n' { nl -= 1 }
-  if nl == 0 { return CfResp{ status: 0, body: out } }
-  code := parse.value<u16>(trim_ascii(out[nl..])) catch 0
-  return CfResp{ status: code, body: out[..nl - 1] }
+  return CfResp{ status: resp.status, body: resp.body }
 }
 
 fn cf_read_error(arena: *mem.Arena, what: str, r: *const CfResp) str {
@@ -164,7 +130,7 @@ fn handle_health(res: *http.Response, _req: *const http.Request, _app: *CfApp) !
 // Reports `exists:false` only for a definite HTTP 404 from Cloudflare. Any
 // other failure (network, 401/403, 429, 5xx, unreadable body) is an error, so
 // dam stops instead of creating a duplicate of an object it could not see.
-fn handle_read(res: *http.Response, req: *const http.Request, app: *CfApp) !io.IoErr {
+fn handle_read(res: *http.Response, req: *const http.Request, _app: *CfApp) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
@@ -183,7 +149,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *CfApp) !io.I
       return
     }
     url := strings.format(arena, "{}/accounts/{}/r2/buckets/{}", api_base_of(props), acc, bname)
-    r := cf_api_status(arena, app.curl_bin, "GET", url, token)
+    r := cf_api_status(arena, "GET", url, token)
     if r.status == 404 {
       try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, bname)))
       return
@@ -206,7 +172,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *CfApp) !io.I
     return
   }
   url := strings.format(arena, "{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, pid)
-  r := cf_api_status(arena, app.curl_bin, "GET", url, token)
+  r := cf_api_status(arena, "GET", url, token)
   if r.status == 404 {
     try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
     return
@@ -233,14 +199,14 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *CfApp) !io.I
     res,
     200,
     strings.format(
-    arena,
-    "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"type\":{},\"content\":{}}}}}",
-    json.write_string(arena, pid),
-    json.write_string(arena, pid),
-    json.write_string(arena, r_name),
-    json.write_string(arena, r_type),
-    json.write_string(arena, r_content),
-  ),
+      arena,
+      "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"type\":{},\"content\":{}}}}}",
+      json.write_string(arena, pid),
+      json.write_string(arena, pid),
+      json.write_string(arena, r_name),
+      json.write_string(arena, r_type),
+      json.write_string(arena, r_content),
+    ),
   )
 }
 
@@ -252,7 +218,7 @@ fn handle_update(res: *http.Response, req: *const http.Request, app: *CfApp) !io
   try apply_cf(res, req, app, true)
 }
 
-fn apply_cf(res: *http.Response, req: *const http.Request, app: *CfApp, is_update: bool) !io.IoErr {
+fn apply_cf(res: *http.Response, req: *const http.Request, _app: *CfApp, is_update: bool) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
@@ -275,12 +241,12 @@ fn apply_cf(res: *http.Response, req: *const http.Request, app: *CfApp, is_updat
     }
     url := strings.format(arena, "{}/accounts/{}/r2/buckets", api_base_of(props), acc)
     payload := strings.format(arena, "{{\"name\":{}}}", json.write_string(arena, bname))
-    cap := cf_api_call(arena, app.curl_bin, "POST", url, token, payload) catch {
+    resp := cf_api_call(arena, "POST", url, token, payload) catch {
       try send_json(res, 500, json_err(arena, "failed to create Cloudflare R2 bucket"))
       return
     }
-    if !bytes.contains(cap.output, "\"success\":true") && !bytes.contains(cap.output, "\"success\": true") {
-      try send_json(res, 500, json_err(arena, strings.format(arena, "Cloudflare R2 API error: {}", trim_ascii(cap.output))))
+    if !bytes.contains(resp.body, "\"success\":true") && !bytes.contains(resp.body, "\"success\": true") {
+      try send_json(res, 500, json_err(arena, strings.format(arena, "Cloudflare R2 API error: {}", trim_ascii(resp.body))))
       return
     }
     try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"account_id\":{}}}}}", json.write_string(arena, bname), json.write_string(arena, bname), json.write_string(arena, bname), json.write_string(arena, acc)))
@@ -323,17 +289,17 @@ fn apply_cf(res: *http.Response, req: *const http.Request, app: *CfApp, is_updat
     url = strings.format(arena, "{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, prev_id)
   }
 
-  cap := cf_api_call(arena, app.curl_bin, method, url, token, payload) catch {
+  resp := cf_api_call(arena, method, url, token, payload) catch {
     try send_json(res, 500, json_err(arena, "failed to call Cloudflare API"))
     return
   }
-  resp_json := json.parse(arena, cap.output) catch {
-    try send_json(res, 500, json_err(arena, strings.format(arena, "invalid Cloudflare response: {}", trim_ascii(cap.output))))
+  resp_json := json.parse(arena, resp.body) catch {
+    try send_json(res, 500, json_err(arena, strings.format(arena, "invalid Cloudflare response: {}", trim_ascii(resp.body))))
     return
   }
   ok_v := json.object_get(resp_json, "success")
   if !json.is_bool(ok_v) || !ok_v.boolean {
-    try send_json(res, 500, json_err(arena, strings.format(arena, "Cloudflare API error: {}", trim_ascii(cap.output))))
+    try send_json(res, 500, json_err(arena, strings.format(arena, "Cloudflare API error: {}", trim_ascii(resp.body))))
     return
   }
   result := json.object_get(resp_json, "result")
@@ -342,18 +308,18 @@ fn apply_cf(res: *http.Response, req: *const http.Request, app: *CfApp, is_updat
     res,
     200,
     strings.format(
-    arena,
-    "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"type\":{},\"content\":{}}}}}",
-    json.write_string(arena, rid),
-    json.write_string(arena, rid),
-    json.write_string(arena, name),
-    json.write_string(arena, rtype),
-    json.write_string(arena, content),
-  ),
+      arena,
+      "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"type\":{},\"content\":{}}}}}",
+      json.write_string(arena, rid),
+      json.write_string(arena, rid),
+      json.write_string(arena, name),
+      json.write_string(arena, rtype),
+      json.write_string(arena, content),
+    ),
   )
 }
 
-fn handle_delete(res: *http.Response, req: *const http.Request, app: *CfApp) !io.IoErr {
+fn handle_delete(res: *http.Response, req: *const http.Request, _app: *CfApp) !io.IoErr {
   arena := evented.arena(res)
   parsed := json.parse(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
@@ -383,7 +349,7 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *CfApp) !io
     return
   }
   // Gone already (404) counts as deleted; any other failure must keep the object in state.
-  r := cf_api_status(arena, app.curl_bin, "DELETE", url, token)
+  r := cf_api_status(arena, "DELETE", url, token)
   if r.status != 404 && (r.status < 200 || r.status > 299) {
     detail := "Cloudflare API unreachable"
     if r.status != 0 { detail = strings.format(arena, "Cloudflare API returned HTTP {}: {}", r.status, trim_ascii(r.body)) }
@@ -424,11 +390,8 @@ fn main() i32 {
     i += 1
   }
 
-  empty: []u8
-  found_curl := process.find_executable(arena, "curl") catch empty
-  curl_bin: str = found_curl
-  if curl_bin.len == 0 { curl_bin = "curl" }
-  app := CfApp{ curl_bin: curl_bin }
+  defer curlcfg.close_pools()
+  app := CfApp{}
   spawner := posix.spawner()
   router := http.router(cf_routes[..], &app)
   router.fallback = handle_fallback
@@ -443,10 +406,10 @@ fn main() i32 {
   // receive buffer hands bigger ones to an upload block.
   config.upload_size = 1 * mem.MiB + 64 * mem.KiB
   config.upload_count = 2
-  config.request_arena_size = 16 * mem.MiB
+  config.request_arena_size = 4 * mem.MiB
   config.on_too_large = handle_too_large
 
-  workers: [1]evented.Worker
+  workers: [8]evented.Worker
   srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
   defer mem.arena_release(srv_arena)
 

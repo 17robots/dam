@@ -3,6 +3,7 @@
 use "core/bytes"
 use "core/io"
 use "heap/container/array"
+use "heap/container/map"
 use "heap/mem"
 use "heap/strings"
 use dcf "../deps/dcf"
@@ -31,8 +32,20 @@ pub struct EvalResult {
   value: *const dcf.Value,
   has_unknown: bool,
   has_sensitive: bool,
+  owned: bool,
   ok: bool,
   error: str,
+}
+
+// Returns a mutable *dcf.Value safe to link into a parent list/table without
+// mutating a shared node's `next` or `key`. Freshly owned nodes are reused
+// directly (zero cloning); borrowed nodes shallow-copy only the single header (O(1)).
+pub fn detach_dcf_node(arena: *mem.Arena, v: *const dcf.Value, owned: bool) *dcf.Value {
+  if owned { return #cast(*dcf.Value, v) }
+  cp := mem.push<dcf.Value>(arena)
+  cp.* = v.*
+  cp.next = nil
+  return cp
 }
 
 pub fn make_string_val(arena: *mem.Arena, text: str) *dcf.Value {
@@ -411,7 +424,7 @@ fn collect_attr_refs_walk(arena: *mem.Arena, val: *const dcf.Value, out: *array.
 
 // Walks any DCF value and collects every resource address referenced via `${ref.<addr>.<attr>}`.
 pub fn extract_resource_refs(arena: *mem.Arena, val: *const dcf.Value) []str {
-  refs := array.make_in<str>(arena)
+  refs := array.make_borrowing<str>(arena)
   collect_refs_walk(arena, val, false, &refs)
   return refs.items
 }
@@ -419,14 +432,14 @@ pub fn extract_resource_refs(arena: *mem.Arena, val: *const dcf.Value) []str {
 // The data sources `val` references (`${data.<name>.<attr>}`), each as
 // `data.<name>`, deduplicated.
 pub fn extract_data_refs(arena: *mem.Arena, val: *const dcf.Value) []str {
-  refs := array.make_in<str>(arena)
+  refs := array.make_borrowing<str>(arena)
   if val != nil { collect_refs_walk(arena, val, true, &refs) }
   return refs.items
 }
 
 // `extract_data_refs` of a single string.
 pub fn extract_data_refs_text(arena: *mem.Arena, text: str) []str {
-  refs := array.make_in<str>(arena)
+  refs := array.make_borrowing<str>(arena)
   scan_string_refs(text, true, &refs)
   return refs.items
 }
@@ -545,9 +558,33 @@ pub fn find_dot(text: []const u8) usize {
   return text.len
 }
 
+struct EvalIndex {
+  inputs_map: *const map.Map<str, *const InputValue>,
+  outputs_map: *const map.Map<str, *const ResourceOutputsEntry>,
+}
+
 fn lookup_input(inputs: []const InputValue, name: str) *const InputValue {
   for i in 0..inputs.len {
     if bytes.equal(inputs[i].name, name) { return &inputs[i] }
+  }
+  return nil
+}
+
+fn lookup_input_indexed(inputs: []const InputValue, idx: *const EvalIndex, name: str) *const InputValue {
+  if idx != nil && idx.inputs_map != nil {
+    no_in: *const InputValue = nil
+    return map.get(idx.inputs_map, name) catch no_in
+  }
+  return lookup_input(inputs, name)
+}
+
+fn lookup_output_entry(outputs: []const ResourceOutputsEntry, idx: *const EvalIndex, res_addr: str) *const ResourceOutputsEntry {
+  if idx != nil && idx.outputs_map != nil {
+    no_e: *const ResourceOutputsEntry = nil
+    return map.get(idx.outputs_map, res_addr) catch no_e
+  }
+  for i in 0..outputs.len {
+    if bytes.equal(outputs[i].address, res_addr) { return &outputs[i] }
   }
   return nil
 }
@@ -568,6 +605,33 @@ fn lookup_resource_known(outputs: []const ResourceOutputsEntry, res_addr: str) b
     if bytes.equal(entry.address, res_addr) && entry.outputs != nil { return true }
   }
   return false
+}
+
+// Fast check whether a DCF tree contains any `${...}` token or cloud-config table
+// that requires evaluation; unchanged subtrees return directly with zero allocations.
+fn dcf_needs_eval(val: *const dcf.Value) bool {
+  if val == nil { return false }
+  case dcf.kind(val) {
+    .String => return bytes.contains(val.text, "${")
+    .List => {
+      it := val.first
+      for it != nil {
+        if dcf_needs_eval(it) { return true }
+        it = it.next
+      }
+      return false
+    }
+    .Table => {
+      if is_cloud_config_table(val) { return true }
+      ch := val.first
+      for ch != nil {
+        if dcf_needs_eval(ch) { return true }
+        ch = ch.next
+      }
+      return false
+    }
+    _ => return false
+  }
 }
 
 // Evaluates `${input.*}`, `${ref.<res>.<attr>}`, and `${secret.*}` across a DCF tree.
@@ -612,47 +676,80 @@ pub fn eval_value_mode(
   mask_sensitive: bool,
   secrets: u8,
 ) EvalResult {
+  if !dcf_needs_eval(val) { return EvalResult{ value: val, ok: true } }
+  in_map := map.make_borrowing<str, *const InputValue>(arena)
+  defer map.release(&in_map)
+  out_map := map.make_borrowing<str, *const ResourceOutputsEntry>(arena)
+  defer map.release(&out_map)
+  idx := EvalIndex{}
+  if inputs.len >= 8 {
+    map.reserve(&in_map, inputs.len)
+    for i in 0..inputs.len { map.insert(&in_map, inputs[i].name, &inputs[i]) }
+    idx.inputs_map = &in_map
+  }
+  if live_outputs.len >= 8 {
+    map.reserve(&out_map, live_outputs.len)
+    for i in 0..live_outputs.len { map.insert(&out_map, live_outputs[i].address, &live_outputs[i]) }
+    idx.outputs_map = &out_map
+  }
+  return eval_value_mode_inner(arena, val, inputs, live_outputs, &idx, store, allow_unknown, mask_sensitive, secrets)
+}
+
+fn eval_value_mode_inner(
+  arena: *mem.Arena,
+  val: *const dcf.Value,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  idx: *const EvalIndex,
+  store: *const StateStore,
+  allow_unknown: bool,
+  mask_sensitive: bool,
+  secrets: u8,
+) EvalResult {
   case dcf.kind(val) {
     .String => {
-      return eval_string(arena, val.text, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+      if !bytes.contains(val.text, "${") { return EvalResult{ value: val, ok: true } }
+      return eval_string(arena, val.text, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
     }
     .List => {
+      if !dcf_needs_eval(val) { return EvalResult{ value: val, ok: true } }
       list := make_list_val(arena)
       has_unk := false
       has_sens := false
       item := val.first
-      idx: usize = 0
+      i_idx: usize = 0
       for item != nil {
-        sub := eval_member(arena, item, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+        sub := eval_member(arena, item, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
         if !sub.ok {
-          if is_cloud_config_table(item) { sub.error = strings.format(arena, "[{}]: {}", idx, sub.error) }
+          if is_cloud_config_table(item) { sub.error = strings.format(arena, "[{}]: {}", i_idx, sub.error) }
           return sub
         }
-        idx += 1
+        i_idx += 1
         if sub.has_unknown { has_unk = true }
         if sub.has_sensitive { has_sens = true }
-        list_add(list, clone_dcf_node(arena, sub.value))
+        list_add(list, detach_dcf_node(arena, sub.value, sub.owned))
         item = item.next
       }
-      return EvalResult{ value: list, has_unknown: has_unk, has_sensitive: has_sens, ok: true }
+      return EvalResult{ value: list, has_unknown: has_unk, has_sensitive: has_sens, owned: true, ok: true }
     }
     .Table => {
+      if !dcf_needs_eval(val) { return EvalResult{ value: val, ok: true } }
       tbl := make_table_val(arena)
       has_unk := false
       has_sens := false
       child := val.first
       for child != nil {
-        sub := eval_member(arena, child, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+        sub := eval_member(arena, child, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
         if !sub.ok {
           if is_cloud_config_table(child) { sub.error = strings.format(arena, "{}: {}", child.key, sub.error) }
           return sub
         }
         if sub.has_unknown { has_unk = true }
         if sub.has_sensitive { has_sens = true }
-        table_add(tbl, child.key, clone_dcf_node(arena, sub.value))
+        table_add(tbl, child.key, detach_dcf_node(arena, sub.value, sub.owned))
         child = child.next
       }
-      return EvalResult{ value: tbl, has_unknown: has_unk, has_sensitive: has_sens, ok: true }
+      return EvalResult{ value: tbl, has_unknown: has_unk, has_sensitive: has_sens, owned: true, ok: true }
     }
     _ => {
       return EvalResult{ value: val, ok: true }
@@ -668,15 +765,18 @@ fn eval_member(
   val: *const dcf.Value,
   inputs: []const InputValue,
   live_outputs: []const ResourceOutputsEntry,
+  idx: *const EvalIndex,
   store: *const StateStore,
   allow_unknown: bool,
   mask_sensitive: bool,
   secrets: u8,
 ) EvalResult {
   if is_cloud_config_table(val) {
-    return eval_cloud_config(arena, val, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    r := eval_cloud_config(arena, val, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    r.owned = true
+    return r
   }
-  return eval_value_mode(arena, val, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+  return eval_value_mode_inner(arena, val, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
 }
 
 fn is_all_digits(s: []const u8) bool {
@@ -695,8 +795,10 @@ fn eval_splat_ref(
   allow_unknown: bool,
 ) EvalResult {
   prefix := strings.format(arena, "{}[", base)
-  keys := array.make_in<str>(arena)
+  keys := array.make_borrowing<str>(arena)
+  defer array.release(&keys)
   vals := array.make_borrowing<*const dcf.Value>(arena)
+  defer array.release(&vals)
   all_numeric := true
   matched_any := false
   for entry in live_outputs {
@@ -725,15 +827,15 @@ fn eval_splat_ref(
   if all_numeric {
     list := make_list_val(arena)
     for v in vals.items {
-      list_add(list, clone_dcf_node(arena, v))
+      list_add(list, detach_dcf_node(arena, v, false))
     }
-    return EvalResult{ value: list, ok: true }
+    return EvalResult{ value: list, owned: true, ok: true }
   }
   tbl := make_table_val(arena)
   for i in 0..keys.items.len {
-    table_add(tbl, keys.items[i], clone_dcf_node(arena, vals.items[i]))
+    table_add(tbl, keys.items[i], detach_dcf_node(arena, vals.items[i], false))
   }
-  return EvalResult{ value: tbl, ok: true }
+  return EvalResult{ value: tbl, owned: true, ok: true }
 }
 
 fn eval_single_token(
@@ -741,6 +843,7 @@ fn eval_single_token(
   expr: str,
   inputs: []const InputValue,
   live_outputs: []const ResourceOutputsEntry,
+  idx: *const EvalIndex,
   store: *const StateStore,
   allow_unknown: bool,
   mask_sensitive: bool,
@@ -749,7 +852,7 @@ fn eval_single_token(
   // A conditional (cond.dyn) that expansion could not decide: its condition
   // is decided now, or the value is unknown.
   if is_conditional(expr) {
-    return eval_conditional(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    return eval_conditional(arena, expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
   }
   // Expansion resolves each `??` chain once it knows what is switched off
   // (resolve_defaults). A chain still here belongs to a stack evaluated as
@@ -761,45 +864,45 @@ fn eval_single_token(
     }
     pos: usize = 0
     first := next_default_operand(expr, &pos)
-    return eval_single_token(arena, first, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    return eval_single_token(arena, first, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
   }
   // A literal operand: a quoted string (plain text), a number, true/false, or
   // a list literal of operands.
   lk := operand_kind(expr)
   if lk == FallbackString {
-    return EvalResult{ value: make_string_val(arena, expr[1..expr.len - 1]), ok: true }
+    return EvalResult{ value: make_string_val(arena, expr[1..expr.len - 1]), owned: true, ok: true }
   }
   if lk == FallbackNumber || lk == FallbackBool {
-    return EvalResult{ value: literal_node(arena, expr), ok: true }
+    return EvalResult{ value: literal_node(arena, expr), owned: true, ok: true }
   }
   if lk == FallbackList {
-    return eval_list_literal(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    return eval_list_literal(arena, expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
   }
   // A nested token in a reference (`ref.conn[${input.which}].token`): its
   // value becomes part of the address. Expansion has already replaced
   // `${each.*}` and known `${input.*}` there; this covers outputs.
   if bytes.contains(expr, "${") && (bytes.starts_with(expr, "ref.") || bytes.starts_with(expr, "data.")) {
-    inner := eval_string(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    inner := eval_string(arena, expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
     if !inner.ok { return inner }
     if inner.has_sensitive {
       return EvalResult{ ok: false, error: strings.format(arena, "reference '${{{}}}' uses a sensitive value as its index", expr) }
     }
     if inner.has_unknown {
       if allow_unknown {
-        return EvalResult{ value: make_string_val(arena, "<known after apply>"), has_unknown: true, ok: true }
+        return EvalResult{ value: make_string_val(arena, "<known after apply>"), has_unknown: true, owned: true, ok: true }
       }
       return EvalResult{ ok: false, error: strings.format(arena, "reference '${{{}}}' has an index that is not known yet", expr) }
     }
-    return eval_single_token(arena, value_to_interp_text(arena, inner.value), inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    return eval_single_token(arena, value_to_interp_text(arena, inner.value), inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
   }
   if bytes.starts_with(expr, "input.") {
     name := expr[6..]
-    inp := lookup_input(inputs, name)
+    inp := lookup_input_indexed(inputs, idx, name)
     if inp == nil {
       // `${input.tags.team}`: a key of a map input.
       dot := find_dot(name)
       if dot > 0 && dot < name.len {
-        base := lookup_input(inputs, name[..dot])
+        base := lookup_input_indexed(inputs, idx, name[..dot])
         if base != nil && dcf.kind(base.value) == .Table {
           cur: *const dcf.Value = base.value
           path := name[dot + 1..]
@@ -813,7 +916,7 @@ fn eval_single_token(
             path = path[d2 + 1..]
           }
           if base.sensitive && mask_sensitive {
-            return EvalResult{ value: make_string_val(arena, "<sensitive>"), has_sensitive: true, ok: true }
+            return EvalResult{ value: make_string_val(arena, "<sensitive>"), has_sensitive: true, owned: true, ok: true }
           }
           return EvalResult{ value: cur, has_sensitive: base.sensitive, ok: true }
         }
@@ -822,7 +925,7 @@ fn eval_single_token(
       return EvalResult{ ok: false, error: strings.format(arena, "unknown input '{}'", name) }
     }
     if inp.sensitive && mask_sensitive {
-      return EvalResult{ value: make_string_val(arena, "<sensitive>"), has_sensitive: true, ok: true }
+      return EvalResult{ value: make_string_val(arena, "<sensitive>"), has_sensitive: true, owned: true, ok: true }
     }
     return EvalResult{ value: inp.value, has_sensitive: inp.sensitive, ok: true }
   }
@@ -830,30 +933,30 @@ fn eval_single_token(
   if bytes.starts_with(expr, "secret.") {
     name := expr[7..]
     if secrets == SecretsByReference {
-      return EvalResult{ value: make_string_val(arena, strings.format(arena, "${{secret.{}}}", name)), ok: true }
+      return EvalResult{ value: make_string_val(arena, strings.format(arena, "${{secret.{}}}", name)), owned: true, ok: true }
     }
     if secrets == SecretsUnknown {
-      return EvalResult{ value: make_string_val(arena, strings.format(arena, "{}secret.{}>", UnknownMarker, name)), has_unknown: true, has_sensitive: true, ok: true }
+      return EvalResult{ value: make_string_val(arena, strings.format(arena, "{}secret.{}>", UnknownMarker, name)), has_unknown: true, has_sensitive: true, owned: true, ok: true }
     }
     if mask_sensitive {
-      return EvalResult{ value: make_string_val(arena, "<sensitive>"), has_sensitive: true, ok: true }
+      return EvalResult{ value: make_string_val(arena, "<sensitive>"), has_sensitive: true, owned: true, ok: true }
     }
     if store != nil && store.open {
       plain := get_secret(arena, store, name) catch ""
       if plain.len > 0 {
-        return EvalResult{ value: make_string_val(arena, plain), has_sensitive: true, ok: true }
+        return EvalResult{ value: make_string_val(arena, plain), has_sensitive: true, owned: true, ok: true }
       }
     }
     fallback := dial_resolve_secret_fallback(arena, name) catch {
       if secrets == SecretsOrUnknown {
-        return EvalResult{ value: make_string_val(arena, strings.format(arena, "{}secret.{}>", UnknownMarker, name)), has_unknown: true, has_sensitive: true, ok: true }
+        return EvalResult{ value: make_string_val(arena, strings.format(arena, "{}secret.{}>", UnknownMarker, name)), has_unknown: true, has_sensitive: true, owned: true, ok: true }
       }
       return EvalResult{
         ok: false,
         error: strings.format(arena, "secret '{}' not found (set via `dam secret set/import`, `--secrets-file`, or `DIAL_ADDR`+`DIAL_TOKEN`)", name),
       }
     }
-    return EvalResult{ value: make_string_val(arena, fallback), has_sensitive: true, ok: true }
+    return EvalResult{ value: make_string_val(arena, fallback), has_sensitive: true, owned: true, ok: true }
   }
 
   if bytes.starts_with(expr, "data.") {
@@ -864,15 +967,17 @@ fn eval_single_token(
     }
     ds_key := strings.format(arena, "data.{}", rest[..dot])
     attr := rest[dot + 1..]
-    found := lookup_output_attr(live_outputs, ds_key, attr)
-    if found != nil { return EvalResult{ value: found, ok: true } }
-    // A sensitive attribute the provider answered as an ephemeral output.
-    for e in live_outputs {
-      if bytes.equal(e.address, ds_key) && e.ephemeral_outputs != nil {
-        ef := dcf.get(e.ephemeral_outputs, attr)
+    entry := lookup_output_entry(live_outputs, idx, ds_key)
+    if entry != nil {
+      if entry.outputs != nil {
+        v := dcf.get(entry.outputs, attr)
+        if !dcf.is_missing(v) { return EvalResult{ value: v, ok: true } }
+      }
+      if entry.ephemeral_outputs != nil {
+        ef := dcf.get(entry.ephemeral_outputs, attr)
         if !dcf.is_missing(ef) {
           if mask_sensitive {
-            return EvalResult{ value: make_string_val(arena, "<ephemeral>"), has_sensitive: true, ok: true }
+            return EvalResult{ value: make_string_val(arena, "<ephemeral>"), has_sensitive: true, owned: true, ok: true }
           }
           return EvalResult{ value: ef, has_sensitive: true, ok: true }
         }
@@ -880,11 +985,11 @@ fn eval_single_token(
     }
     if allow_unknown {
       if secrets != SecretsRequired {
-        return EvalResult{ value: make_string_val(arena, strings.format(arena, "<known after data read: {}>", expr)), has_unknown: true, ok: true }
+        return EvalResult{ value: make_string_val(arena, strings.format(arena, "<known after data read: {}>", expr)), has_unknown: true, owned: true, ok: true }
       }
-      return EvalResult{ value: make_string_val(arena, "<known after data read>"), has_unknown: true, ok: true }
+      return EvalResult{ value: make_string_val(arena, "<known after data read>"), has_unknown: true, owned: true, ok: true }
     }
-    if !lookup_resource_known(live_outputs, ds_key) {
+    if entry == nil || entry.outputs == nil {
       return EvalResult{ ok: false, error: strings.format(arena, "data source '{}' has not been read", rest[..dot]) }
     }
     return EvalResult{ ok: false, error: strings.format(arena, "data source '{}' has no attribute '{}'", rest[..dot], attr) }
@@ -902,17 +1007,21 @@ fn eval_single_token(
       sp := eval_splat_ref(arena, res_addr[..res_addr.len - 3], attr, live_outputs, allow_unknown)
       if sp.has_unknown && secrets != SecretsRequired {
         sp.value = make_string_val(arena, strings.format(arena, "<known after apply: {}>", expr))
+        sp.owned = true
       }
       return sp
     }
-    found := lookup_output_attr(live_outputs, res_addr, attr)
-    if found != nil { return EvalResult{ value: found, ok: true } }
-    for e in live_outputs {
-      if bytes.equal(e.address, res_addr) && e.ephemeral_outputs != nil {
-        ef := dcf.get(e.ephemeral_outputs, attr)
+    entry := lookup_output_entry(live_outputs, idx, res_addr)
+    if entry != nil {
+      if entry.outputs != nil {
+        v := dcf.get(entry.outputs, attr)
+        if !dcf.is_missing(v) { return EvalResult{ value: v, ok: true } }
+      }
+      if entry.ephemeral_outputs != nil {
+        ef := dcf.get(entry.ephemeral_outputs, attr)
         if !dcf.is_missing(ef) {
           if mask_sensitive {
-            return EvalResult{ value: make_string_val(arena, "<ephemeral>"), has_sensitive: true, ok: true }
+            return EvalResult{ value: make_string_val(arena, "<ephemeral>"), has_sensitive: true, owned: true, ok: true }
           }
           return EvalResult{ value: ef, has_sensitive: true, ok: true }
         }
@@ -920,11 +1029,11 @@ fn eval_single_token(
     }
     if allow_unknown {
       if secrets != SecretsRequired {
-        return EvalResult{ value: make_string_val(arena, strings.format(arena, "<known after apply: {}>", expr)), has_unknown: true, ok: true }
+        return EvalResult{ value: make_string_val(arena, strings.format(arena, "<known after apply: {}>", expr)), has_unknown: true, owned: true, ok: true }
       }
-      return EvalResult{ value: make_string_val(arena, "<known after apply>"), has_unknown: true, ok: true }
+      return EvalResult{ value: make_string_val(arena, "<known after apply>"), has_unknown: true, owned: true, ok: true }
     }
-    if !lookup_resource_known(live_outputs, res_addr) {
+    if entry == nil || entry.outputs == nil {
       return EvalResult{ ok: false, error: strings.format(arena, "referenced resource '{}' has no outputs yet", res_addr) }
     }
     return EvalResult{ ok: false, error: strings.format(arena, "resource '{}' has no output attribute '{}'", res_addr, attr) }
@@ -945,6 +1054,7 @@ fn eval_list_literal(
   expr: str,
   inputs: []const InputValue,
   live_outputs: []const ResourceOutputsEntry,
+  idx: *const EvalIndex,
   store: *const StateStore,
   allow_unknown: bool,
   mask_sensitive: bool,
@@ -961,13 +1071,13 @@ fn eval_list_literal(
       return EvalResult{ ok: false, error: strings.format(arena, "invalid list '${{{}}}': unexpected '{}'", expr, bad) }
     }
     if item.len == 0 { break }
-    sub := eval_single_token(arena, item, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    sub := eval_single_token(arena, item, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
     if !sub.ok { return sub }
     if sub.has_unknown { has_unk = true }
     if sub.has_sensitive { has_sens = true }
-    list_add(list, clone_dcf_node(arena, sub.value))
+    list_add(list, detach_dcf_node(arena, sub.value, sub.owned))
   }
-  return EvalResult{ value: list, has_unknown: has_unk, has_sensitive: has_sens, ok: true }
+  return EvalResult{ value: list, has_unknown: has_unk, has_sensitive: has_sens, owned: true, ok: true }
 }
 
 // `${COND ? THEN : ELSE}`: the condition (as written, a `??` chain's first
@@ -978,6 +1088,7 @@ fn eval_conditional(
   expr: str,
   inputs: []const InputValue,
   live_outputs: []const ResourceOutputsEntry,
+  idx: *const EvalIndex,
   store: *const StateStore,
   allow_unknown: bool,
   mask_sensitive: bool,
@@ -988,10 +1099,10 @@ fn eval_conditional(
   parts := split_conditional(expr)
   cpos: usize = 0
   cop := next_default_operand(parts.cond, &cpos)
-  cv := eval_single_token(arena, cop, inputs, live_outputs, store, allow_unknown, false, secrets)
+  cv := eval_single_token(arena, cop, inputs, live_outputs, idx, store, allow_unknown, false, secrets)
   if !cv.ok { return cv }
   if cv.has_unknown {
-    return EvalResult{ value: cv.value, has_unknown: true, has_sensitive: cv.has_sensitive, ok: true }
+    return EvalResult{ value: cv.value, has_unknown: true, has_sensitive: cv.has_sensitive, owned: cv.owned, ok: true }
   }
   b := false
   if !cond_bool(cv.value, &b) {
@@ -1001,11 +1112,14 @@ fn eval_conditional(
   if b { branch = parts.then_part }
   bpos: usize = 0
   bop := next_default_operand(branch, &bpos)
-  r := eval_single_token(arena, bop, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+  r := eval_single_token(arena, bop, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
   if !r.ok { return r }
   if cv.has_sensitive {
     r.has_sensitive = true
-    if mask_sensitive { r.value = make_string_val(arena, "<sensitive>") }
+    if mask_sensitive {
+      r.value = make_string_val(arena, "<sensitive>")
+      r.owned = true
+    }
   }
   return r
 }
@@ -1015,53 +1129,62 @@ fn eval_string(
   text: []const u8,
   inputs: []const InputValue,
   live_outputs: []const ResourceOutputsEntry,
+  idx: *const EvalIndex,
   store: *const StateStore,
   allow_unknown: bool,
   mask_sensitive: bool,
   secrets: u8,
 ) EvalResult {
+  if !bytes.contains(text, "${") {
+    return EvalResult{ value: make_string_val(arena, text), owned: true, ok: true }
+  }
   // Fast path: whole string is a single `${...}` token -> preserve exact typed DCF Value (int, size, duration, bool, etc.)!
   if text.len >= 4 && text[0] == '$' && text[1] == '{' && text[text.len - 1] == '}' {
     close := find_close_brace(text, 2)
     if close == text.len - 1 {
       expr := trim_ascii(text[2..close])
-      return eval_single_token(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+      return eval_single_token(arena, expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
     }
   }
 
-  // General string interpolation
+  // General string interpolation (copies literal spans in bulk).
   out := strings.Builder{ arena: arena }
   has_unk := false
   has_sens := false
+  seg_start: usize = 0
   i: usize = 0
   for i < text.len {
     if is_escaped_token(text, i) {
+      if i > seg_start { strings.push(&out, text[seg_start..i]) }
       // `$${...}` renders as a literal `${...}`.
       strings.push(&out, "${")
       i += 3
+      seg_start = i
       continue
     }
     if i + 2 < text.len && text[i] == '$' && text[i + 1] == '{' {
       close := find_close_brace(text, i + 2)
       if close < text.len {
+        if i > seg_start { strings.push(&out, text[seg_start..i]) }
         expr := trim_ascii(text[i + 2..close])
-        tok := eval_single_token(arena, expr, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+        tok := eval_single_token(arena, expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
         if !tok.ok { return tok }
         if tok.has_unknown { has_unk = true }
         if tok.has_sensitive { has_sens = true }
         strings.push(&out, value_to_interp_text(arena, tok.value))
         i = close + 1
+        seg_start = i
         continue
       }
     }
-    single: [1]u8 = [text[i]]
-    strings.push(&out, single[..])
     i += 1
   }
+  if seg_start < text.len { strings.push(&out, text[seg_start..]) }
   return EvalResult{
     value: make_string_val(arena, strings.bytes(&out)),
     has_unknown: has_unk,
     has_sensitive: has_sens,
+    owned: true,
     ok: true,
   }
 }

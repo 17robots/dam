@@ -1,0 +1,389 @@
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use atomic "core/sync/atomic"
+use "heap/mem"
+use "heap/strings"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use "std/sync"
+use "std/testing"
+use "std/thread"
+use "std/thread/posix"
+use "std/time"
+
+fn test_curlcfg_quote_and_builders() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  testing.expect(bytes.equal(quote(arena, "abc"), "\"abc\""), "plain string")
+  testing.expect(bytes.equal(quote(arena, "a\"b\\c\nd\re\tf"), "\"a\\\"b\\\\c\\nd\\re\\tf\""), "escaped chars")
+
+  cfg := Config{ b: strings.Builder{ arena: arena } }
+  header(arena, &cfg, "Authorization: Bearer tok")
+  data(arena, &cfg, "{\"k\":\"v\"}")
+  got := text(&cfg)
+  testing.expect(bytes.contains(got, "header = \"Authorization: Bearer tok\"\n"), "header line")
+  testing.expect(bytes.contains(got, "data-raw = \"{\\\"k\\\":\\\"v\\\"}\"\n"), "data-raw line")
+}
+
+fn test_request_host() {
+  testing.expect(bytes.equal(request_host("https://ec2.us-east-1.amazonaws.com/"), "ec2.us-east-1.amazonaws.com"), "https default port")
+  testing.expect(bytes.equal(request_host("http://127.0.0.1:18080/v2/droplets?page=1"), "127.0.0.1"), "http custom port strips port to match client_fetch Host")
+  testing.expect(bytes.equal(request_host("https://nyc3.digitaloceanspaces.com"), "nyc3.digitaloceanspaces.com"), "bare host")
+}
+
+// ---- Local loopback HTTP/1.1 keep-alive test server ----
+
+struct LoopbackServer {
+  listener: net.Listener,
+  port: u16,
+  stop: atomic.AtomicU32,
+  accepts: atomic.AtomicU64,
+  requests: atomic.AtomicU64,
+}
+
+struct ConnArg {
+  srv: *LoopbackServer,
+  conn: net.Connection,
+}
+
+fn find_header_end(buf: []const u8) usize {
+  if buf.len < 4 { return 0 }
+  for i in 0..buf.len - 3 {
+    if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+      return i + 4
+    }
+  }
+  return 0
+}
+
+fn parse_header_val(head: []const u8, name: str) str {
+  at: usize = 0
+  for at < head.len {
+    end := at
+    for end < head.len && head[end] != '\n' { end += 1 }
+    line := head[at..end]
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    if line.len > name.len && line[name.len] == ':' && bytes.equal_ascii_fold(line[..name.len], name) {
+      val := line[name.len + 1..]
+      s: usize = 0
+      for s < val.len && (val[s] == ' ' || val[s] == '\t') { s += 1 }
+      return val[s..]
+    }
+    at = end + 1
+  }
+  return ""
+}
+
+fn serve_conn(arg: *ConnArg) {
+  srv := arg.srv
+  conn := arg.conn
+  defer net.connection_close(&conn)
+  _ = socket.receive_timeout(conn.descriptor, 5 * time.Second) catch {}
+  _ = socket.send_timeout(conn.descriptor, 5 * time.Second) catch {}
+
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  buf := mem.push_bytes(arena, 64 * mem.KiB)
+  used: usize = 0
+
+  for atomic.load_u32(&srv.stop, atomic.SeqCst) == 0 {
+    // Read until full HTTP header arrives.
+    hend := find_header_end(buf[..used])
+    for hend == 0 {
+      if used >= buf.len { return }
+      n := net.connection_read(&conn, buf[used..]) catch { return }
+      if n == 0 { return }
+      used += n
+      hend = find_header_end(buf[..used])
+    }
+    head := buf[..hend]
+    cl_str := parse_header_val(head, "Content-Length")
+    cl: usize = 0
+    if cl_str.len > 0 {
+      cl = parse.value<usize>(cl_str) catch 0
+    }
+    total := hend + cl
+    if total > buf.len { return }
+    for used < total {
+      n := net.connection_read(&conn, buf[used..]) catch { return }
+      if n == 0 { return }
+      used += n
+    }
+
+    _ = atomic.fetch_add_u64(&srv.requests, 1, atomic.SeqCst)
+    req_arena := mem.arena_alloc(0)
+    // Parse request line: METHOD TARGET HTTP/1.1
+    sp1 := bytes.find_byte(head, ' ') catch 0
+    method := head[..sp1]
+    rest := head[sp1 + 1..]
+    sp2 := bytes.find_byte(rest, ' ') catch 0
+    target := rest[..sp2]
+    auth := parse_header_val(head, "Authorization")
+    body := buf[hend..total]
+
+    resp: str = ""
+    if bytes.equal(target, "/status429") {
+      resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: 9\r\n\r\nslow down"
+    } else if bytes.equal(target, "/redir") {
+      resp = "HTTP/1.1 302 Found\r\nLocation: /echo\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"
+    } else if bytes.equal(target, "/head") {
+      resp = "HTTP/1.1 200 OK\r\nX-Head-Ok: yes\r\nConnection: keep-alive\r\nContent-Length: 12\r\n\r\n"
+    } else if bytes.equal(target, "/notfound") {
+      resp = "HTTP/1.1 404 Not Found\r\nConnection: keep-alive\r\nContent-Length: 7\r\n\r\nmissing"
+    } else {
+      rbody := strings.format(req_arena, "{}|{}|{}", method, auth, body)
+      resp = strings.format(req_arena, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Server-Tag: pooled\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}", rbody.len, rbody)
+    }
+
+    net.connection_write(&conn, resp) catch {
+      mem.arena_release(req_arena)
+      return
+    }
+    mem.arena_release(req_arena)
+
+    // Shift any pipelined bytes (normally 0) to start of buffer.
+    rem := used - total
+    for i in 0..rem {
+      buf[i] = buf[total + i]
+    }
+    used = rem
+  }
+}
+
+fn accept_loop(srv: *LoopbackServer) {
+  t_arena := mem.arena_alloc(0)
+  defer mem.arena_release(t_arena)
+  threads: [64]*posix.Thread
+  args: [64]ConnArg
+  n_threads: usize = 0
+
+  for atomic.load_u32(&srv.stop, atomic.SeqCst) == 0 {
+    conn := net.listener_accept(&srv.listener) catch { break }
+    if atomic.load_u32(&srv.stop, atomic.SeqCst) != 0 {
+      net.connection_close(&conn)
+      break
+    }
+    _ = atomic.fetch_add_u64(&srv.accepts, 1, atomic.SeqCst)
+    if n_threads < 64 {
+      args[n_threads] = ConnArg{ srv: srv, conn: conn }
+      no_t: *posix.Thread = nil
+      th := posix.spawn<ConnArg>(t_arena, serve_conn, &args[n_threads], thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+      if th != nil {
+        threads[n_threads] = th
+        n_threads += 1
+      } else {
+        net.connection_close(&conn)
+      }
+    } else {
+      net.connection_close(&conn)
+    }
+  }
+  for i in 0..n_threads {
+    posix.join(threads[i]) catch {}
+  }
+}
+
+fn start_loopback(arena: *mem.Arena) *LoopbackServer {
+  srv := mem.push<LoopbackServer>(arena)
+  addr := socket.ipv4(127, 0, 0, 1, 0)
+  l := net.listen_tcp_ipv4(&addr, 32) catch {
+    testing.expect(false, "listen_tcp_ipv4")
+    return srv
+  }
+  local := socket.Address{}
+  socket.local_address(l.descriptor, &local) catch {
+    testing.expect(false, "local_address")
+  }
+  srv.listener = l
+  srv.port = (#cast(u16, local.bytes[2]) << 8) | #cast(u16, local.bytes[3])
+  return srv
+}
+
+fn stop_loopback(srv: *LoopbackServer, accept_th: *posix.Thread) {
+  close_pools()
+  atomic.store_u32(&srv.stop, 1, atomic.SeqCst)
+  // Wake up accept() on the loopback listener.
+  wake_addr := socket.ipv4(127, 0, 0, 1, srv.port)
+  c := net.connect_tcp_ipv4(&wake_addr) catch {
+    net.listener_close(&srv.listener)
+    posix.join(accept_th) catch {}
+    return
+  }
+  net.connection_close(&c)
+  posix.join(accept_th) catch {}
+  net.listener_close(&srv.listener)
+}
+
+fn test_native_http_keepalive_and_features() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  close_pools()
+
+  srv := start_loopback(arena)
+  no_t: *posix.Thread = nil
+  accept_th := posix.spawn<LoopbackServer>(arena, accept_loop, srv, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  testing.expect(accept_th != nil, "spawn accept loop")
+  defer stop_loopback(srv, accept_th)
+
+  base := strings.format(arena, "http://127.0.0.1:{}", srv.port)
+  opts := default_options()
+  opts.timeout_secs = 5
+
+  // 10 sequential requests should reuse a single keep-alive TCP connection!
+  hdrs: [1]http.Header = [http.Header{ name: "Authorization", value: "Bearer secret-tok" }]
+  for i in 0..10 {
+    req_arena := mem.arena_alloc(0)
+    body := strings.format(req_arena, "payload-{}", i)
+    r := request(req_arena, "POST", strings.format(req_arena, "{}/echo", base), hdrs[..], body, opts) catch {
+      testing.expect(false, "POST /echo failed")
+      mem.arena_release(req_arena)
+      return
+    }
+    testing.expect(r.ok && r.status == 200, "200 OK")
+    want := strings.format(req_arena, "POST|Bearer secret-tok|payload-{}", i)
+    testing.expect(bytes.equal(r.body, want), r.body)
+    testing.expect(bytes.equal(resp_header(&r, "x-server-tag"), "pooled"), "case-insensitive response header")
+    mem.arena_release(req_arena)
+  }
+
+  // HEAD, PUT, PATCH, DELETE, 404, 429 with Retry-After, and redirects.
+  {
+    r := request(arena, "HEAD", strings.format(arena, "{}/head", base), hdrs[..], "", opts) catch {
+      testing.expect(false, "HEAD failed")
+      return
+    }
+    testing.expect(r.ok && r.status == 200 && r.body.len == 0, "HEAD has empty body")
+    testing.expect(bytes.equal(resp_header(&r, "X-Head-Ok"), "yes"), "HEAD response header")
+  }
+  {
+    r := request(arena, "PUT", strings.format(arena, "{}/echo", base), hdrs[..], "put-data", opts) catch {
+      testing.expect(false, "PUT failed")
+      return
+    }
+    testing.expect(r.ok && bytes.equal(r.body, "PUT|Bearer secret-tok|put-data"), "PUT body")
+  }
+  {
+    r := request(arena, "PATCH", strings.format(arena, "{}/echo", base), hdrs[..], "patch-data", opts) catch {
+      testing.expect(false, "PATCH failed")
+      return
+    }
+    testing.expect(r.ok && bytes.equal(r.body, "PATCH|Bearer secret-tok|patch-data"), "PATCH body")
+  }
+  {
+    r := request(arena, "DELETE", strings.format(arena, "{}/echo", base), hdrs[..], "", opts) catch {
+      testing.expect(false, "DELETE failed")
+      return
+    }
+    testing.expect(r.ok && bytes.equal(r.body, "DELETE|Bearer secret-tok|"), "DELETE")
+  }
+  {
+    r := request(arena, "GET", strings.format(arena, "{}/notfound", base), hdrs[..], "", opts) catch {
+      testing.expect(false, "404 failed")
+      return
+    }
+    testing.expect(!r.ok && r.status == 404 && bytes.equal(r.body, "missing"), "404 status and body")
+  }
+  {
+    r := request(arena, "GET", strings.format(arena, "{}/status429", base), hdrs[..], "", opts) catch {
+      testing.expect(false, "429 failed")
+      return
+    }
+    testing.expect(!r.ok && r.status == 429 && bytes.equal(resp_header(&r, "retry-after"), "7"), "429 Retry-After header")
+  }
+  {
+    // Default max_redirects = 0 returns 302 directly.
+    r := request(arena, "GET", strings.format(arena, "{}/redir", base), hdrs[..], "", opts) catch {
+      testing.expect(false, "302 no-follow failed")
+      return
+    }
+    testing.expect(!r.ok && r.status == 302, "max_redirects=0 does not follow")
+    // max_redirects = 3 follows 302 -> /echo -> 200.
+    ropts := opts
+    ropts.max_redirects = 3
+    r2 := request(arena, "GET", strings.format(arena, "{}/redir", base), hdrs[..], "", ropts) catch {
+      testing.expect(false, "302 follow failed")
+      return
+    }
+    testing.expect(r2.ok && r2.status == 200 && bytes.equal(r2.body, "GET|Bearer secret-tok|"), "max_redirects=3 follows redirect")
+  }
+
+  // All 19 requests above (including the redirect target) ran sequentially on 1 slot -> 1 TCP connection!
+  accepts := atomic.load_u64(&srv.accepts, atomic.SeqCst)
+  reqs := atomic.load_u64(&srv.requests, atomic.SeqCst)
+  testing.expect(reqs == 19, "all 19 requests reached server")
+  testing.expect(accepts == 1, "keep-alive reused a single TCP connection across all 19 sequential requests")
+}
+
+struct WorkerArg {
+  port: u16,
+  id: usize,
+  iters: usize,
+  failures: *atomic.AtomicU64,
+}
+
+fn concurrent_worker(arg: *WorkerArg) {
+  opts := default_options()
+  opts.timeout_secs = 5
+  for i in 0..arg.iters {
+    a := mem.arena_alloc(0)
+    url := strings.format(a, "http://127.0.0.1:{}/echo", arg.port)
+    hdrs: [1]http.Header = [http.Header{ name: "Authorization", value: strings.format(a, "Bearer w{}", arg.id) }]
+    body := strings.format(a, "w{}-i{}", arg.id, i)
+    r := request(a, "POST", url, hdrs[..], body, opts) catch {
+      _ = atomic.fetch_add_u64(arg.failures, 1, atomic.SeqCst)
+      mem.arena_release(a)
+      continue
+    }
+    want := strings.format(a, "POST|Bearer w{}|w{}-i{}", arg.id, arg.id, i)
+    if !r.ok || r.status != 200 || !bytes.equal(r.body, want) {
+      _ = atomic.fetch_add_u64(arg.failures, 1, atomic.SeqCst)
+    }
+    mem.arena_release(a)
+  }
+}
+
+fn test_native_http_concurrent_pool() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  close_pools()
+
+  srv := start_loopback(arena)
+  no_t: *posix.Thread = nil
+  accept_th := posix.spawn<LoopbackServer>(arena, accept_loop, srv, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  testing.expect(accept_th != nil, "spawn accept loop")
+  defer stop_loopback(srv, accept_th)
+
+  failures := atomic.AtomicU64{}
+  workers: [12]*posix.Thread
+  wargs: [12]WorkerArg
+  for i in 0..12 {
+    wargs[i] = WorkerArg{ port: srv.port, id: i, iters: 8, failures: &failures }
+    th := posix.spawn<WorkerArg>(arena, concurrent_worker, &wargs[i], thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+    testing.expect(th != nil, "spawn worker")
+    workers[i] = th
+  }
+  for i in 0..12 {
+    posix.join(workers[i]) catch {}
+  }
+
+  testing.expect(atomic.load_u64(&failures, atomic.SeqCst) == 0, "zero concurrent request failures")
+  reqs := atomic.load_u64(&srv.requests, atomic.SeqCst)
+  accepts := atomic.load_u64(&srv.accepts, atomic.SeqCst)
+  testing.expect(reqs == 96, "all 96 concurrent requests completed")
+  testing.expect(accepts <= 12, "keep-alive reused connections across concurrent workers")
+}
+
+fn test_cached_system_roots_idempotent() {
+  r1 := cached_system_roots() catch {
+    // Some minimal containers have no system CA bundle installed; do not fail there.
+    return
+  }
+  r2 := cached_system_roots() catch {
+    testing.expect(false, "second cached_system_roots call failed")
+    return
+  }
+  testing.expect(r1.len > 0 && r1.len == r2.len, "cached system roots returned consistently")
+}

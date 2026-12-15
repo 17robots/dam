@@ -34,7 +34,7 @@
 #   9. docs/policy.md's DigitalOcean guardrails (extracted from the doc) pass a
 #      compliant stack, deny a world-open firewall, a VPC destroy and a VPC
 #      replacement
-#  10. no token, secret or user_data in curl's argv, the state or plan output
+#  10. no curl subprocesses spawned, and no token, secret or user_data in state or output
 #
 # Usage: scripts/smoke_digitalocean.sh [path/to/dam]
 #   dam-provider-do is taken from the dam binary's directory. Sections 1-7
@@ -56,7 +56,7 @@ UD_WORKER="#cloud-config ud-worker-c0nfig"
 start_mock P_API digitalocean "$TOKEN" "$SPACES_AK" "$SPACES_SK"
 API="http://127.0.0.1:$P_API"
 P_DEAD="$(free_port)"
-# The plugin runs curl through a wrapper that records curl's argv and stdin.
+# A curl wrapper on PATH verifies the plugin never spawns curl subprocesses.
 fake_curl
 mkdir -p "$TMP/work"
 oob() { "$REAL_CURL" -sS -X POST -d "$1" "$API/_oob" >/dev/null; }
@@ -781,15 +781,8 @@ write_access
 out="$("$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "destroy of the access stack failed"; }
 cd "$TMP/work"
 
-echo "==> 10. secrets stay out of curl's argv, the state and the output"
-[[ -s "$TMP/curl-argv.log" ]] || fail "the curl wrapper recorded nothing"
-for secret in "$TOKEN" "$SPACES_SK" Authorization ud-web-one ud-web-two ud-worker '"name"'; do
-  if grep -F -- "$secret" "$TMP/curl-argv.log" >/dev/null; then fail "'$secret' found in a curl argv"; fi
-done
-for secret in "$TOKEN" ud-web-two; do
-  grep -F -- "$secret" "$TMP/curl-stdin.log" >/dev/null || fail "'$secret' never reached curl (on stdin)"
-done
-grep -F 'AWS4-HMAC-SHA256 Credential=DO00SMOKEACCESSKEY/' "$TMP/curl-stdin.log" >/dev/null || fail "Spaces requests were not signed on stdin"
+echo "==> 10. no curl subprocesses spawned; secrets stay out of state and output"
+[[ ! -s "$TMP/curl-argv.log" ]] || fail "dam-provider-do invoked curl subprocesses (expected native HTTP): $(head -n 3 "$TMP/curl-argv.log")"
 for f in .dam/state.db*; do
   for secret in "$TOKEN" "$SPACES_SK" ud-web-one ud-web-two ud-worker mock-spaces-s3cret; do
     if grep -a -F -- "$secret" "$f" >/dev/null; then fail "'$secret' found in $f"; fi

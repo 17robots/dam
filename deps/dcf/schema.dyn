@@ -1,5 +1,6 @@
 // DCF 0.3 schemas: type aliases, type lines, validation, and default resolution.
 use "core/bytes"
+use "core/hash"
 use "core/unicode/utf8"
 use "heap/mem"
 use "heap/strings"
@@ -10,10 +11,32 @@ pub enum Type { String, Bool, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Du
 pub struct UseDecl {
   path: []const u8,
   resolved_path: []const u8,
-  line: usize,
-  column: usize,
-  is_extend: bool,
   next: *UseDecl,
+  line: u32,
+  column: u32,
+  is_extend: bool,
+}
+
+const RuleFlagFromUse: u8 = 1
+const RuleFlagOverridable: u8 = 2
+
+const RuleIndexThreshold: usize = 16
+
+struct RuleIndex {
+  slots: []*Rule,
+  used: usize,
+}
+
+struct RuleMeta {
+  use_path: []const u8,
+  use_resolved: []const u8,
+  source_path: []const u8,
+  alias_name: []const u8,
+  tag_key: []const u8,
+  uses: *UseDecl,
+  index: *RuleIndex,
+  alias_line: u32,
+  alias_column: u32,
 }
 
 // The rule for one key. A table's rules chain through fields and next; item
@@ -23,11 +46,7 @@ pub struct UseDecl {
 // choice's values, as a list; doc is the text of the /// lines above the member.
 pub struct Rule {
   name: []const u8,
-  accepts: Type,
-  format: Format,
   doc: []const u8,
-  required: bool,
-  optional: bool,
   default: *const Value,
   min: *const Value,
   max: *const Value,
@@ -39,31 +58,192 @@ pub struct Rule {
   key_rule: *Rule,
   rest: *Rule,
   variants: *Rule,
-  tag_key: []const u8,
-  alias_name: []const u8,
-  alias_line: usize,
-  alias_column: usize,
-  use_path: []const u8,
-  use_resolved: []const u8,
-  source_path: []const u8,
-  from_use: bool,
-  overridable: bool,
-  uses: *UseDecl,
-  line: usize,
-  column: usize,
+  meta: *RuleMeta,
+  line: u32,
+  column: u32,
+  accepts: Type,
+  format: Format,
+  required: bool,
+  optional: bool,
+  flags: u8,
+}
+
+pub fn rule_use_path(r: *const Rule) []const u8 {
+  if r == nil || r.meta == nil { return "" }
+  return r.meta.use_path
+}
+
+pub fn rule_use_resolved(r: *const Rule) []const u8 {
+  if r == nil || r.meta == nil { return "" }
+  return r.meta.use_resolved
+}
+
+pub fn rule_source_path(r: *const Rule) []const u8 {
+  if r == nil || r.meta == nil { return "" }
+  return r.meta.source_path
+}
+
+pub fn rule_uses(r: *const Rule) *UseDecl {
+  if r == nil || r.meta == nil { return nil }
+  return r.meta.uses
+}
+
+pub fn rule_alias_name(r: *const Rule) []const u8 {
+  if r == nil || r.meta == nil { return "" }
+  return r.meta.alias_name
+}
+
+pub fn rule_alias_line(r: *const Rule) u32 {
+  if r == nil || r.meta == nil { return 0 }
+  return r.meta.alias_line
+}
+
+pub fn rule_alias_column(r: *const Rule) u32 {
+  if r == nil || r.meta == nil { return 0 }
+  return r.meta.alias_column
+}
+
+pub fn rule_tag_key(r: *const Rule) []const u8 {
+  if r == nil || r.meta == nil { return "" }
+  return r.meta.tag_key
+}
+
+pub fn rule_from_use(r: *const Rule) bool {
+  return r != nil && (r.flags & RuleFlagFromUse) != 0
+}
+
+pub fn rule_overridable(r: *const Rule) bool {
+  return r != nil && (r.flags & RuleFlagOverridable) != 0
+}
+
+fn rule_set_flag(r: *Rule, flag: u8, on: bool) {
+  if on {
+    r.flags = r.flags | flag
+  } else {
+    r.flags = r.flags & ~flag
+  }
+}
+
+fn rule_ensure_meta(arena: *mem.Arena, r: *Rule) *RuleMeta {
+  if r.meta == nil {
+    r.meta = mem.push<RuleMeta>(arena)
+  }
+  return r.meta
+}
+
+fn rule_set_source_path(arena: *mem.Arena, r: *Rule, path: []const u8) {
+  if path.len == 0 { return }
+  rule_ensure_meta(arena, r).source_path = path
+}
+
+fn rule_index_insert_raw(slots: []*Rule, r: *Rule) {
+  mask := slots.len - 1
+  pos := #cast(usize, hash.fnv1a64(r.name)) & mask
+  for {
+    cur := slots[pos]
+    if cur == nil {
+      slots[pos] = r
+      return
+    }
+    if bytes.equal(cur.name, r.name) {
+      slots[pos] = r
+      return
+    }
+    pos = (pos + 1) & mask
+  }
+}
+
+fn rule_index_lookup(idx: *const RuleIndex, key: []const u8) *Rule {
+  mask := idx.slots.len - 1
+  pos := #cast(usize, hash.fnv1a64(key)) & mask
+  for {
+    cur := idx.slots[pos]
+    if cur == nil { return nil }
+    if bytes.equal(cur.name, key) { return cur }
+    pos = (pos + 1) & mask
+  }
+}
+
+fn rule_index_grow(arena: *mem.Arena, idx: *RuleIndex, new_cap: usize) {
+  new_slots := mem.push_array<*Rule>(arena, new_cap)
+  for i in 0..idx.slots.len {
+    entry := idx.slots[i]
+    if entry != nil {
+      rule_index_insert_raw(new_slots, entry)
+    }
+  }
+  idx.slots = new_slots
+}
+
+struct RuleFieldList {
+  first: *Rule,
+  last: *Rule,
+  count: usize,
+  index: *RuleIndex,
+}
+
+fn rule_list_find(list: *const RuleFieldList, name: []const u8) *Rule {
+  if list.index != nil { return rule_index_lookup(list.index, name) }
+  cur := list.first
+  for cur != nil {
+    if bytes.equal(cur.name, name) { return cur }
+    cur = cur.next
+  }
+  return nil
+}
+
+fn rule_list_append(arena: *mem.Arena, list: *RuleFieldList, r: *Rule) {
+  r.next = nil
+  if list.last == nil { list.first = r } else { list.last.next = r }
+  list.last = r
+  list.count += 1
+  if list.index != nil {
+    if (list.index.used + 1) * 2 > list.index.slots.len {
+      rule_index_grow(arena, list.index, list.index.slots.len * 2)
+    }
+    rule_index_insert_raw(list.index.slots, r)
+    list.index.used += 1
+  } else if list.count >= RuleIndexThreshold {
+    cap: usize = 32
+    for cap < list.count * 2 { cap *= 2 }
+    idx := mem.push<RuleIndex>(arena)
+    idx.slots = mem.push_array<*Rule>(arena, cap)
+    cur := list.first
+    for cur != nil {
+      rule_index_insert_raw(idx.slots, cur)
+      idx.used += 1
+      cur = cur.next
+    }
+    list.index = idx
+  }
+}
+
+fn rule_list_replace(list: *RuleFieldList, existing: *Rule, replacement: *Rule) {
+  replacement.next = existing.next
+  if list.first == existing {
+    list.first = replacement
+  } else {
+    prev := list.first
+    for prev != nil && prev.next != existing { prev = prev.next }
+    if prev != nil { prev.next = replacement }
+  }
+  if list.last == existing { list.last = replacement }
+  if list.index != nil {
+    rule_index_insert_raw(list.index.slots, replacement)
+  }
 }
 
 // A top-level non-recursive type alias: type Name = TYPE [min V] [max V] [format F].
 pub struct Alias {
   name: []const u8,
   doc: []const u8,
-  rule: *Rule,
   source_path: []const u8,
+  rule: *Rule,
+  next: *Alias,
+  line: u32,
+  column: u32,
   from_use: bool,
   overridable: bool,
-  line: usize,
-  column: usize,
-  next: *Alias,
 }
 
 // A schema: top-level type aliases and the rule for the document's root table.
@@ -90,6 +270,7 @@ struct ImportContext {
   loader: *const SchemaLoader,
   stack: [MaxDepth][]const u8,
   depth: usize,
+  has_refs: bool,
 }
 
 struct Segment { key: []const u8, index: usize, is_index: bool }
@@ -160,18 +341,20 @@ fn parse_schema_internal(arena: *mem.Arena, source: []const u8, current_path: []
   result.root.accepts = Type.Table
   result.root.line = 1
   result.root.column = 1
-  result.root.source_path = current_path
+  rule_set_source_path(arena, &result.root, current_path)
   checker := Checker{ arena: arena, problem: problem, err: Err.Schema }
   aliases_head: *Alias = nil
   aliases_tail: *Alias = nil
   uses_head: *UseDecl = nil
   uses_tail: *UseDecl = nil
-  result.root.fields = type_members(&state, &checker, 0, &aliases_head, &aliases_tail, &uses_head, &uses_tail, &result.root.rest, imp, current_path) catch err {
+  root_index: *RuleIndex = nil
+  result.root.fields = type_members(&state, &checker, 0, &aliases_head, &aliases_tail, &uses_head, &uses_tail, &result.root.rest, &root_index, imp, current_path) catch err {
     if current_path.len > 0 { imp.depth -= 1 }
     fail err
   }
   if current_path.len > 0 { imp.depth -= 1 }
-  result.root.uses = uses_head
+  if uses_head != nil { rule_ensure_meta(arena, &result.root).uses = uses_head }
+  if root_index != nil { rule_ensure_meta(arena, &result.root).index = root_index }
   result.aliases = aliases_head
   return result
 }
@@ -180,6 +363,11 @@ fn clone_rule_node(arena: *mem.Arena, src: *const Rule) *Rule {
   dst := mem.push<Rule>(arena)
   dst.* = src.*
   dst.next = nil
+  if src.meta != nil {
+    m := mem.push<RuleMeta>(arena)
+    m.* = src.meta.*
+    dst.meta = m
+  }
   return dst
 }
 
@@ -201,7 +389,7 @@ pub fn merge_schemas(arena: *mem.Arena, base: *const Schema, extra: *const Schem
   result.root.accepts = Type.Table
   result.root.line = 1
   result.root.column = 1
-  result.root.source_path = base.root.source_path
+  rule_set_source_path(arena, &result.root, rule_source_path(&base.root))
   aliases_head: *Alias = nil
   aliases_tail: *Alias = nil
   a := base.aliases
@@ -231,37 +419,31 @@ pub fn merge_schemas(arena: *mem.Arena, base: *const Schema, extra: *const Schem
     a = a.next
   }
   result.aliases = aliases_head
-  fields_head: *Rule = nil
-  fields_tail: *Rule = nil
+  flist := RuleFieldList{}
   f := base.root.fields
   for f != nil {
     copy := clone_rule_node(arena, f)
-    if fields_tail == nil { fields_head = copy } else { fields_tail.next = copy }
-    fields_tail = copy
+    rule_list_append(arena, &flist, copy)
     f = f.next
   }
   f = extra.root.fields
   for f != nil {
-    cur := fields_head
-    for cur != nil {
-      if bytes.equal(cur.name, f.name) {
-        problem.* = Problem{
-          line: f.line,
-          column: f.column,
-          message: strings.format(arena, "key \"{}\" is defined in multiple schemas", f.name),
-        }
-        fail Err.Schema
+    if rule_list_find(&flist, f.name) != nil {
+      problem.* = Problem{
+        line: f.line,
+        column: f.column,
+        message: strings.format(arena, "key \"{}\" is defined in multiple schemas", f.name),
       }
-      cur = cur.next
+      fail Err.Schema
     }
     copy := clone_rule_node(arena, f)
-    if fields_tail == nil { fields_head = copy } else { fields_tail.next = copy }
-    fields_tail = copy
+    rule_list_append(arena, &flist, copy)
     f = f.next
   }
   result.root.rest = base.root.rest
   if extra.root.rest != nil { result.root.rest = extra.root.rest }
-  result.root.fields = fields_head
+  result.root.fields = flist.first
+  if flist.index != nil { rule_ensure_meta(arena, &result.root).index = flist.index }
   return result
 }
 
@@ -313,7 +495,7 @@ fn fill_value(arena: *mem.Arena, value: *Value, rule: *const Rule) {
           copy.key = strings.clone(arena, field.name)
           copy.line = value.line
           copy.column = value.column
-          link(value, copy)
+          link_member(arena, value, copy)
           member = copy
         }
       }
@@ -332,7 +514,7 @@ fn fill_value(arena: *mem.Arena, value: *Value, rule: *const Rule) {
   } else if rule.accepts == Type.Union {
     if value.kind == Kind.Table {
       matched: *const Rule = nil
-      if rule.tag_key.len > 0 {
+      if rule_tag_key(rule).len > 0 {
         matched = match_union_variant(value, rule)
       } else {
         matched = find_union_variant_for_kind(rule, Kind.Table)
@@ -429,7 +611,7 @@ fn path_text(checker: *Checker) []const u8 {
   for i in 0..count {
     segment := &checker.path[i]
     if segment.is_index {
-      strings.push(&output, strings.format(checker.arena, "[{}]", segment.index))
+      strings.push_format(&output, "[{}]", segment.index)
     } else {
       if i > 0 { strings.push(&output, ".") }
       strings.push(&output, segment.key)
@@ -684,18 +866,6 @@ fn load_imported_schema(state: *Parser, checker: *Checker, use_line: usize, use_
   return imported
 }
 
-fn replace_rule_in_list(first: **Rule, last: **Rule, existing: *Rule, replacement: *Rule) {
-  replacement.next = existing.next
-  if first.* == existing {
-    first.* = replacement
-  } else {
-    prev := first.*
-    for prev != nil && prev.next != existing { prev = prev.next }
-    if prev != nil { prev.next = replacement }
-  }
-  if last.* == existing { last.* = replacement }
-}
-
 fn replace_alias_in_list(head: **Alias, tail: **Alias, existing: *Alias, replacement: *Alias) {
   replacement.next = existing.next
   if head.* == existing {
@@ -717,7 +887,7 @@ fn find_alias_mut(aliases: *Alias, name: []const u8) *Alias {
   return nil
 }
 
-fn parse_use_splice(state: *Parser, checker: *Checker, closing: u8, first: **Rule, last: **Rule, uses_head: **UseDecl, uses_tail: **UseDecl, aliases_head: **Alias, aliases_tail: **Alias, rest_out: **Rule, doc: *const Doc, imp: *ImportContext, current_path: []const u8, is_extend: bool) !Err {
+fn parse_use_splice(state: *Parser, checker: *Checker, closing: u8, flist: *RuleFieldList, uses_head: **UseDecl, uses_tail: **UseDecl, aliases_head: **Alias, aliases_tail: **Alias, rest_out: **Rule, doc: *const Doc, imp: *ImportContext, current_path: []const u8, is_extend: bool) !Err {
   if doc.present { try misplaced_doc(state, doc) }
   use_line := state.line
   use_column := column_of(state, state.at)
@@ -729,8 +899,8 @@ fn parse_use_splice(state: *Parser, checker: *Checker, closing: u8, first: **Rul
   decl := mem.push<UseDecl>(state.arena)
   decl.path = import_path
   decl.resolved_path = resolved
-  decl.line = use_line
-  decl.column = use_column
+  decl.line = #cast(u32, use_line)
+  decl.column = #cast(u32, use_column)
   decl.is_extend = is_extend
   if uses_tail.* == nil { uses_head.* = decl } else { uses_tail.*.next = decl }
   uses_tail.* = decl
@@ -764,34 +934,25 @@ fn parse_use_splice(state: *Parser, checker: *Checker, closing: u8, first: **Rul
   }
   f := imported.root.fields
   for f != nil {
-    existing: *Rule = nil
-    sibling := first.*
-    for sibling != nil {
-      if bytes.equal(sibling.name, f.name) {
-        existing = sibling
-        break
-      }
-      sibling = sibling.next
-    }
+    existing := rule_list_find(flist, f.name)
     copy := clone_rule_node(state.arena, f)
-    copy.from_use = true
-    copy.overridable = is_extend
+    rule_set_flag(copy, RuleFlagFromUse, true)
+    rule_set_flag(copy, RuleFlagOverridable, is_extend)
     if existing != nil {
-      if !existing.overridable {
+      if !rule_overridable(existing) {
         try failure_at(state, use_line, use_column, strings.format(state.arena, "imported key \"{}\" conflicts with an existing key", f.name))
       }
-      replace_rule_in_list(first, last, existing, copy)
+      rule_list_replace(flist, existing, copy)
     } else {
-      if last.* == nil { first.* = copy } else { last.*.next = copy }
-      last.* = copy
+      rule_list_append(state.arena, flist, copy)
     }
     f = f.next
   }
   if imported.root.rest != nil {
     rcopy := clone_rule_node(state.arena, imported.root.rest)
-    rcopy.from_use = true
-    rcopy.overridable = is_extend
-    if rest_out.* == nil || rest_out.*.overridable {
+    rule_set_flag(rcopy, RuleFlagFromUse, true)
+    rule_set_flag(rcopy, RuleFlagOverridable, is_extend)
+    if rest_out.* == nil || rule_overridable(rest_out.*) {
       rest_out.* = rcopy
     }
   }
@@ -826,9 +987,9 @@ fn parse_type_alias(state: *Parser, checker: *Checker, aliases_head: **Alias, al
   push_segment(checker, name, 0, false)
   rule := try parse_type(state, checker, aliases_head.*, imp, current_path)
   rule.name = name
-  rule.line = alias_line
-  rule.column = alias_column
-  rule.source_path = current_path
+  rule.line = #cast(u32, alias_line)
+  rule.column = #cast(u32, alias_column)
+  rule_set_source_path(state.arena, rule, current_path)
   rule.doc = doc.text
   for {
     try schema_space(state)
@@ -858,8 +1019,8 @@ fn parse_type_alias(state: *Parser, checker: *Checker, aliases_head: **Alias, al
   alias.doc = doc.text
   alias.rule = rule
   alias.source_path = current_path
-  alias.line = alias_line
-  alias.column = alias_column
+  alias.line = #cast(u32, alias_line)
+  alias.column = #cast(u32, alias_column)
   if existing_alias != nil {
     replace_alias_in_list(aliases_head, aliases_tail, existing_alias, alias)
   } else {
@@ -869,31 +1030,34 @@ fn parse_type_alias(state: *Parser, checker: *Checker, aliases_head: **Alias, al
 }
 
 // Members (and top-level type aliases when closing == 0, plus `use`/`extend` imports and `...:` open-table rules) up to closing.
-fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **Alias, aliases_tail: **Alias, uses_head: **UseDecl, uses_tail: **UseDecl, rest_out: **Rule, imp: *ImportContext, current_path: []const u8) *Rule!Err {
-  first: *Rule = nil
-  last: *Rule = nil
+fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **Alias, aliases_tail: **Alias, uses_head: **UseDecl, uses_tail: **UseDecl, rest_out: **Rule, index_out: **RuleIndex, imp: *ImportContext, current_path: []const u8) *Rule!Err {
+  flist := RuleFieldList{}
   doc := try docs(state)
   for {
     if doc.present && (ended(state) || peek(state) == ',' || (closing != 0 && peek(state) == closing)) {
       try misplaced_doc(state, &doc)
     }
     if ended(state) {
-      if closing == 0 { return first }
+      if closing == 0 {
+        index_out.* = flist.index
+        return flist.first
+      }
       try failure(state, "expected \"}\" to close the table")
     }
     if closing != 0 && peek(state) == closing {
       state.at += 1
-      return first
+      index_out.* = flist.index
+      return flist.first
     }
     if peek(state) == ',' { try failure(state, "expected a key") }
     if is_use_start(state) {
-      try parse_use_splice(state, checker, closing, &first, &last, uses_head, uses_tail, aliases_head, aliases_tail, rest_out, &doc, imp, current_path, false)
+      try parse_use_splice(state, checker, closing, &flist, uses_head, uses_tail, aliases_head, aliases_tail, rest_out, &doc, imp, current_path, false)
     } else if is_extend_start(state) {
-      try parse_use_splice(state, checker, closing, &first, &last, uses_head, uses_tail, aliases_head, aliases_tail, rest_out, &doc, imp, current_path, true)
+      try parse_use_splice(state, checker, closing, &flist, uses_head, uses_tail, aliases_head, aliases_tail, rest_out, &doc, imp, current_path, true)
     } else if bytes.starts_with(state.source[state.at..], "...") {
       rest_line := state.line
       rest_column := column_of(state, state.at)
-      if rest_out.* != nil && !rest_out.*.overridable {
+      if rest_out.* != nil && !rule_overridable(rest_out.*) {
         try failure_at(state, rest_line, rest_column, "open table rule \"...\" appears twice")
       }
       state.at += 3
@@ -903,9 +1067,9 @@ fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **
       try schema_space(state)
       r := try parse_type(state, checker, aliases_head.*, imp, current_path)
       r.name = "..."
-      r.line = rest_line
-      r.column = rest_column
-      r.source_path = current_path
+      r.line = #cast(u32, rest_line)
+      r.column = #cast(u32, rest_column)
+      rule_set_source_path(state.arena, r, current_path)
       r.doc = doc.text
       for {
         try schema_space(state)
@@ -929,12 +1093,11 @@ fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **
       try parse_type_alias(state, checker, aliases_head, aliases_tail, &doc, imp, current_path)
     } else {
       existing: *Rule = nil
-      rule := try type_member(state, checker, first, aliases_head.*, &doc, imp, current_path, &existing)
+      rule := try type_member(state, checker, &flist, aliases_head.*, &doc, imp, current_path, &existing)
       if existing != nil {
-        replace_rule_in_list(&first, &last, existing, rule)
+        rule_list_replace(&flist, existing, rule)
       } else {
-        if last == nil { first = rule } else { last.next = rule }
-        last = rule
+        rule_list_append(state.arena, &flist, rule)
       }
     }
     try schema_space(state)
@@ -953,21 +1116,17 @@ fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **
 
 // key[?]: TYPE [= DEFAULT] [min V] [max V].
 // Required by default; optional when ? or = DEFAULT is present (not both).
-fn type_member(state: *Parser, checker: *Checker, siblings: *Rule, aliases: *Alias, doc: *const Doc, imp: *ImportContext, current_path: []const u8, existing_out: **Rule) *Rule!Err {
+fn type_member(state: *Parser, checker: *Checker, siblings: *const RuleFieldList, aliases: *Alias, doc: *const Doc, imp: *ImportContext, current_path: []const u8, existing_out: **Rule) *Rule!Err {
   existing_out.* = nil
   key_line := state.line
   key_column := column_of(state, state.at)
   key := try key_segment(state)
-  sibling := siblings
-  for sibling != nil {
-    if bytes.equal(sibling.name, key) {
-      if !sibling.overridable {
-        try failure_at(state, key_line, key_column, strings.format(state.arena, "key \"{}\" appears twice", key))
-      }
-      existing_out.* = sibling
-      break
+  sibling := rule_list_find(siblings, key)
+  if sibling != nil {
+    if !rule_overridable(sibling) {
+      try failure_at(state, key_line, key_column, strings.format(state.arena, "key \"{}\" appears twice", key))
     }
-    sibling = sibling.next
+    existing_out.* = sibling
   }
   optional := false
   opt_line: usize = 0
@@ -990,9 +1149,9 @@ fn type_member(state: *Parser, checker: *Checker, siblings: *Rule, aliases: *Ali
   push_segment(checker, key, 0, false)
   rule := try parse_type(state, checker, aliases, imp, current_path)
   rule.name = key
-  rule.line = key_line
-  rule.column = key_column
-  rule.source_path = current_path
+  rule.line = #cast(u32, key_line)
+  rule.column = #cast(u32, key_column)
+  rule_set_source_path(state.arena, rule, current_path)
   rule.doc = doc.text
   rule.optional = optional
   try schema_space(state)
@@ -1182,7 +1341,7 @@ fn find_union_variant_for_kind(rule: *const Rule, vkind: Kind) *const Rule {
   return nil
 }
 
-fn copy_alias_into_rule(rule: *Rule, alias: *const Alias) {
+fn copy_alias_into_rule(arena: *mem.Arena, rule: *Rule, alias: *const Alias) {
   rule.accepts = alias.rule.accepts
   rule.format = alias.rule.format
   rule.min = alias.rule.min
@@ -1194,10 +1353,14 @@ fn copy_alias_into_rule(rule: *Rule, alias: *const Alias) {
   rule.key_rule = alias.rule.key_rule
   rule.rest = alias.rule.rest
   rule.variants = alias.rule.variants
-  rule.tag_key = alias.rule.tag_key
-  rule.alias_name = alias.name
-  rule.alias_line = alias.line
-  rule.alias_column = alias.column
+  m := rule_ensure_meta(arena, rule)
+  if alias.rule.meta != nil {
+    m.tag_key = alias.rule.meta.tag_key
+    m.index = alias.rule.meta.index
+  }
+  m.alias_name = alias.name
+  m.alias_line = alias.line
+  m.alias_column = alias.column
 }
 
 fn skip_space_pos(source: []const u8, pos: usize) usize {
@@ -1308,9 +1471,9 @@ fn parse_inline_modifiers(state: *Parser, checker: *Checker, rule: *Rule) !Err {
 
 fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportContext, current_path: []const u8) *Rule!Err {
   v := mem.push<Rule>(state.arena)
-  v.line = state.line
-  v.column = column_of(state, state.at)
-  v.source_path = current_path
+  v.line = #cast(u32, state.line)
+  v.column = #cast(u32, column_of(state, state.at))
+  rule_set_source_path(state.arena, v, current_path)
   byte := peek(state)
   if byte == '{' {
     state.at += 1
@@ -1320,8 +1483,10 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
     tail: *Alias = nil
     uses_head: *UseDecl = nil
     uses_tail: *UseDecl = nil
-    v.fields = try type_members(state, checker, '}', &head, &tail, &uses_head, &uses_tail, &v.rest, imp, current_path)
-    v.uses = uses_head
+    sub_index: *RuleIndex = nil
+    v.fields = try type_members(state, checker, '}', &head, &tail, &uses_head, &uses_tail, &v.rest, &sub_index, imp, current_path)
+    if uses_head != nil { rule_ensure_meta(state.arena, v).uses = uses_head }
+    if sub_index != nil { rule_ensure_meta(state.arena, v).index = sub_index }
     state.depth -= 1
     return v
   }
@@ -1355,8 +1520,10 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
         v.accepts = Type.Table
         v.fields = imported.root.fields
         v.rest = imported.root.rest
-        v.use_path = import_path
-        v.use_resolved = resolved
+        vm := rule_ensure_meta(state.arena, v)
+        vm.use_path = import_path
+        vm.use_resolved = resolved
+        if imported.root.meta != nil { vm.index = imported.root.meta.index }
         return v
       }
     }
@@ -1381,7 +1548,7 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
     }
     alias := find_alias(aliases, name)
     if alias != nil {
-      copy_alias_into_rule(v, alias)
+      copy_alias_into_rule(state.arena, v, alias)
       return v
     }
   }
@@ -1436,7 +1603,7 @@ fn finalize_union(checker: *Checker, u: *Rule) !Err {
   }
   // 2. If 0 or 1 table variants, DCF value kind discriminates every variant unambiguously!
   if table_count <= 1 {
-    u.tag_key = ""
+    if u.meta != nil { u.meta.tag_key = "" }
     return
   }
   // 3. If 2+ table variants, require a shared required field where 1+ variants have
@@ -1518,7 +1685,7 @@ fn finalize_union(checker: *Checker, u: *Rule) !Err {
           tv = tv.next
         }
         if ok && tagged_count >= 1 {
-          u.tag_key = cand.name
+          rule_ensure_meta(checker.arena, u).tag_key = cand.name
           return
         }
       }
@@ -1534,7 +1701,7 @@ fn finish_type_union(state: *Parser, checker: *Checker, aliases: *Alias, first_v
   u.accepts = Type.Union
   u.line = first_variant.line
   u.column = first_variant.column
-  u.source_path = current_path
+  rule_set_source_path(state.arena, u, current_path)
   head: *Rule = nil
   tail: *Rule = nil
   append_union_variant(state.arena, &head, &tail, first_variant)
@@ -1554,9 +1721,9 @@ fn finish_type_union(state: *Parser, checker: *Checker, aliases: *Alias, first_v
 // map [(KEY)] { TYPE limits }, a general type union T1 | T2, or a literal choice v1 | v2.
 fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportContext, current_path: []const u8) *Rule!Err {
   rule := mem.push<Rule>(state.arena)
-  rule.line = state.line
-  rule.column = column_of(state, state.at)
-  rule.source_path = current_path
+  rule.line = #cast(u32, state.line)
+  rule.column = #cast(u32, column_of(state, state.at))
+  rule_set_source_path(state.arena, rule, current_path)
   byte := peek(state)
   if byte == '{' {
     state.at += 1
@@ -1566,8 +1733,10 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
     tail: *Alias = nil
     uses_head: *UseDecl = nil
     uses_tail: *UseDecl = nil
-    rule.fields = try type_members(state, checker, '}', &head, &tail, &uses_head, &uses_tail, &rule.rest, imp, current_path)
-    rule.uses = uses_head
+    sub_index: *RuleIndex = nil
+    rule.fields = try type_members(state, checker, '}', &head, &tail, &uses_head, &uses_tail, &rule.rest, &sub_index, imp, current_path)
+    if uses_head != nil { rule_ensure_meta(state.arena, rule).uses = uses_head }
+    if sub_index != nil { rule_ensure_meta(state.arena, rule).index = sub_index }
     state.depth -= 1
     try schema_space(state)
     if peek(state) == '|' { return try finish_type_union(state, checker, aliases, rule, imp, current_path) }
@@ -1622,8 +1791,10 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
         rule.accepts = Type.Table
         rule.fields = imported.root.fields
         rule.rest = imported.root.rest
-        rule.use_path = import_path
-        rule.use_resolved = resolved
+        rm := rule_ensure_meta(state.arena, rule)
+        rm.use_path = import_path
+        rm.use_resolved = resolved
+        if imported.root.meta != nil { rm.index = imported.root.meta.index }
         try schema_space(state)
         if peek(state) == '|' { return try finish_type_union(state, checker, aliases, rule, imp, current_path) }
         return rule
@@ -1660,7 +1831,7 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
       }
       alias := find_alias(aliases, name)
       if alias != nil {
-        copy_alias_into_rule(rule, alias)
+        copy_alias_into_rule(state.arena, rule, alias)
         return rule
       }
       try complain(checker, rule.line, rule.column, strings.format(checker.arena, "unknown type \"{}\"", name))
@@ -1670,7 +1841,7 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
     // pure bare-word `a | b` (including `string | bool | map`) as a literal choice.
     type_alias := find_alias(aliases, name)
     if type_alias != nil {
-      copy_alias_into_rule(rule, type_alias)
+      copy_alias_into_rule(state.arena, rule, type_alias)
       return try finish_type_union(state, checker, aliases, rule, imp, current_path)
     }
     found_u := false
@@ -1834,13 +2005,14 @@ fn count_value(count: usize) Value {
 }
 
 pub fn match_union_variant(table: *const Value, rule: *const Rule) *const Rule {
-  tag := get(table, rule.tag_key)
+  tkey := rule_tag_key(rule)
+  tag := get(table, tkey)
   if tag.kind == Kind.Missing { return nil }
   fallback: *const Rule = nil
   v := rule.variants
   for v != nil {
     if v.accepts == Type.Table {
-      tf := find_rule(v, rule.tag_key)
+      tf := find_rule(v, tkey)
       if tf != nil {
         if tf.one_of != nil {
           choice := tf.one_of.first
@@ -1865,8 +2037,9 @@ fn mismatch_union(checker: *Checker, value: *const Value, rule: *const Rule) !Er
   for v != nil {
     if !first_v { strings.push(&expected, " or ") }
     first_v = false
-    if v.alias_name.len > 0 {
-      strings.push(&expected, v.alias_name)
+    aname := rule_alias_name(v)
+    if aname.len > 0 {
+      strings.push(&expected, aname)
     } else {
       strings.push(&expected, type_name(v.accepts))
     }
@@ -1877,7 +2050,8 @@ fn mismatch_union(checker: *Checker, value: *const Value, rule: *const Rule) !Er
 }
 
 fn check_union(checker: *Checker, table: *const Value, rule: *const Rule) !Err {
-  tag := get(table, rule.tag_key)
+  tkey := rule_tag_key(rule)
+  tag := get(table, tkey)
   if tag.kind == Kind.Missing {
     line := table.line
     column := table.column
@@ -1885,7 +2059,7 @@ fn check_union(checker: *Checker, table: *const Value, rule: *const Rule) !Err {
       line = 1
       column = 1
     }
-    try complain(checker, line, column, strings.format(checker.arena, "missing required key \"{}\"", rule.tag_key))
+    try complain(checker, line, column, strings.format(checker.arena, "missing required key \"{}\"", tkey))
     return
   }
   matched := match_union_variant(table, rule)
@@ -1898,14 +2072,14 @@ fn check_union(checker: *Checker, table: *const Value, rule: *const Rule) !Err {
   v := rule.variants
   for v != nil {
     if v.accepts == Type.Table {
-      tf := find_rule(v, rule.tag_key)
+      tf := find_rule(v, tkey)
       if tf != nil && tf.one_of != nil {
         choice := tf.one_of.first
         for choice != nil {
           if !first_item { strings.push(&allowed, ", ") }
           first_item = false
           if choice.kind == Kind.String {
-            strings.push(&allowed, strings.format(checker.arena, "\"{}\"", choice.text))
+            strings.push_format(&allowed, "\"{}\"", choice.text)
           } else if choice.kind == Kind.Bool {
             words: []const u8 = "false"
             if choice.boolean { words = "true" }
@@ -1919,7 +2093,7 @@ fn check_union(checker: *Checker, table: *const Value, rule: *const Rule) !Err {
     }
     v = v.next
   }
-  push_segment(checker, rule.tag_key, 0, false)
+  push_segment(checker, tkey, 0, false)
   try complain(checker, tag.line, tag.column, strings.format(checker.arena, "expected one of {}", strings.bytes(&allowed)))
   pop_segment(checker)
 }
@@ -1931,8 +2105,10 @@ fn check_value(checker: *Checker, value: *const Value, rule: *const Rule) !Err {
         try mismatch(checker, value, rule)
         return
       }
-      amount := count_value(utf8.codepoint_count(value.text))
-      try check_limits(checker, value, rule, &amount, "the length")
+      if rule.min != nil || rule.max != nil {
+        amount := count_value(utf8.codepoint_count(value.text))
+        try check_limits(checker, value, rule, &amount, "the length")
+      }
       if rule.format != Format.None && !check_format(rule.format, value.text) {
         try complain(checker, value.line, value.column, strings.format(checker.arena, "invalid {} format", format_name(rule.format)))
       }
@@ -1976,8 +2152,10 @@ fn check_value(checker: *Checker, value: *const Value, rule: *const Rule) !Err {
         try mismatch(checker, value, rule)
         return
       }
-      amount := count_value(value.count)
-      try check_limits(checker, value, rule, &amount, "the item count")
+      if rule.min != nil || rule.max != nil {
+        amount := count_value(value.count)
+        try check_limits(checker, value, rule, &amount, "the item count")
+      }
       if rule.item != nil {
         item := value.first
         index: usize = 0
@@ -1998,13 +2176,14 @@ fn check_value(checker: *Checker, value: *const Value, rule: *const Rule) !Err {
       try check_table(checker, value, rule)
     }
     Type.Union => {
-      if value.kind == Kind.Table && rule.tag_key.len > 0 {
+      has_tag := rule_tag_key(rule).len > 0
+      if value.kind == Kind.Table && has_tag {
         try check_union(checker, value, rule)
         return
       }
       matched := find_union_variant_for_kind(rule, value.kind)
       if matched == nil {
-        if rule.tag_key.len > 0 {
+        if has_tag {
           try mismatch(checker, value, rule)
         } else {
           try mismatch_union(checker, value, rule)
@@ -2018,8 +2197,10 @@ fn check_value(checker: *Checker, value: *const Value, rule: *const Rule) !Err {
         try mismatch(checker, value, rule)
         return
       }
-      amount := count_value(value.count)
-      try check_limits(checker, value, rule, &amount, "the member count")
+      if rule.min != nil || rule.max != nil {
+        amount := count_value(value.count)
+        try check_limits(checker, value, rule, &amount, "the member count")
+      }
       member := value.first
       for member != nil {
         push_segment(checker, member.key, 0, false)
@@ -2054,7 +2235,7 @@ fn check_value(checker: *Checker, value: *const Value, rule: *const Rule) !Err {
     choice = rule.one_of.first
     for choice != nil {
       if choice.kind == Kind.String {
-        strings.push(&allowed, strings.format(checker.arena, "\"{}\"", choice.text))
+        strings.push_format(&allowed, "\"{}\"", choice.text)
       } else if choice.kind == Kind.Bool {
         words: []const u8 = "false"
         if choice.boolean { words = "true" }
@@ -2070,6 +2251,7 @@ fn check_value(checker: *Checker, value: *const Value, rule: *const Rule) !Err {
 }
 
 fn find_rule(rule: *const Rule, key: []const u8) *Rule {
+  if rule.meta != nil && rule.meta.index != nil { return rule_index_lookup(rule.meta.index, key) }
   field := rule.fields
   for field != nil {
     if bytes.equal(field.name, key) { return field }

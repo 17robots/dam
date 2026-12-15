@@ -1,10 +1,32 @@
 // DCF values: the tree a parse builds. Every node, key and decoded string
 // belongs to the parse arena; rewinding or releasing it invalidates them.
 use "core/bytes"
+use "core/hash"
 use "heap/mem"
 use "heap/strings"
 
 pub enum Kind { Missing, String, Integer, Float, Bool, Duration, Size, List, Table }
+
+const ValFlagDotted: u8 = 1
+const ValFlagFromUse: u8 = 2
+const ValFlagOverridable: u8 = 4
+const ValFlagRef: u8 = 8
+const ValFlagInterp: u8 = 16
+
+const TableIndexThreshold: usize = 16
+
+struct TableIndex {
+  slots: []*Value,
+  used: usize,
+}
+
+struct ValueExt {
+  use_path: []const u8,
+  use_resolved: []const u8,
+  source_path: []const u8,
+  uses: *UseDecl,
+  index: *TableIndex,
+}
 
 // One value. Lists and tables chain their children through first and next;
 // a table's children carry their key. Integers keep their magnitude and
@@ -13,30 +35,178 @@ pub enum Kind { Missing, String, Integer, Float, Bool, Duration, Size, List, Tab
 // floats). A table made by dotted keys (a.b = 1) is dotted; one written as a
 // block is not.
 pub struct Value {
-  kind: Kind,
   text: []const u8,
+  key: []const u8,
   magnitude: u64,
-  negative: bool,
   float: f64,
-  boolean: bool,
   count: usize,
   first: *Value,
   last: *Value,
   next: *Value,
-  key: []const u8,
-  line: usize,
-  column: usize,
-  key_line: usize,
-  key_column: usize,
-  dotted: bool,
-  from_use: bool,
-  overridable: bool,
-  is_ref: bool,
-  is_interp: bool,
-  use_path: []const u8,
-  use_resolved: []const u8,
-  source_path: []const u8,
-  uses: *UseDecl,
+  ext: *ValueExt,
+  line: u32,
+  column: u32,
+  key_line: u32,
+  key_column: u32,
+  kind: Kind,
+  negative: bool,
+  boolean: bool,
+  flags: u8,
+}
+
+pub fn value_use_path(v: *const Value) []const u8 {
+  if v == nil || v.ext == nil { return "" }
+  return v.ext.use_path
+}
+
+pub fn value_use_resolved(v: *const Value) []const u8 {
+  if v == nil || v.ext == nil { return "" }
+  return v.ext.use_resolved
+}
+
+pub fn value_source_path(v: *const Value) []const u8 {
+  if v == nil || v.ext == nil { return "" }
+  return v.ext.source_path
+}
+
+pub fn value_uses(v: *const Value) *UseDecl {
+  if v == nil || v.ext == nil { return nil }
+  return v.ext.uses
+}
+
+pub fn value_from_use(v: *const Value) bool {
+  return v != nil && (v.flags & ValFlagFromUse) != 0
+}
+
+pub fn value_dotted(v: *const Value) bool {
+  return v != nil && (v.flags & ValFlagDotted) != 0
+}
+
+pub fn value_overridable(v: *const Value) bool {
+  return v != nil && (v.flags & ValFlagOverridable) != 0
+}
+
+fn value_is_ref(v: *const Value) bool {
+  return v != nil && (v.flags & ValFlagRef) != 0
+}
+
+fn value_is_interp(v: *const Value) bool {
+  return v != nil && (v.flags & ValFlagInterp) != 0
+}
+
+fn value_set_flag(v: *Value, flag: u8, on: bool) {
+  if on {
+    v.flags = v.flags | flag
+  } else {
+    v.flags = v.flags & ~flag
+  }
+}
+
+fn value_ensure_ext(arena: *mem.Arena, v: *Value) *ValueExt {
+  if v.ext == nil {
+    v.ext = mem.push<ValueExt>(arena)
+  }
+  return v.ext
+}
+
+fn table_index_insert_raw(slots: []*Value, child: *Value) {
+  mask := slots.len - 1
+  pos := #cast(usize, hash.fnv1a64(child.key)) & mask
+  for {
+    cur := slots[pos]
+    if cur == nil {
+      slots[pos] = child
+      return
+    }
+    if bytes.equal(cur.key, child.key) {
+      slots[pos] = child
+      return
+    }
+    pos = (pos + 1) & mask
+  }
+}
+
+fn table_index_lookup(idx: *const TableIndex, key: []const u8) *Value {
+  mask := idx.slots.len - 1
+  pos := #cast(usize, hash.fnv1a64(key)) & mask
+  for {
+    cur := idx.slots[pos]
+    if cur == nil { return nil }
+    if bytes.equal(cur.key, key) { return cur }
+    pos = (pos + 1) & mask
+  }
+}
+
+fn table_index_grow(arena: *mem.Arena, idx: *TableIndex, new_cap: usize) {
+  new_slots := mem.push_array<*Value>(arena, new_cap)
+  for i in 0..idx.slots.len {
+    entry := idx.slots[i]
+    if entry != nil {
+      table_index_insert_raw(new_slots, entry)
+    }
+  }
+  idx.slots = new_slots
+}
+
+fn table_index_add(arena: *mem.Arena, table: *Value, child: *Value) {
+  if table.ext != nil && table.ext.index != nil {
+    idx := table.ext.index
+    if idx.used + 1 == table.count {
+      if (idx.used + 1) * 2 > idx.slots.len {
+        table_index_grow(arena, idx, idx.slots.len * 2)
+      }
+      table_index_insert_raw(idx.slots, child)
+      idx.used += 1
+      return
+    }
+    table.ext.index = nil
+  }
+  if table.count < TableIndexThreshold { return }
+  ext := value_ensure_ext(arena, table)
+  cap: usize = 32
+  for cap < table.count * 2 { cap *= 2 }
+  idx := mem.push<TableIndex>(arena)
+  idx.slots = mem.push_array<*Value>(arena, cap)
+  cur := table.first
+  for cur != nil {
+    table_index_insert_raw(idx.slots, cur)
+    idx.used += 1
+    cur = cur.next
+  }
+  ext.index = idx
+}
+
+fn link_member(arena: *mem.Arena, parent: *Value, child: *Value) {
+  if parent.last == nil {
+    parent.first = child
+  } else {
+    parent.last.next = child
+  }
+  parent.last = child
+  parent.count += 1
+  if parent.kind == Kind.Table {
+    table_index_add(arena, parent, child)
+  }
+}
+
+fn member_named(table: *Value, key: []const u8) *Value {
+  if table.ext != nil && table.ext.index != nil && table.ext.index.used == table.count {
+    return table_index_lookup(table.ext.index, key)
+  }
+  child := table.first
+  for child != nil {
+    if bytes.equal(child.key, key) { return child }
+    child = child.next
+  }
+  return nil
+}
+
+fn replace_member(existing: *Value, replacement: *Value) *Value {
+  if existing == replacement { return existing }
+  saved_next := existing.next
+  existing.* = replacement.*
+  existing.next = saved_next
+  return existing
 }
 
 // The value of a key that is absent, or of a list position past the end.
@@ -108,6 +278,11 @@ pub fn is_missing(value: *const Value) bool {
 // The member of table named key, or missing.
 pub fn get(table: *const Value, key: []const u8) *const Value {
   if kind(table) != Kind.Table { return &missing }
+  if table.ext != nil && table.ext.index != nil && table.ext.index.used == table.count {
+    found := table_index_lookup(table.ext.index, key)
+    if found == nil { return &missing }
+    return found
+  }
   child := table.first
   for child != nil {
     if bytes.equal(child.key, key) { return child }
@@ -194,14 +369,20 @@ pub fn clone_value(arena: *mem.Arena, value: *const Value) *Value {
   copy.next = nil
   copy.count = 0
   copy.key = ""
+  copy.ext = nil
+  if value.ext != nil && (value.ext.use_path.len > 0 || value.ext.use_resolved.len > 0 || value.ext.source_path.len > 0 || value.ext.uses != nil) {
+    ext := value_ensure_ext(arena, copy)
+    ext.use_path = value.ext.use_path
+    ext.use_resolved = value.ext.use_resolved
+    ext.source_path = value.ext.source_path
+    ext.uses = value.ext.uses
+  }
   if value.text.len > 0 { copy.text = strings.clone(arena, value.text) }
   child := value.first
   for child != nil {
     inner := clone_value(arena, child)
     if child.key.len > 0 { inner.key = strings.clone(arena, child.key) }
-    if copy.last == nil { copy.first = inner } else { copy.last.next = inner }
-    copy.last = inner
-    copy.count += 1
+    link_member(arena, copy, inner)
     child = child.next
   }
   return copy
@@ -210,31 +391,17 @@ pub fn clone_value(arena: *mem.Arena, value: *const Value) *Value {
 fn merge_tables(arena: *mem.Arena, base: *Value, overlay: *const Value) {
   member := overlay.first
   for member != nil {
-    existing: *Value = nil
-    prev: *Value = nil
-    cursor := base.first
-    for cursor != nil {
-      if bytes.equal(cursor.key, member.key) {
-        existing = cursor
-        break
-      }
-      prev = cursor
-      cursor = cursor.next
-    }
+    existing := member_named(base, member.key)
     if existing == nil {
       added := clone_value(arena, member)
       added.key = strings.clone(arena, member.key)
-      if base.last == nil { base.first = added } else { base.last.next = added }
-      base.last = added
-      base.count += 1
+      link_member(arena, base, added)
     } else if existing.kind == Kind.Table && member.kind == Kind.Table {
       merge_tables(arena, existing, member)
     } else {
       replaced := clone_value(arena, member)
       replaced.key = strings.clone(arena, member.key)
-      replaced.next = existing.next
-      if prev == nil { base.first = replaced } else { prev.next = replaced }
-      if base.last == existing { base.last = replaced }
+      _ = replace_member(existing, replaced)
     }
     member = member.next
   }

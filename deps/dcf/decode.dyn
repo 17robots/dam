@@ -1,5 +1,6 @@
 // Filling Dyn values from DCF: fields by name, through #typeof.
 use "core/bytes"
+use "core/hash"
 use "core/reflect"
 use "heap/mem"
 use "heap/strings"
@@ -324,14 +325,67 @@ fn decode_enum(decoder: *Checker, value: *const Value, info: TypeInfo, address: 
   try complain(decoder, value.line, value.column, strings.format(decoder.arena, "{} has no variant \"{}\"", info.name, value.text))
 }
 
+fn find_struct_field(info: TypeInfo, slots_small: []const u16, slots_large: []const usize, name: []const u8) isize {
+  if slots_small.len > 0 {
+    mask := slots_small.len - 1
+    pos := #cast(usize, hash.fnv1a64(name)) & mask
+    for {
+      idx := slots_small[pos]
+      if idx == 0 { return -1 }
+      fidx := #cast(usize, idx - 1)
+      if bytes.equal(info.fields[fidx].name, name) { return #cast(isize, fidx) }
+      pos = (pos + 1) & mask
+    }
+  }
+  if slots_large.len > 0 {
+    mask := slots_large.len - 1
+    pos := #cast(usize, hash.fnv1a64(name)) & mask
+    for {
+      idx := slots_large[pos]
+      if idx == 0 { return -1 }
+      fidx := idx - 1
+      if bytes.equal(info.fields[fidx].name, name) { return #cast(isize, fidx) }
+      pos = (pos + 1) & mask
+    }
+  }
+  for i in 0..info.fields.len {
+    if bytes.equal(info.fields[i].name, name) { return #cast(isize, i) }
+  }
+  return -1
+}
+
 fn decode_struct(decoder: *Checker, value: *const Value, rule: *const Rule, info: TypeInfo, address: usize) !Err {
   if value.kind != Kind.Table { try wrong_type(decoder, value, info) }
   active_rule := rule
   if active_rule != nil && active_rule.accepts == Type.Union {
-    if active_rule.tag_key.len > 0 {
+    if rule_tag_key(active_rule).len > 0 {
       active_rule = match_union_variant(value, active_rule)
     } else {
       active_rule = find_union_variant_for_kind(active_rule, Kind.Table)
+    }
+  }
+  stack_slots: [128]u16
+  slots_small: []u16
+  slots_large: []usize
+  if info.fields.len >= 16 && info.fields.len <= 64 {
+    cap: usize = 32
+    for cap < info.fields.len * 2 { cap *= 2 }
+    slots_small = stack_slots[..cap]
+    mask := cap - 1
+    for i in 0..info.fields.len {
+      pos := #cast(usize, hash.fnv1a64(info.fields[i].name)) & mask
+      for slots_small[pos] != 0 { pos = (pos + 1) & mask }
+      slots_small[pos] = #cast(u16, i + 1)
+    }
+  } else if info.fields.len > 64 {
+    cap: usize = 256
+    for cap < info.fields.len * 2 { cap *= 2 }
+    slots_large = mem.push_array<usize>(decoder.arena, cap)
+    mask := cap - 1
+    for i in 0..info.fields.len {
+      pos := #cast(usize, hash.fnv1a64(info.fields[i].name)) & mask
+      for slots_large[pos] != 0 { pos = (pos + 1) & mask }
+      slots_large[pos] = i + 1
     }
   }
   member := value.first
@@ -339,13 +393,11 @@ fn decode_struct(decoder: *Checker, value: *const Value, rule: *const Rule, info
     field_rule: *const Rule = nil
     if active_rule != nil { field_rule = find_rule(active_rule, member.key) }
     push_segment(decoder, member.key, 0, false)
-    found := false
-    for field in info.fields {
-      if !bytes.equal(field.name, member.key) { continue }
-      found = true
+    fidx := find_struct_field(info, slots_small, slots_large, member.key)
+    if fidx >= 0 {
+      field := info.fields[#cast(usize, fidx)]
       try decode_into(decoder, member, field_rule, field.type_id, address + #cast(usize, field.value))
-    }
-    if !found {
+    } else {
       if active_rule != nil { decoder.err = Err.Schema }
       try complain(decoder, member.key_line, member.key_column, strings.format(decoder.arena, "{} has no field \"{}\"", info.name, member.key))
     }
@@ -356,17 +408,15 @@ fn decode_struct(decoder: *Checker, value: *const Value, rule: *const Rule, info
   // Every rule needs a field, and absent keys take their defaults.
   field_rule := active_rule.fields
   for field_rule != nil {
-    matched := false
-    for field in info.fields {
-      if !bytes.equal(field.name, field_rule.name) { continue }
-      matched = true
+    fidx := find_struct_field(info, slots_small, slots_large, field_rule.name)
+    if fidx >= 0 {
+      field := info.fields[#cast(usize, fidx)]
       if field_rule.default != nil && get(value, field_rule.name).kind == Kind.Missing {
         push_segment(decoder, field_rule.name, 0, false)
         try decode_into(decoder, field_rule.default, field_rule, field.type_id, address + #cast(usize, field.value))
         pop_segment(decoder)
       }
-    }
-    if !matched {
+    } else {
       decoder.err = Err.Schema
       try complain(decoder, field_rule.line, field_rule.column,
         strings.format(decoder.arena, "the schema has a rule \"{}\" but {} has no such field", field_rule.name, info.name))

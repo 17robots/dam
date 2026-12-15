@@ -266,6 +266,61 @@ fn test_tfstate_import_dry_run_maps_by_kind() {
   testing.expect(states.len == 0, "a dry run writes nothing")
 }
 
+fn test_module_rewrite_preserves_counts() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  td := scratch_dir(arena)
+  defer scratch_dir_done(arena, &td)
+  mod_dir := strings.format(arena, "{}/mod", td.path)
+  fs.make_directory_all(mod_dir) catch {
+    testing.expect(false, "mkdir mod")
+    return
+  }
+  mod_src := "name = m\nresources {\n  inner {\n    kind = tf.null_resource\n    tags = [a, b]\n    meta { k = v }\n  }\n}\noutputs { out = ok }\n"
+  fs.write_text(strings.format(arena, "{}/mod.dcf", mod_dir), mod_src) catch {
+    testing.expect(false, "write mod")
+    return
+  }
+  stack_src := "name = s\nmodules {\n  m { source = ./mod/mod.dcf }\n}\nresources {\n  key { kind = local.file, path = ./k, content = k }\n  cert {\n    kind = tf.tls_self_signed_cert\n    lifecycle { ignore_changes = [validity_period_hours] }\n    private_key_pem = \"${ref.key.content}\"\n    validity_period_hours = 24\n    allowed_uses = [key_encipherment, digital_signature, server_auth]\n    dns_names = [example.test]\n    subject {\n      common_name = example.test\n      organization = \"dam round trip\"\n    }\n  }\n}\n"
+  l := parse_stack_source(arena, stack_src, strings.format(arena, "{}/s.dcf", td.path))
+  testing.expect(l.ok, l.error)
+  // Both rewritten module resources and parent resources must keep list/table counts.
+  inner := find_resource_spec(&l.stack, "m/inner")
+  testing.expect(inner != nil, "m/inner")
+  if inner != nil {
+    tags := dcf.get(inner.props, "tags")
+    meta := dcf.get(inner.props, "meta")
+    testing.expect(dcf.kind(tags) == .List && tags.count == 2, "module list count")
+    testing.expect(dcf.kind(meta) == .Table && meta.count == 1, "module table count")
+  }
+  cert := find_resource_spec(&l.stack, "cert")
+  testing.expect(cert != nil, "cert")
+  if cert != nil {
+    au := dcf.get(cert.props, "allowed_uses")
+    dn := dcf.get(cert.props, "dns_names")
+    subj := dcf.get(cert.props, "subject")
+    testing.expect(dcf.kind(au) == .List && au.count == 3, "parent list count")
+    testing.expect(dcf.kind(dn) == .List && dn.count == 1, "parent dns_names count")
+    testing.expect(dcf.kind(subj) == .Table && subj.count == 2, "parent subject count")
+    outs_tbl := make_table_val(arena)
+    table_add(outs_tbl, "content", make_string_val(arena, "SECRET_KEY"))
+    live_outs: [1]ResourceOutputsEntry = [.{ address: "key", outputs: outs_tbl }]
+    no_inputs: []InputValue
+    ev := eval_value(arena, cert.props, no_inputs, live_outs[..], nil, false, false)
+    testing.expect(ev.ok, ev.error)
+    formatted := dcf.format_value(arena, ev.value)
+    testing.expect(strings.contains(formatted, "key_encipherment"), formatted)
+    testing.expect(strings.contains(formatted, "example.test"), formatted)
+    testing.expect(strings.contains(formatted, "common_name = example.test"), formatted)
+    // Formatting before and after apply_ignore_changes must hash identically.
+    no_rules: []ReplaceRule
+    h_import := desired_props_hash(arena, no_rules, cert, ev.value, nil)
+    eff := apply_ignore_changes(arena, ev.value, formatted, cert.lifecycle.ignore_changes)
+    h_plan := desired_props_hash(arena, no_rules, cert, eff, nil)
+    testing.expect(h_import == h_plan, strings.format(arena, "hash mismatch {} != {}", h_import, h_plan))
+  }
+}
+
 fn cvt_fuzz_convert(arena: *mem.Arena, text: str) {
   res := convert_tf(arena, [.{ path: "f.tf", text: text }], "f")
   if res.ok {

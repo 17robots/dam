@@ -10,9 +10,7 @@
 
 use "core/io"
 use atomic "core/sync/atomic"
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -36,8 +34,9 @@ struct ApiStackResult {
   changes: bool,
 }
 
-struct ApiState {
-  arena: *mem.Arena,
+nocopy struct ApiState {
+  mem: region,
+  ready: bool,
   on: bool,
   // stdout carries JSON only: the result, and events with `--events jsonl`.
   json: bool,
@@ -45,7 +44,7 @@ struct ApiState {
   events_stdout: bool,
   events_file: fs.File,
   has_events_file: bool,
-  lock: *sync.Mutex,
+  lock: sync.Mutex,
   seq: u64,
   command: str,
   started: time.Instant,
@@ -53,34 +52,33 @@ struct ApiState {
   payload_set: bool,
   // Exit code 2 reports changes or drift (not a usage error).
   changes: bool,
-  extra: array.Array<str>,
-  diags: array.Array<ApiDiag>,
-  stacks: array.Array<ApiStackResult>,
+  extra: [..]str,
+  diags: [..]ApiDiag,
+  stacks: [..]ApiStackResult,
   in_stack: bool,
 }
 
-g_api := ApiState{}
+g_api: ApiState
+
+fn api_init_state(st: *ApiState, command: str) {
+  in st.mem {
+    st.command = #clone(command)
+  }
+  st.started = time.monotonic_now()
+  st.lock = sync.mutex()
+  st.ready = true
+}
 
 // Sets up the interface for one command. `events` is "" (none), "jsonl" (to
 // stdout, unless `events_file` names a file to append to). "" or the error.
-pub fn api_init(arena: *mem.Arena, command: str, json_out: bool, events: str, events_file: str) str {
-  // Its own arena, used only under g_api.lock: the signal watcher and other
+pub fn api_init(command: str, json_out: bool, events: str, events_file: str) str in region {
+  // Its own region, used only under g_api.lock: the signal watcher and other
   // threads record diagnostics and events while the main thread allocates
-  // from its own arena.
-  own := mem.arena_alloc(0)
-  mem.arena_label(own, "api")
-  mem.arena_lives_for_program(own)
-  g_api.arena = own
-  g_api.command = strings.clone(own, command)
-  g_api.started = time.monotonic_now()
-  g_api.lock = mem.push<sync.Mutex>(own)
-  g_api.lock.* = sync.mutex()
-  g_api.extra = array.make_in<str>(own)
-  g_api.diags = array.make_borrowing<ApiDiag>(own)
-  g_api.stacks = array.make_borrowing<ApiStackResult>(own)
+  // from its own region.
+  api_init_state(&g_api, command)
   g_api.json = json_out
   if events.len > 0 && events != "jsonl" {
-    return strings.format(arena, "--events takes jsonl, not '{}'", events)
+    return strings.format("--events takes jsonl, not '{}'", events)
   }
   if events_file.len > 0 && events.len == 0 { events = "jsonl" }
   if events.len > 0 {
@@ -88,7 +86,7 @@ pub fn api_init(arena: *mem.Arena, command: str, json_out: bool, events: str, ev
     if events_file.len > 0 && events_file != "-" {
       g_api.events_file = fs.append(events_file) catch {
         g_api.events = false
-        return strings.format(arena, "cannot open --events-file '{}'", events_file)
+        return strings.format("cannot open --events-file '{}'", events_file)
       }
       g_api.has_events_file = true
     } else {
@@ -105,9 +103,9 @@ pub fn api_init(arena: *mem.Arena, command: str, json_out: bool, events: str, ev
 // a consumer may cancel the run as soon as it sees run_start, and a signal
 // before the watcher would end dam at once, without run_interrupted or a
 // result.
-pub fn api_run_start(arena: *mem.Arena) {
+pub fn api_run_start() in region {
   if g_api.events {
-    api_emit(arena, "run_start", strings.format(arena, ",\"command\":{},\"dam_version\":{}", json.write_string(arena, g_api.command), json.write_string(arena, dam_version())))
+    api_emit("run_start", strings.format(",\"command\":{},\"dam_version\":{}", json.write_string(g_api.command), json.write_string(dam_version())))
   }
 }
 
@@ -139,15 +137,15 @@ pub fn outln(template: str, arguments: ...any) {
 // A message on stderr, recorded as a diagnostic of the result (and a
 // `diagnostic` event) when the machine interface is on.
 pub fn errln(template: str, arguments: ...any) {
-  if !g_api.on || g_api.arena == nil {
+  if !g_api.on || !g_api.ready {
     io.println_arguments(console.stderr(), template, arguments) catch {}
     return
   }
-  sync.lock(g_api.lock)
-  msg := strings.format_arguments(g_api.arena, template, arguments)
-  sync.unlock(g_api.lock)
-  console.eprintln("{}", msg)
-  api_diagnostic(api_severity(msg), msg)
+  region {
+    msg := strings.format_arguments(template, arguments)
+    console.eprintln("{}", msg)
+    api_diagnostic(api_severity(msg), msg)
+  }
 }
 
 pub fn errp(template: str, arguments: ...any) {
@@ -175,8 +173,19 @@ pub fn api_message_address(msg: str) str {
   return ""
 }
 
+fn api_record_diag(st: *ApiState, severity: str, text: str, addr: str) {
+  in st.mem {
+    owned := #clone(text)
+    owned_addr := #clone(addr)
+    #push(&st.diags, .{ severity: severity, message: owned, address: owned_addr })
+    if st.events {
+      api_write_event_locked(api_event_line("diagnostic", api_diag_fields(severity, owned, owned_addr)))
+    }
+  }
+}
+
 pub fn api_diagnostic(severity: str, msg: str) {
-  if !g_api.on || g_api.arena == nil { return }
+  if !g_api.on || !g_api.ready { return }
   text := msg
   for text.len > 0 && (text[text.len - 1] == '\n' || text[text.len - 1] == ' ') { text = text[..text.len - 1] }
   if text.len == 0 { return }
@@ -185,43 +194,51 @@ pub fn api_diagnostic(severity: str, msg: str) {
   for pre in prefixes {
     if strings.starts_with(text, pre) { text = text[pre.len..] }
   }
-  sync.lock(g_api.lock)
+  sync.lock(&g_api.lock)
   addr := api_message_address(text)
-  owned := strings.clone(g_api.arena, text)
-  array.push(&g_api.diags, .{ severity: severity, message: owned, address: strings.clone(g_api.arena, addr) })
-  if g_api.events {
-    api_write_event_locked(api_event_line(g_api.arena, "diagnostic", api_diag_fields(g_api.arena, severity, owned, addr)))
-  }
-  sync.unlock(g_api.lock)
+  api_record_diag(&g_api, severity, text, addr)
+  sync.unlock(&g_api.lock)
 }
 
-fn api_diag_fields(arena: *mem.Arena, severity: str, msg: str, addr: str) str {
-  f := strings.format(arena, ",\"severity\":{},\"message\":{}", json.write_string(arena, severity), json.write_string(arena, msg))
-  if addr.len > 0 { f = strings.format(arena, "{},\"address\":{}", f, json.write_string(arena, addr)) }
+fn api_diag_fields(severity: str, msg: str, addr: str) str in region {
+  f := strings.format(",\"severity\":{},\"message\":{}", json.write_string(severity), json.write_string(msg))
+  if addr.len > 0 { f = strings.format("{},\"address\":{}", f, json.write_string(addr)) }
   return f
+}
+
+fn api_store_payload(st: *ApiState, payload: str) {
+  in st.mem {
+    st.payload = #clone(payload)
+  }
+  st.payload_set = true
 }
 
 // The command's own result fields: a JSON object.
 pub fn api_set_result(payload: str) {
-  if !g_api.on || g_api.arena == nil { return }
-  sync.lock(g_api.lock)
-  g_api.payload = strings.clone(g_api.arena, payload)
-  g_api.payload_set = true
-  sync.unlock(g_api.lock)
+  if !g_api.on || !g_api.ready { return }
+  sync.lock(&g_api.lock)
+  api_store_payload(&g_api, payload)
+  sync.unlock(&g_api.lock)
+}
+
+fn api_push_extra(st: *ApiState, key: str, value_json: str) {
+  in st.mem {
+    #push(&st.extra, strings.format(",{}:{}", json.write_string(key), api_compact(value_json)))
+  }
 }
 
 // An extra result field (`"policy": {...}`), its value JSON.
 pub fn api_add_field(key: str, value_json: str) {
-  if !g_api.on || g_api.arena == nil { return }
-  sync.lock(g_api.lock)
-  array.push(&g_api.extra, strings.format(g_api.arena, ",{}:{}", json.write_string(g_api.arena, key), api_compact(g_api.arena, value_json)))
-  sync.unlock(g_api.lock)
+  if !g_api.on || !g_api.ready { return }
+  sync.lock(&g_api.lock)
+  api_push_extra(&g_api, key, value_json)
+  sync.unlock(&g_api.lock)
 }
 
 // JSON text on one line (re-encoded), or "null" when it does not parse.
-pub fn api_compact(arena: *mem.Arena, text: str) str {
-  v := json.parse_borrowed(arena, text) catch { return "null" }
-  return json.encode(arena, v)
+pub fn api_compact(text: str) str in region {
+  v := json.parse_borrowed(text) catch { return "null" }
+  return json.encode(v)
 }
 
 // The command's exit code 2 reports changes or drift.
@@ -238,30 +255,34 @@ pub fn api_stack_begin() {
   g_api.changes = false
 }
 
+fn api_push_stack(st: *ApiState, key: str, exit_code: i32) {
+  in st.mem {
+    p: str = if st.payload_set { st.payload } else { "{}" }
+    #push(&st.stacks, .{ key: #clone(key), exit_code: exit_code, payload: p, changes: st.changes })
+  }
+  st.payload = ""
+  st.payload_set = false
+  st.changes = false
+}
+
 pub fn api_stack_end(key: str, exit_code: i32) {
-  if !g_api.on || g_api.arena == nil { return }
-  sync.lock(g_api.lock)
-  p: str = if g_api.payload_set { g_api.payload } else { "{}" }
-  array.push(&g_api.stacks, .{ key: strings.clone(g_api.arena, key), exit_code: exit_code, payload: p, changes: g_api.changes })
-  g_api.payload = ""
-  g_api.payload_set = false
-  g_api.changes = false
-  sync.unlock(g_api.lock)
+  if !g_api.on || !g_api.ready { return }
+  sync.lock(&g_api.lock)
+  api_push_stack(&g_api, key, exit_code)
+  sync.unlock(&g_api.lock)
 }
 
 fn api_now_ms() i64 {
   return time.since(g_api.started) / time.Millisecond
 }
 
-fn api_event_line(arena: *mem.Arena, kind: str, fields: str) str {
+fn api_event_line(kind: str, fields: str) str in region {
   g_api.seq += 1
   dt := time.date_time(time.realtime_now(), 0)
-  return strings.format(
-    arena,
-    "{{\"schema\":\"{}\",\"seq\":{},\"time\":\"{}\",\"elapsed_ms\":{},\"type\":\"{}\"{}}}\n",
+  return strings.format("{{\"schema\":\"{}\",\"seq\":{},\"time\":\"{}\",\"elapsed_ms\":{},\"type\":\"{}\"{}}}\n",
     ApiEventSchema,
     g_api.seq,
-    time.format_iso8601(arena, &dt),
+    time.format_iso8601(&dt),
     api_now_ms(),
     kind,
     fields,
@@ -279,44 +300,44 @@ fn api_write_event_locked(line: str) {
 
 // Emits one event; `fields` is `,"key":value...` (or ""). Safe from any thread:
 // the line is built in `arena` (the caller's).
-pub fn api_emit(arena: *mem.Arena, kind: str, fields: str) {
+pub fn api_emit(kind: str, fields: str) in region {
   if !g_api.events { return }
-  sync.lock(g_api.lock)
-  if g_api.events { api_write_event_locked(api_event_line(arena, kind, fields)) }
-  sync.unlock(g_api.lock)
+  sync.lock(&g_api.lock)
+  if g_api.events { api_write_event_locked(api_event_line(kind, fields)) }
+  sync.unlock(&g_api.lock)
 }
 
 // Resource operations (engine workers).
-pub fn api_op_start(arena: *mem.Arena, stack: str, address: str, kind: str, op: str) time.Instant {
+pub fn api_op_start(stack: str, address: str, kind: str, op: str) time.Instant in region {
   now := time.monotonic_now()
   if !g_api.events { return now }
-  api_emit(arena, "resource_op_start", api_op_fields(arena, stack, address, kind, op))
+  api_emit("resource_op_start", api_op_fields(stack, address, kind, op))
   return now
 }
 
-pub fn api_op_end(arena: *mem.Arena, stack: str, address: str, kind: str, op: str, started: time.Instant, ok: bool, err: str, provider_id: str) {
+pub fn api_op_end(stack: str, address: str, kind: str, op: str, started: time.Instant, ok: bool, err: str, provider_id: str) in region {
   if !g_api.events { return }
-  f := strings.format(arena, "{},\"ok\":{},\"duration_ms\":{}", api_op_fields(arena, stack, address, kind, op), ok, time.since(started) / time.Millisecond)
-  if provider_id.len > 0 { f = strings.format(arena, "{},\"provider_id\":{}", f, json.write_string(arena, provider_id)) }
-  if !ok { f = strings.format(arena, "{},\"error\":{}", f, json.write_string(arena, err)) }
-  api_emit(arena, "resource_op_end", f)
+  f := strings.format("{},\"ok\":{},\"duration_ms\":{}", api_op_fields(stack, address, kind, op), ok, time.since(started) / time.Millisecond)
+  if provider_id.len > 0 { f = strings.format("{},\"provider_id\":{}", f, json.write_string(provider_id)) }
+  if !ok { f = strings.format("{},\"error\":{}", f, json.write_string(err)) }
+  api_emit("resource_op_end", f)
 }
 
-fn api_op_fields(arena: *mem.Arena, stack: str, address: str, kind: str, op: str) str {
-  return strings.format(arena, ",\"stack\":{},\"address\":{},\"kind\":{},\"op\":{}", json.write_string(arena, stack), json.write_string(arena, address), json.write_string(arena, kind), json.write_string(arena, op))
+fn api_op_fields(stack: str, address: str, kind: str, op: str) str in region {
+  return strings.format(",\"stack\":{},\"address\":{},\"kind\":{},\"op\":{}", json.write_string(stack), json.write_string(address), json.write_string(kind), json.write_string(op))
 }
 
 // What a plan does to each resource, as `resource_planned` events, then its
 // check warnings as `check_warning` events and its counts as a `summary`.
-pub fn api_plan_events(arena: *mem.Arena, plan: *const StackPlan, phase: str) {
+pub fn api_plan_events(plan: *const StackPlan, phase: str) in region {
   if !g_api.events { return }
   for it in plan.items {
-    api_emit(arena, "resource_planned", strings.format(arena, ",\"stack\":{},{}", json.write_string(arena, plan.stack_name), api_plan_item_fields(arena, &it)))
+    api_emit("resource_planned", strings.format(",\"stack\":{},{}", json.write_string(plan.stack_name), api_plan_item_fields(&it)))
   }
   for w in plan.warnings {
-    api_emit(arena, "check_warning", strings.format(arena, ",\"stack\":{},\"message\":{}", json.write_string(arena, plan.stack_name), json.write_string(arena, w)))
+    api_emit("check_warning", strings.format(",\"stack\":{},\"message\":{}", json.write_string(plan.stack_name), json.write_string(w)))
   }
-  api_emit(arena, "summary", strings.format(arena, ",\"stack\":{},\"phase\":{},{}", json.write_string(arena, plan.stack_name), json.write_string(arena, phase), api_plan_counts(arena, plan)))
+  api_emit("summary", strings.format(",\"stack\":{},\"phase\":{},{}", json.write_string(plan.stack_name), json.write_string(phase), api_plan_counts(plan)))
 }
 
 pub fn api_action_name(k: PlanActionKind) str {
@@ -330,31 +351,31 @@ pub fn api_action_name(k: PlanActionKind) str {
   }
 }
 
-fn api_plan_item_fields(arena: *mem.Arena, it: *const ResourcePlanItem) str {
+fn api_plan_item_fields(it: *const ResourcePlanItem) str in region {
   action := api_action_name(it.kind)
   if it.replace { action = "replace" }
-  b := strings.Builder{ arena: arena }
-  strings.push_format(&b, "\"address\":{},\"kind\":{},\"action\":{},\"summary\":{},\"unknown_values\":{},\"sensitive\":{},\"diffs\":[", json.write_string(arena, it.address), json.write_string(arena, it.resource_kind), json.write_string(arena, action), json.write_string(arena, it.summary), it.has_unknown, it.has_sensitive)
+  b := strings.Builder{}
+  strings.push_format(&b, "\"address\":{},\"kind\":{},\"action\":{},\"summary\":{},\"unknown_values\":{},\"sensitive\":{},\"diffs\":[", json.write_string(it.address), json.write_string(it.resource_kind), json.write_string(action), json.write_string(it.summary), it.has_unknown, it.has_sensitive)
   for i in 0..it.diffs.len {
     if i > 0 { strings.push(&b, ",") }
-    strings.push(&b, json.write_string(arena, it.diffs[i]))
+    strings.push(&b, json.write_string(it.diffs[i]))
   }
   strings.push(&b, "]")
   return strings.text(&b)
 }
 
-fn api_plan_counts(arena: *mem.Arena, plan: *const StackPlan) str {
-  return strings.format(arena, "\"create\":{},\"update\":{},\"move\":{},\"drift\":{},\"destroy\":{},\"unchanged\":{},\"has_changes\":{}", plan.creates, plan.updates, plan.moves, plan.drifts, plan.destroys, plan.unchanged, plan.has_changes)
+fn api_plan_counts(plan: *const StackPlan) str in region {
+  return strings.format("\"create\":{},\"update\":{},\"move\":{},\"drift\":{},\"destroy\":{},\"unchanged\":{},\"has_changes\":{}", plan.creates, plan.updates, plan.moves, plan.drifts, plan.destroys, plan.unchanged, plan.has_changes)
 }
 
 // The plan's resources as a JSON array (for results).
-pub fn api_plan_resources_json(arena: *mem.Arena, plan: *const StackPlan) str {
-  b := strings.Builder{ arena: arena }
+pub fn api_plan_resources_json(plan: *const StackPlan) str in region {
+  b := strings.Builder{}
   strings.push(&b, "[")
   for i in 0..plan.items.len {
     if i > 0 { strings.push(&b, ",") }
     strings.push(&b, "{")
-    strings.push(&b, api_plan_item_fields(arena, &plan.items[i]))
+    strings.push(&b, api_plan_item_fields(&plan.items[i]))
     strings.push(&b, "}")
   }
   strings.push(&b, "]")
@@ -363,62 +384,62 @@ pub fn api_plan_resources_json(arena: *mem.Arena, plan: *const StackPlan) str {
 
 // Outputs as a JSON object: name -> value, "<sensitive>" for a sensitive one,
 // null for one switched off.
-pub fn api_outputs_json(arena: *mem.Arena, outs: []const OutputState) str {
-  b := strings.Builder{ arena: arena }
+pub fn api_outputs_json(outs: []const OutputState) str in region {
+  b := strings.Builder{}
   strings.push(&b, "{")
   for i in 0..outs.len {
     o := outs[i]
     if i > 0 { strings.push(&b, ",") }
-    strings.push(&b, json.write_string(arena, o.name))
+    strings.push(&b, json.write_string(o.name))
     strings.push(&b, ":")
-    strings.push(&b, api_output_value_json(arena, &o))
+    strings.push(&b, api_output_value_json(&o))
   }
   strings.push(&b, "}")
   return strings.text(&b)
 }
 
 // dam output's result: `outputs` (name -> value) and `items` (with each one's stack).
-pub fn api_outputs_result(arena: *mem.Arena, outs: []const OutputState) str {
-  b := strings.Builder{ arena: arena }
-  strings.push_format(&b, "{{\"outputs\":{},\"items\":[", api_outputs_json(arena, outs))
+pub fn api_outputs_result(outs: []const OutputState) str in region {
+  b := strings.Builder{}
+  strings.push_format(&b, "{{\"outputs\":{},\"items\":[", api_outputs_json(outs))
   for i in 0..outs.len {
     o := outs[i]
     if i > 0 { strings.push(&b, ",") }
-    strings.push_format(&b, "{{\"stack\":{},\"name\":{},\"value\":{},\"sensitive\":{}}}", json.write_string(arena, o.stack), json.write_string(arena, o.name), api_output_value_json(arena, &o), o.sensitive)
+    strings.push_format(&b, "{{\"stack\":{},\"name\":{},\"value\":{},\"sensitive\":{}}}", json.write_string(o.stack), json.write_string(o.name), api_output_value_json(&o), o.sensitive)
   }
   strings.push(&b, "]}")
   return strings.text(&b)
 }
 
 // dam state list's result.
-pub fn api_state_list_result(arena: *mem.Arena, items: []const ResourceState) str {
-  b := strings.Builder{ arena: arena }
+pub fn api_state_list_result(items: []const ResourceState) str in region {
+  b := strings.Builder{}
   strings.push(&b, "{\"resources\":[")
   for i in 0..items.len {
     r := items[i]
     if i > 0 { strings.push(&b, ",") }
-    strings.push_format(&b, "{{\"address\":{},\"kind\":{},\"status\":{},\"provider_id\":{},\"props_hash\":{},\"stack\":{}}}", json.write_string(arena, r.address), json.write_string(arena, r.kind), json.write_string(arena, r.status), json.write_string(arena, r.provider_id), json.write_string(arena, r.props_hash), json.write_string(arena, r.stack))
+    strings.push_format(&b, "{{\"address\":{},\"kind\":{},\"status\":{},\"provider_id\":{},\"props_hash\":{},\"stack\":{}}}", json.write_string(r.address), json.write_string(r.kind), json.write_string(r.status), json.write_string(r.provider_id), json.write_string(r.props_hash), json.write_string(r.stack))
   }
   strings.push(&b, "]}")
   return strings.text(&b)
 }
 
-fn api_output_value_json(arena: *mem.Arena, o: *const OutputState) str {
+fn api_output_value_json(o: *const OutputState) str in region {
   if o.sensitive { return "\"<sensitive>\"" }
   if o.value_dcf == AbsentOutputValue { return "null" }
   problem: dcf.Problem
   _ = problem
-  tree := dcf.parse_tree(arena, o.value_dcf, &problem) catch { return json.write_string(arena, o.value_dcf) }
+  tree := dcf.parse_tree(o.value_dcf, &problem) catch { return json.write_string(o.value_dcf) }
   v := dcf.get(tree, o.name)
-  if dcf.kind(v) == .Missing { return json.write_string(arena, o.value_dcf) }
-  return dcf.to_json(arena, v, false)
+  if dcf.kind(v) == .Missing { return json.write_string(o.value_dcf) }
+  return dcf.to_json(v, false)
 }
 
 // An `outputs` event for a stack's outputs in `store`.
-pub fn api_outputs_event(arena: *mem.Arena, store: *const StateStore, stack_name: str) {
+pub fn api_outputs_event(store: *const StateStore, stack_name: str) in region {
   if !g_api.events { return }
-  outs := list_outputs(arena, store, stack_name) catch []
-  api_emit(arena, "outputs", strings.format(arena, ",\"stack\":{},\"outputs\":{}", json.write_string(arena, stack_name), api_outputs_json(arena, outs)))
+  outs := list_outputs(store, stack_name) catch []
+  api_emit("outputs", strings.format(",\"stack\":{},\"outputs\":{}", json.write_string(stack_name), api_outputs_json(outs)))
 }
 
 fn api_reserved_key(k: str) bool {
@@ -426,18 +447,18 @@ fn api_reserved_key(k: str) bool {
 }
 
 // `,"key":value...` of a JSON object's members, without the envelope's keys.
-fn api_payload_fields(arena: *mem.Arena, payload: str) str {
+fn api_payload_fields(payload: str) str in region {
   if payload.len == 0 { return "" }
-  v := json.parse_borrowed(arena, payload) catch { return "" }
+  v := json.parse_borrowed(payload) catch { return "" }
   if !json.is_object(v) { return "" }
-  b := strings.Builder{ arena: arena }
+  b := strings.Builder{}
   it := v.first
   for it != nil {
     if !api_reserved_key(it.key) {
       strings.push(&b, ",")
-      strings.push(&b, json.write_string(arena, it.key))
+      strings.push(&b, json.write_string(it.key))
       strings.push(&b, ":")
-      strings.push(&b, json.encode(arena, it))
+      strings.push(&b, json.encode(it))
     }
     it = it.next
   }
@@ -465,52 +486,50 @@ pub fn api_claim_finish(owner: u32) bool {
 
 // Ends the command: the `run_end` event and, in JSON mode, the result. Only
 // the first call does anything; later events are dropped.
-pub fn api_finish(arena: *mem.Arena, exit_code: i32) {
+pub fn api_finish(exit_code: i32) in region {
   if atomic.exchange_u32(&g_api_finished, 1, atomic.SeqCst) != 0 { return }
   if !g_api.on { return }
   ok := api_ok(exit_code, g_api.changes, g_api.payload_set)
-  if g_api.stacks.items.len > 0 {
+  if g_api.stacks.len > 0 {
     // A project is ok when its own exit code says so.
     ok = exit_code == 0 || (exit_code == 2 && g_api.changes)
   }
   duration := api_now_ms()
   if g_api.events {
-    api_emit(arena, "run_end", strings.format(arena, ",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(arena, g_api.command), ok, exit_code, duration))
+    api_emit("run_end", strings.format(",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(g_api.command), ok, exit_code, duration))
   }
-  sync.lock(g_api.lock)
+  sync.lock(&g_api.lock)
   if g_api.json {
     // Under the lock: other threads may still record diagnostics.
-    console.println("{}", api_result_line(arena, exit_code, ok, duration))
+    console.println("{}", api_result_line(exit_code, ok, duration))
   }
   g_api.events = false
   if g_api.has_events_file {
     fs.close(&g_api.events_file)
     g_api.has_events_file = false
   }
-  sync.unlock(g_api.lock)
+  sync.unlock(&g_api.lock)
 }
 
-fn api_result_line(arena: *mem.Arena, exit_code: i32, ok: bool, duration: i64) str {
-  b := strings.Builder{ arena: arena }
-  strings.push_format(&b, "{{\"schema\":\"{}\",\"command\":{},\"ok\":{},\"exit_code\":{},\"dam_version\":{},\"duration_ms\":{}", ApiResultSchema, json.write_string(arena, g_api.command), ok, exit_code, json.write_string(arena, dam_version()), duration)
-  if g_api.payload_set { strings.push(&b, api_payload_fields(arena, g_api.payload)) }
-  for e in g_api.extra.items { strings.push(&b, e) }
-  strings.push(&b, interrupt_result_field(arena))
-  if g_api.stacks.items.len > 0 {
+fn api_result_line(exit_code: i32, ok: bool, duration: i64) str in region {
+  b := strings.Builder{}
+  strings.push_format(&b, "{{\"schema\":\"{}\",\"command\":{},\"ok\":{},\"exit_code\":{},\"dam_version\":{},\"duration_ms\":{}", ApiResultSchema, json.write_string(g_api.command), ok, exit_code, json.write_string(dam_version()), duration)
+  if g_api.payload_set { strings.push(&b, api_payload_fields(g_api.payload)) }
+  for e in g_api.extra[..] { strings.push(&b, e) }
+  strings.push(&b, interrupt_result_field())
+  if g_api.stacks.len > 0 {
     strings.push(&b, ",\"stacks\":[")
-    for i in 0..g_api.stacks.items.len {
-      s := g_api.stacks.items[i]
+    for i in 0..g_api.stacks.len {
       if i > 0 { strings.push(&b, ",") }
-      strings.push_format(&b, "{{\"key\":{},\"ok\":{},\"exit_code\":{}{}}}", json.write_string(arena, s.key), api_ok(s.exit_code, s.changes, true), s.exit_code, api_payload_fields(arena, s.payload))
+      strings.push_format(&b, "{{\"key\":{},\"ok\":{},\"exit_code\":{}{}}}", json.write_string(g_api.stacks[i].key), api_ok(g_api.stacks[i].exit_code, g_api.stacks[i].changes, true), g_api.stacks[i].exit_code, api_payload_fields(g_api.stacks[i].payload))
     }
     strings.push(&b, "]")
   }
   strings.push(&b, ",\"diagnostics\":[")
-  for i in 0..g_api.diags.items.len {
-    d := g_api.diags.items[i]
+  for i in 0..g_api.diags.len {
     if i > 0 { strings.push(&b, ",") }
     strings.push(&b, "{")
-    strings.push(&b, api_diag_fields(arena, d.severity, d.message, d.address)[1..])
+    strings.push(&b, api_diag_fields(g_api.diags[i].severity, g_api.diags[i].message, g_api.diags[i].address)[1..])
     strings.push(&b, "}")
   }
   strings.push(&b, "]}")
@@ -519,9 +538,9 @@ fn api_result_line(arena: *mem.Arena, exit_code: i32, ok: bool, duration: i64) s
 
 // `--vars-json`: a JSON object of input = value, as a vars table. nil and `err`
 // set when it is not one.
-pub fn vars_from_json(arena: *mem.Arena, text: str, err: *str) *const dcf.Value {
+pub fn vars_from_json(text: str, err: *str) *const dcf.Value in region {
   err.* = ""
-  v := json.parse_borrowed(arena, text) catch {
+  v := json.parse_borrowed(text) catch {
     err.* = "--vars-json is not valid JSON"
     return nil
   }
@@ -529,10 +548,10 @@ pub fn vars_from_json(arena: *mem.Arena, text: str, err: *str) *const dcf.Value 
     err.* = "--vars-json must be a JSON object of input = value"
     return nil
   }
-  tbl := make_table_val(arena)
+  tbl := make_table_val()
   it := v.first
   for it != nil {
-    if !json.is_null(it) { table_add(tbl, it.key, json_to_dcf(arena, it)) }
+    if !json.is_null(it) { table_add(tbl, it.key, json_to_dcf(it)) }
     it = it.next
   }
   return tbl

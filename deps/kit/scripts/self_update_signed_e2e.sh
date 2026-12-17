@@ -45,24 +45,22 @@ chmod +x "$w/bin/curl"
 
 # The running binary: fake 1.0.0, whose first signed release is 1.0.1.
 cat > "$w/fake/main.dyn" <<'EOF'
-use "heap/mem"
 use "std/console"
 use "std/process"
 use kit "./kit"
 
 fn main() i32 {
-  program := process.start()
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  args := program.args
-  if args.len >= 2 && args[1] == "version" {
-    console.println("fake 1.0.0")
-    return 0
+  region {
+    args := process.arguments() catch { return 2 }
+    if args.len >= 2 && args[1] == "version" {
+      console.println("fake 1.0.0")
+      return 0
+    }
+    if args.len >= 2 && args[1] == "self-update" {
+      return kit.run_self_update("17robots/fake", "fake", "1.0.0", "1.0.1", args[2..], "")
+    }
+    return 2
   }
-  if args.len >= 2 && args[1] == "self-update" {
-    return kit.run_self_update(arena, "17robots/fake", "fake", "1.0.0", "1.0.1", args[2..], "")
-  }
-  return 2
 }
 EOF
 "${dyn[@]}" build "$w/fake" --release --output "$w/fake-1.0.0" >/dev/null

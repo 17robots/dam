@@ -3,8 +3,6 @@
 use "core/io"
 use "core/slice"
 use atomic "core/sync/atomic"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/net"
 use "std/net/dns"
@@ -22,25 +20,9 @@ pub struct NativeHttpResp {
   ok: bool,
 }
 
-// System TLS root certificates loaded once into a program-lived arena.
-tls_roots_mu: sync.Mutex
-tls_roots_loaded: bool = false
-tls_roots_cache: []const []const u8
-
-pub fn cached_system_roots() []const []const u8!io.IoErr {
-  sync.lock(&tls_roots_mu)
-  defer sync.unlock(&tls_roots_mu)
-  if tls_roots_loaded { return tls_roots_cache }
-  a := mem.arena_alloc(256 * mem.KiB)
-  mem.arena_label(a, "tls_system_roots")
-  roots := tls13.load_system_roots(a) catch err {
-    mem.arena_release(a)
-    fail err
-  }
-  mem.arena_lives_for_program(a)
-  tls_roots_cache = roots
-  tls_roots_loaded = true
-  return roots
+// System TLS root certificates (cached process-wide by std/net/tls13).
+pub fn cached_system_roots() []const []const u8!io.IoErr in region {
+  return try tls13.load_system_roots()
 }
 
 // Thread-safe checkout pool of plain-HTTP ClientPools for localhost provider plugins
@@ -49,27 +31,16 @@ pub fn cached_system_roots() []const []const u8!io.IoErr {
 const LocalHttpPoolSlots: usize = 16
 
 local_http_mu: sync.Mutex
-local_http_arena: *mem.Arena = nil
-local_http_pools: []*http.ClientPool
+local_http_pools: [16]http.ClientPool
 local_http_in_use: [16]bool
 
 pub fn checkout_local_http_pool(timeout_ns: i64) *http.ClientPool {
   sync.lock(&local_http_mu)
   defer sync.unlock(&local_http_mu)
-  if local_http_arena == nil {
-    a := mem.arena_alloc(64 * mem.KiB)
-    mem.arena_label(a, "local_http_pools")
-    mem.arena_lives_for_program(a)
-    local_http_arena = a
-    local_http_pools = mem.push_array<*http.ClientPool>(a, LocalHttpPoolSlots)
-    for i in 0..LocalHttpPoolSlots {
-      local_http_pools[i] = mem.push<http.ClientPool>(a)
-    }
-  }
   for i in 0..LocalHttpPoolSlots {
     if !local_http_in_use[i] {
       local_http_in_use[i] = true
-      p := local_http_pools[i]
+      p := &local_http_pools[i]
       p.timeout_ns = timeout_ns
       return p
     }
@@ -81,8 +52,8 @@ pub fn checkin_local_http_pool(pool: *http.ClientPool) {
   if pool == nil { return }
   sync.lock(&local_http_mu)
   defer sync.unlock(&local_http_mu)
-  for i in 0..local_http_pools.len {
-    if local_http_pools[i] == pool {
+  for i in 0..LocalHttpPoolSlots {
+    if &local_http_pools[i] == pool {
       local_http_in_use[i] = false
       return
     }
@@ -92,15 +63,14 @@ pub fn checkin_local_http_pool(pool: *http.ClientPool) {
 pub fn close_local_http_pools() {
   sync.lock(&local_http_mu)
   defer sync.unlock(&local_http_mu)
-  for i in 0..local_http_pools.len {
+  for i in 0..LocalHttpPoolSlots {
     if !local_http_in_use[i] {
-      http.pool_close(local_http_pools[i])
+      http.pool_close(&local_http_pools[i])
     }
   }
 }
 
 pub fn native_http_do_pooled(
-  arena: *mem.Arena,
   pool: *http.ClientPool,
   method: str,
   url: str,
@@ -108,34 +78,12 @@ pub fn native_http_do_pooled(
   body: []const u8,
   tls_verify: bool,
   timeout_secs: i64,
-) NativeHttpResp!io.IoErr {
+) NativeHttpResp!io.IoErr in region {
   t_ns := timeout_secs * time.Second
   if t_ns <= 0 { t_ns = 30 * time.Second }
   pool.tls_insecure_skip_verify = !tls_verify
   pool.timeout_ns = t_ns
-  if tls_verify && pool.tls_anchors.len == 0 {
-    pool.tls_anchors = try cached_system_roots()
-  }
-  req_arena: *mem.Arena = nil
-  defer if req_arena != nil { mem.arena_release(req_arena) }
-  url_use := url
-  method_use := method
-  body_use := body
-  if mem.arena_overlaps_unallocated(arena, url) {
-    if req_arena == nil { req_arena = mem.arena_alloc(0) }
-    url_use = strings.clone(req_arena, url)
-  }
-  if mem.arena_overlaps_unallocated(arena, method) {
-    if req_arena == nil { req_arena = mem.arena_alloc(0) }
-    method_use = strings.clone(req_arena, method)
-  }
-  if body.len > 0 && mem.arena_overlaps_unallocated(arena, body) {
-    if req_arena == nil { req_arena = mem.arena_alloc(0) }
-    b := mem.push_bytes(req_arena, body.len)
-    _ = slice.copy(b, body)
-    body_use = b
-  }
-  resp := try http.client_fetch(arena, pool, url_use, method_use, headers, body_use, 5)
+  resp := try http.client_fetch(pool, url, method, headers, body, 5)
   return .{
     status: resp.status,
     raw: resp.raw,
@@ -145,15 +93,14 @@ pub fn native_http_do_pooled(
 }
 
 pub fn native_http_do(
-  arena: *mem.Arena,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
   tls_verify: bool,
   timeout_secs: i64,
-) NativeHttpResp!io.IoErr {
-  return try native_http_do_until(arena, method, url, headers, body, tls_verify, timeout_secs, 0)
+) NativeHttpResp!io.IoErr in region {
+  return try native_http_do_until(method, url, headers, body, tls_verify, timeout_secs, 0)
 }
 
 // Ends a request at a deadline: timeout_secs bounds each socket operation, so a
@@ -203,11 +150,11 @@ fn http_watchdog(w: *HttpWatchdog) {
 }
 
 // A TCP connection to host:port, as the std client pool makes one.
-fn native_connect(arena: *mem.Arena, host: str, port: u16, timeout_ns: i64) net.Connection!io.IoErr {
+fn native_connect(host: str, port: u16, timeout_ns: i64) net.Connection!io.IoErr in region {
   ip6_lit := dns.parse_ipv6_literal(host) catch {
     last_err: io.IoErr = .NotFound
     empty4: []dns.Ipv4
-    ips4 := dns.lookup_ipv4(arena, host, timeout_ns) catch err {
+    ips4 := dns.lookup_ipv4(host, timeout_ns) catch err {
       last_err = err
       break empty4
     }
@@ -226,7 +173,7 @@ fn native_connect(arena: *mem.Arena, host: str, port: u16, timeout_ns: i64) net.
     }
     if !is_ip4 {
       empty6: []dns.Ipv6
-      ips6 := dns.lookup_ipv6(arena, host, timeout_ns) catch err {
+      ips6 := dns.lookup_ipv6(host, timeout_ns) catch err {
         if last_err == .NotFound { last_err = err }
         break empty6
       }
@@ -269,16 +216,16 @@ struct CountingWriter {
 fn counting_write(data: rawptr, src: []const u8) usize!io.IoErr {
   cw := #cast(*CountingWriter, data)
   n := src.len
-  if n > 16 * mem.KiB { n = 16 * mem.KiB }
+  if n > 16 * 1024 { n = 16 * 1024 }
   got := try cw.inner.write(cw.inner.data, src[..n])
   _ = atomic.fetch_add_u64(&cw.w.written, got, atomic.SeqCst)
   return got
 }
 
 // One request over its own connection, ended at w.deadline_ns by the watchdog.
-fn native_http_watched(arena: *mem.Arena, req_arena: *mem.Arena, w: *HttpWatchdog, method: str, url: str, headers: []const http.Header, body: []const u8, tls_verify: bool, t_ns: i64) http.ClientResponse!io.IoErr {
+fn native_http_watched(w: *HttpWatchdog, method: str, url: str, headers: []const http.Header, body: []const u8, tls_verify: bool, t_ns: i64) http.ClientResponse!io.IoErr in region {
   parsed := http.parse_url(url) catch { fail .InvalidInput }
-  conn := try native_connect(req_arena, parsed.host, parsed.port, t_ns)
+  conn := try native_connect(parsed.host, parsed.port, t_ns)
   sync.lock(&w.mu)
   if w.fired {
     sync.unlock(&w.mu)
@@ -309,13 +256,11 @@ fn native_http_watched(arena: *mem.Arena, req_arena: *mem.Arena, w: *HttpWatchdo
     body: body,
     keep_alive: false,
   }
-  cw := mem.push<CountingWriter>(req_arena)
+  cw := #alloc(CountingWriter)
   cw.inner = net.connection_writer(&conn)
   cw.w = w
   out := io.Writer{ data: cw, write: counting_write }
-  if !parsed.secure {
-    return try http.client_do_with(arena, net.connection_reader(&conn), out, req)
-  }
+  if !parsed.secure { return try http.client_do_with(net.connection_reader(&conn), out, req) }
   anchors: []const []const u8
   if tls_verify { anchors = try cached_system_roots() }
   cfg := tls13.ClientConfig{
@@ -325,17 +270,16 @@ fn native_http_watched(arena: *mem.Arena, req_arena: *mem.Arena, w: *HttpWatchdo
     now_unix: now_unix_secs(),
     insecure_skip_verify: !tls_verify,
   }
-  sess := try tls13.client_handshake(req_arena, net.connection_reader(&conn), out, cfg)
+  sess := try tls13.client_handshake(net.connection_reader(&conn), out, cfg)
   defer {
     _ = tls13.close_notify(sess) catch {}
   }
-  return try http.client_do_with(arena, tls13.reader(sess), tls13.writer(sess), req)
+  return try http.client_do_with(tls13.reader(sess), tls13.writer(sess), req)
 }
 
 // native_http_do, ended at deadline_ns (monotonic; 0: no deadline) whatever
 // the transfer's pace: an upload that has not finished by then is cut off.
 pub fn native_http_do_until(
-  arena: *mem.Arena,
   method: str,
   url: str,
   headers: []const http.Header,
@@ -343,15 +287,14 @@ pub fn native_http_do_until(
   tls_verify: bool,
   timeout_secs: i64,
   deadline_ns: i64,
-) NativeHttpResp!io.IoErr {
+) NativeHttpResp!io.IoErr in region {
   no_cut: *HttpCut = nil
-  return try native_http_do_cut(arena, method, url, headers, body, tls_verify, timeout_secs, deadline_ns, no_cut)
+  return try native_http_do_cut(method, url, headers, body, tls_verify, timeout_secs, deadline_ns, no_cut)
 }
 
 // native_http_do_until; a request cut off at the deadline fills `cut` (when
 // not nil) with how far it got.
 pub fn native_http_do_cut(
-  arena: *mem.Arena,
   method: str,
   url: str,
   headers: []const http.Header,
@@ -360,39 +303,28 @@ pub fn native_http_do_cut(
   timeout_secs: i64,
   deadline_ns: i64,
   cut: *HttpCut,
-) NativeHttpResp!io.IoErr {
+) NativeHttpResp!io.IoErr in region {
   t_ns := timeout_secs * time.Second
   if t_ns <= 0 { t_ns = 30 * time.Second }
   if deadline_ns > 0 {
-    req_arena := mem.arena_alloc(0)
-    defer mem.arena_release(req_arena)
-    url_copy := if mem.arena_overlaps_unallocated(arena, url) { strings.clone(req_arena, url) } else { url }
-    method_copy := method
-    if mem.arena_overlaps_unallocated(arena, method) { method_copy = strings.clone(req_arena, method) }
-    body_copy := body
-    if body.len > 0 && mem.arena_overlaps_unallocated(arena, body) {
-      b := mem.push_bytes(req_arena, body.len)
-      _ = slice.copy(b, body)
-      body_copy = b
-    }
     if time.monotonic_ns() >= deadline_ns { fail .Interrupted }
-    w := mem.push<HttpWatchdog>(req_arena)
+    w := #alloc(HttpWatchdog)
     w.mu = sync.mutex()
     w.fd = -1
     w.deadline_ns = deadline_ns
     w.started_ns = time.monotonic_ns()
     no_t: *posix.Thread = nil
-    th := posix.spawn<HttpWatchdog>(req_arena, http_watchdog, w, .{ stack_size: 64 * mem.KiB }) catch no_t
+    th := posix.spawn<HttpWatchdog>(http_watchdog, w, .{ stack_size: 64 * 1024 }) catch no_t
     if th == nil { fail .Interrupted }
     defer {
       atomic.store_u32(&w.done, 1, atomic.SeqCst)
       posix.join(th) catch {}
     }
-    resp := native_http_watched(arena, req_arena, w, method_copy, url_copy, headers, body_copy, tls_verify, t_ns) catch err {
-      if !http_watchdog_fired(w, cut, body_copy.len) { fail err }
+    resp := native_http_watched(w, method, url, headers, body, tls_verify, t_ns) catch err {
+      if !http_watchdog_fired(w, cut, body.len) { fail err }
       fail .Interrupted
     }
-    if http_watchdog_fired(w, cut, body_copy.len) { fail .Interrupted }
+    if http_watchdog_fired(w, cut, body.len) { fail .Interrupted }
     return .{
       status: resp.status,
       raw: resp.raw,
@@ -402,5 +334,5 @@ pub fn native_http_do_cut(
   }
   pool := http.ClientPool{}
   defer http.pool_close(&pool)
-  return try native_http_do_pooled(arena, &pool, method, url, headers, body, tls_verify, timeout_secs)
+  return try native_http_do_pooled(&pool, method, url, headers, body, tls_verify, timeout_secs)
 }

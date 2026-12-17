@@ -2,10 +2,8 @@
 
 use "core/io"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/net/http"
-use "std/net/http/evented"
 
 // Route53 names compare without the trailing dot and case-insensitively.
 fn same_dns_name(a: str, b: str) bool {
@@ -27,10 +25,10 @@ fn same_dns_name(a: str, b: str) bool {
 // The record set `name`/`rtype` as Route53 holds it (the raw
 // `<ResourceRecordSet>...</ResourceRecordSet>` element), "" when it does not
 // exist, or the failed response in `failed`.
-fn route53_find_rrset(arena: *mem.Arena, creds: *const AwsCreds, base: str, zone: str, name: str, rtype: str, failed: *AwsHttpResp) str {
+fn route53_find_rrset(creds: *const AwsCreds, base: str, zone: str, name: str, rtype: str, failed: *AwsHttpResp) str in region {
   // Query keys in sorted order: the URL query is also the SigV4 canonical query.
-  url := strings.format(arena, "{}/2013-04-01/hostedzone/{}/rrset?maxitems=1&name={}&type={}", base, zone, url_encode(arena, name), url_encode(arena, rtype))
-  r := aws_signed_request(arena, creds, "route53", "GET", url, "", "")
+  url := strings.format("{}/2013-04-01/hostedzone/{}/rrset?maxitems=1&name={}&type={}", base, zone, url_encode(name), url_encode(rtype))
+  r := aws_signed_request(creds, "route53", "GET", url, "", "")
   if !r.ok {
     failed.* = r
     return ""
@@ -50,22 +48,21 @@ fn route53_find_rrset(arena: *mem.Arena, creds: *const AwsCreds, base: str, zone
 // Deletes a Route53 record set. A DELETE change must repeat the record exactly
 // (type, TTL, values), so the current record is read first; one that is
 // already gone counts as deleted.
-fn route53_delete(arena: *mem.Arena, creds: *const AwsCreds, ep: str, zone: str, name: str, rtype: str) AwsHttpResp {
+fn route53_delete(creds: *const AwsCreds, ep: str, zone: str, name: str, rtype: str) AwsHttpResp in region {
   base := "https://route53.amazonaws.com"
   if ep.len > 0 { base = ep }
   failed := AwsHttpResp{}
-  block := route53_find_rrset(arena, creds, base, zone, name, rtype, &failed)
+  block := route53_find_rrset(creds, base, zone, name, rtype, &failed)
   if block.len == 0 {
     if failed.status != 0 || failed.body.len > 0 { return failed }
     return .{ ok: true, status: 200 }
   }
-  url := strings.format(arena, "{}/2013-04-01/hostedzone/{}/rrset/", base, zone)
+  url := strings.format("{}/2013-04-01/hostedzone/{}/rrset/", base, zone)
   xml := strings.format(
-    arena,
     "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>DELETE</Action>{}</Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>",
     block,
   )
-  r := aws_signed_request(arena, creds, "route53", "POST", url, "application/xml", xml)
+  r := aws_signed_request(creds, "route53", "POST", url, "application/xml", xml)
   // Deleted by someone else between the read and the change.
   if !r.ok && r.status == 400 && strings.contains(r.body, "InvalidChangeBatch") && strings.contains(r.body, "but it was not found") {
     return .{ ok: true, status: 200 }
@@ -74,59 +71,64 @@ fn route53_delete(arena: *mem.Arena, creds: *const AwsCreds, ep: str, zone: str,
 }
 
 fn handle_delete(res: *http.Response, req: *const http.Request, _app: *AwsApp) !io.IoErr {
-  arena := evented.arena(res)
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
+  region {
+    try delete_aws(res, req)
+  }
+}
+
+fn delete_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(req.body) catch {
+    try send_json(res, 400, json_err("invalid JSON"))
     return
   }
   kind := json.get<str>(parsed, "kind") catch ""
   pid := json.get<str>(parsed, "provider_id") catch ""
   props := json.object_get(parsed, "props")
-  creds := resolve_creds(arena, props)
+  creds := resolve_creds(props)
   ep := json.get<str>(props, "endpoint") catch ""
   // Result of the deleting call; a failure other than "already gone" keeps the object in dam's state.
   del := AwsHttpResp{ ok: true, status: 200 }
   // A delete dam cannot carry out is an error, never a silent success that drops the object from state.
   if pid.len == 0 && kind != "aws.iam_role_policy" {
-    try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete {}: empty provider_id", kind)))
+    try send_json(res, 400, json_err(strings.format("cannot delete {}: empty provider_id", kind)))
     return
   }
 
   case kind {
     "aws.s3_bucket" => {
-      url := strings.format(arena, "https://{}.s3.{}.amazonaws.com/", pid, creds.region)
-      if ep.len > 0 { url = strings.format(arena, "{}/{}", ep, pid) }
-      del = aws_signed_request(arena, &creds, "s3", "DELETE", url, "", "")
+      url := strings.format("https://{}.s3.{}.amazonaws.com/", pid, creds.region)
+      if ep.len > 0 { url = strings.format("{}/{}", ep, pid) }
+      del = aws_signed_request(&creds, "s3", "DELETE", url, "", "")
     }
     "aws.ec2_instance" => {
-      url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=TerminateInstances&InstanceId.1={}&Version=2016-11-15", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=TerminateInstances&InstanceId.1={}&Version=2016-11-15", url_encode(pid))
+      del = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.rds_instance" => {
-      url: str = strings.format(arena, "https://rds.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://rds.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteDBInstance&DBInstanceIdentifier={}&SkipFinalSnapshot=true&Version=2014-10-31", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "rds", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteDBInstance&DBInstanceIdentifier={}&SkipFinalSnapshot=true&Version=2014-10-31", url_encode(pid))
+      del = aws_signed_request(&creds, "rds", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.vpc" => {
-      url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteVpc&VpcId={}&Version=2016-11-15", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteVpc&VpcId={}&Version=2016-11-15", url_encode(pid))
+      del = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.subnet" => {
-      url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteSubnet&SubnetId={}&Version=2016-11-15", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteSubnet&SubnetId={}&Version=2016-11-15", url_encode(pid))
+      del = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.security_group" => {
-      url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteSecurityGroup&GroupId={}&Version=2016-11-15", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteSecurityGroup&GroupId={}&Version=2016-11-15", url_encode(pid))
+      del = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.default_security_group" => {
       // AWS has no way to delete a VPC's default group: dam forgets it and
@@ -135,37 +137,37 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *AwsApp) !
     "aws.iam_role" => {
       url: str = "https://iam.amazonaws.com/"
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteRole&RoleName={}&Version=2010-05-08", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteRole&RoleName={}&Version=2010-05-08", url_encode(pid))
+      del = aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.internet_gateway" => {
-      url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
       vpc_id := json.get<str>(props, "vpc_id") catch ""
       if vpc_id.len > 0 {
-        dform := strings.format(arena, "Action=DetachInternetGateway&InternetGatewayId={}&VpcId={}&Version=2016-11-15", url_encode(arena, pid), url_encode(arena, vpc_id))
-        _ = aws_signed_request(arena, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", dform)
+        dform := strings.format("Action=DetachInternetGateway&InternetGatewayId={}&VpcId={}&Version=2016-11-15", url_encode(pid), url_encode(vpc_id))
+        _ = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", dform)
       }
-      form := strings.format(arena, "Action=DeleteInternetGateway&InternetGatewayId={}&Version=2016-11-15", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteInternetGateway&InternetGatewayId={}&Version=2016-11-15", url_encode(pid))
+      del = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.route_table" => {
-      url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteRouteTable&RouteTableId={}&Version=2016-11-15", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteRouteTable&RouteTableId={}&Version=2016-11-15", url_encode(pid))
+      del = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.iam_role_policy" => {
       rname := json.get<str>(props, "role_name") catch ""
       pname := json.get<str>(props, "policy_name") catch ""
       if rname.len == 0 || pname.len == 0 {
-        try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete {} '{}': role_name and policy_name are required", kind, pid)))
+        try send_json(res, 400, json_err(strings.format("cannot delete {} '{}': role_name and policy_name are required", kind, pid)))
         return
       }
       url: str = "https://iam.amazonaws.com/"
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteRolePolicy&RoleName={}&PolicyName={}&Version=2010-05-08", url_encode(arena, rname), url_encode(arena, pname))
-      del = aws_signed_request(arena, &creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteRolePolicy&RoleName={}&PolicyName={}&Version=2010-05-08", url_encode(rname), url_encode(pname))
+      del = aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.route53_record" => {
       // provider_id is `<zone_id>:<name>:<type>`; props fill in what it lacks.
@@ -186,36 +188,36 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *AwsApp) !
         }
       }
       if zone.len == 0 || rname.len == 0 || rtype.len == 0 {
-        try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete {} '{}': zone_id, name and type are required", kind, pid)))
+        try send_json(res, 400, json_err(strings.format("cannot delete {} '{}': zone_id, name and type are required", kind, pid)))
         return
       }
-      del = route53_delete(arena, &creds, ep, zone, rname, rtype)
+      del = route53_delete(&creds, ep, zone, rname, rtype)
     }
     "aws.nat_gateway" => {
-      url: str = strings.format(arena, "https://ec2.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteNatGateway&NatGatewayId={}&Version=2016-11-15", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteNatGateway&NatGatewayId={}&Version=2016-11-15", url_encode(pid))
+      del = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.ecr_repository" => {
-      url: str = strings.format(arena, "https://api.ecr.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://api.ecr.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
-      dbody := strings.format(arena, "{{\"repositoryName\":{},\"force\":true}}", json.write_string(arena, pid))
-      del = aws_signed_request_target(arena, &creds, "ecr", "POST", url, "application/x-amz-json-1.1", "AmazonEC2ContainerRegistry_V20150921.DeleteRepository", dbody)
+      dbody := strings.format("{{\"repositoryName\":{},\"force\":true}}", json.write_string(pid))
+      del = aws_signed_request_target(&creds, "ecr", "POST", url, "application/x-amz-json-1.1", "AmazonEC2ContainerRegistry_V20150921.DeleteRepository", dbody)
     }
     "aws.alb" => {
-      url: str = strings.format(arena, "https://elasticloadbalancing.{}.amazonaws.com/", creds.region)
+      url: str = strings.format("https://elasticloadbalancing.{}.amazonaws.com/", creds.region)
       if ep.len > 0 { url = ep }
-      form := strings.format(arena, "Action=DeleteLoadBalancer&LoadBalancerArn={}&Version=2015-12-01", url_encode(arena, pid))
-      del = aws_signed_request(arena, &creds, "elasticloadbalancing", "POST", url, "application/x-www-form-urlencoded", form)
+      form := strings.format("Action=DeleteLoadBalancer&LoadBalancerArn={}&Version=2015-12-01", url_encode(pid))
+      del = aws_signed_request(&creds, "elasticloadbalancing", "POST", url, "application/x-www-form-urlencoded", form)
     }
     _ => {
-      try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete unsupported resource kind '{}'", kind)))
+      try send_json(res, 400, json_err(strings.format("cannot delete unsupported resource kind '{}'", kind)))
       return
     }
   }
   if !del.ok && !aws_says_not_found(&del) {
-    try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: {}", kind, pid, aws_failure_detail(arena, &del))))
+    try send_json(res, 502, json_err(strings.format("deleting {} '{}' failed: {}", kind, pid, aws_failure_detail(&del))))
     return
   }
   try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")

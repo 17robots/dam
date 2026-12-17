@@ -4,8 +4,6 @@
 // connections are reused across sequential and concurrent requests.
 
 use "core/io"
-use "core/slice"
-use "heap/mem"
 use "heap/strings"
 use "std/net/http"
 use tls13 "std/net/tls13"
@@ -32,26 +30,10 @@ pub fn default_options() RequestOptions {
   return .{ timeout_secs: 30, max_redirects: 0, tls_insecure: false }
 }
 
-// System TLS root certificates loaded once into a program-lived arena.
+// System TLS root certificates (cached process-wide by std/net/tls13).
 // tls13.load_system_roots also honors SSL_CERT_FILE and CURL_CA_BUNDLE.
-tls_roots_mu: sync.Mutex
-tls_roots_loaded: bool = false
-tls_roots_cache: []const []const u8
-
-pub fn cached_system_roots() []const []const u8!io.IoErr {
-  sync.lock(&tls_roots_mu)
-  defer sync.unlock(&tls_roots_mu)
-  if tls_roots_loaded { return tls_roots_cache }
-  a := mem.arena_alloc(256 * mem.KiB)
-  mem.arena_label(a, "plugin_tls_system_roots")
-  roots := tls13.load_system_roots(a) catch err {
-    mem.arena_release(a)
-    fail err
-  }
-  mem.arena_lives_for_program(a)
-  tls_roots_cache = roots
-  tls_roots_loaded = true
-  return roots
+pub fn cached_system_roots() []const []const u8!io.IoErr in region {
+  return try tls13.load_system_roots()
 }
 
 // Thread-safe checkout pool of persistent HTTP/HTTPS ClientPools (16 slots,
@@ -59,41 +41,53 @@ pub fn cached_system_roots() []const []const u8!io.IoErr {
 // TCP + TLS sessions warm without contention).
 const HttpPoolSlots: usize = 16
 
+nocopy struct PoolSlot {
+  pool: http.ClientPool,
+  roots_mem: region,
+}
+
 pool_mu: sync.Mutex
-pool_arena: *mem.Arena = nil
-http_pools: []*http.ClientPool
+http_slots: [16]PoolSlot
 http_pool_in_use: [16]bool
 
-pub fn checkout_pool(timeout_ns: i64) *http.ClientPool {
+fn checkout_slot(timeout_ns: i64) *PoolSlot {
   sync.lock(&pool_mu)
   defer sync.unlock(&pool_mu)
-  if pool_arena == nil {
-    a := mem.arena_alloc(64 * mem.KiB)
-    mem.arena_label(a, "plugin_http_pools")
-    mem.arena_lives_for_program(a)
-    pool_arena = a
-    http_pools = mem.push_array<*http.ClientPool>(a, HttpPoolSlots)
-    for i in 0..HttpPoolSlots {
-      http_pools[i] = mem.push<http.ClientPool>(a)
-    }
-  }
   for i in 0..HttpPoolSlots {
     if !http_pool_in_use[i] {
       http_pool_in_use[i] = true
-      p := http_pools[i]
-      p.timeout_ns = timeout_ns
-      return p
+      s := &http_slots[i]
+      s.pool.timeout_ns = timeout_ns
+      return s
     }
   }
   return nil
+}
+
+fn checkin_slot(slot: *PoolSlot) {
+  if slot == nil { return }
+  sync.lock(&pool_mu)
+  defer sync.unlock(&pool_mu)
+  for i in 0..HttpPoolSlots {
+    if &http_slots[i] == slot {
+      http_pool_in_use[i] = false
+      return
+    }
+  }
+}
+
+pub fn checkout_pool(timeout_ns: i64) *http.ClientPool {
+  s := checkout_slot(timeout_ns)
+  if s == nil { return nil }
+  return &s.pool
 }
 
 pub fn checkin_pool(pool: *http.ClientPool) {
   if pool == nil { return }
   sync.lock(&pool_mu)
   defer sync.unlock(&pool_mu)
-  for i in 0..http_pools.len {
-    if http_pools[i] == pool {
+  for i in 0..HttpPoolSlots {
+    if &http_slots[i].pool == pool {
       http_pool_in_use[i] = false
       return
     }
@@ -103,9 +97,11 @@ pub fn checkin_pool(pool: *http.ClientPool) {
 pub fn close_pools() {
   sync.lock(&pool_mu)
   defer sync.unlock(&pool_mu)
-  for i in 0..http_pools.len {
+  for i in 0..HttpPoolSlots {
     if !http_pool_in_use[i] {
-      http.pool_close(http_pools[i])
+      http.pool_close(&http_slots[i].pool)
+      http_slots[i].pool.tls_anchors = []
+      #clear(&http_slots[i].roots_mem)
     }
   }
 }
@@ -116,14 +112,13 @@ fn is_https_url(url: str) bool {
 
 // Performs an HTTP/HTTPS request using a caller-owned or checked-out ClientPool.
 pub fn request_with_pool(
-  arena: *mem.Arena,
   pool: *http.ClientPool,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
   opts: RequestOptions,
-) HttpResp!io.IoErr {
+) HttpResp!io.IoErr in region {
   t_secs := opts.timeout_secs
   if t_secs <= 0 { t_secs = 30 }
   t_ns := t_secs * time.Second
@@ -132,29 +127,7 @@ pub fn request_with_pool(
     pool.tls_insecure_skip_verify = opts.tls_insecure
   }
   pool.timeout_ns = t_ns
-  if !opts.tls_insecure && is_https_url(url) && pool.tls_anchors.len == 0 {
-    pool.tls_anchors = try cached_system_roots()
-  }
-  req_arena: *mem.Arena = nil
-  defer if req_arena != nil { mem.arena_release(req_arena) }
-  url_use := url
-  method_use := method
-  body_use := body
-  if mem.arena_overlaps_unallocated(arena, url) {
-    if req_arena == nil { req_arena = mem.arena_alloc(0) }
-    url_use = strings.clone(req_arena, url)
-  }
-  if mem.arena_overlaps_unallocated(arena, method) {
-    if req_arena == nil { req_arena = mem.arena_alloc(0) }
-    method_use = strings.clone(req_arena, method)
-  }
-  if body.len > 0 && mem.arena_overlaps_unallocated(arena, body) {
-    if req_arena == nil { req_arena = mem.arena_alloc(0) }
-    b := mem.push_bytes(req_arena, body.len)
-    _ = slice.copy(b, body)
-    body_use = b
-  }
-  resp := try http.client_fetch(arena, pool, url_use, method_use, headers, body_use, opts.max_redirects)
+  resp := try http.client_fetch(pool, url, method, headers, body, opts.max_redirects)
   return .{
     status: resp.status,
     raw: resp.raw,
@@ -166,23 +139,27 @@ pub fn request_with_pool(
 // Performs an HTTP/HTTPS request using the shared 16-slot persistent pool
 // (falling back to a transient stack-local pool if all slots are busy).
 pub fn request(
-  arena: *mem.Arena,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
   opts: RequestOptions,
-) HttpResp!io.IoErr {
+) HttpResp!io.IoErr in region {
   t_secs := opts.timeout_secs
   if t_secs <= 0 { t_secs = 30 }
-  pool := checkout_pool(t_secs * time.Second)
-  if pool != nil {
-    defer checkin_pool(pool)
-    return try request_with_pool(arena, pool, method, url, headers, body, opts)
+  slot := checkout_slot(t_secs * time.Second)
+  if slot != nil {
+    defer checkin_slot(slot)
+    if !opts.tls_insecure && is_https_url(url) && slot.pool.tls_anchors.len == 0 {
+      in slot.roots_mem {
+        _ = http.pool_load_system_roots(&slot.pool) catch {}
+      }
+    }
+    return try request_with_pool(&slot.pool, method, url, headers, body, opts)
   }
   local_pool := http.ClientPool{}
   defer http.pool_close(&local_pool)
-  return try request_with_pool(arena, &local_pool, method, url, headers, body, opts)
+  return try request_with_pool(&local_pool, method, url, headers, body, opts)
 }
 
 // Case-insensitive response header lookup; returns "" when absent.

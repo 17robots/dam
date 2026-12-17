@@ -15,8 +15,6 @@
 // A reference with no value (never applied, absent, sensitive) is an error
 // where the stack needs it, naming the cause.
 
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use core "../core"
@@ -24,21 +22,43 @@ use dcf "../deps/dcf"
 
 // The vars `dam project` adds to the stack it runs (load_optional_vars_file):
 // `base` under the --vars-file files, `top` over them.
-struct ProjectVarsOverlay {
-  base: *const dcf.Value,
-  top: *const dcf.Value,
+nocopy struct ProjectVarsOverlay {
+  mem: region,
+  base_dcf: str,
+  top_dcf: str,
 }
 
-g_project_vars := ProjectVarsOverlay{}
+g_project_vars: ProjectVarsOverlay
+
+fn set_project_vars(pv: *ProjectVarsOverlay, base: *const dcf.Value, top: *const dcf.Value) {
+  pv.base_dcf = ""
+  pv.top_dcf = ""
+  #clear(&pv.mem)
+  in pv.mem {
+    if base != nil { pv.base_dcf = dcf.format_value(base) }
+    if top != nil { pv.top_dcf = dcf.format_value(top) }
+  }
+}
 
 // The project `dam project` runs: its stacks take its types and state
 // (load_stack_cli).
-struct ActiveProject {
+nocopy struct ActiveProject {
+  mem: region,
   on: bool,
-  project: core.ProjectSpec,
+  path: str,
 }
 
-g_active_project := ActiveProject{}
+g_active_project: ActiveProject
+
+fn set_active_project(ap: *ActiveProject, path: str) {
+  ap.on = false
+  ap.path = ""
+  #clear(&ap.mem)
+  in ap.mem {
+    ap.path = #clone(path)
+  }
+  ap.on = true
+}
 
 const ProjectUsage: str = "usage: dam project <command> [STACK...] [--project project.dcf] [--var [STACK:]k=v] [--vars-file f.dcf]...\n\ncommands:\n  validate                          validate every stack, the references between them and the order\n  graph [--dot]                     the stacks in run order, with what each one reads\n  policy [--json]                   the project's policy (and --policy) on every stack\n  cost [--approved F|--ceiling N] [--phase NAME] [--max-ceiling N] [--json]\n                                    the cost gate over the project's enabled stacks\n  plan [--out DIR] [--state-dir DIR] [--detailed-exitcode] [--refresh=false] [--lock-test]\n                                    plan each stack (--state-dir: against redacted snapshots, no credentials)\n  apply [--plans DIR] [--lock-test] apply each stack in order (--plans: the saved plans of dam project plan --out)\n  destroy [--lock-test]             destroy each stack, in reverse order\n  output [--dcf] [--state-dir DIR]  every stack's outputs (--dcf: as stack.<key>.<output> = value)\n  state pull [--redact --out DIR]   pull each stack's remote state (--redact: snapshots and vars for plan --state-dir)\n  state lock-test                   check the S3 lock of every state backend the project uses\n\nSTACK names a stack key of the project; without any, every stack. Run from the directory\nthe stacks' state paths are relative to (usually the project's)."
 
@@ -62,7 +82,7 @@ struct ProjCtx {
   snap_dir: str,
 }
 
-fn cmd_project(arena: *mem.Arena, args: []str) i32 {
+fn cmd_project(args: []str) i32 in region {
   if args.len == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
     core.outln("{}", ProjectUsage)
     if args.len == 0 { return 2 }
@@ -75,19 +95,19 @@ fn cmd_project(arena: *mem.Arena, args: []str) i32 {
       core.errln("{}", ProjectUsage)
       return 2
     }
-    if rest[0] == "pull" { return project_state_pull(arena, rest[1..]) }
-    if rest[0] == "lock-test" { return project_lock_test_cmd(arena, rest[1..]) }
+    if rest[0] == "pull" { return project_state_pull(rest[1..]) }
+    if rest[0] == "lock-test" { return project_lock_test_cmd(rest[1..]) }
     core.errln("error: unknown command 'dam project state {}' (pull, lock-test)", rest[0])
     return 2
   }
-  if sub == "validate" { return project_validate(arena, rest) }
-  if sub == "graph" { return project_graph(arena, rest) }
-  if sub == "policy" { return project_policy(arena, rest) }
-  if sub == "cost" { return project_cost_cmd(arena, rest) }
-  if sub == "plan" { return project_plan(arena, rest) }
-  if sub == "apply" { return project_apply(arena, rest) }
-  if sub == "destroy" { return project_destroy(arena, rest) }
-  if sub == "output" { return project_output(arena, rest) }
+  if sub == "validate" { return project_validate(rest) }
+  if sub == "graph" { return project_graph(rest) }
+  if sub == "policy" { return project_policy(rest) }
+  if sub == "cost" { return project_cost_cmd(rest) }
+  if sub == "plan" { return project_plan(rest) }
+  if sub == "apply" { return project_apply(rest) }
+  if sub == "destroy" { return project_destroy(rest) }
+  if sub == "output" { return project_output(rest) }
   core.errln("error: unknown command 'dam project {}'", sub)
   core.errln("{}", ProjectUsage)
   return 2
@@ -95,41 +115,41 @@ fn cmd_project(arena: *mem.Arena, args: []str) i32 {
 
 // Loads the project, its stacks, the run order, the selection (positional
 // stack keys), the vars and each stack's `enabled`. 0, or the exit code.
-fn project_load(arena: *mem.Arena, args: []str, snap_dir: str, ctx: *ProjCtx) i32 {
+fn project_load(args: []str, snap_dir: str, ctx: *ProjCtx) i32 in region {
   ctx.args = args
   ctx.snap_dir = snap_dir
   ppath := find_flag(args, "--project", "project.dcf")
-  lr := core.load_project_file(arena, ppath)
+  lr := core.load_project_file(ppath)
   if !lr.ok {
     core.errln("error: {}", lr.error)
     return 1
   }
   ctx.project = lr.project
-  g_active_project = .{ on: true, project: lr.project }
+  set_active_project(&g_active_project, ppath)
   p := &ctx.project
   n := p.stacks.len
-  specs := array.make_borrowing<core.StackSpec>(arena)
-  refs := array.make_borrowing<[]str>(arena)
-  outs := array.make_borrowing<[]str>(arena)
+  specs: [..]core.StackSpec
+  refs: [..][]str
+  outs: [..][]str
   for si in 0..n {
     s := &p.stacks[si]
-    sp := core.project_stack_context(arena, p, si)
-    loaded := core.load_stack_file_in(arena, s.file, &sp)
+    sp := core.project_stack_context(p, si)
+    loaded := core.load_stack_file_in(s.file, &sp)
     if loaded.ok && loaded.stack.state_driver == "s3" && snap_dir.len == 0 {
-      loaded = load_stack_cli(arena, s.file, args)
+      loaded = load_stack_cli(s.file, args)
     }
     if !loaded.ok {
       core.errln("error: stack '{}' ({}):\n{}", s.key, s.path, loaded.error)
       return 1
     }
-    array.push(&specs, loaded.stack)
-    array.push(&refs, core.stack_ref_names(arena, &loaded.stack))
-    on := array.make_in<str>(arena)
-    for o in loaded.stack.outputs { array.push(&on, o.name) }
-    array.push(&outs, on.items)
+    #push(&specs, loaded.stack)
+    #push(&refs, core.stack_ref_names(&loaded.stack))
+    on: [..]str
+    for o in loaded.stack.outputs { #push(&on, o.name) }
+    #push(&outs, on[..])
   }
-  ctx.specs = specs.items
-  ctx.refs = refs.items
+  ctx.specs = specs[..]
+  ctx.refs = refs[..]
   // Two stacks of one project writing the same state under the same name
   // would overwrite each other's outputs.
   for i in 0..n {
@@ -140,39 +160,39 @@ fn project_load(arena: *mem.Arena, args: []str, snap_dir: str, ctx: *ProjCtx) i3
       }
     }
   }
-  ctx.order = core.project_order(arena, p, ctx.refs, outs.items)
+  ctx.order = core.project_order(p, ctx.refs, outs[..])
   if !ctx.order.ok {
     core.errln("error: project '{}': {}", p.name, ctx.order.error)
     return 1
   }
 
-  sel := array.make_in<bool>(arena)
-  pos := all_positionals(arena, args)
-  for _ in 0..n { array.push(&sel, pos.len == 0) }
+  sel: [..]bool
+  pos := all_positionals(args)
+  for _ in 0..n { #push(&sel, pos.len == 0) }
   for k in pos {
     idx := core.project_stack_index(p, k)
     if idx < 0 {
-      core.errln("error: project '{}' has no stack '{}' (its stacks: {})", p.name, k, core.project_keys(arena, p))
+      core.errln("error: project '{}' has no stack '{}' (its stacks: {})", p.name, k, core.project_keys(p))
       return 2
     }
-    sel.items[#cast(usize, idx)] = true
+    sel[#cast(usize, idx)] = true
   }
-  ctx.selected = sel.items
+  ctx.selected = sel[..]
 
   // Vars files: the project's, then --vars-file; for a snapshot plan, the
   // redacted vars written beside the snapshots instead of the project's.
-  vf := array.make_in<str>(arena)
+  vf: [..]str
   if snap_dir.len > 0 {
-    sv := strings.format(arena, "{}/vars.dcf", snap_dir)
-    if fs.exists(sv) { array.push(&vf, sv) }
+    sv := strings.format("{}/vars.dcf", snap_dir)
+    if fs.exists(sv) { #push(&vf, sv) }
   } else {
-    for f in p.vars_files { array.push(&vf, f) }
+    for f in p.vars_files { #push(&vf, f) }
   }
-  for f in collect_repeated_flag(arena, args, "--vars-file") { array.push(&vf, f) }
-  ctx.vars_files = vf.items
+  for f in collect_repeated_flag(args, "--vars-file") { #push(&vf, f) }
+  ctx.vars_files = vf[..]
   merged: *const dcf.Value = nil
   for f in ctx.vars_files {
-    v := core.load_vars_dcf_file(arena, f) catch {
+    v := core.load_vars_dcf_file(f) catch {
       core.errln("error: cannot load vars file '{}'", f)
       return 1
     }
@@ -180,17 +200,16 @@ fn project_load(arena: *mem.Arena, args: []str, snap_dir: str, ctx: *ProjCtx) i3
       core.errln("error: vars file '{}' must be a table of input = value", f)
       return 1
     }
-    merged = core.merge_vars_tables(arena, merged, v)
+    merged = core.merge_vars_tables(merged, v)
   }
   ctx.vars = merged
 
   // --var: `STACK:name=value` for one stack (its key or its name), `name=value`
   // for every stack declaring `name`; one nothing declares is an error.
-  unscoped := array.make_borrowing<core.KvPair>(arena)
-  per := array.make_borrowing<[]core.KvPair>(arena)
-  lists := array.make_borrowing<array.Array<core.KvPair>>(arena)
-  for _ in 0..n { array.push(&lists, array.make_borrowing<core.KvPair>(arena)) }
-  for cv in collect_cli_vars(arena, args) {
+  unscoped: [..]core.KvPair
+  per: [..][]core.KvPair
+  lists := #alloc([][..]core.KvPair, n)
+  for cv in collect_cli_vars(args) {
     scope: str = ""
     name := cv.key
     for i in 0..cv.key.len {
@@ -205,7 +224,7 @@ fn project_load(arena: *mem.Arena, args: []str, snap_dir: str, ctx: *ProjCtx) i3
       if scope.len > 0 && scope != p.stacks[i].key && scope != ctx.specs[i].name { continue }
       for d in ctx.specs[i].inputs {
         if d.name == name {
-          array.push(&lists.items[i], .{ key: name, value: cv.value })
+          #push(&lists[i], .{ key: name, value: cv.value })
           used = true
         }
       }
@@ -218,48 +237,48 @@ fn project_load(arena: *mem.Arena, args: []str, snap_dir: str, ctx: *ProjCtx) i3
       for s in p.stacks {
         if s.enabled_var == name { used = true }
       }
-      array.push(&unscoped, .{ key: name, value: cv.value })
+      #push(&unscoped, .{ key: name, value: cv.value })
     }
     if !used {
       if scope.len > 0 {
-        core.errln("error: --var {}=...: the project has no stack '{}' (its stacks: {})", cv.key, scope, core.project_keys(arena, p))
+        core.errln("error: --var {}=...: the project has no stack '{}' (its stacks: {})", cv.key, scope, core.project_keys(p))
       } else {
         core.errln("error: --var {}=...: no stack of the project declares input '{}', and no stack's enabled reads it", cv.key, name)
       }
       return 1
     }
   }
-  for *l in lists.items { array.push(&per, l.items) }
-  ctx.stack_vars = per.items
+  for *l in lists[..] { #push(&per, l[..]) }
+  ctx.stack_vars = per[..]
 
-  en := array.make_in<bool>(arena)
+  en: [..]bool
   for i in 0..n {
     on := true
-    err := core.project_stack_enabled(arena, p, i, unscoped.items, ctx.vars, ctx.specs, &on)
+    err := core.project_stack_enabled(p, i, unscoped[..], ctx.vars, ctx.specs, &on)
     if err.len > 0 {
       core.errln("error: {}", err)
       return 1
     }
-    array.push(&en, on)
+    #push(&en, on)
   }
-  ctx.enabled = en.items
+  ctx.enabled = en[..]
   return 0
 }
 
 // The selected stacks, in run order (reverse for destroy).
-fn project_run_list(arena: *mem.Arena, ctx: *const ProjCtx, reverse: bool) []usize {
-  out := array.make_in<usize>(arena)
+fn project_run_list(ctx: *const ProjCtx, reverse: bool) []usize in region {
+  out: [..]usize
   n := ctx.order.order.len
   for k in 0..n {
     i := if reverse { ctx.order.order[n - 1 - k] } else { ctx.order.order[k] }
-    if ctx.selected[i] { array.push(&out, i) }
+    if ctx.selected[i] { #push(&out, i) }
   }
-  return out.items
+  return out[..]
 }
 
-fn project_disabled_why(arena: *mem.Arena, ctx: *const ProjCtx, i: usize) str {
+fn project_disabled_why(ctx: *const ProjCtx, i: usize) str in region {
   s := &ctx.project.stacks[i]
-  if s.enabled_var.len > 0 { return strings.format(arena, "disabled: {} is false", s.enabled_var) }
+  if s.enabled_var.len > 0 { return strings.format("disabled: {} is false", s.enabled_var) }
   return "disabled: enabled = false"
 }
 
@@ -269,112 +288,112 @@ const ProjPassFlags: [8]str = ["--refresh=false", "--refresh=true", "--policy-js
 // The single-stack command line for stack `i`: its file, the vars files, its
 // --var values, the project's policy (with_policy), the pass-through flags
 // and `extra`.
-fn project_stack_args(arena: *mem.Arena, ctx: *const ProjCtx, i: usize, with_policy: bool, extra: []const str) []str {
-  a := array.make_in<str>(arena)
-  array.push(&a, ctx.project.stacks[i].file)
+fn project_stack_args(ctx: *const ProjCtx, i: usize, with_policy: bool, extra: []const str) []str in region {
+  a: [..]str
+  #push(&a, ctx.project.stacks[i].file)
   for f in ctx.vars_files {
-    array.push(&a, "--vars-file")
-    array.push(&a, f)
+    #push(&a, "--vars-file")
+    #push(&a, f)
   }
   for v in ctx.stack_vars[i] {
-    array.push(&a, "--var")
-    array.push(&a, strings.format(arena, "{}={}", v.key, v.value))
+    #push(&a, "--var")
+    #push(&a, strings.format("{}={}", v.key, v.value))
   }
   if with_policy {
     for p in ctx.project.policy {
-      array.push(&a, "--policy")
-      array.push(&a, p)
+      #push(&a, "--policy")
+      #push(&a, p)
     }
-    for p in collect_repeated_flag(arena, ctx.args, "--policy") {
-      array.push(&a, "--policy")
-      array.push(&a, p)
+    for p in collect_repeated_flag(ctx.args, "--policy") {
+      #push(&a, "--policy")
+      #push(&a, p)
     }
   }
   for f in ProjPassFlags {
-    if has_flag(ctx.args, f) { array.push(&a, f) }
+    if has_flag(ctx.args, f) { #push(&a, f) }
   }
   if ctx.snap_dir.len == 0 {
     if ctx.specs[i].state_driver == "s3" {
-      for b in collect_repeated_flag(arena, ctx.args, "--backend-config") {
-        array.push(&a, "--backend-config")
-        array.push(&a, b)
+      for b in collect_repeated_flag(ctx.args, "--backend-config") {
+        #push(&a, "--backend-config")
+        #push(&a, b)
       }
     }
     pg := find_flag(ctx.args, "--pg-url", "")
     if pg.len > 0 {
-      array.push(&a, "--pg-url")
-      array.push(&a, pg)
+      #push(&a, "--pg-url")
+      #push(&a, pg)
     }
   }
-  for e in extra { array.push(&a, e) }
-  return a.items
+  for e in extra { #push(&a, e) }
+  return a[..]
 }
 
 // ---- reading the stack references ----
 
 // The outputs of stack `j` from its state (or snapshot); false with `why`
 // when there is no state to read.
-fn project_read_outputs(arena: *mem.Arena, ctx: *const ProjCtx, j: usize, out: *[]core.OutputState, why: *str) bool {
+fn project_read_outputs(ctx: *const ProjCtx, j: usize, out: *[]core.OutputState, why: *str) bool in region {
   spec := &ctx.specs[j]
   key := ctx.project.stacks[j].key
   empty_o: []core.OutputState
   if ctx.snap_dir.len > 0 {
-    path := strings.format(arena, "{}/{}.snapshot.json", ctx.snap_dir, key)
+    path := strings.format("{}/{}.snapshot.json", ctx.snap_dir, key)
     if !fs.exists(path) {
-      why.* = strings.format(arena, "stack '{}' has no snapshot in {} (never applied)", key, ctx.snap_dir)
+      why.* = strings.format("stack '{}' has no snapshot in {} (never applied)", key, ctx.snap_dir)
       return false
     }
-    snap := core.load_redacted_snapshot(arena, path)
+    snap := core.load_redacted_snapshot(path)
     if !snap.ok {
       why.* = snap.error
       return false
     }
-    store := core.open_snapshot_store(arena, &snap) catch {
-      why.* = strings.format(arena, "cannot load the snapshot '{}'", path)
+    store := core.open_snapshot_store(&snap) catch {
+      why.* = strings.format("cannot load the snapshot '{}'", path)
       return false
     }
-    out.* = core.list_outputs(arena, &store, spec.name) catch empty_o
+    out.* = core.list_outputs(&store, spec.name) catch empty_o
     core.close_store(&store)
     return true
   }
-  db_path := resolve_state_path(arena, ctx.args, spec.state_path)
+  db_path := resolve_state_path(ctx.args, spec.state_path)
   pg_url := find_flag(ctx.args, "--pg-url", "")
-  remote := remote_state_name(arena, spec, pg_url)
+  remote := remote_state_name(spec, pg_url)
   src := db_path
   x := RemoteXfer{}
   if remote.len > 0 {
-    err := remote_fetch(arena, spec, db_path, pg_url, false, &x)
+    err := remote_fetch(spec, db_path, pg_url, false, &x)
     if err.len > 0 {
-      remote_release(arena, &x)
-      why.* = strings.format(arena, "cannot read the state of stack '{}': {}", key, err)
+      remote_release(&x)
+      why.* = strings.format("cannot read the state of stack '{}': {}", key, err)
       return false
     }
     if !x.found {
-      remote_release(arena, &x)
-      why.* = strings.format(arena, "stack '{}' has no state yet ({}); apply it first (dam project apply {})", key, remote, key)
+      remote_release(&x)
+      why.* = strings.format("stack '{}' has no state yet ({}); apply it first (dam project apply {})", key, remote, key)
       return false
     }
     src = x.tmp
   } else if !fs.exists(db_path) {
-    why.* = strings.format(arena, "stack '{}' has no state yet ({}); apply it first (dam project apply {})", key, db_path, key)
+    why.* = strings.format("stack '{}' has no state yet ({}); apply it first (dam project apply {})", key, db_path, key)
     return false
   }
-  store := core.open_sqlite_store(arena, src) catch {
-    if remote.len > 0 { remote_release(arena, &x) }
-    why.* = strings.format(arena, "cannot open the state of stack '{}'", key)
+  store := core.open_sqlite_store(src) catch {
+    if remote.len > 0 { remote_release(&x) }
+    why.* = strings.format("cannot open the state of stack '{}'", key)
     return false
   }
-  out.* = core.list_outputs(arena, &store, spec.name) catch empty_o
+  out.* = core.list_outputs(&store, spec.name) catch empty_o
   core.close_store(&store)
-  if remote.len > 0 { remote_release(arena, &x) }
+  if remote.len > 0 { remote_release(&x) }
   return true
 }
 
 // An output's value: its `name = value` DCF parsed (nil when it can't be).
-fn project_output_value(arena: *mem.Arena, o: *const core.OutputState) *const dcf.Value {
+fn project_output_value(o: *const core.OutputState) *const dcf.Value in region {
   problem: dcf.Problem
   _ = problem
-  t := dcf.parse_tree(arena, o.value_dcf, &problem) catch { return nil }
+  t := dcf.parse_tree(o.value_dcf, &problem) catch { return nil }
   if t == nil || dcf.kind(t) != .Table || t.first == nil { return nil }
   return t.first
 }
@@ -386,44 +405,44 @@ struct ProjRefs {
 }
 
 // The stack references stack `i` makes, read from the upstream stacks.
-fn project_refs(arena: *mem.Arena, ctx: *const ProjCtx, i: usize, mode: u8) ProjRefs {
-  notes := array.make_borrowing<core.StackRefNote>(arena)
+fn project_refs(ctx: *const ProjCtx, i: usize, mode: u8) ProjRefs in region {
+  notes: [..]core.StackRefNote
   if mode == RefsMock {
-    mocks := core.project_mock_table(arena, &ctx.project)
+    mocks := core.project_mock_table(&ctx.project)
     for r in ctx.refs[i] {
       if core.vars_stack_ref(mocks, r) == nil {
         sr := core.split_stack_ref(r)
-        array.push(&notes, .{ name: r, why: strings.format(arena, "validate, policy and cost read stack references from the project's mock_outputs, and stacks.{}.mock_outputs has no '{}'; add it, or pass --var stack.{}.{}=VALUE", sr.stack, sr.output, sr.stack, sr.output) })
+        #push(&notes, .{ name: r, why: strings.format("validate, policy and cost read stack references from the project's mock_outputs, and stacks.{}.mock_outputs has no '{}'; add it, or pass --var stack.{}.{}=VALUE", sr.stack, sr.output, sr.stack, sr.output) })
       }
     }
-    return .{ table: mocks, notes: notes.items }
+    return .{ table: mocks, notes: notes[..] }
   }
-  st := core.make_table_val(arena)
+  st := core.make_table_val()
   any := false
-  done := array.make_in<str>(arena)
+  done: [..]str
   for r in ctx.refs[i] {
     sr := core.split_stack_ref(r)
     seen := false
-    for d in done.items {
+    for d in done[..] {
       if d == sr.stack { seen = true }
     }
     if seen { continue }
-    array.push(&done, sr.stack)
+    #push(&done, sr.stack)
     j := #cast(usize, core.project_stack_index(&ctx.project, sr.stack))
     outs: []core.OutputState
     why: str = ""
     got := false
     if !ctx.enabled[j] {
-      why = strings.format(arena, "stack '{}' is {}", sr.stack, project_disabled_why(arena, ctx, j))
+      why = strings.format("stack '{}' is {}", sr.stack, project_disabled_why(ctx, j))
     } else {
-      got = project_read_outputs(arena, ctx, j, &outs, &why)
+      got = project_read_outputs(ctx, j, &outs, &why)
     }
-    kt := core.make_table_val(arena)
+    kt := core.make_table_val()
     for r2 in ctx.refs[i] {
       sr2 := core.split_stack_ref(r2)
       if sr2.stack != sr.stack { continue }
       if !got {
-        array.push(&notes, .{ name: r2, why: why })
+        #push(&notes, .{ name: r2, why: why })
         continue
       }
       found := false
@@ -431,44 +450,43 @@ fn project_refs(arena: *mem.Arena, ctx: *const ProjCtx, i: usize, mode: u8) Proj
         if o.name != sr2.output { continue }
         found = true
         if o.value_dcf == core.AbsentOutputValue {
-          array.push(&notes, .{ name: r2, why: strings.format(arena, "output '{}' of stack '{}' is absent ({})", sr2.output, sr.stack, AbsentOutputNote) })
+          #push(&notes, .{ name: r2, why: strings.format("output '{}' of stack '{}' is absent ({})", sr2.output, sr.stack, AbsentOutputNote) })
         } else if o.sensitive && mode == RefsState {
-          array.push(&notes, .{ name: r2, why: strings.format(arena, "output '{}' of stack '{}' is sensitive, and a stack reference never carries a sensitive value; read the secret where it is kept", sr2.output, sr.stack) })
+          #push(&notes, .{ name: r2, why: strings.format("output '{}' of stack '{}' is sensitive, and a stack reference never carries a sensitive value; read the secret where it is kept", sr2.output, sr.stack) })
         } else {
-          v := project_output_value(arena, &o)
+          v := project_output_value(&o)
           if v == nil {
-            array.push(&notes, .{ name: r2, why: strings.format(arena, "output '{}' of stack '{}' could not be read from its state", sr2.output, sr.stack) })
+            #push(&notes, .{ name: r2, why: strings.format("output '{}' of stack '{}' could not be read from its state", sr2.output, sr.stack) })
           } else {
-            core.table_add(kt, sr2.output, core.clone_dcf_node(arena, v))
+            core.table_add(kt, sr2.output, core.clone_dcf_node(v))
             any = true
           }
         }
       }
       if !found {
-        array.push(&notes, .{ name: r2, why: strings.format(arena, "stack '{}' has no output '{}' in its state (apply it again: the output is new)", sr.stack, sr2.output) })
+        #push(&notes, .{ name: r2, why: strings.format("stack '{}' has no output '{}' in its state (apply it again: the output is new)", sr.stack, sr2.output) })
       }
     }
     if kt.first != nil { core.table_add(st, sr.stack, kt) }
   }
-  if !any { return .{ notes: notes.items } }
-  out := core.make_table_val(arena)
+  if !any { return .{ notes: notes[..] } }
+  out := core.make_table_val()
   core.table_add(out, "stack", st)
-  return .{ table: out, notes: notes.items }
+  return .{ table: out, notes: notes[..] }
 }
 
 // Hands stack `i`'s references to the single-stack command about to run.
 fn project_use_refs(r: *const ProjRefs, mode: u8) {
-  g_project_vars = .{}
   if mode == RefsMock {
-    g_project_vars.base = r.table
+    set_project_vars(&g_project_vars, r.table, nil)
   } else {
-    g_project_vars.top = r.table
+    set_project_vars(&g_project_vars, nil, r.table)
   }
   core.set_stack_ref_notes(r.notes)
 }
 
 fn project_clear_refs() {
-  g_project_vars = .{}
+  set_project_vars(&g_project_vars, nil, nil)
   empty: []core.StackRefNote
   core.set_stack_ref_notes(empty)
 }
@@ -476,11 +494,11 @@ fn project_clear_refs() {
 // Before a stack runs against state or snapshots: a stack reference it
 // needs and that has no value stops it with the reason (rather than as a
 // policy denial of what could not be evaluated). "" when it can run.
-fn project_refs_problem(arena: *mem.Arena, ctx: *const ProjCtx, i: usize, r: *const ProjRefs) str {
+fn project_refs_problem(ctx: *const ProjCtx, i: usize, r: *const ProjRefs) str in region {
   if r.notes.len == 0 { return "" }
-  vars := core.merge_vars_tables(arena, ctx.vars, r.table)
+  vars := core.merge_vars_tables(ctx.vars, r.table)
   core.set_stack_ref_notes(r.notes)
-  e := core.stack_ref_problem(arena, &ctx.specs[i], ctx.stack_vars[i], vars)
+  e := core.stack_ref_problem(&ctx.specs[i], ctx.stack_vars[i], vars)
   project_clear_refs()
   return e
 }

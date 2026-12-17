@@ -1,13 +1,25 @@
 // plan_stack: reads every resource and data source in parallel, detects drift,
 // and diffs the stack against state into a StackPlan.
 
-use "heap/container/array"
-use "heap/container/map"
-use "heap/mem"
 use "heap/strings"
 use "std/sync"
 use "std/thread/posix"
 use dcf "../deps/dcf"
+
+nocopy struct WorkerSlot {
+  mem: region,
+  thread: *posix.Thread,
+}
+
+nocopy struct ReadSlot {
+  mem: region,
+  res: ProviderResult,
+}
+
+struct ReadJob {
+  task: *ReadTask,
+  slot: *ReadSlot,
+}
 
 // Plans changes for `stack` against `store` (including live drift detection).
 struct ReadTask {
@@ -16,7 +28,6 @@ struct ReadTask {
   desired_props: *const dcf.Value,
   // The props as last applied (provider_read), nil when unknown.
   applied_props: *const dcf.Value,
-  worker_arena: *mem.Arena,
   ready_lock: *sync.Mutex,
   res: ProviderResult,
   copied_outs_dcf: str,
@@ -27,63 +38,57 @@ struct ReadTask {
 
 // A task's ready lock lives in the arena, not in the task: tasks sit in arrays,
 // which copy their elements, and a lock cannot be copied.
-fn new_ready_lock(arena: *mem.Arena) *sync.Mutex {
-  lock := mem.push<sync.Mutex>(arena)
+fn new_ready_lock() *sync.Mutex in region {
+  lock := #alloc(sync.Mutex)
   lock.* = sync.mutex()
   return lock
 }
 
-fn copy_read_result(arena: *mem.Arena, t: *ReadTask) {
-  if t.res.outputs != nil {
-    t.copied_outs_dcf = dcf.format_value(arena, t.res.outputs)
+fn copy_read_result(t: *ReadTask, r: *const ProviderResult) in region {
+  t.res = .{ ok: r.ok, exists: r.exists, drifted: r.drifted }
+  if r.outputs != nil {
+    t.copied_outs_dcf = dcf.format_value(r.outputs)
   }
-  if t.res.error.len > 0 {
-    t.copied_err = strings.clone(arena, t.res.error)
+  if r.error.len > 0 {
+    t.copied_err = #clone(r.error)
   }
-  keys := mem.push_array<str>(arena, t.res.drifted_keys.len)
-  for i in 0..t.res.drifted_keys.len {
-    keys[i] = strings.clone(arena, t.res.drifted_keys[i])
+  keys := #alloc([]str, r.drifted_keys.len)
+  for i in 0..r.drifted_keys.len {
+    keys[i] = #clone(r.drifted_keys[i])
   }
   t.copied_drift_keys = keys
-  rkeys := mem.push_array<str>(arena, t.res.replace_keys.len)
-  for i in 0..t.res.replace_keys.len {
-    rkeys[i] = strings.clone(arena, t.res.replace_keys[i])
+  rkeys := #alloc([]str, r.replace_keys.len)
+  for i in 0..r.replace_keys.len {
+    rkeys[i] = #clone(r.replace_keys[i])
   }
   t.copied_replace_keys = rkeys
 }
 
-fn run_read_task(t: *ReadTask) {
+fn run_read_job(j: *ReadJob) {
+  t := j.task
   sync.lock(t.ready_lock)
   sync.unlock(t.ready_lock)
-  mem.arena_transfer(t.worker_arena)
-  r := provider_read(t.worker_arena, t.stack, t.state, t.desired_props, t.applied_props)
-  sync.lock(t.ready_lock)
-  t.res = r
-  sync.unlock(t.ready_lock)
+  in j.slot.mem {
+    r := provider_read(t.stack, t.state, t.desired_props, t.applied_props)
+    sync.lock(t.ready_lock)
+    j.slot.res = r
+    sync.unlock(t.ready_lock)
+  }
 }
 
-fn run_parallel_reads(arena: *mem.Arena, tasks: []ReadTask) {
+fn run_parallel_reads(tasks: []ReadTask) in region {
   if tasks.len == 0 || run_stopping() { return }
   if tasks.len == 1 {
-    tasks[0].worker_arena = arena
-    tasks[0].ready_lock = new_ready_lock(arena)
-    run_read_task(&tasks[0])
-    copy_read_result(arena, &tasks[0])
+    slot: ReadSlot
+    job := ReadJob{ task: &tasks[0], slot: &slot }
+    tasks[0].ready_lock = new_ready_lock()
+    run_read_job(&job)
+    copy_read_result(&tasks[0], &slot.res)
     return
   }
   max_batch: usize = 16
-  pool_n := tasks.len
-  if pool_n > max_batch { pool_n = max_batch }
-  worker_arenas: [16]*mem.Arena
-  for i in 0..pool_n { worker_arenas[i] = mem.arena_alloc(0) }
-  defer {
-    for i in 0..pool_n {
-      if worker_arenas[i] != nil {
-        mem.arena_transfer(worker_arenas[i])
-        mem.arena_release(worker_arenas[i])
-      }
-    }
-  }
+  slots: [16]ReadSlot
+  jobs: [16]ReadJob
   offset: usize = 0
   for offset < tasks.len {
     // After a signal no new read starts; callers check run_stopping.
@@ -91,21 +96,21 @@ fn run_parallel_reads(arena: *mem.Arena, tasks: []ReadTask) {
     end := offset + max_batch
     if end > tasks.len { end = tasks.len }
     bn := end - offset
-    threads := mem.push_array<*posix.Thread>(arena, bn)
+    threads := #alloc([]*posix.Thread, bn)
     for i in 0..bn {
-      mem.arena_transfer(worker_arenas[i])
-      mem.arena_reset(worker_arenas[i])
-      tasks[offset + i].worker_arena = worker_arenas[i]
-      tasks[offset + i].ready_lock = new_ready_lock(arena)
+      slots[i].res = .{}
+      #clear(&slots[i].mem)
+      jobs[i] = .{ task: &tasks[offset + i], slot: &slots[i] }
+      tasks[offset + i].ready_lock = new_ready_lock()
       sync.lock(tasks[offset + i].ready_lock)
     }
     for i in 0..bn {
       no_t: *posix.Thread = nil
-      th := posix.spawn<ReadTask>(arena, run_read_task, &tasks[offset + i], .{ stack_size: 512 * mem.KiB }) catch no_t
+      th := posix.spawn<ReadJob>(run_read_job, &jobs[i], .{ stack_size: 512 * 1024 }) catch no_t
       threads[i] = th
       sync.unlock(tasks[offset + i].ready_lock)
       if th == nil {
-        run_read_task(&tasks[offset + i])
+        run_read_job(&jobs[i])
       }
     }
     for i in 0..bn {
@@ -115,9 +120,7 @@ fn run_parallel_reads(arena: *mem.Arena, tasks: []ReadTask) {
       t := &tasks[offset + i]
       sync.lock(t.ready_lock)
       sync.unlock(t.ready_lock)
-      mem.arena_transfer(t.worker_arena)
-      copy_read_result(arena, t)
-      t.worker_arena = nil
+      copy_read_result(t, &slots[i].res)
     }
     offset = end
   }
@@ -135,14 +138,13 @@ struct PlanEvalRow {
 }
 
 pub fn plan_stack(
-  arena: *mem.Arena,
   store: *const StateStore,
   stack: *const StackSpec,
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
-) StackPlan {
+) StackPlan in region {
   empty_opts := EngineOptions{}
-  return plan_stack_opts(arena, store, stack, cli_vars, vars_file, &empty_opts)
+  return plan_stack_opts(store, stack, cli_vars, vars_file, &empty_opts)
 }
 
 struct PlanReadCache {
@@ -165,29 +167,27 @@ struct PlanBundle {
 }
 
 pub fn plan_stack_opts(
-  arena: *mem.Arena,
   store: *const StateStore,
   stack_in: *const StackSpec,
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
-) StackPlan {
-  return plan_stack_bundle(arena, store, stack_in, cli_vars, vars_file, opts, false).plan
+) StackPlan in region {
+  return plan_stack_bundle(store, stack_in, cli_vars, vars_file, opts, false).plan
 }
 
 fn plan_stack_bundle(
-  arena: *mem.Arena,
   store: *const StateStore,
   stack_in: *const StackSpec,
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
   keep_bundle: bool,
-) PlanBundle {
+) PlanBundle in region {
   if opts.destroy {
-    return .{ plan: plan_destroy_stack(arena, store, stack_in, cli_vars, vars_file, opts) }
+    return .{ plan: plan_destroy_stack(store, stack_in, cli_vars, vars_file, opts) }
   }
-  in_res := resolve_inputs(arena, stack_in, cli_vars, vars_file)
+  in_res := resolve_inputs(stack_in, cli_vars, vars_file)
   if !in_res.ok { return .{ plan: .{ stack_name: stack_in.name, ok: false, error: in_res.error } } }
 
   // 0a. Evaluate read-only `data` sources so `${data.<name>.<attr>}` is available everywhere.
@@ -195,39 +195,39 @@ fn plan_stack_bundle(
   // From a snapshot, the values it recorded stand in for the reads.
   ds_res := DataEvalResult{ ok: true }
   if !opts.no_refresh {
-    ds_res = evaluate_data_sources(arena, stack_in, in_res.inputs, store)
+    ds_res = evaluate_data_sources(stack_in, in_res.inputs, store)
     if !ds_res.ok { return .{ plan: .{ stack_name: stack_in.name, ok: false, error: ds_res.error } } }
   } else if opts.from_snapshot && opts.snapshot_data.len > 0 {
     rec := DataReadOptions{ use_recorded: true, recorded: opts.snapshot_data }
-    ds_res = evaluate_data_sources_opts(arena, stack_in, in_res.inputs, store, &rec)
+    ds_res = evaluate_data_sources_opts(stack_in, in_res.inputs, store, &rec)
   }
 
   // 0b. Expand dynamic `when`, `count`, and `for_each` resources.
-  exp_res := expand_stack_dynamic(arena, stack_in, in_res.inputs, ds_res.entries, store)
+  exp_res := expand_stack_dynamic(stack_in, in_res.inputs, ds_res.entries, store)
   if !exp_res.ok { return .{ plan: .{ stack_name: stack_in.name, ok: false, error: exp_res.error } } }
-  stack := mem.push<StackSpec>(arena)
+  stack := #alloc(StackSpec)
   stack.* = exp_res.stack
 
-  graph := build_graph(arena, stack)
+  graph := build_graph(stack)
   if !graph.ok { return .{ plan: .{ stack_name: stack.name, ok: false, error: graph.error } } }
 
-  spec_map := build_spec_map(arena, stack)
-  defer map.release(&spec_map)
-  raw_all := list_resources(arena, store) catch []
-  split := split_by_stack(arena, raw_all, stack_in.name, opts.allow_other_stacks)
+  spec_map := build_spec_map(stack)
+  defer #clear(&spec_map)
+  raw_all := list_resources(store) catch []
+  split := split_by_stack(raw_all, stack_in.name, opts.allow_other_stacks)
   for st in split.foreign {
-    if map.contains(&spec_map, st.address) {
-      return .{ plan: .{ stack_name: stack.name, ok: false, error: foreign_collision_error(arena, &st) } }
+    if st.address in spec_map {
+      return .{ plan: .{ stack_name: stack.name, ok: false, error: foreign_collision_error(&st) } }
     }
   }
-  addr_err := validate_address_options(arena, stack, split.owned, opts)
+  addr_err := validate_address_options(stack, split.owned, opts)
   if addr_err.len > 0 { return .{ plan: .{ stack_name: stack.name, ok: false, error: addr_err } } }
 
   // Simulate declarative `moved` blocks in-memory for planning (zero destroy+recreate!).
-  tracked_arr := array.make_borrowing<ResourceState>(arena)
-  for rt in split.owned { array.push(&tracked_arr, rt) }
+  tracked_arr: [..]ResourceState
+  for rt in split.owned { #push(&tracked_arr, rt) }
 
-  items := array.make_borrowing<ResourcePlanItem>(arena)
+  items: [..]ResourcePlanItem
   creates: usize = 0
   updates: usize = 0
   moves: usize = 0
@@ -235,82 +235,78 @@ fn plan_stack_bundle(
   destroys: usize = 0
   unchanged: usize = 0
 
-  moved_addrs := array.make_borrowing<str>(arena)
-  defer array.release(&moved_addrs)
+  moved_addrs: [..]str
   for m in stack.moved {
-    from_idx := tracked_arr.items.len
+    from_idx := tracked_arr.len
     to_exists := false
-    for i in 0..tracked_arr.items.len {
-      if tracked_arr.items[i].address == m.from_addr { from_idx = i }
-      if tracked_arr.items[i].address == m.to_addr { to_exists = true }
+    for i in 0..tracked_arr.len {
+      if tracked_arr[i].address == m.from_addr { from_idx = i }
+      if tracked_arr[i].address == m.to_addr { to_exists = true }
     }
-    if from_idx < tracked_arr.items.len && !to_exists {
-      rk := tracked_arr.items[from_idx].kind
-      tracked_arr.items[from_idx].address = m.to_addr
+    if from_idx < tracked_arr.len && !to_exists {
+      rk := tracked_arr[from_idx].kind
+      tracked_arr[from_idx].address = m.to_addr
       moves += 1
-      array.push(&moved_addrs, m.to_addr)
-      array.push(&items, .{
+      #push(&moved_addrs, m.to_addr)
+      #push(&items, .{
         kind: .Move,
         address: m.to_addr,
         resource_kind: rk,
-        summary: strings.format(arena, "moved from '{}' -> '{}' (in-place state migration)", m.from_addr, m.to_addr),
+        summary: strings.format("moved from '{}' -> '{}' (in-place state migration)", m.from_addr, m.to_addr),
       })
     }
   }
-  tracked := tracked_arr.items
-  int_secrets := list_internal_secrets(arena, store)
-  defer map.release(&int_secrets)
-  state_map := build_state_map(arena, tracked)
-  defer map.release(&state_map)
-  live_outs := build_live_outputs_map_cached(arena, &int_secrets, tracked)
-  defer array.release(&live_outs)
-  for de in ds_res.entries { array.push(&live_outs, de) }
+  tracked := tracked_arr[..]
+  int_secrets := list_internal_secrets(store)
+  defer #clear(&int_secrets)
+  state_map := build_state_map(tracked)
+  defer #clear(&state_map)
+  live_outs := build_live_outputs_map_cached(&int_secrets, tracked)
+  for de in ds_res.entries { #push(&live_outs, de) }
 
   // 1. Pre-evaluate desired resources in topological order and fan out live `provider_read` calls in parallel.
-  eval_rows := array.make_borrowing<PlanEvalRow>(arena)
-  defer array.release(&eval_rows)
-  read_tasks := array.make_borrowing<ReadTask>(arena)
-  defer array.release(&read_tasks)
+  eval_rows: [..]PlanEvalRow
+  read_tasks: [..]ReadTask
   no_spec: *const ResourceSpec = nil
   no_state: *const ResourceState = nil
   for addr in graph.apply_order {
     if opts.targets.len > 0 && !targeted(opts.targets, addr) { continue }
-    spec := map.get(&spec_map, addr) catch no_spec
+    spec := spec_map[addr] catch no_spec
     if spec == nil { continue }
 
     secrets_mode := if opts.no_refresh { SecretsOrUnknown } else { SecretsRequired }
     if opts.from_snapshot { secrets_mode = SecretsUnknown }
-    eval_real := eval_value_mode(arena, spec.props, in_res.inputs, live_outs.items, store, true, false, secrets_mode)
+    eval_real := eval_value_mode(spec.props, in_res.inputs, live_outs[..], store, true, false, secrets_mode)
     if !eval_real.ok {
-      return .{ plan: .{ stack_name: stack.name, ok: false, error: strings.format(arena, "resource '{}': {}", addr, eval_real.error) } }
+      return .{ plan: .{ stack_name: stack.name, ok: false, error: strings.format("resource '{}': {}", addr, eval_real.error) } }
     }
     // Whole-value tokens the schema could not check when the stack loaded.
-    serr := check_resolved_props(arena, stack, spec, eval_real.value)
-    if serr.len == 0 { serr = check_prop_limits(arena, stack, spec, eval_real.value) }
+    serr := check_resolved_props(stack, spec, eval_real.value)
+    if serr.len == 0 { serr = check_prop_limits(stack, spec, eval_real.value) }
     if serr.len > 0 { return .{ plan: .{ stack_name: stack.name, ok: false, error: serr } } }
-    prev := map.get(&state_map, addr) catch no_state
+    prev := state_map[addr] catch no_state
     effective_val := eval_real.value
     if prev != nil && spec.lifecycle.ignore_changes.len > 0 {
       // Ignored keys keep their previous REAL values (the state snapshot may hold `<sensitive>`).
-      effective_val = apply_ignore_changes(arena, eval_real.value, prev_full_props_cached(&int_secrets, prev), spec.lifecycle.ignore_changes)
+      effective_val = apply_ignore_changes(eval_real.value, prev_full_props_cached(&int_secrets, prev), spec.lifecycle.ignore_changes)
     }
     // A value read from what a snapshot redacted (an output, an ignored key,
     // or an input fed from a snapshot's `dam output --dcf`) is not known.
     if opts.from_snapshot && (value_has_redaction(eval_real.value) || value_has_redaction(effective_val)) { eval_real.has_unknown = true }
     prules := provider_replace_rules(stack, spec.provider_name)
-    desired_hash := desired_props_hash(arena, prules, spec, effective_val, prev)
+    desired_hash := desired_props_hash(prules, spec, effective_val, prev)
     forced_replace := prev != nil && targeted(opts.replace, addr)
     ridx: isize = -1
     if prev != nil && !forced_replace && !opts.no_refresh {
-      ridx = #cast(isize, read_tasks.items.len)
-      array.push(&read_tasks, .{
+      ridx = #cast(isize, read_tasks.len)
+      #push(&read_tasks, .{
         stack: stack,
-        state: state_with_private_cached(arena, &int_secrets, prev),
+        state: state_with_private_cached(&int_secrets, prev),
         desired_props: effective_val,
-        applied_props: applied_props_of_cached(arena, &int_secrets, prev),
+        applied_props: applied_props_of_cached(&int_secrets, prev),
       })
     }
-    array.push(&eval_rows, .{
+    #push(&eval_rows, .{
       addr: addr,
       spec: spec,
       eval_real: eval_real,
@@ -321,24 +317,24 @@ fn plan_stack_bundle(
       read_idx: ridx,
     })
   }
-  run_parallel_reads(arena, read_tasks.items)
-  if run_stopping() { return .{ plan: .{ stack_name: stack.name, ok: false, error: stop_reason(arena) } } }
+  run_parallel_reads(read_tasks[..])
+  if run_stopping() { return .{ plan: .{ stack_name: stack.name, ok: false, error: stop_reason() } } }
 
-  cached_reads := array.make_borrowing<PlanReadCache>(arena)
+  cached_reads: [..]PlanReadCache
   if keep_bundle && !opts.no_refresh {
-    for row in eval_rows.items {
+    for row in eval_rows[..] {
       if row.read_idx < 0 || row.eval_real.has_unknown { continue }
       was_moved := false
-      for ma in moved_addrs.items {
+      for ma in moved_addrs[..] {
         if ma == row.addr {
           was_moved = true
           break
         }
       }
       if was_moved { continue }
-      rt := &read_tasks.items[#cast(usize, row.read_idx)]
+      rt := &read_tasks[#cast(usize, row.read_idx)]
       if !rt.res.ok { continue }
-      array.push(&cached_reads, .{
+      #push(&cached_reads, .{
         addr: row.addr,
         desired_hash: row.desired_hash,
         exists: rt.res.exists,
@@ -349,7 +345,7 @@ fn plan_stack_bundle(
     }
   }
 
-  for row in eval_rows.items {
+  for row in eval_rows[..] {
     addr := row.addr
     spec := row.spec
     eval_real := row.eval_real
@@ -359,27 +355,27 @@ fn plan_stack_bundle(
     // Redacted view of the desired props for diffs (ignored keys keep the redacted previous snapshot).
     diff_base := eval_real.value
     if eval_real.has_sensitive {
-      masked := eval_value(arena, spec.props, in_res.inputs, live_outs.items, store, true, true)
+      masked := eval_value(spec.props, in_res.inputs, live_outs[..], store, true, true)
       if !masked.ok {
-        return .{ plan: .{ stack_name: stack.name, ok: false, error: strings.format(arena, "resource '{}': {}", addr, masked.error) } }
+        return .{ plan: .{ stack_name: stack.name, ok: false, error: strings.format("resource '{}': {}", addr, masked.error) } }
       }
       diff_base = masked.value
     }
     // Credential props (provider /info) never show in a diff.
     prules := provider_replace_rules(stack, spec.provider_name)
-    props_for_diff := without_credentials(arena, prules, spec.kind, redacted_view(arena, diff_base, prev, spec.lifecycle.ignore_changes))
-    prev_for_diff: str = if prev != nil { without_credentials_text(arena, prules, spec.kind, prev.props_dcf) } else { "" }
+    props_for_diff := without_credentials(prules, spec.kind, redacted_view(diff_base, prev, spec.lifecycle.ignore_changes))
+    prev_for_diff: str = if prev != nil { without_credentials_text(prules, spec.kind, prev.props_dcf) } else { "" }
 
     if prev == nil {
       creates += 1
-      create_diffs := array.make_borrowing<str>(arena)
-      diff_dcf_values(arena, make_table_val(arena), props_for_diff, "", spec.sensitive, &create_diffs)
-      array.push(&items, .{
+      create_diffs: [..]str
+      diff_dcf_values(make_table_val(), props_for_diff, "", spec.sensitive, &create_diffs)
+      #push(&items, .{
         kind: .Create,
         address: addr,
         resource_kind: spec.kind,
-        summary: strings.format(arena, "create {} ({})", spec.kind, desired_hash),
-        diffs: create_diffs.items,
+        summary: strings.format("create {} ({})", spec.kind, desired_hash),
+        diffs: create_diffs[..],
         new_hash: desired_hash,
         has_unknown: eval_real.has_unknown,
         has_sensitive: eval_real.has_sensitive,
@@ -393,19 +389,19 @@ fn plan_stack_bundle(
           plan: .{
             stack_name: stack.name,
             ok: false,
-            error: strings.format(arena, "refusing to replace '{}': lifecycle.prevent_destroy is true", addr),
+            error: strings.format("refusing to replace '{}': lifecycle.prevent_destroy is true", addr),
           },
         }
       }
       updates += 1
       rep_note: str = "forced via --replace"
       if spec.lifecycle.create_before_destroy { rep_note = "create_before_destroy via --replace" }
-      rep_diffs := compute_prop_diffs(arena, prev_for_diff, props_for_diff, spec.sensitive)
-      array.push(&items, .{
+      rep_diffs := compute_prop_diffs(prev_for_diff, props_for_diff, spec.sensitive)
+      #push(&items, .{
         kind: .Update,
         address: addr,
         resource_kind: spec.kind,
-        summary: strings.format(arena, "replace {} ({})", spec.kind, rep_note),
+        summary: strings.format("replace {} ({})", spec.kind, rep_note),
         replace: true,
         diffs: rep_diffs,
         old_hash: prev.props_hash,
@@ -425,19 +421,19 @@ fn plan_stack_bundle(
       nr_new := props_for_diff
       redacted_paths: []str
       if opts.from_snapshot {
-        view := snapshot_diff_view(arena, prev_for_diff, props_for_diff)
+        view := snapshot_diff_view(prev_for_diff, props_for_diff)
         nr_new = view.value
         redacted_paths = view.redacted_paths
       }
-      nr_diffs := compute_prop_diffs(arena, prev_for_diff, nr_new, spec.sensitive)
+      nr_diffs := compute_prop_diffs(prev_for_diff, nr_new, spec.sensitive)
       same_kind := prev.kind == spec.kind
       if same_kind && prev.props_hash == desired_hash {
         unchanged += 1
-        array.push(&items, .{
+        #push(&items, .{
           kind: .Unchanged,
           address: addr,
           resource_kind: spec.kind,
-          summary: strings.format(arena, "unchanged ({})", prev.props_hash),
+          summary: strings.format("unchanged ({})", prev.props_hash),
           old_hash: prev.props_hash,
           new_hash: desired_hash,
           has_sensitive: eval_real.has_sensitive,
@@ -446,11 +442,11 @@ fn plan_stack_bundle(
         unchanged += 1
         nr_note: str = "values dam could not resolve without credentials not compared"
         if opts.from_snapshot { nr_note = "values redacted in the snapshot or unknown without credentials not compared" }
-        array.push(&items, .{
+        #push(&items, .{
           kind: .Unchanged,
           address: addr,
           resource_kind: spec.kind,
-          summary: strings.format(arena, "unchanged ({}; {})", prev.props_hash, nr_note),
+          summary: strings.format("unchanged ({}; {})", prev.props_hash, nr_note),
           old_hash: prev.props_hash,
           new_hash: desired_hash,
           has_sensitive: eval_real.has_sensitive,
@@ -459,33 +455,33 @@ fn plan_stack_bundle(
         // Every desired value is known and the hash differs, yet the visible
         // props match: what changed is a value the snapshot redacted.
         if same_kind && nr_diffs.len == 0 && redacted_paths.len > 0 {
-          one := mem.push_array<str>(arena, 1)
-          one[0] = strings.format(arena, "~ {}: {} -> (changed; the snapshot redacts the old value)", join_paths(arena, redacted_paths), RedactedMarker)
+          one := #alloc([]str, 1)
+          one[0] = strings.format("~ {}: {} -> (changed; the snapshot redacts the old value)", join_paths(redacted_paths), RedactedMarker)
           nr_diffs = one
         }
-        summary := strings.format(arena, "update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash)
+        summary := strings.format("update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash)
         is_replace := false
         if opts.from_snapshot && same_kind {
-          rk := replacement_keys(arena, prules, spec.kind, parse_stored_dcf(arena, prev.props_dcf), row.effective_val, false, [], spec.lifecycle.ignore_changes)
-          rk = snapshot_comparable_keys(arena, rk, parse_stored_dcf(arena, prev.props_dcf), row.effective_val)
+          rk := replacement_keys(prules, spec.kind, parse_stored_dcf(prev.props_dcf), row.effective_val, false, [], spec.lifecycle.ignore_changes)
+          rk = snapshot_comparable_keys(rk, parse_stored_dcf(prev.props_dcf), row.effective_val)
           if rk.len > 0 {
-            note := replacement_note(arena, rk)
+            note := replacement_note(rk)
             if spec.lifecycle.prevent_destroy {
               return .{
                 plan: .{
                   stack_name: stack.name,
                   ok: false,
-                  error: strings.format(arena, "refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note),
+                  error: strings.format("refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note),
                 },
               }
             }
-            if spec.lifecycle.create_before_destroy { note = strings.format(arena, "{}; create_before_destroy", note) }
-            summary = strings.format(arena, "replace {} ({})", spec.kind, note)
+            if spec.lifecycle.create_before_destroy { note = strings.format("{}; create_before_destroy", note) }
+            summary = strings.format("replace {} ({})", spec.kind, note)
             is_replace = true
           }
         }
         updates += 1
-        array.push(&items, .{
+        #push(&items, .{
           kind: .Update,
           address: addr,
           resource_kind: spec.kind,
@@ -503,14 +499,14 @@ fn plan_stack_bundle(
 
     // Consume parallel provider.read result for out-of-band drift. A failed read
     // fails the plan: "unchanged" must mean dam saw the live object.
-    rtask := &read_tasks.items[#cast(usize, row.read_idx)]
+    rtask := &read_tasks[#cast(usize, row.read_idx)]
     read_res := rtask.res
     if !read_res.ok {
       return .{
         plan: .{
           stack_name: stack.name,
           ok: false,
-          error: strings.format(arena, "resource '{}': provider read failed: {}", addr, rtask.copied_err),
+          error: strings.format("resource '{}': provider read failed: {}", addr, rtask.copied_err),
         },
       }
     }
@@ -520,22 +516,22 @@ fn plan_stack_bundle(
     // Props the provider declares as not changeable in place (GET /info).
     rkeys: []str
     if read_res.exists && (drift_hit || props_changed) && prev.kind == spec.kind {
-      old_full := parse_stored_dcf(arena, prev_full_props_cached(&int_secrets, prev))
-      rkeys = replacement_keys(arena, provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, row.effective_val, drift_hit, rtask.copied_drift_keys, ignore)
-      rkeys = with_read_replace_keys(arena, rkeys, rtask.copied_replace_keys, ignore)
+      old_full := parse_stored_dcf(prev_full_props_cached(&int_secrets, prev))
+      rkeys = replacement_keys(provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, row.effective_val, drift_hit, rtask.copied_drift_keys, ignore)
+      rkeys = with_read_replace_keys(rkeys, rtask.copied_replace_keys, ignore)
     }
     if rkeys.len > 0 {
-      note := replacement_note(arena, rkeys)
+      note := replacement_note(rkeys)
       if spec.lifecycle.prevent_destroy {
         return .{
           plan: .{
             stack_name: stack.name,
             ok: false,
-            error: strings.format(arena, "refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note),
+            error: strings.format("refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note),
           },
         }
       }
-      if spec.lifecycle.create_before_destroy { note = strings.format(arena, "{}; create_before_destroy", note) }
+      if spec.lifecycle.create_before_destroy { note = strings.format("{}; create_before_destroy", note) }
       pk := PlanActionKind.Update
       if drift_hit {
         pk = .DriftRepair
@@ -543,13 +539,13 @@ fn plan_stack_bundle(
       } else {
         updates += 1
       }
-      array.push(&items, .{
+      #push(&items, .{
         kind: pk,
         address: addr,
         resource_kind: spec.kind,
-        summary: strings.format(arena, "replace {} ({})", spec.kind, note),
+        summary: strings.format("replace {} ({})", spec.kind, note),
         replace: true,
-        diffs: compute_prop_diffs(arena, prev_for_diff, props_for_diff, spec.sensitive),
+        diffs: compute_prop_diffs(prev_for_diff, props_for_diff, spec.sensitive),
         old_hash: prev.props_hash,
         new_hash: desired_hash,
         has_unknown: eval_real.has_unknown,
@@ -557,11 +553,11 @@ fn plan_stack_bundle(
       })
     } else if !read_res.exists {
       drifts += 1
-      array.push(&items, .{
+      #push(&items, .{
         kind: .DriftRepair,
         address: addr,
         resource_kind: spec.kind,
-        summary: strings.format(arena, "recreate {} (missing externally)", spec.kind),
+        summary: strings.format("recreate {} (missing externally)", spec.kind),
         old_hash: prev.props_hash,
         new_hash: desired_hash,
         has_unknown: eval_real.has_unknown,
@@ -569,11 +565,11 @@ fn plan_stack_bundle(
       })
     } else if drift_hit {
       drifts += 1
-      array.push(&items, .{
+      #push(&items, .{
         kind: .DriftRepair,
         address: addr,
         resource_kind: spec.kind,
-        summary: strings.format(arena, "repair drift on {} (modified externally)", spec.kind),
+        summary: strings.format("repair drift on {} (modified externally)", spec.kind),
         old_hash: prev.props_hash,
         new_hash: desired_hash,
         has_unknown: eval_real.has_unknown,
@@ -581,12 +577,12 @@ fn plan_stack_bundle(
       })
     } else if eval_real.has_unknown || prev.props_hash != desired_hash || prev.kind != spec.kind {
       updates += 1
-      diffs := compute_prop_diffs(arena, prev_for_diff, props_for_diff, spec.sensitive)
-      array.push(&items, .{
+      diffs := compute_prop_diffs(prev_for_diff, props_for_diff, spec.sensitive)
+      #push(&items, .{
         kind: .Update,
         address: addr,
         resource_kind: spec.kind,
-        summary: strings.format(arena, "update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash),
+        summary: strings.format("update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash),
         diffs: diffs,
         old_hash: prev.props_hash,
         new_hash: desired_hash,
@@ -595,11 +591,11 @@ fn plan_stack_bundle(
       })
     } else {
       unchanged += 1
-      array.push(&items, .{
+      #push(&items, .{
         kind: .Unchanged,
         address: addr,
         resource_kind: spec.kind,
-        summary: strings.format(arena, "unchanged ({})", prev.props_hash),
+        summary: strings.format("unchanged ({})", prev.props_hash),
         old_hash: prev.props_hash,
         new_hash: desired_hash,
         has_sensitive: eval_real.has_sensitive,
@@ -610,29 +606,29 @@ fn plan_stack_bundle(
   // 2. Find orphaned resources in state that are no longer declared in stack
   // (with --target, only targeted ones and the orphans that depend on them),
   // listed in the order apply will delete them (dependents first).
-  osel := select_orphans(arena, stack, tracked, ambiguous_legacy_rows(store, stack_in.name, opts), opts)
+  osel := select_orphans(stack, tracked, ambiguous_legacy_rows(store, stack_in.name, opts), opts)
   if osel.error.len > 0 { return .{ plan: .{ stack_name: stack.name, ok: false, error: osel.error } } }
   kept_legacy := osel.kept_legacy
   no_edges: []GraphEdge
-  for layer in destroy_layers_for(arena, osel.items, no_edges) {
+  for layer in destroy_layers_for(osel.items, no_edges) {
     for oi in layer {
       st := &osel.items[oi]
       destroys += 1
-      d_diffs := array.make_borrowing<str>(arena)
-      old_v := parse_stored_dcf(arena, st.props_dcf)
+      d_diffs: [..]str
+      old_v := parse_stored_dcf(st.props_dcf)
       if dcf.kind(old_v) == .Table {
-        diff_dcf_values(arena, old_v, make_table_val(arena), "", [], &d_diffs)
+        diff_dcf_values(old_v, make_table_val(), "", [], &d_diffs)
       }
-      summary := strings.format(arena, "destroy {} (removed from stack)", st.kind)
+      summary := strings.format("destroy {} (removed from stack)", st.kind)
       if st.status == DeposedStatus {
-        summary = strings.format(arena, "destroy deposed {} '{}' (left behind by a create_before_destroy replace)", st.kind, st.provider_id)
+        summary = strings.format("destroy deposed {} '{}' (left behind by a create_before_destroy replace)", st.kind, st.provider_id)
       }
-      array.push(&items, .{
+      #push(&items, .{
         kind: .Destroy,
         address: st.address,
         resource_kind: st.kind,
         summary: summary,
-        diffs: d_diffs.items,
+        diffs: d_diffs[..],
         old_hash: st.props_hash,
       })
     }
@@ -640,30 +636,28 @@ fn plan_stack_bundle(
 
   // 3. Preconditions, postconditions and checks (conditions.dyn), against
   // the values this plan knows: what a changing resource will output is not.
-  changed := array.make_borrowing<str>(arena)
-  defer array.release(&changed)
-  for it in items.items {
-    if it.kind != .Unchanged && it.kind != .Move { array.push(&changed, it.address) }
+  changed: [..]str
+  for it in items[..] {
+    if it.kind != .Unchanged && it.kind != .Move { #push(&changed, it.address) }
   }
-  planned := array.make_borrowing<str>(arena)
-  defer array.release(&planned)
-  for row in eval_rows.items { array.push(&planned, row.addr) }
+  planned: [..]str
+  for row in eval_rows[..] { #push(&planned, row.addr) }
   cond_secrets := if opts.no_refresh { SecretsOrUnknown } else { SecretsRequired }
   if opts.from_snapshot { cond_secrets = SecretsUnknown }
   cenv := CondEnv{
     inputs: in_res.inputs,
-    live: live_without(arena, live_outs.items, changed.items),
+    live: live_without(live_outs[..], changed[..]),
     store: store,
     allow_unknown: true,
     secrets: cond_secrets,
   }
   warnings: []str
-  cerr := plan_conditions(arena, stack, planned.items, changed.items, &cenv, &warnings)
+  cerr := plan_conditions(stack, planned[..], changed[..], &cenv, &warnings)
   if cerr.len > 0 { return .{ plan: .{ stack_name: stack.name, ok: false, error: cerr } } }
 
   plan := StackPlan{
     stack_name: stack.name,
-    items: items.items,
+    items: items[..],
     creates: creates,
     updates: updates,
     moves: moves,
@@ -686,7 +680,7 @@ fn plan_stack_bundle(
       ds_entries: ds_res.entries,
       stack: stack,
       graph: graph,
-      reads: cached_reads.items,
+      reads: cached_reads[..],
     }
   }
   return .{ plan: plan }

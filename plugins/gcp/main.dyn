@@ -8,7 +8,6 @@
 use "core/io"
 use "core/parse"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/net/http"
@@ -18,6 +17,9 @@ use "std/process"
 use "std/thread/posix"
 use curlcfg "../curlcfg"
 use schemas "../../schemas"
+
+const KiB: usize = 1024
+const MiB: usize = 1024 * 1024
 
 struct GcpApp {
   _unused: u8,
@@ -55,14 +57,14 @@ fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   })
 }
 
-fn json_err(arena: *mem.Arena, msg: str) str {
-  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+fn json_err(msg: str) str in region {
+  return strings.format("{{\"error\":{}}}", json.write_string(msg))
 }
 
-fn resolve_gcp_token(arena: *mem.Arena, props: *const json.Value) str {
+fn resolve_gcp_token(props: *const json.Value) str in region {
   tok := json.get<str>(props, "access_token") catch ""
   if tok.len > 0 { return tok }
-  ev := process.environment(arena, "GOOGLE_OAUTH_ACCESS_TOKEN") catch ""
+  ev := process.environment("GOOGLE_OAUTH_ACCESS_TOKEN") catch ""
   if ev.len > 0 { return ev }
   return "test-gcp-token"
 }
@@ -73,20 +75,21 @@ struct GcpResp {
   ok: bool,
 }
 
-fn gcp_call(arena: *mem.Arena, method: str, url: str, token: str, body: str) GcpResp {
+fn gcp_call(method: str, url: str, token: str, body: str) GcpResp in region {
   hdrs: [2]http.Header = [
-    .{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) },
+    .{ name: "Authorization", value: strings.format("Bearer {}", token) },
     .{ name: "Content-Type", value: "application/json" },
   ]
-  resp := curlcfg.request(arena, method, url, hdrs[..], body, curlcfg.default_options()) catch err {
+  resp := curlcfg.request(method, url, hdrs[..], body, curlcfg.default_options()) catch err {
     return .{ ok: false, status: 0, body: io.text(err) }
   }
   return .{ ok: resp.ok, status: resp.status, body: #cast(str, resp.body) }
 }
 
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *GcpApp) !io.IoErr {
-  arena := evented.arena(res)
-  try send_json(res, 404, json_err(arena, "not found"))
+  region {
+    try send_json(res, 404, json_err("not found"))
+  }
 }
 
 fn handle_info(res: *http.Response, _req: *const http.Request, _app: *GcpApp) !io.IoErr {
@@ -97,113 +100,114 @@ fn handle_health(res: *http.Response, _req: *const http.Request, _app: *GcpApp) 
   try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"gcp\",\"resources\":[\"gcp.storage_bucket\",\"gcp.compute_instance\",\"gcp.sql_instance\",\"gcp.network\",\"gcp.firewall\"]}")
 }
 
-fn gcp_failure_detail(arena: *mem.Arena, r: *const GcpResp) str {
-  if r.status == 0 { return strings.format(arena, "GCP API unreachable: {}", trim_ascii(r.body)) }
+fn gcp_failure_detail(r: *const GcpResp) str in region {
+  if r.status == 0 { return strings.format("GCP API unreachable: {}", trim_ascii(r.body)) }
   body := trim_ascii(r.body)
   if body.len > 512 { body = body[..512] }
-  return strings.format(arena, "GCP returned HTTP {}: {}", r.status, body)
+  return strings.format("GCP returned HTTP {}: {}", r.status, body)
 }
 
 // Answers a failed /read: `exists:false` only for a definite HTTP 404; any
 // other failure (network, 401/403, 429, 5xx) is an HTTP 502 error, so dam
 // stops instead of creating a duplicate of an object it could not see.
-fn send_read_missing(res: *http.Response, arena: *mem.Arena, r: *const GcpResp, kind: str, id: str) !io.IoErr {
+fn send_read_missing(res: *http.Response, r: *const GcpResp, kind: str, id: str) !io.IoErr in region {
   if r.status == 404 {
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, id)))
+    try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(id)))
     return
   }
-  try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: {}", kind, id, gcp_failure_detail(arena, r))))
+  try send_json(res, 502, json_err(strings.format("reading {} '{}' failed: {}", kind, id, gcp_failure_detail(r))))
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io.IoErr {
-  arena := evented.arena(res)
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  kind := json.get<str>(parsed, "kind") catch ""
-  pid := json.get<str>(parsed, "provider_id") catch ""
-  props := json.object_get(parsed, "props")
-  tok := resolve_gcp_token(arena, props)
-  base := json.get<str>(props, "api_base") catch ""
-
-  if kind == "gcp.storage_bucket" {
-    bname := pid
-    if bname.len == 0 { bname = json.get<str>(props, "bucket") catch "" }
-    url := strings.format(arena, "https://storage.googleapis.com/storage/v1/b/{}", bname)
-    if base.len > 0 { url = strings.format(arena, "{}/storage/v1/b/{}", base, bname) }
-    r := gcp_call(arena, "GET", url, tok, "")
-    if r.ok {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"bucket\":{}}}}}", json.write_string(arena, bname), json.write_string(arena, bname)))
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
       return
     }
-    try send_read_missing(res, arena, &r, kind, pid)
-    return
-  }
+    kind := json.get<str>(parsed, "kind") catch ""
+    pid := json.get<str>(parsed, "provider_id") catch ""
+    props := json.object_get(parsed, "props")
+    tok := resolve_gcp_token(props)
+    base := json.get<str>(props, "api_base") catch ""
 
-  if kind == "gcp.compute_instance" {
-    proj := json.get<str>(props, "project") catch ""
-    zone := json.get<str>(props, "zone") catch "us-central1-a"
-    name := pid
-    if name.len == 0 { name = json.get<str>(props, "name") catch "" }
-    url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", proj, zone, name)
-    if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}", base, proj, zone, name) }
-    r := gcp_call(arena, "GET", url, tok, "")
-    if r.ok {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, zone)))
+    if kind == "gcp.storage_bucket" {
+      bname := pid
+      if bname.len == 0 { bname = json.get<str>(props, "bucket") catch "" }
+      url := strings.format("https://storage.googleapis.com/storage/v1/b/{}", bname)
+      if base.len > 0 { url = strings.format("{}/storage/v1/b/{}", base, bname) }
+      r := gcp_call("GET", url, tok, "")
+      if r.ok {
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"bucket\":{}}}}}", json.write_string(bname), json.write_string(bname)))
+        return
+      }
+      try send_read_missing(res, &r, kind, pid)
       return
     }
-    try send_read_missing(res, arena, &r, kind, pid)
-    return
-  }
 
-  if kind == "gcp.sql_instance" {
-    proj := json.get<str>(props, "project") catch ""
-    name := pid
-    if name.len == 0 { name = json.get<str>(props, "name") catch "" }
-    url := strings.format(arena, "https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", proj, name)
-    if base.len > 0 { url = strings.format(arena, "{}/sql/v1/projects/{}/instances/{}", base, proj, name) }
-    r := gcp_call(arena, "GET", url, tok, "")
-    if r.ok {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name)))
+    if kind == "gcp.compute_instance" {
+      proj := json.get<str>(props, "project") catch ""
+      zone := json.get<str>(props, "zone") catch "us-central1-a"
+      name := pid
+      if name.len == 0 { name = json.get<str>(props, "name") catch "" }
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", proj, zone, name)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", base, proj, zone, name) }
+      r := gcp_call("GET", url, tok, "")
+      if r.ok {
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(zone)))
+        return
+      }
+      try send_read_missing(res, &r, kind, pid)
       return
     }
-    try send_read_missing(res, arena, &r, kind, pid)
-    return
-  }
 
-  if kind == "gcp.network" {
-    proj := json.get<str>(props, "project") catch ""
-    name := pid
-    if name.len == 0 { name = json.get<str>(props, "name") catch "" }
-    url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", proj, name)
-    if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/global/networks/{}", base, proj, name) }
-    r := gcp_call(arena, "GET", url, tok, "")
-    if r.ok && name.len > 0 {
-      sl := strings.format(arena, "projects/{}/global/networks/{}", proj, name)
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"self_link\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, sl)))
+    if kind == "gcp.sql_instance" {
+      proj := json.get<str>(props, "project") catch ""
+      name := pid
+      if name.len == 0 { name = json.get<str>(props, "name") catch "" }
+      url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", proj, name)
+      if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances/{}", base, proj, name) }
+      r := gcp_call("GET", url, tok, "")
+      if r.ok {
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{}}}}}", json.write_string(name), json.write_string(name)))
+        return
+      }
+      try send_read_missing(res, &r, kind, pid)
       return
     }
-    try send_read_missing(res, arena, &r, kind, pid)
-    return
-  }
 
-  if kind == "gcp.firewall" {
-    proj := json.get<str>(props, "project") catch ""
-    name := pid
-    if name.len == 0 { name = json.get<str>(props, "name") catch "" }
-    url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, name)
-    if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, name) }
-    r := gcp_call(arena, "GET", url, tok, "")
-    if r.ok && name.len > 0 {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, name)))
+    if kind == "gcp.network" {
+      proj := json.get<str>(props, "project") catch ""
+      name := pid
+      if name.len == 0 { name = json.get<str>(props, "name") catch "" }
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", proj, name)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/networks/{}", base, proj, name) }
+      r := gcp_call("GET", url, tok, "")
+      if r.ok && name.len > 0 {
+        sl := strings.format("projects/{}/global/networks/{}", proj, name)
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"self_link\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(name), json.write_string(sl)))
+        return
+      }
+      try send_read_missing(res, &r, kind, pid)
       return
     }
-    try send_read_missing(res, arena, &r, kind, pid)
-    return
-  }
 
-  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+    if kind == "gcp.firewall" {
+      proj := json.get<str>(props, "project") catch ""
+      name := pid
+      if name.len == 0 { name = json.get<str>(props, "name") catch "" }
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, name)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, name) }
+      r := gcp_call("GET", url, tok, "")
+      if r.ok && name.len > 0 {
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(name)))
+        return
+      }
+      try send_read_missing(res, &r, kind, pid)
+      return
+    }
+
+    try send_json(res, 400, json_err(strings.format("unsupported resource kind '{}'", kind)))
+  }
 }
 
 fn handle_create(res: *http.Response, req: *const http.Request, app: *GcpApp) !io.IoErr {
@@ -215,258 +219,259 @@ fn handle_update(res: *http.Response, req: *const http.Request, app: *GcpApp) !i
 }
 
 fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_update: bool) !io.IoErr {
-  arena := evented.arena(res)
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  kind := json.get<str>(parsed, "kind") catch ""
-  prev_id := json.get<str>(parsed, "provider_id") catch ""
-  props := json.object_get(parsed, "props")
-  tok := resolve_gcp_token(arena, props)
-  base := json.get<str>(props, "api_base") catch ""
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
+    }
+    kind := json.get<str>(parsed, "kind") catch ""
+    prev_id := json.get<str>(parsed, "provider_id") catch ""
+    props := json.object_get(parsed, "props")
+    tok := resolve_gcp_token(props)
+    base := json.get<str>(props, "api_base") catch ""
 
-  if kind == "gcp.storage_bucket" {
-    proj := json.get<str>(props, "project") catch ""
-    bucket := json.get<str>(props, "bucket") catch ""
-    loc := json.get<str>(props, "location") catch "US"
-    if proj.len == 0 || bucket.len == 0 {
-      try send_json(res, 400, json_err(arena, "gcp.storage_bucket requires props.project and props.bucket"))
-      return
-    }
-    if is_update && prev_id.len > 0 && prev_id == bucket {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"location\":{},\"gs_uri\":{}}}}}", json.write_string(arena, bucket), json.write_string(arena, bucket), json.write_string(arena, loc), json.write_string(arena, strings.format(arena, "gs://{}", bucket))))
-      return
-    }
-    url := strings.format(arena, "https://storage.googleapis.com/storage/v1/b?project={}", proj)
-    if base.len > 0 { url = strings.format(arena, "{}/storage/v1/b?project={}", base, proj) }
-    body := strings.format(arena, "{{\"name\":{},\"location\":{}}}", json.write_string(arena, bucket), json.write_string(arena, loc))
-    r := gcp_call(arena, "POST", url, tok, body)
-    if !r.ok {
-      try send_json(res, 500, json_err(arena, strings.format(arena, "GCS create bucket failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
-      return
-    }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"location\":{},\"gs_uri\":{}}}}}", json.write_string(arena, bucket), json.write_string(arena, bucket), json.write_string(arena, loc), json.write_string(arena, strings.format(arena, "gs://{}", bucket))))
-    return
-  }
-
-  if kind == "gcp.compute_instance" {
-    proj := json.get<str>(props, "project") catch ""
-    zone := json.get<str>(props, "zone") catch "us-central1-a"
-    name := json.get<str>(props, "name") catch ""
-    mtype := json.get<str>(props, "machine_type") catch "e2-small"
-    img := json.get<str>(props, "image") catch "projects/debian-cloud/global/images/family/debian-12"
-    if proj.len == 0 || name.len == 0 {
-      try send_json(res, 400, json_err(arena, "gcp.compute_instance requires props.project and props.name"))
-      return
-    }
-    if is_update && prev_id.len > 0 {
-      labels := json.object_get(props, "labels")
-      if labels != nil && json.is_object(labels) {
-        lurl := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}/setLabels", proj, zone, prev_id)
-        if base.len > 0 { lurl = strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}/setLabels", base, proj, zone, prev_id) }
-        lb := strings.Builder{ arena: arena }
-        strings.push(&lb, "{\"labels\":{")
-        first := true
-        it := labels.first
-        for it != nil {
-          if it.key.len > 0 && json.is_string(it) {
-            if !first { strings.push(&lb, ",") }
-            strings.push_format(&lb, "{}:{}", json.write_string(arena, it.key), json.write_string(arena, it.text))
-            first = false
-          }
-          it = it.next
-        }
-        strings.push(&lb, "}}")
-        _ = gcp_call(arena, "POST", lurl, tok, strings.text(&lb))
+    if kind == "gcp.storage_bucket" {
+      proj := json.get<str>(props, "project") catch ""
+      bucket := json.get<str>(props, "bucket") catch ""
+      loc := json.get<str>(props, "location") catch "US"
+      if proj.len == 0 || bucket.len == 0 {
+        try send_json(res, 400, json_err("gcp.storage_bucket requires props.project and props.bucket"))
+        return
       }
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{},\"machine_type\":{}}}}}", json.write_string(arena, prev_id), json.write_string(arena, prev_id), json.write_string(arena, zone), json.write_string(arena, mtype)))
-      return
-    }
-    script := json.get<str>(props, "startup_script") catch ""
-    d_srv := json.get<str>(props, "desk_server") catch ""
-    d_tok := json.get<str>(props, "desk_token") catch ""
-    d_lbl := json.get<str>(props, "desk_labels") catch ""
-    if d_lbl.len == 0 {
-      lv := json.object_get(props, "desk_labels")
-      if lv != nil && json.is_object(lv) {
-        lb := strings.Builder{ arena: arena }
-        ln: usize = 0
-        it := lv.first
-        for it != nil {
-          if it.key.len > 0 && (json.is_string(it) || json.is_number(it) || json.is_bool(it)) {
-            if ln > 0 { strings.push(&lb, ",") }
-            strings.push_format(&lb, "{}={}", it.key, it.text)
-            ln += 1
-          }
-          it = it.next
-        }
-        d_lbl = strings.text(&lb)
+      if is_update && prev_id.len > 0 && prev_id == bucket {
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"location\":{},\"gs_uri\":{}}}}}", json.write_string(bucket), json.write_string(bucket), json.write_string(loc), json.write_string(strings.format("gs://{}", bucket))))
+        return
       }
-    }
-    if script.len == 0 && d_srv.len > 0 && d_tok.len > 0 {
-      lbl_flag := if d_lbl.len > 0 { strings.format(arena, " --labels '{}'", d_lbl) } else { "" }
-      script = strings.format(arena, "#!/bin/sh\nnohup desk agent --server '{}' --token '{}' --name '{}'{}{} >/var/log/desk-agent.log 2>&1 &\n", d_srv, d_tok, name, lbl_flag, "")
-    }
-    url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances", proj, zone)
-    if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances", base, proj, zone) }
-    body := strings.format(
-      arena,
-      "{{\"name\":{},\"machineType\":{},\"disks\":[{{\"boot\":true,\"autoDelete\":true,\"initializeParams\":{{\"sourceImage\":{}}}}}],\"metadata\":{{\"items\":[{{\"key\":\"startup-script\",\"value\":{}}}]}}}}",
-      json.write_string(arena, name),
-      json.write_string(arena, strings.format(arena, "zones/{}/machineTypes/{}", zone, mtype)),
-      json.write_string(arena, img),
-      json.write_string(arena, script),
-    )
-    r := gcp_call(arena, "POST", url, tok, body)
-    if !r.ok {
-      try send_json(res, 500, json_err(arena, strings.format(arena, "GCE create instance failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      url := strings.format("https://storage.googleapis.com/storage/v1/b?project={}", proj)
+      if base.len > 0 { url = strings.format("{}/storage/v1/b?project={}", base, proj) }
+      body := strings.format("{{\"name\":{},\"location\":{}}}", json.write_string(bucket), json.write_string(loc))
+      r := gcp_call("POST", url, tok, body)
+      if !r.ok {
+        try send_json(res, 500, json_err(strings.format("GCS create bucket failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+        return
+      }
+      try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"location\":{},\"gs_uri\":{}}}}}", json.write_string(bucket), json.write_string(bucket), json.write_string(loc), json.write_string(strings.format("gs://{}", bucket))))
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{},\"machine_type\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, zone), json.write_string(arena, mtype)))
-    return
-  }
 
-  if kind == "gcp.sql_instance" {
-    proj := json.get<str>(props, "project") catch ""
-    name := json.get<str>(props, "name") catch ""
-    reg := json.get<str>(props, "region") catch "us-central1"
-    tier := json.get<str>(props, "tier") catch "db-f1-micro"
-    ver := json.get<str>(props, "database_version") catch "POSTGRES_16"
-    if proj.len == 0 || name.len == 0 {
-      try send_json(res, 400, json_err(arena, "gcp.sql_instance requires props.project and props.name"))
+    if kind == "gcp.compute_instance" {
+      proj := json.get<str>(props, "project") catch ""
+      zone := json.get<str>(props, "zone") catch "us-central1-a"
+      name := json.get<str>(props, "name") catch ""
+      mtype := json.get<str>(props, "machine_type") catch "e2-small"
+      img := json.get<str>(props, "image") catch "projects/debian-cloud/global/images/family/debian-12"
+      if proj.len == 0 || name.len == 0 {
+        try send_json(res, 400, json_err("gcp.compute_instance requires props.project and props.name"))
+        return
+      }
+      if is_update && prev_id.len > 0 {
+        labels := json.object_get(props, "labels")
+        if labels != nil && json.is_object(labels) {
+          lurl := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}/setLabels", proj, zone, prev_id)
+          if base.len > 0 { lurl = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}/setLabels", base, proj, zone, prev_id) }
+          lb: strings.Builder
+          strings.push(&lb, "{\"labels\":{")
+          first := true
+          it := labels.first
+          for it != nil {
+            if it.key.len > 0 && json.is_string(it) {
+              if !first { strings.push(&lb, ",") }
+              strings.push_format(&lb, "{}:{}", json.write_string(it.key), json.write_string(it.text))
+              first = false
+            }
+            it = it.next
+          }
+          strings.push(&lb, "}}")
+          _ = gcp_call("POST", lurl, tok, strings.text(&lb))
+        }
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{},\"machine_type\":{}}}}}", json.write_string(prev_id), json.write_string(prev_id), json.write_string(zone), json.write_string(mtype)))
+        return
+      }
+      script := json.get<str>(props, "startup_script") catch ""
+      d_srv := json.get<str>(props, "desk_server") catch ""
+      d_tok := json.get<str>(props, "desk_token") catch ""
+      d_lbl := json.get<str>(props, "desk_labels") catch ""
+      if d_lbl.len == 0 {
+        lv := json.object_get(props, "desk_labels")
+        if lv != nil && json.is_object(lv) {
+          lb: strings.Builder
+          ln: usize = 0
+          it := lv.first
+          for it != nil {
+            if it.key.len > 0 && (json.is_string(it) || json.is_number(it) || json.is_bool(it)) {
+              if ln > 0 { strings.push(&lb, ",") }
+              strings.push_format(&lb, "{}={}", it.key, it.text)
+              ln += 1
+            }
+            it = it.next
+          }
+          d_lbl = strings.text(&lb)
+        }
+      }
+      if script.len == 0 && d_srv.len > 0 && d_tok.len > 0 {
+        lbl_flag := if d_lbl.len > 0 { strings.format(" --labels '{}'", d_lbl) } else { "" }
+        script = strings.format("#!/bin/sh\nnohup desk agent --server '{}' --token '{}' --name '{}'{}{} >/var/log/desk-agent.log 2>&1 &\n", d_srv, d_tok, name, lbl_flag, "")
+      }
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances", proj, zone)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/zones/{}/instances", base, proj, zone) }
+      body := strings.format(
+        "{{\"name\":{},\"machineType\":{},\"disks\":[{{\"boot\":true,\"autoDelete\":true,\"initializeParams\":{{\"sourceImage\":{}}}}}],\"metadata\":{{\"items\":[{{\"key\":\"startup-script\",\"value\":{}}}]}}}}",
+        json.write_string(name),
+        json.write_string(strings.format("zones/{}/machineTypes/{}", zone, mtype)),
+        json.write_string(img),
+        json.write_string(script),
+      )
+      r := gcp_call("POST", url, tok, body)
+      if !r.ok {
+        try send_json(res, 500, json_err(strings.format("GCE create instance failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+        return
+      }
+      try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{},\"machine_type\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(zone), json.write_string(mtype)))
       return
     }
-    url := strings.format(arena, "https://sqladmin.googleapis.com/v1/projects/{}/instances", proj)
-    if base.len > 0 { url = strings.format(arena, "{}/sql/v1/projects/{}/instances", base, proj) }
-    body := strings.format(arena, "{{\"name\":{},\"region\":{},\"databaseVersion\":{},\"settings\":{{\"tier\":{}}}}}", json.write_string(arena, name), json.write_string(arena, reg), json.write_string(arena, ver), json.write_string(arena, tier))
-    r := gcp_call(arena, "POST", url, tok, body)
-    if !r.ok {
-      try send_json(res, 500, json_err(arena, strings.format(arena, "Cloud SQL create failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
-      return
-    }
-    conn_name := strings.format(arena, "{}:{}:{}", proj, reg, name)
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"connection_name\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, conn_name)))
-    return
-  }
 
-  if kind == "gcp.network" {
-    proj := json.get<str>(props, "project") catch ""
-    name := json.get<str>(props, "name") catch ""
-    auto_sub := json.get<bool>(props, "auto_create_subnetworks") catch true
-    if proj.len == 0 || name.len == 0 {
-      try send_json(res, 400, json_err(arena, "gcp.network requires props.project and props.name"))
+    if kind == "gcp.sql_instance" {
+      proj := json.get<str>(props, "project") catch ""
+      name := json.get<str>(props, "name") catch ""
+      reg := json.get<str>(props, "region") catch "us-central1"
+      tier := json.get<str>(props, "tier") catch "db-f1-micro"
+      ver := json.get<str>(props, "database_version") catch "POSTGRES_16"
+      if proj.len == 0 || name.len == 0 {
+        try send_json(res, 400, json_err("gcp.sql_instance requires props.project and props.name"))
+        return
+      }
+      url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances", proj)
+      if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances", base, proj) }
+      body := strings.format("{{\"name\":{},\"region\":{},\"databaseVersion\":{},\"settings\":{{\"tier\":{}}}}}", json.write_string(name), json.write_string(reg), json.write_string(ver), json.write_string(tier))
+      r := gcp_call("POST", url, tok, body)
+      if !r.ok {
+        try send_json(res, 500, json_err(strings.format("Cloud SQL create failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+        return
+      }
+      conn_name := strings.format("{}:{}:{}", proj, reg, name)
+      try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"connection_name\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(conn_name)))
       return
     }
-    sl := strings.format(arena, "projects/{}/global/networks/{}", proj, name)
-    if is_update && prev_id.len > 0 && prev_id == name {
-      try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"self_link\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, sl)))
-      return
-    }
-    url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/global/networks", proj)
-    if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/global/networks", base, proj) }
-    as_s := if !auto_sub { "false" } else { "true" }
-    body := strings.format(arena, "{{\"name\":{},\"autoCreateSubnetworks\":{}}}", json.write_string(arena, name), as_s)
-    r := gcp_call(arena, "POST", url, tok, body)
-    if !r.ok {
-      try send_json(res, 500, json_err(arena, strings.format(arena, "GCE create network failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
-      return
-    }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"self_link\":{}}}}}", json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, name), json.write_string(arena, sl)))
-    return
-  }
 
-  if kind == "gcp.firewall" {
-    proj := json.get<str>(props, "project") catch ""
-    name := json.get<str>(props, "name") catch ""
-    net := json.get<str>(props, "network") catch "global/networks/default"
-    proto := json.get<str>(props, "protocol") catch "tcp"
-    port := json.get<str>(props, "port") catch "443"
-    if proj.len == 0 || name.len == 0 {
-      try send_json(res, 400, json_err(arena, "gcp.firewall requires props.project and props.name"))
+    if kind == "gcp.network" {
+      proj := json.get<str>(props, "project") catch ""
+      name := json.get<str>(props, "name") catch ""
+      auto_sub := json.get<bool>(props, "auto_create_subnetworks") catch true
+      if proj.len == 0 || name.len == 0 {
+        try send_json(res, 400, json_err("gcp.network requires props.project and props.name"))
+        return
+      }
+      sl := strings.format("projects/{}/global/networks/{}", proj, name)
+      if is_update && prev_id.len > 0 && prev_id == name {
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"self_link\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(name), json.write_string(sl)))
+        return
+      }
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks", proj)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/networks", base, proj) }
+      as_s := if !auto_sub { "false" } else { "true" }
+      body := strings.format("{{\"name\":{},\"autoCreateSubnetworks\":{}}}", json.write_string(name), as_s)
+      r := gcp_call("POST", url, tok, body)
+      if !r.ok {
+        try send_json(res, 500, json_err(strings.format("GCE create network failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+        return
+      }
+      try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"self_link\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(name), json.write_string(sl)))
       return
     }
-    method: str = "POST"
-    url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls", proj)
-    if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/global/firewalls", base, proj) }
-    if is_update && prev_id.len > 0 {
-      method = "PATCH"
-      url = strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, prev_id)
-      if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, prev_id) }
-    }
-    body := strings.format(arena, "{{\"name\":{},\"network\":{},\"allowed\":[{{\"IPProtocol\":{},\"ports\":[{}]}}]}}", json.write_string(arena, name), json.write_string(arena, net), json.write_string(arena, proto), json.write_string(arena, port))
-    r := gcp_call(arena, method, url, tok, body)
-    if !r.ok {
-      try send_json(res, 500, json_err(arena, strings.format(arena, "GCE {} firewall failed (HTTP {}): {}", method, r.status, trim_ascii(r.body))))
-      return
-    }
-    fid := if is_update && prev_id.len > 0 { prev_id } else { name }
-    try send_json(res, 200, strings.format(arena, "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"network\":{}}}}}", json.write_string(arena, fid), json.write_string(arena, fid), json.write_string(arena, fid), json.write_string(arena, net)))
-    return
-  }
 
-  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+    if kind == "gcp.firewall" {
+      proj := json.get<str>(props, "project") catch ""
+      name := json.get<str>(props, "name") catch ""
+      net := json.get<str>(props, "network") catch "global/networks/default"
+      proto := json.get<str>(props, "protocol") catch "tcp"
+      port := json.get<str>(props, "port") catch "443"
+      if proj.len == 0 || name.len == 0 {
+        try send_json(res, 400, json_err("gcp.firewall requires props.project and props.name"))
+        return
+      }
+      method: str = "POST"
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls", proj)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls", base, proj) }
+      if is_update && prev_id.len > 0 {
+        method = "PATCH"
+        url = strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, prev_id)
+        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, prev_id) }
+      }
+      body := strings.format("{{\"name\":{},\"network\":{},\"allowed\":[{{\"IPProtocol\":{},\"ports\":[{}]}}]}}", json.write_string(name), json.write_string(net), json.write_string(proto), json.write_string(port))
+      r := gcp_call(method, url, tok, body)
+      if !r.ok {
+        try send_json(res, 500, json_err(strings.format("GCE {} firewall failed (HTTP {}): {}", method, r.status, trim_ascii(r.body))))
+        return
+      }
+      fid := if is_update && prev_id.len > 0 { prev_id } else { name }
+      try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"network\":{}}}}}", json.write_string(fid), json.write_string(fid), json.write_string(fid), json.write_string(net)))
+      return
+    }
+
+    try send_json(res, 400, json_err(strings.format("unsupported resource kind '{}'", kind)))
+  }
 }
 
 fn handle_delete(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io.IoErr {
-  arena := evented.arena(res)
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  kind := json.get<str>(parsed, "kind") catch ""
-  pid := json.get<str>(parsed, "provider_id") catch ""
-  props := json.object_get(parsed, "props")
-  tok := resolve_gcp_token(arena, props)
-  base := json.get<str>(props, "api_base") catch ""
-  // A failure other than "already gone" (404) keeps the object in dam's state.
-  del := GcpResp{ ok: true, status: 200 }
-  if pid.len == 0 {
-    try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete {}: empty provider_id", kind)))
-    return
-  }
-
-  case kind {
-    "gcp.storage_bucket" => {
-      url := strings.format(arena, "https://storage.googleapis.com/storage/v1/b/{}", pid)
-      if base.len > 0 { url = strings.format(arena, "{}/storage/v1/b/{}", base, pid) }
-      del = gcp_call(arena, "DELETE", url, tok, "")
-    }
-    "gcp.compute_instance" => {
-      proj := json.get<str>(props, "project") catch ""
-      zone := json.get<str>(props, "zone") catch "us-central1-a"
-      url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", proj, zone, pid)
-      if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances/{}", base, proj, zone, pid) }
-      del = gcp_call(arena, "DELETE", url, tok, "")
-    }
-    "gcp.sql_instance" => {
-      proj := json.get<str>(props, "project") catch ""
-      url := strings.format(arena, "https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", proj, pid)
-      if base.len > 0 { url = strings.format(arena, "{}/sql/v1/projects/{}/instances/{}", base, proj, pid) }
-      del = gcp_call(arena, "DELETE", url, tok, "")
-    }
-    "gcp.network" => {
-      proj := json.get<str>(props, "project") catch ""
-      url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", proj, pid)
-      if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/global/networks/{}", base, proj, pid) }
-      del = gcp_call(arena, "DELETE", url, tok, "")
-    }
-    "gcp.firewall" => {
-      proj := json.get<str>(props, "project") catch ""
-      url := strings.format(arena, "https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, pid)
-      if base.len > 0 { url = strings.format(arena, "{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, pid) }
-      del = gcp_call(arena, "DELETE", url, tok, "")
-    }
-    _ => {
-      try send_json(res, 400, json_err(arena, strings.format(arena, "cannot delete unsupported resource kind '{}'", kind)))
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
       return
     }
+    kind := json.get<str>(parsed, "kind") catch ""
+    pid := json.get<str>(parsed, "provider_id") catch ""
+    props := json.object_get(parsed, "props")
+    tok := resolve_gcp_token(props)
+    base := json.get<str>(props, "api_base") catch ""
+    // A failure other than "already gone" (404) keeps the object in dam's state.
+    del := GcpResp{ ok: true, status: 200 }
+    if pid.len == 0 {
+      try send_json(res, 400, json_err(strings.format("cannot delete {}: empty provider_id", kind)))
+      return
+    }
+
+    case kind {
+      "gcp.storage_bucket" => {
+        url := strings.format("https://storage.googleapis.com/storage/v1/b/{}", pid)
+        if base.len > 0 { url = strings.format("{}/storage/v1/b/{}", base, pid) }
+        del = gcp_call("DELETE", url, tok, "")
+      }
+      "gcp.compute_instance" => {
+        proj := json.get<str>(props, "project") catch ""
+        zone := json.get<str>(props, "zone") catch "us-central1-a"
+        url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", proj, zone, pid)
+        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", base, proj, zone, pid) }
+        del = gcp_call("DELETE", url, tok, "")
+      }
+      "gcp.sql_instance" => {
+        proj := json.get<str>(props, "project") catch ""
+        url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", proj, pid)
+        if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances/{}", base, proj, pid) }
+        del = gcp_call("DELETE", url, tok, "")
+      }
+      "gcp.network" => {
+        proj := json.get<str>(props, "project") catch ""
+        url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", proj, pid)
+        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/networks/{}", base, proj, pid) }
+        del = gcp_call("DELETE", url, tok, "")
+      }
+      "gcp.firewall" => {
+        proj := json.get<str>(props, "project") catch ""
+        url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, pid)
+        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, pid) }
+        del = gcp_call("DELETE", url, tok, "")
+      }
+      _ => {
+        try send_json(res, 400, json_err(strings.format("cannot delete unsupported resource kind '{}'", kind)))
+        return
+      }
+    }
+    if !del.ok && del.status != 404 {
+      try send_json(res, 502, json_err(strings.format("deleting {} '{}' failed: {}", kind, pid, gcp_failure_detail(&del))))
+      return
+    }
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
   }
-  if !del.ok && del.status != 404 {
-    try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: {}", kind, pid, gcp_failure_detail(arena, &del))))
-    return
-  }
-  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
 }
 
 fn dispatch_gcp(res: *http.Response, req: *const http.Request, router: *http.Router<GcpApp>) !io.IoErr {
@@ -482,8 +487,6 @@ fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
 
 fn main() i32 {
   program := process.start()
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
 
   port: u16 = 18934
   i: usize = 1
@@ -509,24 +512,24 @@ fn main() i32 {
   config := evented.default_config()
   config.spawner = &spawner
   config.connections_per_worker = 16
-  config.send_size = 16 * mem.KiB
-  config.overflow_send_size = 256 * mem.KiB
+  config.send_size = 16 * KiB
+  config.overflow_send_size = 256 * KiB
   config.overflow_send_count = 8
   // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
   // receive buffer hands bigger ones to an upload block.
-  config.upload_size = 1 * mem.MiB + 64 * mem.KiB
+  config.upload_size = 1 * MiB + 64 * KiB
   config.upload_count = 2
-  config.request_arena_size = 4 * mem.MiB
+  config.request_arena_size = 4 * MiB
   config.on_too_large = handle_too_large
 
   workers: [8]evented.Worker
-  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
-  defer mem.arena_release(srv_arena)
 
   console.println("dam-provider-gcp listening on http://127.0.0.1:{}", port)
-  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_gcp, &router) catch {
-    console.eprintln("error: dam-provider-gcp server failed")
-    return 1
+  region {
+    evented.serve(workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_gcp, &router) catch {
+      console.eprintln("error: dam-provider-gcp server failed")
+      return 1
+    }
   }
   return 0
 }

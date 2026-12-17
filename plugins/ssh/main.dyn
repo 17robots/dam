@@ -10,7 +10,6 @@
 use "core/io"
 use "core/parse"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/net/http"
@@ -47,13 +46,13 @@ fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   })
 }
 
-fn json_err(arena: *mem.Arena, msg: str) str {
-  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+fn json_err(msg: str) str in region {
+  return strings.format("{{\"error\":{}}}", json.write_string(msg))
 }
 
 // 400 response for props that failed validation: "<kind>: invalid props.X: <rule>".
-fn send_invalid(res: *http.Response, arena: *mem.Arena, kind: str, msg: str) !io.IoErr {
-  try send_json(res, 400, json_err(arena, strings.format(arena, "{}: {}", kind, msg)))
+fn send_invalid(res: *http.Response, kind: str, msg: str) !io.IoErr in region {
+  try send_json(res, 400, json_err(strings.format("{}: {}", kind, msg)))
 }
 
 /// Whether a resource's remote commands run as root (directly, or via passwordless `sudo -n`
@@ -68,7 +67,6 @@ pub fn wants_root(kind: str, sudo_prop: str) bool {
 // Runs a dam-generated script on the host. It travels on ssh's stdin (see svc.ssh_capture),
 // so file contents, unit sources and tokens never show up in a process argv.
 fn run_ssh(
-  arena: *mem.Arena,
   ssh_bin: str,
   host: str,
   user: str,
@@ -76,13 +74,12 @@ fn run_ssh(
   key: str,
   as_root: bool,
   remote_cmd: str,
-) process.CapturedText!io.IoErr {
-  return try svc.ssh_capture(arena, ssh_bin, host, user, port, key, as_root, remote_cmd, true)
+) process.CapturedText!io.IoErr in region {
+  return try svc.ssh_capture(ssh_bin, host, user, port, key, as_root, remote_cmd, true)
 }
 
 // Runs a user's own `ssh.exec` command as the ssh argument, in the login shell as before.
 fn run_ssh_user_cmd(
-  arena: *mem.Arena,
   ssh_bin: str,
   host: str,
   user: str,
@@ -90,13 +87,14 @@ fn run_ssh_user_cmd(
   key: str,
   as_root: bool,
   cmd: str,
-) process.CapturedText!io.IoErr {
-  return try svc.ssh_capture(arena, ssh_bin, host, user, port, key, as_root, cmd, false)
+) process.CapturedText!io.IoErr in region {
+  return try svc.ssh_capture(ssh_bin, host, user, port, key, as_root, cmd, false)
 }
 
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *SshApp) !io.IoErr {
-  arena := evented.arena(res)
-  try send_json(res, 404, json_err(arena, "not found"))
+  region {
+    try send_json(res, 404, json_err("not found"))
+  }
 }
 
 fn handle_health(res: *http.Response, _req: *const http.Request, _app: *SshApp) !io.IoErr {
@@ -115,50 +113,48 @@ fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
 }
 
 fn main() i32 {
-  program := process.start()
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    program := process.start()
 
-  port: u16 = 18931
-  i: usize = 1
-  for i < program.args.len {
-    if program.args[i] == "--schema" {
-      console.print("{}", ProviderSchema)
-      return 0
+    port: u16 = 18931
+    i: usize = 1
+    for i < program.args.len {
+      if program.args[i] == "--schema" {
+        console.print("{}", ProviderSchema)
+        return 0
+      }
+      if program.args[i] == "--port" && i + 1 < program.args.len {
+        port = parse.value<u16>(program.args[i + 1]) catch 18931
+        i += 2
+        continue
+      }
+      i += 1
     }
-    if program.args[i] == "--port" && i + 1 < program.args.len {
-      port = parse.value<u16>(program.args[i + 1]) catch 18931
-      i += 2
-      continue
-    }
-    i += 1
+
+    found_ssh := process.find_executable("ssh") catch ""
+    ssh_bin: str = found_ssh
+    if ssh_bin.len == 0 { ssh_bin = "ssh" }
+    app := SshApp{ ssh_bin: ssh_bin }
+    spawner := posix.spawner()
+    router := http.router(ssh_routes[..], &app)
+    router.fallback = handle_fallback
+
+    config := evented.default_config()
+    config.spawner = &spawner
+    config.connections_per_worker = 16
+    config.send_size = 16 * 1024
+    config.overflow_send_size = 256 * 1024
+    config.overflow_send_count = config.connections_per_worker
+    // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
+    // receive buffer hands bigger ones to an upload block.
+    config.upload_size = 1024 * 1024 + 64 * 1024
+    config.upload_count = 2
+    config.request_arena_size = 4 * 1024 * 1024
+    config.on_too_large = handle_too_large
+
+    workers: [8]evented.Worker
+
+    evented.serve(workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_ssh, &router) catch { return 1 }
+    return 0
   }
-
-  found_ssh := process.find_executable(arena, "ssh") catch ""
-  ssh_bin: str = found_ssh
-  if ssh_bin.len == 0 { ssh_bin = "ssh" }
-  app := SshApp{ ssh_bin: ssh_bin }
-  spawner := posix.spawner()
-  router := http.router(ssh_routes[..], &app)
-  router.fallback = handle_fallback
-
-  config := evented.default_config()
-  config.spawner = &spawner
-  config.connections_per_worker = 16
-  config.send_size = 16 * mem.KiB
-  config.overflow_send_size = 256 * mem.KiB
-  config.overflow_send_count = config.connections_per_worker
-  // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
-  // receive buffer hands bigger ones to an upload block.
-  config.upload_size = 1 * mem.MiB + 64 * mem.KiB
-  config.upload_count = 2
-  config.request_arena_size = 4 * mem.MiB
-  config.on_too_large = handle_too_large
-
-  workers: [8]evented.Worker
-  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
-  defer mem.arena_release(srv_arena)
-
-  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_ssh, &router) catch { return 1 }
-  return 0
 }

@@ -1,9 +1,7 @@
 // The door gateway API client of door.target, door.connector and door.token: where the
 // gateway is, its token and TLS checks, and the JSON helpers the kinds share.
 
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
@@ -18,37 +16,37 @@ struct DoorClient {
   error: str,
 }
 
-fn resolve_door_server(arena: *mem.Arena, props: *const json.Value) str {
-  s := svc.prop_str(arena, props, "server", "")
+fn resolve_door_server(props: *const json.Value) str in region {
+  s := svc.prop_str(props, "server", "")
   if s.len > 0 { return s }
-  return env_str(arena, "DOOR_ADDR", "http://127.0.0.1:9200")
+  return env_str("DOOR_ADDR", "http://127.0.0.1:9200")
 }
 
-fn resolve_door_token(arena: *mem.Arena, props: *const json.Value) str {
-  t := svc.prop_str(arena, props, "token", "")
+fn resolve_door_token(props: *const json.Value) str in region {
+  t := svc.prop_str(props, "token", "")
   if t.len > 0 { return t }
-  return env_str(arena, "DOOR_TOKEN", "")
+  return env_str("DOOR_TOKEN", "")
 }
 
 // The gateway client for `props`: server and admin token (props or DOOR_ADDR / DOOR_TOKEN),
 // and the TLS checks (props `ca` / `pin`, or DOOR_CA / DOOR_PIN). `error` is set when they
 // are unusable: a malformed pin, a missing CA file, or `ca`/`pin` on a plain http:// server
 // (which would send the admin token in the clear while the stack asks for a checked TLS).
-fn door_client(arena: *mem.Arena, base_dir: str, props: *const json.Value) DoorClient {
-  c := DoorClient{ server: resolve_door_server(arena, props), token: resolve_door_token(arena, props) }
-  ca_prop := svc.prop_str(arena, props, "ca", "")
-  pin_prop := svc.prop_str(arena, props, "pin", "")
+fn door_client(base_dir: str, props: *const json.Value) DoorClient in region {
+  c := DoorClient{ server: resolve_door_server(props), token: resolve_door_token(props) }
+  ca_prop := svc.prop_str(props, "ca", "")
+  pin_prop := svc.prop_str(props, "pin", "")
   ca := ca_prop
   if ca.len > 0 {
-    ca = svc.resolve_rel(arena, base_dir, ca)
+    ca = svc.resolve_rel(base_dir, ca)
   } else {
-    ca = env_str(arena, "DOOR_CA", "")
+    ca = env_str("DOOR_CA", "")
   }
   pin := pin_prop
-  if pin.len == 0 { pin = env_str(arena, "DOOR_PIN", "") }
+  if pin.len == 0 { pin = env_str("DOOR_PIN", "") }
   https := strings.starts_with(c.server, "https://")
   if (ca_prop.len > 0 || pin_prop.len > 0) && !https {
-    c.error = strings.format(arena, "props.ca and props.pin need an https:// server (props.server is '{}'); serve door with TLS (door.server tls_cert/tls_key) and use its addr", c.server)
+    c.error = strings.format("props.ca and props.pin need an https:// server (props.server is '{}'); serve door with TLS (door.server tls_cert/tls_key) and use its addr", c.server)
     return c
   }
   c.tls.ca_file = ca
@@ -57,7 +55,7 @@ fn door_client(arena: *mem.Arena, base_dir: str, props: *const json.Value) DoorC
     return c
   }
   if https && ca.len > 0 && !fs.exists(ca) {
-    c.error = strings.format(arena, "CA file '{}' (props.ca or DOOR_CA) does not exist", ca)
+    c.error = strings.format("CA file '{}' (props.ca or DOOR_CA) does not exist", ca)
   }
   return c
 }
@@ -74,34 +72,40 @@ struct DoorResp {
   error: str,
 }
 
-fn door_http(arena: *mem.Arena, cl: *const DoorClient, method: str, path: str, body: str) DoorResp {
-  req_arena := mem.arena_alloc(0)
-  defer mem.arena_release(req_arena)
-  base := cl.server
-  if strings.ends_with(base, "/") { base = base[..base.len - 1] }
-  url := strings.format(req_arena, "{}{}", base, path)
-  hdrs := array.make_borrowing<http.Header>(req_arena)
-  if cl.token.len > 0 {
-    array.push(&hdrs, .{ name: "Authorization", value: strings.format(req_arena, "Bearer {}", cl.token) })
+fn door_http(cl: *const DoorClient, method: str, path: str, body: str) DoorResp in region out {
+  region scratch {
+    base := cl.server
+    if strings.ends_with(base, "/") { base = base[..base.len - 1] }
+    url := strings.format("{}{}", base, path)
+    hdrs: [..]http.Header
+    if cl.token.len > 0 {
+      #push(&hdrs, http.Header{ name: "Authorization", value: strings.format("Bearer {}", cl.token) })
+    }
+    if body.len > 0 {
+      #push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+    }
+    // An https:// gateway is always verified: system roots, `ca`, and/or `pin`.
+    pool := http.ClientPool{ timeout_ns: 15 * time.Second }
+    defer http.pool_close(&pool)
+    tls_opts := cl.tls
+    tls_opts.last_error_len = 0
+    if strings.starts_with(base, "https://") {
+      terr := pool_apply_tls(&pool, &tls_opts)
+      if terr.len > 0 {
+        in out { return .{ tls_failed: true, error: #clone(terr) } }
+      }
+    }
+    r := http.client_fetch(&pool, url, method, hdrs[..], body, 5) catch {
+      in out {
+        why := take_tls_error(&tls_opts)
+        if why.len > 0 { return .{ tls_failed: true, error: strings.format("door server at {}: {}", cl.server, why) } }
+        return .{ error: strings.format("failed to reach door server at {}", cl.server) }
+      }
+    }
+    in out {
+      return .{ status: r.status, body: #clone(http.response_body_str(&r)), ok: r.status >= 200 && r.status < 300, reached: true }
+    }
   }
-  if body.len > 0 {
-    array.push(&hdrs, .{ name: "Content-Type", value: "application/json" })
-  }
-  // An https:// gateway is always verified: system roots, `ca`, and/or `pin`.
-  pool := http.ClientPool{ timeout_ns: 15 * time.Second }
-  defer http.pool_close(&pool)
-  tls_opts := cl.tls
-  tls_opts.last_error_len = 0
-  if strings.starts_with(base, "https://") {
-    terr := pool_apply_tls(req_arena, &pool, &tls_opts)
-    if terr.len > 0 { return .{ tls_failed: true, error: strings.clone(arena, terr) } }
-  }
-  r := http.client_fetch(arena, &pool, url, strings.clone(req_arena, method), hdrs.items, strings.clone(req_arena, body), 5) catch {
-    why := take_tls_error(arena, &tls_opts)
-    if why.len > 0 { return .{ tls_failed: true, error: strings.format(arena, "door server at {}: {}", cl.server, why) } }
-    return .{ error: strings.format(arena, "failed to reach door server at {}", cl.server) }
-  }
-  return .{ status: r.status, body: http.response_body_str(&r), ok: r.status >= 200 && r.status < 300, reached: true }
 }
 
 // No HTTP answer and no failed TLS check: the gateway is not running (yet), as when its
@@ -111,31 +115,31 @@ fn gateway_down(r: *const DoorResp) bool {
 }
 
 // An error text for a failed call: the transport error, or the gateway's {"error": ...}.
-fn resp_error(arena: *mem.Arena, r: *const DoorResp) str {
+fn resp_error(r: *const DoorResp) str in region {
   if !r.reached { return r.error }
-  parsed := json.parse_borrowed_bytes(arena, r.body) catch { return strings.format(arena, "door server answered HTTP {}: {}", r.status, svc.trim_ascii(r.body)) }
+  parsed := json.parse_borrowed_bytes(r.body) catch { return strings.format("door server answered HTTP {}: {}", r.status, svc.trim_ascii(r.body)) }
   msg := json.get<str>(parsed, "error") catch ""
-  if msg.len > 0 { return strings.format(arena, "door server answered HTTP {}: {}", r.status, msg) }
-  return strings.format(arena, "door server answered HTTP {}", r.status)
+  if msg.len > 0 { return strings.format("door server answered HTTP {}: {}", r.status, msg) }
+  return strings.format("door server answered HTTP {}", r.status)
 }
 
 /// Whether a /v1/health body reports `connector_port` (door 0.4.0+).
-pub fn health_has_connectors(arena: *mem.Arena, body: str) bool {
-  parsed := json.parse_borrowed(arena, body) catch { return false }
+pub fn health_has_connectors(body: str) bool in region {
+  parsed := json.parse_borrowed(body) catch { return false }
   return !json.is_missing(json.object_get(parsed, "connector_port"))
 }
 
 // "" when the gateway has the connectors API (door 0.4.0+: /v1/health reports
 // `connector_port`), else why not. `what` names the prop or kind that needs it.
-fn require_connectors(arena: *mem.Arena, cl: *const DoorClient, what: str) str {
-  r := door_http(arena, cl, "GET", "/v1/health", "")
+fn require_connectors(cl: *const DoorClient, what: str) str in region {
+  r := door_http(cl, "GET", "/v1/health", "")
   if !r.reached { return r.error }
-  if r.ok && health_has_connectors(arena, r.body) { return "" }
-  return strings.format(arena, "{} needs door {} or newer on the gateway, and the door server at {} has no connectors (upgrade it)", what, ConnectorsSince, cl.server)
+  if r.ok && health_has_connectors(r.body) { return "" }
+  return strings.format("{} needs door {} or newer on the gateway, and the door server at {} has no connectors (upgrade it)", what, ConnectorsSince, cl.server)
 }
 
-fn json_list_csv(arena: *mem.Arena, items: []const str) str {
-  b := strings.Builder{ arena: arena }
+fn json_list_csv(items: []const str) str in region {
+  b: strings.Builder
   for i in 0..items.len {
     if i > 0 { strings.push(&b, ",") }
     strings.push(&b, svc.trim_ascii(items[i]))
@@ -145,19 +149,19 @@ fn json_list_csv(arena: *mem.Arena, items: []const str) str {
 
 /// A `via` prop (one connector name, a list, or a comma-separated string) as door's
 /// comma-separated form, without blanks.
-pub fn via_csv(arena: *mem.Arena, props: *const json.Value) str {
-  parts := array.make_in<str>(arena)
-  for item in svc.prop_str_list(arena, props, "via") {
+pub fn via_csv(props: *const json.Value) str in region {
+  parts: [..]str
+  for item in svc.prop_str_list(props, "via") {
     pos: usize = 0
     for pos < item.len {
       e := pos
       for e < item.len && item[e] != ',' { e += 1 }
       v := svc.trim_ascii(item[pos..e])
-      if v.len > 0 { array.push(&parts, v) }
+      if v.len > 0 { #push(&parts, v) }
       pos = e + 1
     }
   }
-  return json_list_csv(arena, parts.items)
+  return json_list_csv(parts[..])
 }
 
 /// Connector names: 1 to 64 letters, digits, `.`, `_` and `-` (door's rule).
@@ -170,6 +174,6 @@ pub fn valid_connector_name(name: str) bool {
   return true
 }
 
-fn exists_false(arena: *mem.Arena, pid: str) str {
-  return strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid))
+fn exists_false(pid: str) str in region {
+  return strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid))
 }

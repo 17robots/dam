@@ -4,7 +4,6 @@
 
 use "core/io"
 use "core/slice"
-use "heap/mem"
 use "std/net"
 use "std/net/tls"
 use "std/sync"
@@ -19,7 +18,6 @@ extern fn c_kitpg_x509_set1_host "X509_VERIFY_PARAM_set1_host"(param: rawptr, na
 extern fn c_kitpg_x509_set1_ip_asc "X509_VERIFY_PARAM_set1_ip_asc"(param: rawptr, ipasc: *const u8) i32
 
 pub struct TlsSession {
-  arena: *mem.Arena,
   ctx: tls.Context,
   tconn: tls.Connection,
   owns_ctx: bool,
@@ -53,8 +51,8 @@ fn get_shared_ctx(verify: bool) tls.Context!io.IoErr {
   return shared_noverify_ctx
 }
 
-fn kitpg_c_z(arena: *mem.Arena, s: str) *const u8 {
-  buf := mem.push_bytes(arena, s.len + 1)
+fn kitpg_c_z(s: str) *const u8 in region {
+  buf := #alloc([]u8, s.len + 1)
   if s.len > 0 { _ = slice.copy(buf[..s.len], s) }
   buf[s.len] = 0
   return #cast(*const u8, &buf[0])
@@ -75,7 +73,7 @@ fn kitpg_is_ipv4_literal(s: str) bool {
 /// Sends PostgreSQL SSLRequest and upgrades `conn` to TLS.
 /// Fails with `.Unsupported` when the server declines TLS, and `.PermissionDenied` when
 /// certificate verification fails or the CA file cannot be loaded.
-pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: str) *TlsSession!io.IoErr {
+pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: str) *TlsSession!io.IoErr in region out {
   w := net.connection_writer(conn)
   r := net.connection_reader(conn)
   try io.write(w, PgSslRequestMsg)
@@ -85,58 +83,52 @@ pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: 
 
   host_arg := if sni_host.len == 0 { "localhost" } else { sni_host }
 
-  // Use a stack-backed arena for temporary C strings during handshake; fall back to
-  // a small OS arena only for unusually long paths/hostnames.
   stack_buf: [2048]u8
-  scratch := if ca.len + host_arg.len * 2 + mem.ArenaBufferOverhead + 64 <= stack_buf.len {
-    mem.arena_from_buffer(stack_buf[..])
-  } else {
-    mem.arena_alloc(64 * mem.KiB)
-  }
-  defer mem.arena_release(scratch)
-
-  ctx: tls.Context = nil
-  owns_ctx := false
-  if verify != .None && ca.len > 0 && ca != "system" {
-    // Custom CA file: create a fresh SSL_CTX without loading system roots.
-    method := c_kitpg_tls_client_method()
-    if method == nil { fail .System(0) }
-    ctx = c_kitpg_ssl_ctx_new(method)
-    if ctx == nil { fail .System(0) }
-    owns_ctx = true
-    if c_kitpg_ssl_ctx_load_verify(ctx, kitpg_c_z(scratch, ca), nil) != 1 {
-      tls.config_release(&ctx)
-      fail .PermissionDenied
+  region scratch(stack_buf[..]) {
+    ctx: tls.Context = nil
+    owns_ctx := false
+    if verify != .None && ca.len > 0 && ca != "system" {
+      // Custom CA file: create a fresh SSL_CTX without loading system roots.
+      method := c_kitpg_tls_client_method()
+      if method == nil { fail .System(0) }
+      ctx = c_kitpg_ssl_ctx_new(method)
+      if ctx == nil { fail .System(0) }
+      owns_ctx = true
+      if c_kitpg_ssl_ctx_load_verify(ctx, kitpg_c_z(ca), nil) != 1 {
+        tls.config_release(&ctx)
+        fail .PermissionDenied
+      }
+      c_kitpg_ssl_ctx_set_verify(ctx, 1, nil)
+    } else {
+      ctx = get_shared_ctx(verify != .None) catch { fail .System(0) }
     }
-    c_kitpg_ssl_ctx_set_verify(ctx, 1, nil)
-  } else {
-    ctx = get_shared_ctx(verify != .None) catch { fail .System(0) }
-  }
-  errdefer if owns_ctx { tls.config_release(&ctx) }
+    errdefer if owns_ctx { tls.config_release(&ctx) }
 
-  tconn := tls.client_connection_alloc(scratch, ctx, conn.descriptor, host_arg) catch {
-    fail .System(0)
-  }
-  errdefer tls.connection_release(&tconn)
-
-  if verify != .None {
-    vpm := c_kitpg_ssl_get0_param(tconn)
-    if vpm == nil { fail .System(0) }
-    if verify == .Chain {
-      _ = c_kitpg_x509_set1_host(vpm, nil, 0)
-    } else if kitpg_is_ipv4_literal(host_arg) {
-      _ = c_kitpg_x509_set1_host(vpm, nil, 0)
-      if c_kitpg_x509_set1_ip_asc(vpm, kitpg_c_z(scratch, host_arg)) != 1 { fail .System(0) }
+    tconn := tls.client_connection_alloc(ctx, conn.descriptor, host_arg) catch {
+      fail .System(0)
     }
-    _ = tls.handshake(tconn) catch { fail .PermissionDenied }
-  } else {
-    if c_kitpg_ssl_connect(tconn) != 1 { fail .System(0) }
-  }
+    errdefer tls.connection_release(&tconn)
 
-  sess_arena := mem.arena_alloc(4 * mem.KiB)
-  s := mem.push<TlsSession>(sess_arena)
-  s.* = .{ arena: sess_arena, ctx: ctx, tconn: tconn, owns_ctx: owns_ctx }
-  return s
+    if verify != .None {
+      vpm := c_kitpg_ssl_get0_param(tconn)
+      if vpm == nil { fail .System(0) }
+      if verify == .Chain {
+        _ = c_kitpg_x509_set1_host(vpm, nil, 0)
+      } else if kitpg_is_ipv4_literal(host_arg) {
+        _ = c_kitpg_x509_set1_host(vpm, nil, 0)
+        if c_kitpg_x509_set1_ip_asc(vpm, kitpg_c_z(host_arg)) != 1 { fail .System(0) }
+      }
+      _ = tls.handshake(tconn) catch { fail .PermissionDenied }
+    } else {
+      if c_kitpg_ssl_connect(tconn) != 1 { fail .System(0) }
+    }
+
+    in out {
+      s := #alloc(TlsSession)
+      s.* = .{ ctx: ctx, tconn: tconn, owns_ctx: owns_ctx }
+      return s
+    }
+  }
 }
 
 pub fn tls_reader(s: *TlsSession) io.Reader {
@@ -149,10 +141,8 @@ pub fn tls_writer(s: *TlsSession) io.Writer {
 
 pub fn tls_close(s: *TlsSession) {
   if s == nil { return }
-  a := s.arena
   owns_ctx := s.owns_ctx
   _ = tls.shutdown(s.tconn) catch .Nothing
   tls.connection_release(&s.tconn)
   if owns_ctx { tls.config_release(&s.ctx) }
-  if a != nil { mem.arena_release(a) }
 }

@@ -25,7 +25,6 @@
 use "core/bytes"
 use "core/io"
 use "core/slice"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -127,7 +126,7 @@ pub fn self_update_compare(a: str, b: str) i32 {
   return 0
 }
 
-fn su_env(arena: *mem.Arena) []str {
+fn su_env() []str in region {
   keys: []const str = [
     "PATH",
     "HOME",
@@ -144,31 +143,29 @@ fn su_env(arena: *mem.Arena) []str {
   tmp: [11]str
   n: usize = 0
   for k in keys {
-    val := process.environment(arena, k) catch { continue }
-    tmp[n] = strings.format(arena, "{}={}", k, val)
+    val := process.environment(k) catch { continue }
+    tmp[n] = strings.format("{}={}", k, val)
     n += 1
   }
-  out := mem.push_array<str>(arena, n)
+  out := #alloc([]str, n)
   if n > 0 { _ = slice.copy(out, tmp[..n]) }
   return out
 }
 
-fn su_sh(arena: *mem.Arena, script: str, timeout_secs: i64) process.CapturedText!io.IoErr {
+fn su_sh(script: str, timeout_secs: i64) process.CapturedText!io.IoErr in region {
   return try process.capture_text(
-    arena,
     "/bin/sh",
     ["/bin/sh", "-c", script],
-    .{ environment: su_env(arena), group: true },
+    .{ environment: su_env(), group: true },
     .{ timeout: timeout_secs * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
   )
 }
 
-fn su_run_install(arena: *mem.Arena, exe: str, bin: str, ver: str, asset: str, base: str, digest: str) process.CapturedText!io.IoErr {
+fn su_run_install(exe: str, bin: str, ver: str, asset: str, base: str, digest: str) process.CapturedText!io.IoErr in region {
   return try process.capture_text(
-    arena,
     "/bin/sh",
     ["/bin/sh", "-c", InstallScript, "self-update", exe, bin, ver, asset, base, digest],
-    .{ environment: su_env(arena), group: true },
+    .{ environment: su_env(), group: true },
     .{ timeout: 600 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
   )
 }
@@ -179,9 +176,8 @@ struct Fetched {
 }
 
 // Downloads url with curl; not ok on any failure (no curl, network, HTTP error, too big).
-fn su_fetch(arena: *mem.Arena, url: str) Fetched {
+fn su_fetch(url: str) Fetched in region {
   cap := process.capture_text(
-    arena,
     "/bin/sh",
     [
       "/bin/sh",
@@ -190,7 +186,7 @@ fn su_fetch(arena: *mem.Arena, url: str) Fetched {
       "self-update-fetch",
       url,
     ],
-    .{ environment: su_env(arena), group: true },
+    .{ environment: su_env(), group: true },
     .{ timeout: 90 * time.Second, output_limit: 256 * 1024, error_limit: 16 * 1024 },
   ) catch { return .{} }
   if !cap.exit.finished || cap.exit.code != 0 || cap.timed_out || cap.limit_reached { return .{} }
@@ -199,51 +195,58 @@ fn su_fetch(arena: *mem.Arena, url: str) Fetched {
 
 /// Newest release of `repo` (e.g. "17robots/desk") without the "v", or "" when the
 /// lookup fails. Follows GitHub's /releases/latest redirect; no API token needed.
-pub fn self_update_latest(arena: *mem.Arena, repo: str) str {
-  scratch := mem.arena_alloc(64 * mem.KiB)
-  defer mem.arena_release(scratch)
-  script := strings.format(
-    scratch,
-    "command -v curl >/dev/null 2>&1 || exit 1; curl -fsSI --max-time 10 {} | tr -d '\\r' | sed -n 's#^[Ll]ocation: .*/releases/tag/v\\{{0,1\\}}\\([^/[:space:]]*\\).*#\\1#p' | head -n 1",
-    process.shell_quote(scratch, strings.format(scratch, "https://github.com/{}/releases/latest", repo)),
-  )
-  cap := su_sh(scratch, script, 20) catch { return "" }
-  if !cap.exit.finished || cap.exit.code != 0 { return "" }
-  return strings.clone(arena, su_strip_v(cap.output))
+pub fn self_update_latest(repo: str) str in region out {
+  region scratch {
+    script := strings.format(
+      "command -v curl >/dev/null 2>&1 || exit 1; curl -fsSI --max-time 10 {} | tr -d '\\r' | sed -n 's#^[Ll]ocation: .*/releases/tag/v\\{{0,1\\}}\\([^/[:space:]]*\\).*#\\1#p' | head -n 1",
+      process.shell_quote(strings.format("https://github.com/{}/releases/latest", repo)),
+    )
+    cap := su_sh(script, 20) catch { return "" }
+    if !cap.exit.finished || cap.exit.code != 0 { return "" }
+    in out {
+      return #clone(su_strip_v(cap.output))
+    }
+  }
 }
 
 /// Absolute path of the running binary with symlinks followed, or "" when unknown.
-pub fn self_executable(arena: *mem.Arena, bin: str) str {
-  // Linux knows exactly which file is running; elsewhere fall back to argv[0] / PATH.
-  p: str = fs.read_link(arena, "/proc/self/exe") catch {
-    return su_resolve(arena, su_from_argv(arena, bin))
+pub fn self_executable(bin: str) str in region out {
+  region scratch {
+    // Linux knows exactly which file is running; elsewhere fall back to argv[0] / PATH.
+    p: str = fs.read_link("/proc/self/exe") catch {
+      resolved := su_resolve(su_from_argv(bin))
+      if resolved.len == 0 { return "" }
+      in out { return #clone(resolved) }
+    }
+    // A binary replaced while running shows up as "<path> (deleted)".
+    p = strings.strip_suffix(p, " (deleted)")
+    resolved := su_resolve(p)
+    if resolved.len == 0 { return "" }
+    in out { return #clone(resolved) }
   }
-  // A binary replaced while running shows up as "<path> (deleted)".
-  p = strings.strip_suffix(p, " (deleted)")
-  return su_resolve(arena, p)
 }
 
-fn su_from_argv(arena: *mem.Arena, bin: str) str {
-  args := process.arguments(arena) catch { return "" }
+fn su_from_argv(bin: str) str in region {
+  args := process.arguments() catch { return "" }
   a0 := if args.len > 0 && args[0].len > 0 { args[0] } else { bin }
   if a0[0] == '/' { return a0 }
   if strings.contains(a0, "/") {
-    cwd := process.current_directory(arena) catch ""
+    cwd := process.current_directory() catch ""
     if cwd.len == 0 { return "" }
-    return strings.format(arena, "{}/{}", cwd, a0)
+    return strings.format("{}/{}", cwd, a0)
   }
-  found := process.find_executable(arena, a0) catch ""
-  if found.len == 0 { found = process.find_executable(arena, bin) catch "" }
+  found := process.find_executable(a0) catch ""
+  if found.len == 0 { found = process.find_executable(bin) catch "" }
   return found
 }
 
-fn su_resolve(arena: *mem.Arena, start: str) str {
+fn su_resolve(start: str) str in region {
   if start.len == 0 { return "" }
   p := start
   for _ in 0..32 {
-    target := fs.read_link(arena, p) catch { break }
+    target := fs.read_link(p) catch { break }
     if target.len == 0 { break }
-    p = if target[0] == '/' { target } else { strings.format(arena, "{}/{}", su_dir(p), target) }
+    p = if target[0] == '/' { target } else { strings.format("{}/{}", su_dir(p), target) }
   }
   return p
 }
@@ -257,25 +260,25 @@ pub fn self_update_manager(path: str) str {
   return ""
 }
 
-fn su_manager_hint(arena: *mem.Arena, manager: str, repo: str, bin: str) str {
-  return case manager {
-    "mise" => strings.format(arena, "run `mise upgrade` (or `mise use -g github:{}@latest`)", repo)
-    "homebrew" => strings.format(arena, "run `brew upgrade {}`", bin)
-    "asdf" => strings.format(arena, "use `asdf install {} latest`", bin)
-    _ => "update it through Nix"
+fn su_manager_hint(manager: str, repo: str, bin: str) str in region {
+  case manager {
+    "mise" => { return strings.format("run `mise upgrade` (or `mise use -g github:{}@latest`)", repo) }
+    "homebrew" => { return strings.format("run `brew upgrade {}`", bin) }
+    "asdf" => { return strings.format("use `asdf install {} latest`", bin) }
+    _ => { return "update it through Nix" }
   }
 }
 
-// Returns a string literal, so the probe runs in its own scratch arena.
+// Returns a string literal, so the probe runs in its own scratch region.
 fn su_label() str {
-  scratch := mem.arena_alloc(64 * mem.KiB)
-  defer mem.arena_release(scratch)
-  cap := su_sh(scratch, "printf '%s-%s' \"$(uname -s)\" \"$(uname -m)\"", 5) catch { return "" }
-  return case strings.trim(cap.output) {
-    "Linux-x86_64", "Linux-amd64" => "linux-x86_64"
-    "Linux-aarch64", "Linux-arm64" => "linux-aarch64"
-    "Darwin-arm64", "Darwin-aarch64" => "macos-aarch64"
-    _ => ""
+  region scratch {
+    cap := su_sh("printf '%s-%s' \"$(uname -s)\" \"$(uname -m)\"", 5) catch { return "" }
+    return case strings.trim(cap.output) {
+      "Linux-x86_64", "Linux-amd64" => "linux-x86_64"
+      "Linux-aarch64", "Linux-arm64" => "linux-aarch64"
+      "Darwin-arm64", "Darwin-aarch64" => "macos-aarch64"
+      _ => ""
+    }
   }
 }
 
@@ -283,14 +286,14 @@ fn su_label() str {
 /// `want` is "" / "latest" or a version like "1.2.3"; `check_only` stops after the lookup.
 /// `min_signed` is the tool's first release with a signed SHA256SUMS.txt: that release and
 /// every later one is refused without a valid signature ("" means every release).
-pub fn self_update(arena: *mem.Arena, repo: str, bin: str, current: str, min_signed: str, want: str, check_only: bool, force: bool) SelfUpdate {
+pub fn self_update(repo: str, bin: str, current: str, min_signed: str, want: str, check_only: bool, force: bool) SelfUpdate in region {
   res := SelfUpdate{ current: current }
   w := su_strip_v(want)
   latest := w.len == 0 || w == "latest"
   if latest {
-    res.target = self_update_latest(arena, repo)
+    res.target = self_update_latest(repo)
     if res.target.len == 0 {
-      res.error = strings.format(arena, "could not look up the latest {} release (offline, or curl missing?); pass a version to install a specific one", bin)
+      res.error = strings.format("could not look up the latest {} release (offline, or curl missing?); pass a version to install a specific one", bin)
       return res
     }
   } else {
@@ -308,20 +311,19 @@ pub fn self_update(arena: *mem.Arena, repo: str, bin: str, current: str, min_sig
     res.ok = true
     return res
   }
-  exe := self_executable(arena, bin)
+  exe := self_executable(bin)
   if exe.len == 0 || exe[0] != '/' {
-    res.error = strings.format(arena, "could not locate the running {} binary", bin)
+    res.error = strings.format("could not locate the running {} binary", bin)
     return res
   }
   res.path = exe
   manager := self_update_manager(exe)
   if manager.len > 0 && !force {
     res.error = strings.format(
-      arena,
       "{} is managed by {}; {}, or pass --force to overwrite it anyway",
       exe,
       manager,
-      su_manager_hint(arena, manager, repo, bin),
+      su_manager_hint(manager, repo, bin),
     )
     return res
   }
@@ -330,41 +332,41 @@ pub fn self_update(arena: *mem.Arena, repo: str, bin: str, current: str, min_sig
     res.error = "no release build for this OS/CPU"
     return res
   }
-  asset := strings.format(arena, "{}-{}-{}", bin, res.target, label)
-  base := strings.format(arena, "https://github.com/{}/releases/download/v{}", repo, res.target)
-  sums_url := strings.format(arena, "{}/SHA256SUMS.txt", base)
-  sums := su_fetch(arena, sums_url)
+  asset := strings.format("{}-{}-{}", bin, res.target, label)
+  base := strings.format("https://github.com/{}/releases/download/v{}", repo, res.target)
+  sums_url := strings.format("{}/SHA256SUMS.txt", base)
+  sums := su_fetch(sums_url)
   if !sums.ok {
-    res.error = strings.format(arena, "download failed: {}", sums_url)
+    res.error = strings.format("download failed: {}", sums_url)
     return res
   }
-  sig := su_fetch(arena, strings.format(arena, "{}/{}", base, SignatureAsset))
-  skip := process.environment_or(arena, SkipSignatureEnv, "") == "1"
-  keys := release_keys(arena)
+  sig := su_fetch(strings.format("{}/{}", base, SignatureAsset))
+  skip := process.environment_or(SkipSignatureEnv, "") == "1"
+  keys := release_keys()
   if !keys.ok && !skip {
-    res.error = strings.format(arena, "this build's release keys are unusable: {}", keys.error)
+    res.error = strings.format("this build's release keys are unusable: {}", keys.error)
     return res
   }
-  trust := release_trust(arena, sums.body, sig.ok, sig.body, keys.keys, repo, res.target, min_signed, skip)
+  trust := release_trust(sums.body, sig.ok, sig.body, keys.keys, repo, res.target, min_signed, skip)
   res.warning = trust.warning
   if !trust.ok {
     res.error = trust.error
     return res
   }
   res.signed_by = trust.signed_by
-  digest := release_sums_lookup(arena, sums.body, strings.format(arena, "{}.tar.gz", asset))
+  digest := release_sums_lookup(sums.body, strings.format("{}.tar.gz", asset))
   if digest.len == 0 {
-    res.error = strings.format(arena, "{}.tar.gz is missing from SHA256SUMS.txt", asset)
+    res.error = strings.format("{}.tar.gz is missing from SHA256SUMS.txt", asset)
     return res
   }
-  cap := su_run_install(arena, exe, bin, res.target, asset, base, digest) catch {
+  cap := su_run_install(exe, bin, res.target, asset, base, digest) catch {
     res.error = "failed to run the install script"
     return res
   }
   if !cap.exit.finished || cap.exit.code != 0 {
     raw_msg := strings.trim(cap.errors)
     msg := if raw_msg.len == 0 { "install failed" } else { raw_msg }
-    res.error = strings.format(arena, "{} {}: {}", bin, res.target, msg)
+    res.error = strings.format("{} {}: {}", bin, res.target, msg)
     return res
   }
   res.ok = true
@@ -375,7 +377,7 @@ pub fn self_update(arena: *mem.Arena, repo: str, bin: str, current: str, min_sig
 /// Implements `<bin> self-update [VERSION | --version VERSION] [--check] [--force]`. `restart_note` is printed
 /// after a successful swap (e.g. to remind that running servers keep the old binary).
 /// `min_signed` is the tool's first signed release; see self_update.
-pub fn run_self_update(arena: *mem.Arena, repo: str, bin: str, current: str, min_signed: str, args: []const str, restart_note: str) i32 {
+pub fn run_self_update(repo: str, bin: str, current: str, min_signed: str, args: []const str, restart_note: str) i32 {
   want: str = ""
   check_only := false
   force := false
@@ -414,43 +416,45 @@ pub fn run_self_update(arena: *mem.Arena, repo: str, bin: str, current: str, min
     }
     i += 1
   }
-  res := self_update(arena, repo, bin, current, min_signed, want, check_only, force)
-  if res.warning.len > 0 { console.eprintln("{} self-update: {}", bin, res.warning) }
-  if !res.ok {
-    console.eprintln("{} self-update: {}", bin, res.error)
-    return 1
-  }
-  if res.up_to_date {
-    if res.target == current {
-      console.println("{} {} is up to date", bin, current)
-    } else {
-      console.println("{} {} is up to date (newest release is {})", bin, current, res.target)
+  region scratch {
+    res := self_update(repo, bin, current, min_signed, want, check_only, force)
+    if res.warning.len > 0 { console.eprintln("{} self-update: {}", bin, res.warning) }
+    if !res.ok {
+      console.eprintln("{} self-update: {}", bin, res.error)
+      return 1
     }
-    return 0
-  }
-  if check_only {
-    if self_update_compare(res.target, current) > 0 {
-      console.println("{} {} is available (running {}); run `{} self-update`", bin, res.target, current, bin)
-    } else {
-      console.println("{} {} is installed; {} {} would be a downgrade", bin, current, bin, res.target)
+    if res.up_to_date {
+      if res.target == current {
+        console.println("{} {} is up to date", bin, current)
+      } else {
+        console.println("{} {} is up to date (newest release is {})", bin, current, res.target)
+      }
+      return 0
     }
-    return 0
+    if check_only {
+      if self_update_compare(res.target, current) > 0 {
+        console.println("{} {} is available (running {}); run `{} self-update`", bin, res.target, current, bin)
+      } else {
+        console.println("{} {} is installed; {} {} would be a downgrade", bin, current, bin, res.target)
+      }
+      return 0
+    }
+    cmp := self_update_compare(res.target, current)
+    if cmp == 0 {
+      console.println("reinstalled {} {} ({})", bin, current, res.path)
+    } else {
+      verb := if cmp < 0 { "downgraded" } else { "updated" }
+      console.println("{} {} {} -> {} ({})", verb, bin, current, res.target, res.path)
+    }
+    extra: usize = 0
+    installed_lines := strings.splitter(res.installed, "\n")
+    for strings.next(&installed_lines) {
+      line := installed_lines.item
+      if line.len > 0 && line != res.path { extra += 1 }
+    }
+    if extra > 0 { console.println("  plus {} companion file(s) in {}", extra, su_dir(res.path)) }
+    if res.signed_by.len > 0 { console.println("  SHA256SUMS.txt signed by release key {}", res.signed_by) }
+    if restart_note.len > 0 { console.println("{}", restart_note) }
   }
-  cmp := self_update_compare(res.target, current)
-  if cmp == 0 {
-    console.println("reinstalled {} {} ({})", bin, current, res.path)
-  } else {
-    verb := if cmp < 0 { "downgraded" } else { "updated" }
-    console.println("{} {} {} -> {} ({})", verb, bin, current, res.target, res.path)
-  }
-  extra: usize = 0
-  installed_lines := strings.splitter(res.installed, "\n")
-  for strings.next(&installed_lines) {
-    line := installed_lines.item
-    if line.len > 0 && line != res.path { extra += 1 }
-  }
-  if extra > 0 { console.println("  plus {} companion file(s) in {}", extra, su_dir(res.path)) }
-  if res.signed_by.len > 0 { console.println("  SHA256SUMS.txt signed by release key {}", res.signed_by) }
-  if restart_note.len > 0 { console.println("{}", restart_note) }
   return 0
 }

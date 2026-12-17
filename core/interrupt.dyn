@@ -22,7 +22,6 @@
 // calls still running are abandoned.
 
 use atomic "core/sync/atomic"
-use "heap/mem"
 use "heap/strings"
 use "std/process"
 use "std/process/signal"
@@ -37,7 +36,9 @@ pub const DefaultCleanupGraceSecs: i64 = 120
 // dam should allow DAM_INTERRUPT_GRACE plus this (the SDKs allow a second more).
 pub const ForcedStopSecs: i64 = 5
 
-struct InterruptState {
+nocopy struct InterruptState {
+  mem: region,
+  watcher: *posix.Thread,
   watch: signal.Watch,
   grace_secs: i64,
   cleanup_secs: i64,
@@ -49,7 +50,7 @@ struct ForcedRelease {
   done: atomic.AtomicU32,
 }
 
-g_int := InterruptState{}
+g_int: InterruptState
 // 0, or the number of the first signal (2 SIGINT, 15 SIGTERM).
 g_int_signal: atomic.AtomicU32
 // While above zero, run_stopping ignores the signal (dam test's cleanup).
@@ -57,6 +58,13 @@ g_int_hold: atomic.AtomicU32
 g_int_forced: atomic.AtomicU32
 // Whether a stop skipped work (run_cut_short).
 g_int_cut: atomic.AtomicU32
+
+fn interrupt_spawn_watcher(st: *InterruptState) {
+  in st.mem {
+    no_t: *posix.Thread = nil
+    st.watcher = posix.spawn<InterruptState>(interrupt_watcher, st, .{ stack_size: 512 * 1024 }) catch no_t
+  }
+}
 
 // Watches SIGINT and SIGTERM from now on. Call on the main thread before any
 // other thread starts.
@@ -66,11 +74,7 @@ pub fn interrupt_install() {
   g_int.grace_secs = interrupt_grace_secs()
   g_int.cleanup_secs = env_secs("DAM_INTERRUPT_CLEANUP_GRACE", DefaultCleanupGraceSecs)
   if g_int.cleanup_secs < g_int.grace_secs { g_int.cleanup_secs = g_int.grace_secs }
-  arena := mem.arena_alloc(0)
-  mem.arena_label(arena, "interrupt")
-  mem.arena_lives_for_program(arena)
-  no_t: *posix.Thread = nil
-  _ = posix.spawn<InterruptState>(arena, interrupt_watcher, &g_int, .{ stack_size: 512 * mem.KiB }) catch no_t
+  interrupt_spawn_watcher(&g_int)
 }
 
 // DAM_INTERRUPT_GRACE: whole seconds, 0 to stop at once.
@@ -79,17 +83,17 @@ pub fn interrupt_grace_secs() i64 {
 }
 
 fn env_secs(name: str, def: i64) i64 {
-  scratch := mem.arena_alloc(256)
-  defer mem.arena_release(scratch)
-  raw := kit.trim_ascii(kit.env_or(scratch, name, ""))
-  if raw.len == 0 { return def }
-  v: i64 = 0
-  for c in raw {
-    if c < '0' || c > '9' { return def }
-    v = v * 10 + (c - '0')
-    if v > 86400 { return 86400 }
+  region {
+    raw := kit.trim_ascii(kit.env_or(name, ""))
+    if raw.len == 0 { return def }
+    v: i64 = 0
+    for c in raw {
+      if c < '0' || c > '9' { return def }
+      v = v * 10 + (c - '0')
+      if v > 86400 { return 86400 }
+    }
+    return v
   }
-  return v
 }
 
 // 0, or the first signal's number.
@@ -137,9 +141,9 @@ pub fn run_cut_short() bool {
 }
 
 // Why run_stopping is true, for the error the engine returns.
-pub fn stop_reason(arena: *mem.Arena) str {
+pub fn stop_reason() str in region {
   if lock_lost() { return lock_lost_reason() }
-  return strings.format(arena, "interrupted by {}: no new resource operations were started", interrupt_signal_name(interrupt_signal()))
+  return strings.format("interrupted by {}: no new resource operations were started", interrupt_signal_name(interrupt_signal()))
 }
 
 // Lets the engines run on after a signal (cleanup that must finish, such as
@@ -156,13 +160,13 @@ pub fn interrupt_release() {
 // The result's `interrupted` field: only when the signal cut the command short
 // (its exit code is then 130 or 143); a signal that came after the command's
 // last operation leaves the result as the command made it.
-pub fn interrupt_result_field(arena: *mem.Arena) str {
+pub fn interrupt_result_field() str in region {
   sig := interrupt_signal()
   if sig == 0 { return "" }
   forced := atomic.load_u32(&g_int_forced, atomic.SeqCst) != 0
   // Called under the API lock (the result line): lock_lost() may print.
   if !forced && (!run_cut_short() || lock_lost_latched()) { return "" }
-  return strings.format(arena, ",\"interrupted\":{{\"signal\":\"{}\",\"forced\":{}}}", interrupt_signal_name(sig), forced)
+  return strings.format(",\"interrupted\":{{\"signal\":\"{}\",\"forced\":{}}}", interrupt_signal_name(sig), forced)
 }
 
 fn signal_number(kind: signal.Kind) u32 {
@@ -171,72 +175,74 @@ fn signal_number(kind: signal.Kind) u32 {
 }
 
 fn interrupt_watcher(st: *InterruptState) {
-  arena := mem.arena_alloc(0)
-  first := signal.Kind.None
-  for first != .Interrupt && first != .Terminate {
-    first = signal.wait(&st.watch) catch { return }
-  }
-  sig := signal_number(first)
-  atomic.store_u32(&g_int_signal, sig, atomic.SeqCst)
-  name := interrupt_signal_name(sig)
-  grace := st.grace_secs
-  if grace > 0 {
-    errln("note: {}: stopping; no new resource operations start, and the running ones get up to {}s to finish (send {} again to stop at once)", name, grace, name)
-  }
-  api_emit(arena, "run_interrupted", strings.format(arena, ",\"signal\":\"{}\",\"stage\":\"stopping\",\"grace_ms\":{}", name, grace * 1000))
-  signalled := time.monotonic_ns()
-  deadline := signalled + grace * time.Second
-  second := signal.Kind.None
-  for true {
-    now := time.monotonic_ns()
-    if now >= deadline {
-      // Cleanup under interrupt_hold may run until the cleanup grace after
-      // the signal.
-      if atomic.load_u32(&g_int_hold, atomic.SeqCst) == 0 { break }
-      if now >= signalled + st.cleanup_secs * time.Second { break }
+  region {
+    first := signal.Kind.None
+    for first != .Interrupt && first != .Terminate {
+      first = signal.wait(&st.watch) catch { return }
     }
-    k := signal.poll(&st.watch) catch signal.Kind.None
-    if k == .Interrupt || k == .Terminate {
-      second = k
-      break
+    sig := signal_number(first)
+    atomic.store_u32(&g_int_signal, sig, atomic.SeqCst)
+    name := interrupt_signal_name(sig)
+    grace := st.grace_secs
+    if grace > 0 {
+      errln("note: {}: stopping; no new resource operations start, and the running ones get up to {}s to finish (send {} again to stop at once)", name, grace, name)
     }
-    time.sleep(50 * time.Millisecond)
+    api_emit("run_interrupted", strings.format(",\"signal\":\"{}\",\"stage\":\"stopping\",\"grace_ms\":{}", name, grace * 1000))
+    signalled := time.monotonic_ns()
+    deadline := signalled + grace * time.Second
+    second := signal.Kind.None
+    for true {
+      now := time.monotonic_ns()
+      if now >= deadline {
+        // Cleanup under interrupt_hold may run until the cleanup grace after
+        // the signal.
+        if atomic.load_u32(&g_int_hold, atomic.SeqCst) == 0 { break }
+        if now >= signalled + st.cleanup_secs * time.Second { break }
+      }
+      k := signal.poll(&st.watch) catch signal.Kind.None
+      if k == .Interrupt || k == .Terminate {
+        second = k
+        break
+      }
+      time.sleep(50 * time.Millisecond)
+    }
+    why: str = strings.format("the {}s grace period ran out", grace)
+    if second != .None {
+      why = strings.format("{} again", interrupt_signal_name(signal_number(second)))
+    } else if grace == 0 {
+      why = "DAM_INTERRUPT_GRACE=0"
+    }
+    // The command may be ending on its own: then it prints the result and exits.
+    if !api_claim_finish(FinishBySignal) { return }
+    atomic.store_u32(&g_int_forced, 1, atomic.SeqCst)
+    atomic.store_u32(&g_int_cut, 1, atomic.SeqCst)
+    errln("error: {}: stopping at once ({}); provider calls still running are abandoned, and what they did is not in state", name, why)
+    api_emit("run_interrupted", strings.format(",\"signal\":\"{}\",\"stage\":\"forced\"", name))
+    // The push and the release run on a worker; past ForcedStopSecs dam exits
+    // without them (the locks then wait for a takeover).
+    fr := #alloc(ForcedRelease)
+    fr.deadline_ns = time.monotonic_ns() + ForcedStopSecs * time.Second
+    no_t: *posix.Thread = nil
+    th := posix.spawn<ForcedRelease>(forced_release, fr, .{ stack_size: 512 * 1024 }) catch no_t
+    if th == nil {
+      forced_release(fr)
+    }
+    for atomic.load_u32(&fr.done, atomic.SeqCst) == 0 && time.monotonic_ns() < fr.deadline_ns {
+      time.sleep(20 * time.Millisecond)
+    }
+    if atomic.load_u32(&fr.done, atomic.SeqCst) == 0 {
+      errln("error: the state push and lock release did not finish within {}s; stopping anyway (the next run takes the lock over)", ForcedStopSecs)
+    }
+    code := 128 + #cast(i32, sig)
+    api_finish(code)
+    process.exit(code)
   }
-  why: str = strings.format(arena, "the {}s grace period ran out", grace)
-  if second != .None {
-    why = strings.format(arena, "{} again", interrupt_signal_name(signal_number(second)))
-  } else if grace == 0 {
-    why = "DAM_INTERRUPT_GRACE=0"
-  }
-  // The command may be ending on its own: then it prints the result and exits.
-  if !api_claim_finish(FinishBySignal) { return }
-  atomic.store_u32(&g_int_forced, 1, atomic.SeqCst)
-  atomic.store_u32(&g_int_cut, 1, atomic.SeqCst)
-  errln("error: {}: stopping at once ({}); provider calls still running are abandoned, and what they did is not in state", name, why)
-  api_emit(arena, "run_interrupted", strings.format(arena, ",\"signal\":\"{}\",\"stage\":\"forced\"", name))
-  // The push and the release run on a worker; past ForcedStopSecs dam exits
-  // without them (the locks then wait for a takeover).
-  fr := mem.push<ForcedRelease>(arena)
-  fr.deadline_ns = time.monotonic_ns() + ForcedStopSecs * time.Second
-  no_t: *posix.Thread = nil
-  th := posix.spawn<ForcedRelease>(arena, forced_release, fr, .{ stack_size: 512 * mem.KiB }) catch no_t
-  if th == nil {
-    forced_release(fr)
-  }
-  for atomic.load_u32(&fr.done, atomic.SeqCst) == 0 && time.monotonic_ns() < fr.deadline_ns {
-    time.sleep(20 * time.Millisecond)
-  }
-  if atomic.load_u32(&fr.done, atomic.SeqCst) == 0 {
-    errln("error: the state push and lock release did not finish within {}s; stopping anyway (the next run takes the lock over)", ForcedStopSecs)
-  }
-  code := 128 + #cast(i32, sig)
-  api_finish(arena, code)
-  process.exit(code)
 }
 
 fn forced_release(fr: *ForcedRelease) {
-  arena := mem.arena_alloc(0)
-  lease_release_all_for_exit(arena, fr.deadline_ns - 200 * time.Millisecond)
+  region {
+    lease_release_all_for_exit(fr.deadline_ns - 200 * time.Millisecond)
+  }
   atomic.store_u32(&fr.done, 1, atomic.SeqCst)
 }
 

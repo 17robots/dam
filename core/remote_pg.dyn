@@ -3,7 +3,6 @@
 
 use "core/parse"
 use "heap/encoding/base64"
-use "heap/mem"
 use "heap/strings"
 use pgdb "std/db/postgres"
 use "std/fs"
@@ -42,23 +41,22 @@ fn is_readonly_output_key(key: str) bool {
 
 // Formats a copy-pasteable typed DCF resource block from imported props + live outputs.
 pub fn format_imported_resource_dcf(
-  arena: *mem.Arena,
   address: str,
   kind: str,
   provider_id: str,
   props: *const dcf.Value,
   outputs: *const dcf.Value,
-) str {
-  b := strings.Builder{ arena: arena }
+) str in region {
+  b := strings.Builder{}
   strings.push_format(&b, "// Imported by `dam import --generate` (provider_id = \"{}\")\n", provider_id)
   strings.push_format(&b, "{} {{\n", address)
   strings.push_format(&b, "  kind = {}\n", kind)
-  emitted_keys := strings.Builder{ arena: arena }
+  emitted_keys := strings.Builder{}
   if props != nil && dcf.kind(props) == .Table {
     ent := props.first
     for ent != nil {
       if ent.key != "kind" {
-        strings.push_format(&b, "  {} = {}\n", ent.key, dcf.format_value(arena, ent))
+        strings.push_format(&b, "  {} = {}\n", ent.key, dcf.format_value(ent))
         strings.push_format(&emitted_keys, "|{}|", ent.key)
       }
       ent = ent.next
@@ -69,9 +67,9 @@ pub fn format_imported_resource_dcf(
     ent := outputs.first
     for ent != nil {
       if !is_readonly_output_key(ent.key) {
-        needle := strings.format(arena, "|{}|", ent.key)
+        needle := strings.format("|{}|", ent.key)
         if !strings.contains(emitted_s, needle) {
-          strings.push_format(&b, "  {} = {}\n", ent.key, dcf.format_value(arena, ent))
+          strings.push_format(&b, "  {} = {}\n", ent.key, dcf.format_value(ent))
         }
       }
       ent = ent.next
@@ -84,14 +82,13 @@ pub fn format_imported_resource_dcf(
 // Adopts an already-existing live resource (AWS S3, EC2, GCP, Podman, local) into `dam` state
 // without recreating it, by querying the provider's `/read` endpoint and saving its live outputs.
 pub fn import_existing_resource(
-  arena: *mem.Arena,
   store: *const StateStore,
   stack: *const StackSpec,
   address: str,
   provider_id: str,
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
-) ImportResult {
+) ImportResult in region {
   target: *const ResourceSpec = nil
   for i in 0..stack.resources.len {
     if stack.resources[i].address == address {
@@ -100,67 +97,68 @@ pub fn import_existing_resource(
     }
   }
   if target == nil {
-    return .{ ok: false, error: strings.format(arena, "resource '{}' not declared in stack '{}'", address, stack.name) }
+    return .{ ok: false, error: strings.format("resource '{}' not declared in stack '{}'", address, stack.name) }
   }
 
   // Import writes state, so it takes the same lock as apply/destroy/refresh.
-  lock_err := take_state_lock(arena, store)
+  lock_err := take_state_lock(store)
   if lock_err.len > 0 { return .{ ok: false, error: lock_err } }
   defer release_lock(store)
 
-  in_res := resolve_inputs(arena, stack, cli_vars, vars_file)
+  in_res := resolve_inputs(stack, cli_vars, vars_file)
   if !in_res.ok { return .{ ok: false, error: in_res.error } }
 
   // Build evaluation context from existing state so props with `${input.*}` / `${ref.*}` resolve cleanly.
-  existing_states := list_resources(arena, store) catch []
+  existing_states := list_resources(store) catch []
   for st in existing_states {
     if st.address == address && !owned_by(&st, stack.name) {
-      return .{ ok: false, error: foreign_collision_error(arena, &st) }
+      return .{ ok: false, error: foreign_collision_error(&st) }
     }
   }
-  live_outs := build_live_outputs_map(arena, store, existing_states)
+  live_outs := build_live_outputs_map(store, existing_states)
+  defer #clear(&live_outs)
   // The provider gets the real values; state and `--generate` get the redacted
   // form, with the real props kept in the encrypted internal `props:` secret (as apply does).
-  ev := eval_value(arena, target.props, in_res.inputs, live_outs.items, store, true, false)
+  ev := eval_value(target.props, in_res.inputs, live_outs[..], store, true, false)
   if !ev.ok { return .{ ok: false, error: ev.error } }
   shown := ev.value
   full_props_dcf: str = ""
   if ev.has_sensitive {
-    masked := eval_value(arena, target.props, in_res.inputs, live_outs.items, store, true, true)
+    masked := eval_value(target.props, in_res.inputs, live_outs[..], store, true, true)
     if !masked.ok { return .{ ok: false, error: masked.error } }
     shown = masked.value
-    full_props_dcf = dcf.format_value(arena, ev.value)
+    full_props_dcf = dcf.format_value(ev.value)
   }
 
-  props_dcf := dcf.format_value(arena, shown)
-  props_hash := desired_props_hash(arena, provider_replace_rules(stack, target.provider_name), target, ev.value, nil)
+  props_dcf := dcf.format_value(shown)
+  props_hash := desired_props_hash(provider_replace_rules(stack, target.provider_name), target, ev.value, nil)
   probe_state := ResourceState{
     address: target.address,
     kind: target.kind,
     provider: target.provider_name,
     provider_id: provider_id,
-    props_dcf: dcf.format_value(arena, ev.value),
+    props_dcf: dcf.format_value(ev.value),
     props_hash: props_hash,
     outputs_dcf: "",
     status: "imported",
     updated_at: now_unix_secs(),
   }
 
-  live := provider_read(arena, stack, &probe_state, ev.value, nil)
+  live := provider_read(stack, &probe_state, ev.value, nil)
   if !live.ok {
-    return .{ ok: false, error: strings.format(arena, "provider read failed: {}", live.error) }
+    return .{ ok: false, error: strings.format("provider read failed: {}", live.error) }
   }
   if !live.exists {
-    return .{ ok: false, error: strings.format(arena, "live resource '{}' (kind {}, id '{}') was not found", address, target.kind, provider_id) }
+    return .{ ok: false, error: strings.format("live resource '{}' (kind {}, id '{}') was not found", address, target.kind, provider_id) }
   }
 
-  outs_dcf := if live.outputs != nil { dcf.format_value(arena, live.outputs) } else { "" }
+  outs_dcf := if live.outputs != nil { dcf.format_value(live.outputs) } else { "" }
   final_id := live.provider_id
   if final_id.len == 0 { final_id = provider_id }
 
   deps: str = ""
-  graph := build_graph(arena, stack)
-  if graph.ok { deps = deps_for_state(arena, &graph, target.address) }
+  graph := build_graph(stack)
+  if graph.ok { deps = deps_for_state(&graph, target.address) }
   rec := ResourceState{
     address: target.address,
     kind: target.kind,
@@ -176,20 +174,20 @@ pub fn import_existing_resource(
   }
   eph_dcf: str = ""
   if live.ephemeral_outputs != nil && dcf.kind(live.ephemeral_outputs) == .Table && live.ephemeral_outputs.first != nil {
-    eph_dcf = dcf.format_value(arena, live.ephemeral_outputs)
+    eph_dcf = dcf.format_value(live.ephemeral_outputs)
   }
   store_begin(store)
   put_resource(store, &rec) catch {
     store_rollback(store)
     return .{ ok: false, error: "failed to persist imported resource to state store" }
   }
-  if !save_internal_secret(arena, store, "props", target.address, full_props_dcf) || !save_internal_secret(arena, store, "private", target.address, live.private) || !save_internal_secret(arena, store, "ephemeral", target.address, eph_dcf) {
+  if !save_internal_secret(store, "props", target.address, full_props_dcf) || !save_internal_secret(store, "private", target.address, live.private) || !save_internal_secret(store, "ephemeral", target.address, eph_dcf) {
     store_rollback(store)
     return .{ ok: false, error: "failed to persist imported resource's secret props to state store" }
   }
   store_commit(store)
-  _ = record_run(store, stack.name, "import", strings.format(arena, "imported {} ({})", address, final_id)) catch 0
-  gen_dcf := format_imported_resource_dcf(arena, target.address, target.kind, final_id, shown, live.outputs)
+  _ = record_run(store, stack.name, "import", strings.format("imported {} ({})", address, final_id)) catch 0
+  gen_dcf := format_imported_resource_dcf(target.address, target.kind, final_id, shown, live.outputs)
   return .{ ok: true, kind: target.kind, provider_id: final_id, outputs_dcf: outs_dcf, generated_dcf: gen_dcf }
 }
 
@@ -211,8 +209,8 @@ pub struct PgRemoteConn {
 
 type PgTlsVerify = kitpg.TlsVerify
 
-fn parse_dam_pg_url(arena: *mem.Arena, url: str) kitpg.ParsedUrl {
-  return kitpg.parse_url(arena, url)
+fn parse_dam_pg_url(url: str) kitpg.ParsedUrl in region {
+  return kitpg.parse_url(url)
 }
 
 fn pg_wants_tls(sslmode: str) bool {
@@ -227,8 +225,8 @@ fn pg_root_cert(env_root: str, default_path: str, default_exists: bool) str {
   return kitpg.root_cert(env_root, default_path, default_exists)
 }
 
-fn pg_default_root_cert(arena: *mem.Arena, home: str) str {
-  return kitpg.default_root_cert(arena, home)
+fn pg_default_root_cert(home: str) str in region {
+  return kitpg.default_root_cert(home)
 }
 
 fn pg_tls_verify_mode(sslmode: str, root_cert: str, out: *kitpg.TlsVerify) str {
@@ -236,8 +234,8 @@ fn pg_tls_verify_mode(sslmode: str, root_cert: str, out: *kitpg.TlsVerify) str {
 }
 
 // A TCP connection to the server, or false with the error printed.
-fn pg_dial(arena: *mem.Arena, parsed: *const kitpg.ParsedUrl, out: *net.Connection) bool {
-  out.* = kitpg.dial_tcp(arena, parsed) catch {
+fn pg_dial(parsed: *const kitpg.ParsedUrl, out: *net.Connection) bool {
+  out.* = kitpg.dial_tcp(parsed) catch {
     errln("error: cannot connect to Postgres at {}:{}", parsed.host, parsed.port)
     return false
   }
@@ -247,30 +245,29 @@ fn pg_dial(arena: *mem.Arena, parsed: *const kitpg.ParsedUrl, out: *net.Connecti
 // Connects to PostgreSQL, acquires exclusive stack advisory lock (if write_lock=true),
 // and pulls any existing remote SQLite state file to `local_db_path`.
 pub fn remote_pg_pull(
-  arena: *mem.Arena,
   pg_url: str,
   stack_key: str,
   local_db_path: str,
   write_lock: bool,
   out_conn: *PgRemoteConn,
-) bool {
+) bool in region {
   out_conn.* = .{ enabled: false }
   if pg_url.len == 0 { return true }
 
-  parsed := parse_dam_pg_url(arena, pg_url)
+  parsed := parse_dam_pg_url(pg_url)
   if !parsed.ok {
     // Not the URL itself: it holds the password.
     errln("error: invalid --pg-url: {}; want postgres://[user[:password]@]host[:port][/database][?sslmode=MODE], with reserved characters percent-encoded", parsed.why)
     return false
   }
-  mode_why := pg_effective_sslmode(parsed.sslmode, kit.env_or(arena, "PGSSLMODE", ""), &parsed.sslmode)
+  mode_why := pg_effective_sslmode(parsed.sslmode, kit.env_or("PGSSLMODE", ""), &parsed.sslmode)
   if mode_why.len > 0 {
     errln("error: {}", mode_why)
     return false
   }
   verify := kitpg.TlsVerify.None
-  env_root := kit.env_or(arena, "PGSSLROOTCERT", "")
-  default_root := pg_default_root_cert(arena, kit.env_or(arena, "HOME", ""))
+  env_root := kit.env_or("PGSSLROOTCERT", "")
+  default_root := pg_default_root_cert(kit.env_or("HOME", ""))
   root_cert := pg_root_cert(env_root, default_root, default_root.len > 0 && fs.exists(default_root))
   if pg_wants_tls(parsed.sslmode) {
     why := pg_tls_verify_mode(parsed.sslmode, root_cert, &verify)
@@ -279,7 +276,7 @@ pub fn remote_pg_pull(
       return false
     }
     if verify != .None && root_cert.len > 0 && root_cert != "system" {
-      _ = fs.read_all(arena, root_cert, 2 * mem.MiB) catch {
+      _ = fs.read_all(root_cert, 2 * (1024 * 1024)) catch {
         if env_root.len > 0 {
           errln("error: cannot read PGSSLROOTCERT '{}'", root_cert)
         } else {
@@ -290,7 +287,7 @@ pub fn remote_pg_pull(
     }
   }
   conn: net.Connection
-  if !pg_dial(arena, &parsed, &conn) { return false }
+  if !pg_dial(&parsed, &conn) { return false }
   out_conn.enabled = true
   out_conn.stack_key = stack_key
   out_conn.conn = conn
@@ -301,7 +298,7 @@ pub fn remote_pg_pull(
       net.connection_close(&out_conn.conn)
       if parsed.sslmode == "prefer" {
         // As libpq: TLS if it works, else a new plaintext connection.
-        if !pg_dial(arena, &parsed, &out_conn.conn) { return false }
+        if !pg_dial(&parsed, &out_conn.conn) { return false }
         break nil
       }
       if err == .Unsupported {
@@ -321,7 +318,7 @@ pub fn remote_pg_pull(
   } else {
     out_conn.client = pgdb.client(net.connection_reader(&out_conn.conn), net.connection_writer(&out_conn.conn))
   }
-  pgdb.startup(&out_conn.client, arena, parsed.user, parsed.database, parsed.password) catch {
+  pgdb.startup(&out_conn.client, parsed.user, parsed.database, parsed.password) catch {
     if out_conn.tls_sess != nil {
       kitpg.tls_close(out_conn.tls_sess)
       out_conn.tls_sess = nil
@@ -334,7 +331,6 @@ pub fn remote_pg_pull(
 
   _ = pgdb.query(
     &out_conn.client,
-    arena,
     "CREATE TABLE IF NOT EXISTS dam_remote_state (stack_key TEXT PRIMARY KEY, db_b64 TEXT NOT NULL, updated_at BIGINT NOT NULL)",
   ) catch {
     remote_pg_close(out_conn)
@@ -342,7 +338,7 @@ pub fn remote_pg_pull(
   }
 
   if write_lock {
-    if !pg_take_lock(arena, out_conn, stack_key) {
+    if !pg_take_lock(out_conn, stack_key) {
       remote_pg_close(out_conn)
       return false
     }
@@ -351,7 +347,7 @@ pub fn remote_pg_pull(
   // The heartbeat starts using the session only once the pull is done
   // (lease_track_pg below): the two must never share the socket at once.
   pg_set_timeout(out_conn, 60)
-  qres := pgdb.query_params(&out_conn.client, arena, "SELECT db_b64 FROM dam_remote_state WHERE stack_key = $1", [stack_key]) catch {
+  qres := pgdb.query_params(&out_conn.client, "SELECT db_b64 FROM dam_remote_state WHERE stack_key = $1", [stack_key]) catch {
     errln("error: failed to read remote state from PostgreSQL")
     remote_pg_close(out_conn)
     return false
@@ -365,7 +361,7 @@ pub fn remote_pg_pull(
   if qres.rows.len > 0 && qres.rows[0].fields.len > 0 {
     b64 := qres.rows[0].fields[0].value
     if b64.len > 0 {
-      raw_db := base64.decode_str(arena, b64) catch {
+      raw_db := base64.decode_str(b64) catch {
         remote_pg_close(out_conn)
         return false
       }
@@ -379,7 +375,7 @@ pub fn remote_pg_pull(
       }
       // The PostgreSQL lock is what excludes now; a lock row in the copy
       // (pushed by an older release) would only block this run.
-      if write_lock { clear_state_lock_file(arena, local_db_path) }
+      if write_lock { clear_state_lock_file(local_db_path) }
     }
   }
   if write_lock && !lease_track_pg(out_conn, local_db_path, out_conn.fence) {
@@ -392,7 +388,7 @@ pub fn remote_pg_pull(
 // Uploads the local SQLite state (a snapshot of it, without its lock row) to
 // PostgreSQL after a mutating operation, over the session holding the lock.
 // Refused once this run's lock is lost.
-pub fn remote_pg_push(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: str) bool {
+pub fn remote_pg_push(rconn: *PgRemoteConn, local_db_path: str) bool in region {
   if !rconn.enabled { return true }
   if rconn.locked && lock_lost() {
     errln("error: this run lost the PostgreSQL state lock ({}), so the state was not pushed; this run's state is in {}", lock_lost_reason(), local_db_path)
@@ -402,14 +398,14 @@ pub fn remote_pg_push(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: st
     errln("error: failed to push remote state to PostgreSQL: the session has ended; this run's state is in {}", local_db_path)
     return false
   }
-  tmp := strings.format(arena, "{}.push-{}", local_db_path, process.process_id())
-  if !snapshot_state_file(arena, local_db_path, tmp) {
+  tmp := strings.format("{}.push-{}", local_db_path, process.process_id())
+  if !snapshot_state_file(local_db_path, tmp) {
     errln("error: failed to read local state '{}' for remote push", local_db_path)
     return false
   }
   defer fs.remove(tmp) catch {}
   pg_io_begin()
-  ok := pg_push_file_locked(arena, rconn, tmp)
+  ok := pg_push_file_locked(rconn, tmp)
   pg_io_end()
   return ok
 }
@@ -417,19 +413,18 @@ pub fn remote_pg_push(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: st
 // Uploads the SQLite file at path (callers hold pg_io_begin, or the lease's
 // pg_io). An I/O failure ends the session (connected = false): the protocol
 // cannot be resumed after it.
-pub fn pg_push_file_locked(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_path: str) bool {
+pub fn pg_push_file_locked(rconn: *PgRemoteConn, local_db_path: str) bool in region {
   if !rconn.enabled || !rconn.connected { return !rconn.enabled }
-  raw := fs.read_all(arena, local_db_path, 32 * mem.MiB) catch {
+  raw := fs.read_all(local_db_path, 32 * (1024 * 1024)) catch {
     errln("error: failed to read local state '{}' for remote push", local_db_path)
     return false
   }
-  b64 := base64.encode_str(arena, raw)
+  b64 := base64.encode_str(raw)
   pg_set_timeout(rconn, 60)
   res := pgdb.query_params(
     &rconn.client,
-    arena,
     "INSERT INTO dam_remote_state (stack_key, db_b64, updated_at) VALUES ($1, $2, $3::bigint) ON CONFLICT (stack_key) DO UPDATE SET db_b64 = EXCLUDED.db_b64, updated_at = EXCLUDED.updated_at",
-    [rconn.stack_key, b64, strings.format(arena, "{}", now_unix_secs())],
+    [rconn.stack_key, b64, strings.format("{}", now_unix_secs())],
   ) catch {
     pg_drop(rconn)
     errln("error: failed to push remote state to PostgreSQL (the session has ended)")
@@ -461,13 +456,13 @@ pub fn pg_push_file_locked(arena: *mem.Arena, rconn: *PgRemoteConn, local_db_pat
 // that just took the lock and has not written its row yet is never ended.
 const PgLockTableSql: str = "CREATE TABLE IF NOT EXISTS dam_state_locks (stack_key TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, boot TEXT NOT NULL, pidns TEXT NOT NULL, pid BIGINT NOT NULL, started TEXT NOT NULL, token TEXT NOT NULL, acquired_at BIGINT NOT NULL, lease_until BIGINT NOT NULL, dam_version TEXT NOT NULL, backend_pid BIGINT NOT NULL DEFAULT 0)"
 
-fn pg_exec(arena: *mem.Arena, rconn: *PgRemoteConn, sql: str) bool {
-  res := pgdb.query(&rconn.client, arena, sql) catch { return false }
+fn pg_exec(rconn: *PgRemoteConn, sql: str) bool in region {
+  res := pgdb.query(&rconn.client, sql) catch { return false }
   return !res.has_error
 }
 
-fn pg_exec_params(arena: *mem.Arena, rconn: *PgRemoteConn, sql: str, params: []const str) bool {
-  res := pgdb.query_params(&rconn.client, arena, sql, params) catch { return false }
+fn pg_exec_params(rconn: *PgRemoteConn, sql: str, params: []const str) bool in region {
+  res := pgdb.query_params(&rconn.client, sql, params) catch { return false }
   return !res.has_error
 }
 
@@ -495,8 +490,8 @@ fn pg_drop(rconn: *PgRemoteConn) {
   rconn.connected = false
 }
 
-fn pg_try_lock(arena: *mem.Arena, rconn: *PgRemoteConn, lock_id: i64) i32 {
-  lres := pgdb.query(&rconn.client, arena, strings.format(arena, "SELECT pg_try_advisory_lock({})", lock_id)) catch { return -1 }
+fn pg_try_lock(rconn: *PgRemoteConn, lock_id: i64) i32 in region {
+  lres := pgdb.query(&rconn.client, strings.format("SELECT pg_try_advisory_lock({})", lock_id)) catch { return -1 }
   if lres.has_error || lres.rows.len == 0 || lres.rows[0].fields.len == 0 { return -1 }
   got := lres.rows[0].fields[0].value
   if got == "t" || got == "true" || got == "1" { return 1 }
@@ -504,10 +499,10 @@ fn pg_try_lock(arena: *mem.Arena, rconn: *PgRemoteConn, lock_id: i64) i32 {
 }
 
 // The owner row of stack_key, its session (backend), and the server's clock.
-fn pg_read_owner(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str, out: *LockOwner, backend: *i64, server_now: *i64) bool {
+fn pg_read_owner(rconn: *PgRemoteConn, stack_key: str, out: *LockOwner, backend: *i64, server_now: *i64) bool in region {
   server_now.* = now_unix_secs()
   params: [1]str = [stack_key]
-  res := pgdb.query_params(&rconn.client, arena, "SELECT holder, host, boot, pidns, pid::text, started, token, acquired_at::text, lease_until::text, dam_version, backend_pid::text, extract(epoch from now())::bigint::text FROM dam_state_locks WHERE stack_key = $1", params[..]) catch { return false }
+  res := pgdb.query_params(&rconn.client, "SELECT holder, host, boot, pidns, pid::text, started, token, acquired_at::text, lease_until::text, dam_version, backend_pid::text, extract(epoch from now())::bigint::text FROM dam_state_locks WHERE stack_key = $1", params[..]) catch { return false }
   if res.has_error || res.rows.len == 0 || res.rows[0].fields.len < 12 { return false }
   f := res.rows[0].fields
   backend.* = parse.value<i64>(f[10].value) catch 0
@@ -528,22 +523,21 @@ fn pg_read_owner(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str, out: *
 }
 
 // Records this run as the owner, its lease lease_secs past the server's clock.
-fn pg_write_owner(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str, o: *const LockOwner, lease_secs: i64) bool {
+fn pg_write_owner(rconn: *PgRemoteConn, stack_key: str, o: *const LockOwner, lease_secs: i64) bool in region {
   params: [10]str = [
     stack_key,
     o.holder,
     o.host,
     o.boot,
     o.pidns,
-    strings.format(arena, "{}", o.pid),
+    strings.format("{}", o.pid),
     o.started,
     o.token,
-    strings.format(arena, "{}", lease_secs),
+    strings.format("{}", lease_secs),
     o.version,
   ]
   res := pgdb.query_params(
     &rconn.client,
-    arena,
     "INSERT INTO dam_state_locks (stack_key, holder, host, boot, pidns, pid, started, token, acquired_at, lease_until, dam_version, backend_pid) VALUES ($1, $2, $3, $4, $5, $6::bigint, $7, $8, extract(epoch from now())::bigint, extract(epoch from now())::bigint + $9::bigint, $10, pg_backend_pid()) ON CONFLICT (stack_key) DO UPDATE SET holder = EXCLUDED.holder, host = EXCLUDED.host, boot = EXCLUDED.boot, pidns = EXCLUDED.pidns, pid = EXCLUDED.pid, started = EXCLUDED.started, token = EXCLUDED.token, acquired_at = EXCLUDED.acquired_at, lease_until = EXCLUDED.lease_until, dam_version = EXCLUDED.dam_version, backend_pid = EXCLUDED.backend_pid",
     params[..],
   ) catch { return false }
@@ -551,9 +545,9 @@ fn pg_write_owner(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str, o: *c
 }
 
 // The backend PID of the session holding advisory lock lock_id (0 if none).
-fn pg_lock_holder_backend(arena: *mem.Arena, rconn: *PgRemoteConn, lock_id: i64) i64 {
-  sql := strings.format(arena, "SELECT pid::text FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = {} LIMIT 1", lock_id)
-  res := pgdb.query(&rconn.client, arena, sql) catch { return 0 }
+fn pg_lock_holder_backend(rconn: *PgRemoteConn, lock_id: i64) i64 in region {
+  sql := strings.format("SELECT pid::text FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = {} LIMIT 1", lock_id)
+  res := pgdb.query(&rconn.client, sql) catch { return 0 }
   if res.has_error || res.rows.len == 0 || res.rows[0].fields.len == 0 { return 0 }
   return parse.value<i64>(res.rows[0].fields[0].value) catch 0
 }
@@ -562,18 +556,18 @@ fn pg_lock_holder_backend(arena: *mem.Arena, rconn: *PgRemoteConn, lock_id: i64)
 // token and lease) and names that session: the row is locked (FOR UPDATE)
 // first, so a renewal racing this either lands before (and nothing is ended)
 // or waits until the session is gone. True when it was ended.
-fn pg_end_stale_session(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str, cur: *const LockOwner, backend: i64) bool {
-  if !pg_exec(arena, rconn, "BEGIN") { return false }
-  params: [4]str = [stack_key, cur.token, strings.format(arena, "{}", cur.lease_until), strings.format(arena, "{}", backend)]
-  res := pgdb.query_params(&rconn.client, arena, "SELECT backend_pid FROM dam_state_locks WHERE stack_key = $1 AND token = $2 AND lease_until = $3::bigint AND backend_pid = $4::bigint FOR UPDATE", params[..]) catch {
-    _ = pg_exec(arena, rconn, "ROLLBACK")
+fn pg_end_stale_session(rconn: *PgRemoteConn, stack_key: str, cur: *const LockOwner, backend: i64) bool in region {
+  if !pg_exec(rconn, "BEGIN") { return false }
+  params: [4]str = [stack_key, cur.token, strings.format("{}", cur.lease_until), strings.format("{}", backend)]
+  res := pgdb.query_params(&rconn.client, "SELECT backend_pid FROM dam_state_locks WHERE stack_key = $1 AND token = $2 AND lease_until = $3::bigint AND backend_pid = $4::bigint FOR UPDATE", params[..]) catch {
+    _ = pg_exec(rconn, "ROLLBACK")
     return false
   }
   ended := false
   if !res.has_error && res.rows.len > 0 {
-    ended = pg_exec(arena, rconn, strings.format(arena, "SELECT pg_terminate_backend({})", backend))
+    ended = pg_exec(rconn, strings.format("SELECT pg_terminate_backend({})", backend))
   }
-  _ = pg_exec(arena, rconn, "COMMIT")
+  _ = pg_exec(rconn, "COMMIT")
   return ended
 }
 
@@ -582,67 +576,67 @@ fn pg_lock_wait_hint(j: *const LockJudgement) str {
   return "a later run takes it over once its lease expires (the holder renews it while it runs); a PostgreSQL superuser can end a stuck holder's session with pg_terminate_backend"
 }
 
-fn pg_take_lock(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str) bool {
+fn pg_take_lock(rconn: *PgRemoteConn, stack_key: str) bool in region {
   lease := lock_lease_secs()
   pg_set_timeout(rconn, 60)
-  if !pg_exec(arena, rconn, PgLockTableSql) { return false }
-  _ = pg_exec(arena, rconn, "ALTER TABLE dam_state_locks ADD COLUMN IF NOT EXISTS backend_pid BIGINT NOT NULL DEFAULT 0")
+  if !pg_exec(rconn, PgLockTableSql) { return false }
+  _ = pg_exec(rconn, "ALTER TABLE dam_state_locks ADD COLUMN IF NOT EXISTS backend_pid BIGINT NOT NULL DEFAULT 0")
   lock_id := pg_stack_lock_id(stack_key)
   fence := fence_from_now(lease)
-  got := pg_try_lock(arena, rconn, lock_id)
+  got := pg_try_lock(rconn, lock_id)
   if got < 0 { return false }
   cur := LockOwner{}
   row_backend: i64 = 0
   server_now: i64 = 0
-  had_row := pg_read_owner(arena, rconn, stack_key, &cur, &row_backend, &server_now)
+  had_row := pg_read_owner(rconn, stack_key, &cur, &row_backend, &server_now)
   if got == 0 {
     if !had_row {
       errln("error: remote PostgreSQL state is locked by another dam run")
       return false
     }
-    host := this_host(arena)
-    probe := probe_lock_owner(arena, &cur, &host)
-    j := judge_lock(arena, &cur, &host, &probe, server_now)
+    host := this_host()
+    probe := probe_lock_owner(&cur, &host)
+    j := judge_lock(&cur, &host, &probe, server_now)
     if !lock_takeover_allowed(&j) {
-      errln("error: remote PostgreSQL state is locked by another dam run: {} ({}); {}", describe_lock_owner(arena, &cur), j.why, pg_lock_wait_hint(&j))
+      errln("error: remote PostgreSQL state is locked by another dam run: {} ({}); {}", describe_lock_owner(&cur), j.why, pg_lock_wait_hint(&j))
       return false
     }
-    backend := pg_lock_holder_backend(arena, rconn, lock_id)
+    backend := pg_lock_holder_backend(rconn, lock_id)
     if backend > 0 && backend != row_backend {
       // The session holding the lock is not the one the row names: another run
       // took the lock a moment ago and is about to record itself.
       errln("error: remote PostgreSQL state is locked by another dam run (it is just starting)")
       return false
     }
-    if backend > 0 && !pg_end_stale_session(arena, rconn, stack_key, &cur, backend) {
-      errln("error: remote PostgreSQL state is locked by another dam run: {} (it renewed its lease just now)", describe_lock_owner(arena, &cur))
+    if backend > 0 && !pg_end_stale_session(rconn, stack_key, &cur, backend) {
+      errln("error: remote PostgreSQL state is locked by another dam run: {} (it renewed its lease just now)", describe_lock_owner(&cur))
       return false
     }
     for i in 0..20 {
       _ = i
-      got = pg_try_lock(arena, rconn, lock_id)
+      got = pg_try_lock(rconn, lock_id)
       if got != 0 { break }
       time.sleep(250 * time.Millisecond)
     }
     if got != 1 {
-      errln("error: remote PostgreSQL state is locked by {} ({}), but its session (backend {}) could not be ended; a PostgreSQL superuser can end it with pg_terminate_backend", describe_lock_owner(arena, &cur), j.why, backend)
+      errln("error: remote PostgreSQL state is locked by {} ({}), but its session (backend {}) could not be ended; a PostgreSQL superuser can end it with pg_terminate_backend", describe_lock_owner(&cur), j.why, backend)
       return false
     }
-    errln("note: took over the PostgreSQL state lock of {}: {}", describe_lock_owner(arena, &cur), j.why)
+    errln("note: took over the PostgreSQL state lock of {}: {}", describe_lock_owner(&cur), j.why)
   } else if had_row {
     // The advisory lock was free, so that run's session has ended.
-    errln("note: took over the PostgreSQL state lock of {}: its session has ended", describe_lock_owner(arena, &cur))
+    errln("note: took over the PostgreSQL state lock of {}: its session has ended", describe_lock_owner(&cur))
   }
-  me := new_lock_owner(arena, lease)
-  if !pg_write_owner(arena, rconn, stack_key, &me, lease) {
+  me := new_lock_owner(lease)
+  if !pg_write_owner(rconn, stack_key, &me, lease) {
     errln("error: cannot record the PostgreSQL state lock's owner (dam_state_locks)")
     return false
   }
   if lease_enabled() {
     // The server ends this session if dam stops renewing; older servers lack the setting.
-    _ = pg_exec(arena, rconn, strings.format(arena, "SET idle_session_timeout = {}", lease * 1000))
+    _ = pg_exec(rconn, strings.format("SET idle_session_timeout = {}", lease * 1000))
   }
-  rconn.token = strings.clone(arena, me.token)
+  rconn.token = #clone(me.token)
   rconn.fence = fence
   rconn.locked = true
   return true
@@ -653,12 +647,12 @@ fn pg_take_lock(arena: *mem.Arena, rconn: *PgRemoteConn, stack_key: str) bool {
 // longer this run's, -1 the query failed (the session stands), -2 the session
 // has ended (a takeover ended it, or the server did): the advisory lock went
 // with it.
-pub fn pg_renew_lock_locked(arena: *mem.Arena, rconn: *PgRemoteConn, lease_secs: i64) i32 {
+pub fn pg_renew_lock_locked(rconn: *PgRemoteConn, lease_secs: i64) i32 in region {
   if !rconn.enabled || rconn.token.len == 0 { return 1 }
   if !rconn.connected { return -2 }
   pg_set_timeout(rconn, lock_request_timeout_secs(lease_secs))
-  params: [3]str = [strings.format(arena, "{}", lease_secs), rconn.stack_key, rconn.token]
-  res := pgdb.query_params(&rconn.client, arena, "UPDATE dam_state_locks SET lease_until = extract(epoch from now())::bigint + $1::bigint WHERE stack_key = $2 AND token = $3", params[..]) catch {
+  params: [3]str = [strings.format("{}", lease_secs), rconn.stack_key, rconn.token]
+  res := pgdb.query_params(&rconn.client, "UPDATE dam_state_locks SET lease_until = extract(epoch from now())::bigint + $1::bigint WHERE stack_key = $2 AND token = $3", params[..]) catch {
     pg_drop(rconn)
     return -2
   }
@@ -677,10 +671,10 @@ pub fn pg_renew_lock_locked(arena: *mem.Arena, rconn: *PgRemoteConn, lease_secs:
 // advisory lock). Callers hold the connection.
 pub fn pg_release_and_close_locked(rconn: *PgRemoteConn) {
   if rconn.connected && rconn.token.len > 0 {
-    scratch := mem.arena_alloc(0)
-    pg_set_timeout(rconn, 5)
-    _ = pg_exec_params(scratch, rconn, "DELETE FROM dam_state_locks WHERE stack_key = $1 AND token = $2", [rconn.stack_key, rconn.token])
-    mem.arena_release(scratch)
+    region {
+      pg_set_timeout(rconn, 5)
+      _ = pg_exec_params(rconn, "DELETE FROM dam_state_locks WHERE stack_key = $1 AND token = $2", [rconn.stack_key, rconn.token])
+    }
   }
   rconn.token = ""
   if rconn.connected {

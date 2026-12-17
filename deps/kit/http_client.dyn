@@ -1,12 +1,9 @@
 // Shared pure-Dyn native HTTP/HTTPS client for 17robots tools (zero `curl` subprocess).
-// Protects caller response arenas from input aliasing without copying non-overlapping
-// bodies, follows up to 5 redirects while dropping `Authorization` on cross-origin hops
+// Follows up to 5 redirects while dropping `Authorization` on cross-origin hops
 // and refusing `https://` -> `http://` TLS downgrades, and provides `HttpClient` /
 // `http_do_with_pool` for persistent keep-alive TCP/TLS connection reuse.
 
 use "core/io"
-use "core/slice"
-use "heap/mem"
 use "heap/strings"
 use "std/net/http"
 use "std/time"
@@ -23,97 +20,69 @@ pub fn body_str(resp: *const HttpResp) str {
   return #cast(str, resp.body)
 }
 
-/// Reusable HTTP/HTTPS client wrapping a persistent `http.ClientPool`, a reusable
-/// scratch arena (reset on every call), and cached OS TLS root anchors.
-/// Release with `http_client_release` when finished.
+/// Reusable HTTP/HTTPS client wrapping a persistent `http.ClientPool` and cached
+/// OS TLS root anchors. Release with `http_client_release` when finished.
 pub nocopy struct HttpClient {
   pool: http.ClientPool,
-  scratch: *mem.Arena,
-  roots_arena: *mem.Arena,
+  roots_mem: region,
 }
 
-/// Creates a reusable `HttpClient` with keep-alive pooling and a reusable scratch arena.
+/// Creates a reusable `HttpClient` with keep-alive pooling.
 pub fn http_client_make(tls_verify: bool, timeout_secs: i64) HttpClient {
   t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
-  c := HttpClient{
-    pool: .{
-      tls_insecure_skip_verify: !tls_verify,
-      timeout_ns: t_ns,
-    },
-    scratch: mem.arena_alloc(64 * mem.KiB),
-  }
+  c: HttpClient
+  c.pool.tls_insecure_skip_verify = !tls_verify
+  c.pool.timeout_ns = t_ns
   return #take(&c)
 }
 
-/// Closes pooled connections and releases all arenas owned by `client`.
+/// Closes pooled connections and releases cached root anchors owned by `client`.
 pub fn http_client_release(client: *HttpClient) {
   http.pool_close(&client.pool)
-  if client.scratch != nil {
-    mem.arena_release(client.scratch)
-    client.scratch = nil
-  }
-  if client.roots_arena != nil {
-    mem.arena_release(client.roots_arena)
-    client.roots_arena = nil
-  }
+  client.pool.tls_anchors = []
+  #clear(&client.roots_mem)
 }
 
-/// Performs an HTTP/HTTPS request using `client`'s persistent connection pool and
-/// reusable scratch arena (reset per request).
+/// Performs an HTTP/HTTPS request using `client`'s persistent connection pool.
 pub fn http_client_do(
   client: *HttpClient,
-  arena: *mem.Arena,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
-) HttpResp!io.IoErr {
-  if client.scratch == nil {
-    client.scratch = mem.arena_alloc(64 * mem.KiB)
-  }
+) HttpResp!io.IoErr in region {
   if !client.pool.tls_insecure_skip_verify && client.pool.tls_anchors.len == 0 &&
     url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
-    if client.roots_arena == nil {
-      client.roots_arena = mem.arena_alloc(64 * mem.KiB)
+    in client.roots_mem {
+      _ = http.pool_load_system_roots(&client.pool) catch {}
     }
-    _ = http.pool_load_system_roots(client.roots_arena, &client.pool) catch {}
   }
-  mem.arena_reset(client.scratch)
-  defer mem.arena_reset(client.scratch)
-  return try http_do_pooled(arena, client.scratch, &client.pool, method, url, headers, body)
+  return try http_do_pooled(&client.pool, method, url, headers, body)
 }
 
-/// Performs an HTTP/HTTPS request using a caller-owned `http.ClientPool` and scratch arena,
-/// with redirect protection (max 5 hops, drops `Authorization` across origins, refuses
-/// `https` -> `http` downgrade). `scratch` is rewound before returning.
+/// Performs an HTTP/HTTPS request using a caller-owned `http.ClientPool`, with
+/// redirect protection (max 5 hops, drops `Authorization` across origins, refuses
+/// `https` -> `http` downgrade).
 pub fn http_do_with_pool(
-  arena: *mem.Arena,
-  scratch: *mem.Arena,
   pool: *http.ClientPool,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
-) HttpResp!io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  return try http_do_pooled(arena, scratch, pool, method, url, headers, body)
+) HttpResp!io.IoErr in region {
+  return try http_do_pooled(pool, method, url, headers, body)
 }
 
 /// Performs an HTTP/HTTPS request with redirect protection (max 5 hops, drops
 /// `Authorization` across origins, refuses `https` -> `http` downgrade).
 pub fn http_do(
-  arena: *mem.Arena,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
   tls_verify: bool,
   timeout_secs: i64,
-) HttpResp!io.IoErr {
-  req_arena := mem.arena_alloc(64 * mem.KiB)
-  defer mem.arena_release(req_arena)
-
+) HttpResp!io.IoErr in region {
   t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
   pool := http.ClientPool{
     tls_insecure_skip_verify: !tls_verify,
@@ -121,93 +90,76 @@ pub fn http_do(
   }
   defer http.pool_close(&pool)
 
-  return try http_do_pooled(arena, req_arena, &pool, method, url, headers, body)
-}
-
-fn clone_if_overlapping(dst: *mem.Arena, resp_arena: *const mem.Arena, s: []const u8) []const u8 {
-  if s.len == 0 || !mem.arena_overlaps_unallocated(resp_arena, s) { return s }
-  b := mem.push_bytes(dst, s.len)
-  _ = slice.copy(b, s)
-  return b
-}
-
-fn clone_str_if_overlapping(dst: *mem.Arena, resp_arena: *const mem.Arena, s: str) str {
-  return strings.from_bytes(clone_if_overlapping(dst, resp_arena, s))
+  return try http_do_pooled(&pool, method, url, headers, body)
 }
 
 fn http_do_pooled(
-  arena: *mem.Arena,
-  req_arena: *mem.Arena,
   pool: *http.ClientPool,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
-) HttpResp!io.IoErr {
-  cur_url: str = clone_str_if_overlapping(req_arena, arena, url)
-  cur_method: str = clone_str_if_overlapping(req_arena, arena, method)
-  cur_body: []const u8 = clone_if_overlapping(req_arena, arena, body)
-  cur_hdrs: []const http.Header = headers
-  needs_hdr_copy := false
-  for h in headers {
-    if mem.arena_overlaps_unallocated(arena, h.name) ||
-      mem.arena_overlaps_unallocated(arena, h.value) {
-      needs_hdr_copy = true
-      break
-    }
-  }
-  if needs_hdr_copy {
-    copied := mem.push_array<http.Header>(req_arena, headers.len)
-    for i in 0..headers.len {
-      copied[i] = .{
-        name: clone_str_if_overlapping(req_arena, arena, headers[i].name),
-        value: clone_str_if_overlapping(req_arena, arena, headers[i].value),
+) HttpResp!io.IoErr in region out {
+  region req_mem {
+    cur_url: str = url
+    cur_method: str = method
+    cur_body: []const u8 = body
+    cur_hdrs: []const http.Header = headers
+
+    hop: u32 = 0
+    for {
+      region hop_mem {
+        resp := try http.client_fetch(pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
+        is_redir := resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308
+        loc := http.client_header(&resp, "Location") catch ""
+        if !is_redir || loc.len == 0 || hop >= 5 {
+          in out { return copy_http_resp(&resp) }
+        }
+        next: str = ""
+        in req_mem {
+          next = resolve_location(cur_url, loc)
+          if strings.contains(loc, "://") {
+            next = #clone(next)
+          }
+        }
+        if is_tls_downgrade(cur_url, next) {
+          in out { return copy_http_resp(&resp) }
+        }
+        if !same_origin(cur_url, next) {
+          in req_mem {
+            cur_hdrs = without_authorization(cur_hdrs)
+          }
+        }
+        if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
+          cur_method = "GET"
+          cur_body = []
+        }
+        cur_url = next
+        hop += 1
       }
     }
-    cur_hdrs = copied
   }
-
-  hop: u32 = 0
-  for {
-    resp_mark := mem.arena_mark(arena)
-    resp := try http.client_fetch(arena, pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
-    is_redir := resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308
-    loc := http.client_header(&resp, "Location") catch ""
-    if !is_redir || loc.len == 0 || hop >= 5 { return to_http_resp(&resp) }
-    next := resolve_location(req_arena, cur_url, loc)
-    if strings.contains(loc, "://") {
-      next = strings.clone(req_arena, next)
-    }
-    if is_tls_downgrade(cur_url, next) { return to_http_resp(&resp) }
-    if !same_origin(cur_url, next) { cur_hdrs = without_authorization(req_arena, cur_hdrs) }
-    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
-      cur_method = "GET"
-      cur_body = []
-    }
-    mem.arena_rewind(arena, resp_mark)
-    cur_url = next
-    hop += 1
-  }
-  fail .InvalidInput
 }
 
-fn to_http_resp(resp: *const http.ClientResponse) HttpResp {
+fn copy_http_resp(resp: *const http.ClientResponse) HttpResp in region {
+  raw := #clone(resp.raw)
+  head_len := if resp.raw.len >= resp.body.len { resp.raw.len - resp.body.len } else { resp.raw.len }
   return .{
     status: resp.status,
-    raw: resp.raw,
-    body: resp.body,
+    raw: raw,
+    body: raw[head_len..],
     ok: resp.status >= 200 && resp.status < 300,
   }
 }
 
-fn without_authorization(arena: *mem.Arena, headers: []const http.Header) []const http.Header {
+fn without_authorization(headers: []const http.Header) []const http.Header in region {
   keep: usize = 0
   for h in headers {
     if !strings.equal_ascii_fold(h.name, "Authorization") { keep += 1 }
   }
   if keep == headers.len { return headers }
   if keep == 0 { return [] }
-  out := mem.push_array<http.Header>(arena, keep)
+  out := #alloc([]http.Header, keep)
   idx: usize = 0
   for h in headers {
     if !strings.equal_ascii_fold(h.name, "Authorization") {
@@ -242,20 +194,20 @@ fn url_origin(url: str) str {
 }
 
 /// Resolves a `Location` header value against `base`.
-pub fn resolve_location(arena: *mem.Arena, base: str, loc: str) str {
+pub fn resolve_location(base: str, loc: str) str in region {
   if strings.contains(loc, "://") { return loc }
   origin := url_origin(base)
   if strings.starts_with(loc, "//") {
     sep := strings.find(base, "://") catch 0
-    return strings.format(arena, "{}:{}", base[..sep], loc)
+    return strings.format("{}:{}", base[..sep], loc)
   }
-  if loc.len > 0 && loc[0] == '/' { return strings.format(arena, "{}{}", origin, loc) }
+  if loc.len > 0 && loc[0] == '/' { return strings.format("{}{}", origin, loc) }
   path := base[origin.len..]
   q := strings.find_byte(path, '?') catch path.len
   path = path[..q]
   slash := strings.find_last_byte(path, '/') catch path.len
-  if slash >= path.len { return strings.format(arena, "{}/{}", origin, loc) }
-  return strings.format(arena, "{}{}{}", origin, path[..slash + 1], loc)
+  if slash >= path.len { return strings.format("{}/{}", origin, loc) }
+  return strings.format("{}{}{}", origin, path[..slash + 1], loc)
 }
 
 /// Returns the value of response header `name` (case-insensitive), or `""` when absent.

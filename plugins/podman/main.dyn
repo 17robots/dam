@@ -8,9 +8,7 @@
 use "core/crypto/sha256"
 use "core/io"
 use "core/parse"
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -21,6 +19,9 @@ use "std/process"
 use "std/thread/posix"
 use "std/time"
 use schemas "../../schemas"
+
+const KiB: usize = 1024
+const MiB: usize = 1024 * 1024
 
 struct PluginApp {
   podman_bin: str,
@@ -45,25 +46,24 @@ fn trim_ascii(s: str) str {
   return strings.trim(s)
 }
 
-fn inherit_env(arena: *mem.Arena) []str {
-  list := array.make_in<str>(arena)
+fn inherit_env() []str in region {
+  list: [..]str
   keys: [5]str = ["PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "TMPDIR"]
   for k in keys {
-    val := process.environment(arena, k) catch { continue }
-    array.push(&list, strings.format(arena, "{}={}", k, val))
+    val := process.environment(k) catch { continue }
+    #push(&list, strings.format("{}={}", k, val))
   }
-  return list.items
+  return list[..]
 }
 
-fn run_podman(arena: *mem.Arena, bin: str, args: []const str) process.CapturedText!io.IoErr {
-  argv := mem.push_array<str>(arena, args.len + 1)
+fn run_podman(bin: str, args: []const str) process.CapturedText!io.IoErr in region {
+  argv := #alloc([]str, args.len + 1)
   argv[0] = bin
   for i in 0..args.len { argv[i + 1] = args[i] }
   return try process.capture_text(
-    arena,
     bin,
     argv,
-    .{ environment: inherit_env(arena), group: true },
+    .{ environment: inherit_env(), group: true },
     .{ timeout: 60 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 },
   )
 }
@@ -75,13 +75,14 @@ fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   })
 }
 
-fn json_err(arena: *mem.Arena, msg: str) str {
-  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+fn json_err(msg: str) str in region {
+  return strings.format("{{\"error\":{}}}", json.write_string(msg))
 }
 
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *PluginApp) !io.IoErr {
-  arena := evented.arena(res)
-  try send_json(res, 404, json_err(arena, "not found"))
+  region {
+    try send_json(res, 404, json_err("not found"))
+  }
 }
 
 fn handle_health(res: *http.Response, _req: *const http.Request, _app: *PluginApp) !io.IoErr {
@@ -97,27 +98,27 @@ fn json_scalar_str(jv: *const json.Value) str {
   }
 }
 
-fn send_not_found(res: *http.Response, arena: *mem.Arena, pid: str) !io.IoErr {
-  try send_json(res, 200, strings.format(arena, "{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(arena, pid)))
+fn send_not_found(res: *http.Response, pid: str) !io.IoErr in region {
+  try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
 }
 
-fn podman_failure_detail(arena: *mem.Arena, cap: *const process.CapturedText) str {
+fn podman_failure_detail(cap: *const process.CapturedText) str in region {
   if cap.timed_out { return "podman timed out" }
   msg := trim_ascii(cap.errors)
   if msg.len == 0 { msg = trim_ascii(cap.output) }
   if msg.len > 512 { msg = msg[..512] }
-  return strings.format(arena, "podman exited with code {}: {}", cap.exit.code, msg)
+  return strings.format("podman exited with code {}: {}", cap.exit.code, msg)
 }
 
 // `podman <network|volume|image> exists` exits 1 for a missing object and
 // another code (125) when podman itself failed. Only the former means "gone";
 // anything else is a read error, so dam stops instead of creating a duplicate.
-fn send_exists_failure(res: *http.Response, arena: *mem.Arena, cap: *const process.CapturedText, kind: str, pid: str) !io.IoErr {
+fn send_exists_failure(res: *http.Response, cap: *const process.CapturedText, kind: str, pid: str) !io.IoErr in region {
   if cap.exit.finished && cap.exit.code == 1 && !cap.timed_out && !podman_unreachable(cap.errors) && !podman_unreachable(cap.output) {
-    try send_not_found(res, arena, pid)
+    try send_not_found(res, pid)
     return
   }
-  try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: {}", kind, pid, podman_failure_detail(arena, cap))))
+  try send_json(res, 502, json_err(strings.format("reading {} '{}' failed: {}", kind, pid, podman_failure_detail(cap))))
 }
 
 fn lower_contains(hay: str, needle: str) bool {
@@ -169,155 +170,152 @@ pub fn podman_says_missing(cap: *const process.CapturedText, kind: str, want_cod
   return false
 }
 
-fn send_podman_unavailable(res: *http.Response, arena: *mem.Arena, kind: str, pid: str) !io.IoErr {
-  try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: cannot run podman", kind, pid)))
+fn send_podman_unavailable(res: *http.Response, kind: str, pid: str) !io.IoErr in region {
+  try send_json(res, 502, json_err(strings.format("reading {} '{}' failed: cannot run podman", kind, pid)))
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !io.IoErr {
-  arena := evented.arena(res)
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  kind := json.get<str>(parsed, "kind") catch ""
-  pid := json.get<str>(parsed, "provider_id") catch ""
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
+    }
+    kind := json.get<str>(parsed, "kind") catch ""
+    pid := json.get<str>(parsed, "provider_id") catch ""
 
-  if kind == "podman.network" {
-    a: [3]str = ["network", "exists", pid]
-    cap := run_podman(arena, app.podman_bin, a[..]) catch {
-      try send_podman_unavailable(res, arena, kind, pid)
-      return
-    }
-    if cap.exit.finished && cap.exit.code == 0 {
-      try send_json(
-        res,
-        200,
-        strings.format(
-          arena,
-          "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{}}}}}",
-          json.write_string(arena, pid),
-          json.write_string(arena, pid),
-        ),
-      )
-      return
-    }
-    try send_exists_failure(res, arena, &cap, kind, pid)
-    return
-  }
-
-  if kind == "podman.volume" {
-    a: [3]str = ["volume", "exists", pid]
-    cap := run_podman(arena, app.podman_bin, a[..]) catch {
-      try send_podman_unavailable(res, arena, kind, pid)
-      return
-    }
-    if cap.exit.finished && cap.exit.code == 0 {
-      mp := volume_mountpoint(arena, app.podman_bin, pid)
-      try send_json(
-        res,
-        200,
-        strings.format(
-          arena,
-          "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"mountpoint\":{}}}}}",
-          json.write_string(arena, pid),
-          json.write_string(arena, pid),
-          json.write_string(arena, mp),
-        ),
-      )
-      return
-    }
-    try send_exists_failure(res, arena, &cap, kind, pid)
-    return
-  }
-
-  if kind == "podman.image" {
-    a: [3]str = ["image", "exists", pid]
-    cap := run_podman(arena, app.podman_bin, a[..]) catch {
-      try send_podman_unavailable(res, arena, kind, pid)
-      return
-    }
-    if cap.exit.finished && cap.exit.code == 0 {
-      img_id := image_id(arena, app.podman_bin, pid)
-      props := json.object_get(parsed, "props")
-      ctx_dir := json.get<str>(props, "context") catch ""
-      dockerfile := json.get<str>(props, "dockerfile") catch ""
-      drifted := false
-      live_ctx_hash := ""
-      if ctx_dir.len > 0 {
-        live_ctx_hash = hash_build_context(arena, ctx_dir, dockerfile)
-        label_hash := image_context_hash(arena, app.podman_bin, pid)
-        if live_ctx_hash.len > 0 && live_ctx_hash != label_hash {
-          drifted = true
-        }
+    if kind == "podman.network" {
+      a: [3]str = ["network", "exists", pid]
+      cap := run_podman(app.podman_bin, a[..]) catch {
+        try send_podman_unavailable(res, kind, pid)
+        return
       }
-      drifted_str := if drifted { "true" } else { "false" }
-      try send_json(
-        res,
-        200,
-        strings.format(
-          arena,
-          "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"tag\":{},\"id\":{},\"context_hash\":{}}}}}",
-          drifted_str,
-          json.write_string(arena, pid),
-          json.write_string(arena, pid),
-          json.write_string(arena, img_id),
-          json.write_string(arena, live_ctx_hash),
-        ),
-      )
+      if cap.exit.finished && cap.exit.code == 0 {
+        try send_json(
+          res,
+          200,
+          strings.format(
+            "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{}}}}}",
+            json.write_string(pid),
+            json.write_string(pid),
+          ),
+        )
+        return
+      }
+      try send_exists_failure(res, &cap, kind, pid)
       return
     }
-    try send_exists_failure(res, arena, &cap, kind, pid)
-    return
-  }
 
-  if kind == "podman.container" {
-    cap := run_podman(arena, app.podman_bin, ["container", "inspect", "--format", "{{.State.Running}}", pid]) catch {
-      try send_podman_unavailable(res, arena, kind, pid)
+    if kind == "podman.volume" {
+      a: [3]str = ["volume", "exists", pid]
+      cap := run_podman(app.podman_bin, a[..]) catch {
+        try send_podman_unavailable(res, kind, pid)
+        return
+      }
+      if cap.exit.finished && cap.exit.code == 0 {
+        mp := volume_mountpoint(app.podman_bin, pid)
+        try send_json(
+          res,
+          200,
+          strings.format(
+            "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"mountpoint\":{}}}}}",
+            json.write_string(pid),
+            json.write_string(pid),
+            json.write_string(mp),
+          ),
+        )
+        return
+      }
+      try send_exists_failure(res, &cap, kind, pid)
       return
     }
-    if cap.exit.finished && cap.exit.code == 0 && trim_ascii(cap.output) == "true" {
-      try send_json(
-        res,
-        200,
-        strings.format(
-          arena,
-          "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"running\":true}}}}",
-          json.write_string(arena, pid),
-          json.write_string(arena, pid),
-        ),
-      )
-      return
-    }
-    // A stopped container, or "no such container", needs (re)creating; any other inspect failure is an error.
-    if cap.exit.finished && cap.exit.code == 0 {
-      try send_not_found(res, arena, pid)
-      return
-    }
-    if podman_says_missing(&cap, kind, -1) {
-      try send_not_found(res, arena, pid)
-      return
-    }
-    try send_json(res, 502, json_err(arena, strings.format(arena, "reading {} '{}' failed: {}", kind, pid, podman_failure_detail(arena, &cap))))
-    return
-  }
 
-  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
+    if kind == "podman.image" {
+      a: [3]str = ["image", "exists", pid]
+      cap := run_podman(app.podman_bin, a[..]) catch {
+        try send_podman_unavailable(res, kind, pid)
+        return
+      }
+      if cap.exit.finished && cap.exit.code == 0 {
+        img_id := image_id(app.podman_bin, pid)
+        props := json.object_get(parsed, "props")
+        ctx_dir := json.get<str>(props, "context") catch ""
+        dockerfile := json.get<str>(props, "dockerfile") catch ""
+        drifted := false
+        live_ctx_hash := ""
+        if ctx_dir.len > 0 {
+          live_ctx_hash = hash_build_context(ctx_dir, dockerfile)
+          label_hash := image_context_hash(app.podman_bin, pid)
+          if live_ctx_hash.len > 0 && live_ctx_hash != label_hash {
+            drifted = true
+          }
+        }
+        drifted_str := if drifted { "true" } else { "false" }
+        try send_json(
+          res,
+          200,
+          strings.format(
+            "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"tag\":{},\"id\":{},\"context_hash\":{}}}}}",
+            drifted_str,
+            json.write_string(pid),
+            json.write_string(pid),
+            json.write_string(img_id),
+            json.write_string(live_ctx_hash),
+          ),
+        )
+        return
+      }
+      try send_exists_failure(res, &cap, kind, pid)
+      return
+    }
+
+    if kind == "podman.container" {
+      cap := run_podman(app.podman_bin, ["container", "inspect", "--format", "{{.State.Running}}", pid]) catch {
+        try send_podman_unavailable(res, kind, pid)
+        return
+      }
+      if cap.exit.finished && cap.exit.code == 0 && trim_ascii(cap.output) == "true" {
+        try send_json(
+          res,
+          200,
+          strings.format(
+            "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"running\":true}}}}",
+            json.write_string(pid),
+            json.write_string(pid),
+          ),
+        )
+        return
+      }
+      // A stopped container, or "no such container", needs (re)creating; any other inspect failure is an error.
+      if cap.exit.finished && cap.exit.code == 0 {
+        try send_not_found(res, pid)
+        return
+      }
+      if podman_says_missing(&cap, kind, -1) {
+        try send_not_found(res, pid)
+        return
+      }
+      try send_json(res, 502, json_err(strings.format("reading {} '{}' failed: {}", kind, pid, podman_failure_detail(&cap))))
+      return
+    }
+
+    try send_json(res, 400, json_err(strings.format("unsupported resource kind '{}'", kind)))
+  }
 }
 
-fn volume_mountpoint(arena: *mem.Arena, bin: str, name: str) str {
-  cap := run_podman(arena, bin, ["volume", "inspect", "--format", "{{.Mountpoint}}", name]) catch { return "" }
+fn volume_mountpoint(bin: str, name: str) str in region {
+  cap := run_podman(bin, ["volume", "inspect", "--format", "{{.Mountpoint}}", name]) catch { return "" }
   if cap.exit.finished && cap.exit.code == 0 { return trim_ascii(cap.output) }
   return ""
 }
 
-fn image_id(arena: *mem.Arena, bin: str, tag: str) str {
-  cap := run_podman(arena, bin, ["image", "inspect", "--format", "{{.Id}}", tag]) catch { return "" }
+fn image_id(bin: str, tag: str) str in region {
+  cap := run_podman(bin, ["image", "inspect", "--format", "{{.Id}}", tag]) catch { return "" }
   if cap.exit.finished && cap.exit.code == 0 { return trim_ascii(cap.output) }
   return ""
 }
 
-fn image_context_hash(arena: *mem.Arena, bin: str, tag: str) str {
-  cap := run_podman(arena, bin, ["image", "inspect", "--format", "{{index .Config.Labels \"dam.context_hash\"}}", tag]) catch { return "" }
+fn image_context_hash(bin: str, tag: str) str in region {
+  cap := run_podman(bin, ["image", "inspect", "--format", "{{index .Config.Labels \"dam.context_hash\"}}", tag]) catch { return "" }
   if cap.exit.finished && cap.exit.code == 0 {
     val := trim_ascii(cap.output)
     if val == "<no value>" { return "" }
@@ -328,10 +326,10 @@ fn image_context_hash(arena: *mem.Arena, bin: str, tag: str) str {
 
 const HexChars: str = "0123456789abcdef"
 
-fn hex_short(arena: *mem.Arena, digest: []const u8) str {
+fn hex_short(digest: []const u8) str in region {
   n := digest.len
   if n > 8 { n = 8 }
-  buf := mem.push_array<u8>(arena, n * 2)
+  buf := #alloc([]u8, n * 2)
   for i in 0..n {
     b := digest[i]
     buf[i * 2] = HexChars[(b >> 4) & 0x0F]
@@ -365,51 +363,51 @@ fn should_skip_entry(name: str) bool {
   return name == ".git" || name == ".state" || name == "node_modules" || name == "build"
 }
 
-fn walk_hash_dir(arena: *mem.Arena, dir_path: str, rel_prefix: str, b: *strings.Builder, depth: usize) {
+fn walk_hash_dir(dir_path: str, rel_prefix: str, b: *strings.Builder, depth: usize) in region {
   if depth > 12 { return }
-  entries := fs.list(arena, dir_path) catch { return }
-  names := array.make_in<str>(arena)
+  entries := fs.list(dir_path) catch { return }
+  names: [..]str
   for e in entries {
     if should_skip_entry(e.name) { continue }
-    array.push(&names, e.name)
+    #push(&names, e.name)
   }
-  sort_names(names.items)
-  for name in names.items {
-    full := strings.format(arena, "{}/{}", dir_path, name)
-    rel := if rel_prefix.len > 0 { strings.format(arena, "{}/{}", rel_prefix, name) } else { name }
+  sort_names(names[..])
+  for name in names {
+    full := strings.format("{}/{}", dir_path, name)
+    rel := if rel_prefix.len > 0 { strings.format("{}/{}", rel_prefix, name) } else { name }
     meta := fs.link_metadata(full) catch { continue }
     if fs.is_directory(meta) {
-      walk_hash_dir(arena, full, rel, b, depth + 1)
+      walk_hash_dir(full, rel, b, depth + 1)
     } else if fs.is_file(meta) {
-      data := fs.read_all(arena, full, 4 * mem.MiB) catch { continue }
+      data := fs.read_all(full, 4 * MiB) catch { continue }
       d: [32]u8
       _ = sha256.sum(d[..], data)
       strings.push(b, rel)
       strings.push(b, ":")
-      strings.push(b, hex_short(arena, d[..]))
+      strings.push(b, hex_short(d[..]))
       strings.push(b, "\n")
     }
   }
 }
 
-fn hash_build_context(arena: *mem.Arena, context_dir: str, dockerfile: str) str {
-  b := strings.Builder{ arena: arena }
+fn hash_build_context(context_dir: str, dockerfile: str) str in region {
+  b: strings.Builder
   if fs.exists(context_dir) {
-    walk_hash_dir(arena, context_dir, "", &b, 0)
+    walk_hash_dir(context_dir, "", &b, 0)
   }
   if dockerfile.len > 0 && fs.exists(dockerfile) {
-    data := fs.read_all(arena, dockerfile, 1 * mem.MiB) catch []
+    data := fs.read_all(dockerfile, 1 * MiB) catch []
     d: [32]u8
     _ = sha256.sum(d[..], data)
     strings.push(&b, "__dockerfile__:")
-    strings.push(&b, hex_short(arena, d[..]))
+    strings.push(&b, hex_short(d[..]))
     strings.push(&b, "\n")
   }
   raw := strings.text(&b)
   if raw.len == 0 { return "" }
   total: [32]u8
   _ = sha256.sum(total[..], raw)
-  return hex_short(arena, total[..])
+  return hex_short(total[..])
 }
 
 fn handle_create(res: *http.Response, req: *const http.Request, app: *PluginApp) !io.IoErr {
@@ -421,351 +419,349 @@ fn handle_update(res: *http.Response, req: *const http.Request, app: *PluginApp)
 }
 
 fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp, is_update: bool) !io.IoErr {
-  arena := evented.arena(res)
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  kind := json.get<str>(parsed, "kind") catch ""
-  prev_id := json.get<str>(parsed, "provider_id") catch ""
-  props := json.object_get(parsed, "props")
-
-  if kind == "podman.network" {
-    name := json.get<str>(props, "name") catch ""
-    if name.len == 0 {
-      try send_json(res, 400, json_err(arena, "podman.network requires props.name"))
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
       return
     }
-    if is_update && prev_id.len > 0 {
-      rm_a: [4]str = ["network", "rm", "-f", prev_id]
+    kind := json.get<str>(parsed, "kind") catch ""
+    prev_id := json.get<str>(parsed, "provider_id") catch ""
+    props := json.object_get(parsed, "props")
+
+    if kind == "podman.network" {
+      name := json.get<str>(props, "name") catch ""
+      if name.len == 0 {
+        try send_json(res, 400, json_err("podman.network requires props.name"))
+        return
+      }
+      if is_update && prev_id.len > 0 {
+        rm_a: [4]str = ["network", "rm", "-f", prev_id]
+        no_cap := process.CapturedText{}
+        _ = run_podman(app.podman_bin, rm_a[..]) catch no_cap
+      }
+      args: [..]str
+      #push(&args, "network")
+      #push(&args, "create")
+      subnet := json.get<str>(props, "subnet") catch ""
+      if subnet.len > 0 {
+        #push(&args, "--subnet")
+        #push(&args, subnet)
+      }
+      #push(&args, name)
+      cap := run_podman(app.podman_bin, args[..]) catch {
+        try send_json(res, 500, json_err("failed to invoke podman network create"))
+        return
+      }
+      if !cap.exit.finished || cap.exit.code != 0 {
+        try send_json(res, 500, json_err(trim_ascii(cap.errors)))
+        return
+      }
+      try send_json(
+        res,
+        200,
+        strings.format(
+          "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"driver\":\"bridge\"}}}}",
+          json.write_string(name),
+          json.write_string(name),
+        ),
+      )
+      return
+    }
+
+    if kind == "podman.volume" {
+      name := json.get<str>(props, "name") catch ""
+      if name.len == 0 {
+        try send_json(res, 400, json_err("podman.volume requires props.name"))
+        return
+      }
+      args: [3]str = ["volume", "create", name]
+      cap := run_podman(app.podman_bin, args[..]) catch {
+        try send_json(res, 500, json_err("failed to invoke podman volume create"))
+        return
+      }
+      if !cap.exit.finished || cap.exit.code != 0 {
+        try send_json(res, 500, json_err(trim_ascii(cap.errors)))
+        return
+      }
+      mp := volume_mountpoint(app.podman_bin, name)
+      try send_json(
+        res,
+        200,
+        strings.format(
+          "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"mountpoint\":{}}}}}",
+          json.write_string(name),
+          json.write_string(name),
+          json.write_string(mp),
+        ),
+      )
+      return
+    }
+
+    if kind == "podman.image" {
+      tag := json.get<str>(props, "tag") catch ""
+      context := json.get<str>(props, "context") catch ""
+      if tag.len == 0 || context.len == 0 {
+        try send_json(res, 400, json_err("podman.image requires props.tag and props.context"))
+        return
+      }
+      args: [..]str
+      #push(&args, "build")
+      #push(&args, "-t")
+      #push(&args, tag)
+      dockerfile := json.get<str>(props, "dockerfile") catch ""
+      if dockerfile.len > 0 {
+        #push(&args, "-f")
+        #push(&args, dockerfile)
+      }
+      ctx_hash := hash_build_context(context, dockerfile)
+      if ctx_hash.len > 0 {
+        #push(&args, "--label")
+        #push(&args, strings.format("dam.context_hash={}", ctx_hash))
+      }
+      build_args := json.object_get(props, "build_args")
+      if json.is_object(build_args) {
+        child := build_args.first
+        for child != nil {
+          val := json_scalar_str(child)
+          #push(&args, "--build-arg")
+          #push(&args, strings.format("{}={}", child.key, val))
+          child = child.next
+        }
+      }
+      #push(&args, context)
+      cap := run_podman(app.podman_bin, args[..]) catch {
+        try send_json(res, 500, json_err("failed to invoke podman build"))
+        return
+      }
+      if !cap.exit.finished || cap.exit.code != 0 {
+        err_msg := trim_ascii(cap.errors)
+        if err_msg.len == 0 { err_msg = trim_ascii(cap.output) }
+        try send_json(res, 500, json_err(err_msg))
+        return
+      }
+      img_id := image_id(app.podman_bin, tag)
+      should_push := json.get<bool>(props, "push") catch false
+      pushed_str: str = "false"
+      if should_push {
+        p_args: [..]str
+        #push(&p_args, "push")
+        tls_verify := json.get<bool>(props, "tls_verify") catch true
+        if !tls_verify {
+          #push(&p_args, "--tls-verify=false")
+        }
+        #push(&p_args, tag)
+        pcap := run_podman(app.podman_bin, p_args[..]) catch {
+          try send_json(res, 500, json_err("failed to invoke podman push"))
+          return
+        }
+        if !pcap.exit.finished || pcap.exit.code != 0 {
+          perr := trim_ascii(pcap.errors)
+          if perr.len == 0 { perr = trim_ascii(pcap.output) }
+          try send_json(res, 500, json_err(strings.format("podman push failed: {}", perr)))
+          return
+        }
+        pushed_str = "true"
+      }
+      try send_json(
+        res,
+        200,
+        strings.format(
+          "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"tag\":{},\"id\":{},\"context_hash\":{},\"pushed\":{}}}}}",
+          json.write_string(tag),
+          json.write_string(tag),
+          json.write_string(img_id),
+          json.write_string(ctx_hash),
+          json.write_string(pushed_str),
+        ),
+      )
+      return
+    }
+
+    if kind == "podman.container" {
+      name := json.get<str>(props, "name") catch ""
+      image := json.get<str>(props, "image") catch ""
+      if name.len == 0 || image.len == 0 {
+        try send_json(res, 400, json_err("podman.container requires props.name and props.image"))
+        return
+      }
+      // Remove existing container on update/recreate
+      rm_id := prev_id
+      if rm_id.len == 0 { rm_id = name }
       no_cap := process.CapturedText{}
-      _ = run_podman(arena, app.podman_bin, rm_a[..]) catch no_cap
-    }
-    args := array.make_in<str>(arena)
-    array.push(&args, "network")
-    array.push(&args, "create")
-    subnet := json.get<str>(props, "subnet") catch ""
-    if subnet.len > 0 {
-      array.push(&args, "--subnet")
-      array.push(&args, subnet)
-    }
-    array.push(&args, name)
-    cap := run_podman(arena, app.podman_bin, args.items) catch {
-      try send_json(res, 500, json_err(arena, "failed to invoke podman network create"))
-      return
-    }
-    if !cap.exit.finished || cap.exit.code != 0 {
-      try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
-      return
-    }
-    try send_json(
-      res,
-      200,
-      strings.format(
-        arena,
-        "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"driver\":\"bridge\"}}}}",
-        json.write_string(arena, name),
-        json.write_string(arena, name),
-      ),
-    )
-    return
-  }
+      _ = run_podman(app.podman_bin, ["rm", "-f", rm_id]) catch no_cap
 
-  if kind == "podman.volume" {
-    name := json.get<str>(props, "name") catch ""
-    if name.len == 0 {
-      try send_json(res, 400, json_err(arena, "podman.volume requires props.name"))
-      return
-    }
-    args: [3]str = ["volume", "create", name]
-    cap := run_podman(arena, app.podman_bin, args[..]) catch {
-      try send_json(res, 500, json_err(arena, "failed to invoke podman volume create"))
-      return
-    }
-    if !cap.exit.finished || cap.exit.code != 0 {
-      try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
-      return
-    }
-    mp := volume_mountpoint(arena, app.podman_bin, name)
-    try send_json(
-      res,
-      200,
-      strings.format(
-        arena,
-        "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"mountpoint\":{}}}}}",
-        json.write_string(arena, name),
-        json.write_string(arena, name),
-        json.write_string(arena, mp),
-      ),
-    )
-    return
-  }
-
-  if kind == "podman.image" {
-    tag := json.get<str>(props, "tag") catch ""
-    context := json.get<str>(props, "context") catch ""
-    if tag.len == 0 || context.len == 0 {
-      try send_json(res, 400, json_err(arena, "podman.image requires props.tag and props.context"))
-      return
-    }
-    args := array.make_in<str>(arena)
-    array.push(&args, "build")
-    array.push(&args, "-t")
-    array.push(&args, tag)
-    dockerfile := json.get<str>(props, "dockerfile") catch ""
-    if dockerfile.len > 0 {
-      array.push(&args, "-f")
-      array.push(&args, dockerfile)
-    }
-    ctx_hash := hash_build_context(arena, context, dockerfile)
-    if ctx_hash.len > 0 {
-      array.push(&args, "--label")
-      array.push(&args, strings.format(arena, "dam.context_hash={}", ctx_hash))
-    }
-    build_args := json.object_get(props, "build_args")
-    if json.is_object(build_args) {
-      child := build_args.first
-      for child != nil {
-        val := json_scalar_str(child)
-        array.push(&args, "--build-arg")
-        array.push(&args, strings.format(arena, "{}={}", child.key, val))
-        child = child.next
+      args: [..]str
+      #push(&args, "run")
+      #push(&args, "-d")
+      #push(&args, "--init")
+      #push(&args, "--name")
+      #push(&args, name)
+      net_name := json.get<str>(props, "network") catch ""
+      if net_name.len > 0 {
+        #push(&args, "--network")
+        #push(&args, net_name)
       }
-    }
-    array.push(&args, context)
-    cap := run_podman(arena, app.podman_bin, args.items) catch {
-      try send_json(res, 500, json_err(arena, "failed to invoke podman build"))
-      return
-    }
-    if !cap.exit.finished || cap.exit.code != 0 {
-      err_msg := trim_ascii(cap.errors)
-      if err_msg.len == 0 { err_msg = trim_ascii(cap.output) }
-      try send_json(res, 500, json_err(arena, err_msg))
-      return
-    }
-    img_id := image_id(arena, app.podman_bin, tag)
-    should_push := json.get<bool>(props, "push") catch false
-    pushed_str: str = "false"
-    if should_push {
-      p_args := array.make_in<str>(arena)
-      array.push(&p_args, "push")
-      tls_verify := json.get<bool>(props, "tls_verify") catch true
-      if !tls_verify {
-        array.push(&p_args, "--tls-verify=false")
+      vol := json.get<str>(props, "volume") catch ""
+      if vol.len > 0 {
+        #push(&args, "-v")
+        #push(&args, vol)
       }
-      array.push(&p_args, tag)
-      pcap := run_podman(arena, app.podman_bin, p_args.items) catch {
-        try send_json(res, 500, json_err(arena, "failed to invoke podman push"))
+      vols := json.object_get(props, "volumes")
+      if json.is_array(vols) {
+        item := vols.first
+        for item != nil {
+          vstr := json_scalar_str(item)
+          if vstr.len > 0 {
+            #push(&args, "-v")
+            #push(&args, vstr)
+          }
+          item = item.next
+        }
+      }
+      ports := json.object_get(props, "ports")
+      if json.is_array(ports) {
+        item := ports.first
+        for item != nil {
+          pstr := json_scalar_str(item)
+          if pstr.len > 0 {
+            #push(&args, "-p")
+            #push(&args, pstr)
+          }
+          item = item.next
+        }
+      } else if json.is_object(ports) {
+        child := ports.first
+        for child != nil {
+          pstr := json_scalar_str(child)
+          if pstr.len > 0 {
+            #push(&args, "-p")
+            #push(&args, pstr)
+          }
+          child = child.next
+        }
+      }
+      env_v := json.object_get(props, "env")
+      if json.is_object(env_v) {
+        child := env_v.first
+        for child != nil {
+          val := json_scalar_str(child)
+          #push(&args, "-e")
+          #push(&args, strings.format("{}={}", child.key, val))
+          child = child.next
+        }
+      } else if json.is_array(env_v) {
+        item := env_v.first
+        for item != nil {
+          estr := json_scalar_str(item)
+          if estr.len > 0 {
+            #push(&args, "-e")
+            #push(&args, estr)
+          }
+          item = item.next
+        }
+      }
+      #push(&args, image)
+      cmd_v := json.object_get(props, "cmd")
+      if json.is_array(cmd_v) {
+        item := cmd_v.first
+        for item != nil {
+          cstr := json_scalar_str(item)
+          #push(&args, cstr)
+          item = item.next
+        }
+      }
+      cap := run_podman(app.podman_bin, args[..]) catch {
+        try send_json(res, 500, json_err("failed to invoke podman run"))
         return
       }
-      if !pcap.exit.finished || pcap.exit.code != 0 {
-        perr := trim_ascii(pcap.errors)
-        if perr.len == 0 { perr = trim_ascii(pcap.output) }
-        try send_json(res, 500, json_err(arena, strings.format(arena, "podman push failed: {}", perr)))
+      if !cap.exit.finished || cap.exit.code != 0 {
+        try send_json(res, 500, json_err(trim_ascii(cap.errors)))
         return
       }
-      pushed_str = "true"
+      cid := trim_ascii(cap.output)
+      if cid.len == 0 { cid = name }
+      try send_json(
+        res,
+        200,
+        strings.format(
+          "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"running\":true}}}}",
+          json.write_string(cid),
+          json.write_string(cid),
+          json.write_string(name),
+        ),
+      )
+      return
     }
-    try send_json(
-      res,
-      200,
-      strings.format(
-        arena,
-        "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"tag\":{},\"id\":{},\"context_hash\":{},\"pushed\":{}}}}}",
-        json.write_string(arena, tag),
-        json.write_string(arena, tag),
-        json.write_string(arena, img_id),
-        json.write_string(arena, ctx_hash),
-        json.write_string(arena, pushed_str),
-      ),
-    )
-    return
+
+    try send_json(res, 400, json_err(strings.format("unsupported resource kind '{}'", kind)))
   }
-
-  if kind == "podman.container" {
-    name := json.get<str>(props, "name") catch ""
-    image := json.get<str>(props, "image") catch ""
-    if name.len == 0 || image.len == 0 {
-      try send_json(res, 400, json_err(arena, "podman.container requires props.name and props.image"))
-      return
-    }
-    // Remove existing container on update/recreate
-    rm_id := prev_id
-    if rm_id.len == 0 { rm_id = name }
-    no_cap := process.CapturedText{}
-    _ = run_podman(arena, app.podman_bin, ["rm", "-f", rm_id]) catch no_cap
-
-    args := array.make_in<str>(arena)
-    array.push(&args, "run")
-    array.push(&args, "-d")
-    array.push(&args, "--init")
-    array.push(&args, "--name")
-    array.push(&args, name)
-    net_name := json.get<str>(props, "network") catch ""
-    if net_name.len > 0 {
-      array.push(&args, "--network")
-      array.push(&args, net_name)
-    }
-    vol := json.get<str>(props, "volume") catch ""
-    if vol.len > 0 {
-      array.push(&args, "-v")
-      array.push(&args, vol)
-    }
-    vols := json.object_get(props, "volumes")
-    if json.is_array(vols) {
-      item := vols.first
-      for item != nil {
-        vstr := json_scalar_str(item)
-        if vstr.len > 0 {
-          array.push(&args, "-v")
-          array.push(&args, vstr)
-        }
-        item = item.next
-      }
-    }
-    ports := json.object_get(props, "ports")
-    if json.is_array(ports) {
-      item := ports.first
-      for item != nil {
-        pstr := json_scalar_str(item)
-        if pstr.len > 0 {
-          array.push(&args, "-p")
-          array.push(&args, pstr)
-        }
-        item = item.next
-      }
-    } else if json.is_object(ports) {
-      child := ports.first
-      for child != nil {
-        pstr := json_scalar_str(child)
-        if pstr.len > 0 {
-          array.push(&args, "-p")
-          array.push(&args, pstr)
-        }
-        child = child.next
-      }
-    }
-    env_v := json.object_get(props, "env")
-    if json.is_object(env_v) {
-      child := env_v.first
-      for child != nil {
-        val := json_scalar_str(child)
-        array.push(&args, "-e")
-        array.push(&args, strings.format(arena, "{}={}", child.key, val))
-        child = child.next
-      }
-    } else if json.is_array(env_v) {
-      item := env_v.first
-      for item != nil {
-        estr := json_scalar_str(item)
-        if estr.len > 0 {
-          array.push(&args, "-e")
-          array.push(&args, estr)
-        }
-        item = item.next
-      }
-    }
-    array.push(&args, image)
-    cmd_v := json.object_get(props, "cmd")
-    if json.is_array(cmd_v) {
-      item := cmd_v.first
-      for item != nil {
-        cstr := json_scalar_str(item)
-        array.push(&args, cstr)
-        item = item.next
-      }
-    }
-    cap := run_podman(arena, app.podman_bin, args.items) catch {
-      try send_json(res, 500, json_err(arena, "failed to invoke podman run"))
-      return
-    }
-    if !cap.exit.finished || cap.exit.code != 0 {
-      try send_json(res, 500, json_err(arena, trim_ascii(cap.errors)))
-      return
-    }
-    cid := trim_ascii(cap.output)
-    if cid.len == 0 { cid = name }
-    try send_json(
-      res,
-      200,
-      strings.format(
-        arena,
-        "{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"running\":true}}}}",
-        json.write_string(arena, cid),
-        json.write_string(arena, cid),
-        json.write_string(arena, name),
-      ),
-    )
-    return
-  }
-
-  try send_json(res, 400, json_err(arena, strings.format(arena, "unsupported resource kind '{}'", kind)))
 }
 
 fn handle_delete(res: *http.Response, req: *const http.Request, app: *PluginApp) !io.IoErr {
-  arena := evented.arena(res)
-  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
-    try send_json(res, 400, json_err(arena, "invalid JSON"))
-    return
-  }
-  kind := json.get<str>(parsed, "kind") catch ""
-  pid := json.get<str>(parsed, "provider_id") catch ""
-
-  // An object that is already gone counts as deleted; any other failure is
-  // reported so dam keeps the object in state and the delete can be retried.
-  no_cap := process.CapturedText{}
-  ran := true
-  called := false
-  cap := process.CapturedText{}
-  if pid.len > 0 {
-    case kind {
-      "podman.network" => {
-        a: [4]str = ["network", "rm", "-f", pid]
-        called = true
-        cap = run_podman(arena, app.podman_bin, a[..]) catch {
-          ran = false
-          break no_cap
-        }
-      }
-      "podman.volume" => {
-        a: [4]str = ["volume", "rm", "-f", pid]
-        called = true
-        cap = run_podman(arena, app.podman_bin, a[..]) catch {
-          ran = false
-          break no_cap
-        }
-      }
-      "podman.image" => {
-        a: [3]str = ["rmi", "-f", pid]
-        called = true
-        cap = run_podman(arena, app.podman_bin, a[..]) catch {
-          ran = false
-          break no_cap
-        }
-      }
-      "podman.container" => {
-        called = true
-        cap = run_podman(arena, app.podman_bin, ["rm", "-f", pid]) catch {
-          ran = false
-          break no_cap
-        }
-      }
-      _ => {}
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
     }
+    kind := json.get<str>(parsed, "kind") catch ""
+    pid := json.get<str>(parsed, "provider_id") catch ""
+
+    // An object that is already gone counts as deleted; any other failure is
+    // reported so dam keeps the object in state and the delete can be retried.
+    no_cap := process.CapturedText{}
+    ran := true
+    called := false
+    cap := process.CapturedText{}
+    if pid.len > 0 {
+      case kind {
+        "podman.network" => {
+          a: [4]str = ["network", "rm", "-f", pid]
+          called = true
+          cap = run_podman(app.podman_bin, a[..]) catch {
+            ran = false
+            break no_cap
+          }
+        }
+        "podman.volume" => {
+          a: [4]str = ["volume", "rm", "-f", pid]
+          called = true
+          cap = run_podman(app.podman_bin, a[..]) catch {
+            ran = false
+            break no_cap
+          }
+        }
+        "podman.image" => {
+          a: [3]str = ["rmi", "-f", pid]
+          called = true
+          cap = run_podman(app.podman_bin, a[..]) catch {
+            ran = false
+            break no_cap
+          }
+        }
+        "podman.container" => {
+          called = true
+          cap = run_podman(app.podman_bin, ["rm", "-f", pid]) catch {
+            ran = false
+            break no_cap
+          }
+        }
+        _ => {}
+      }
+    }
+    if !ran {
+      try send_json(res, 502, json_err(strings.format("deleting {} '{}' failed: cannot run podman", kind, pid)))
+      return
+    }
+    if !called {
+      try send_json(res, 400, json_err(strings.format("deleting {} '{}' failed: unsupported kind or empty provider_id", kind, pid)))
+      return
+    }
+    if !(cap.exit.finished && cap.exit.code == 0) && !podman_says_missing(&cap, kind, 1) {
+      try send_json(res, 502, json_err(strings.format("deleting {} '{}' failed: {}", kind, pid, podman_failure_detail(&cap))))
+      return
+    }
+    try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
   }
-  if !ran {
-    try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: cannot run podman", kind, pid)))
-    return
-  }
-  if !called {
-    try send_json(res, 400, json_err(arena, strings.format(arena, "deleting {} '{}' failed: unsupported kind or empty provider_id", kind, pid)))
-    return
-  }
-  if !(cap.exit.finished && cap.exit.code == 0) && !podman_says_missing(&cap, kind, 1) {
-    try send_json(res, 502, json_err(arena, strings.format(arena, "deleting {} '{}' failed: {}", kind, pid, podman_failure_detail(arena, &cap))))
-    return
-  }
-  try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
 }
 
 fn dispatch_plugin(res: *http.Response, req: *const http.Request, router: *http.Router<PluginApp>) !io.IoErr {
@@ -781,8 +777,6 @@ fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
 
 fn main() i32 {
   program := process.start()
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
 
   port: u16 = 18930
   i: usize = 1
@@ -799,37 +793,37 @@ fn main() i32 {
     i += 1
   }
 
-  podman_bin := process.find_executable(arena, "podman") catch {
-    console.eprintln("error: podman binary not found on PATH")
-    return 1
-  }
+  region {
+    podman_bin := process.find_executable("podman") catch {
+      console.eprintln("error: podman binary not found on PATH")
+      return 1
+    }
 
-  app := PluginApp{ podman_bin: podman_bin }
-  spawner := posix.spawner()
-  router := http.router(plugin_routes[..], &app)
-  router.fallback = handle_fallback
+    app := PluginApp{ podman_bin: podman_bin }
+    spawner := posix.spawner()
+    router := http.router(plugin_routes[..], &app)
+    router.fallback = handle_fallback
 
-  config := evented.default_config()
-  config.spawner = &spawner
-  config.connections_per_worker = 16
-  config.send_size = 16 * mem.KiB
-  config.overflow_send_size = 128 * mem.KiB
-  config.overflow_send_count = config.connections_per_worker
-  // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
-  // receive buffer hands bigger ones to an upload block.
-  config.upload_size = 1 * mem.MiB + 64 * mem.KiB
-  config.upload_count = 2
-  config.request_arena_size = 4 * mem.MiB
-  config.on_too_large = handle_too_large
+    config := evented.default_config()
+    config.spawner = &spawner
+    config.connections_per_worker = 16
+    config.send_size = 16 * KiB
+    config.overflow_send_size = 128 * KiB
+    config.overflow_send_count = config.connections_per_worker
+    // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
+    // receive buffer hands bigger ones to an upload block.
+    config.upload_size = 1 * MiB + 64 * KiB
+    config.upload_count = 2
+    config.request_arena_size = 4 * MiB
+    config.on_too_large = handle_too_large
 
-  workers: [8]evented.Worker
-  srv_arena := mem.arena_alloc(evented.storage_size(config, workers.len) + 2 * mem.MiB)
-  defer mem.arena_release(srv_arena)
+    workers: [8]evented.Worker
 
-  console.println("dam-provider-podman listening on http://127.0.0.1:{} (podman={})", port, podman_bin)
-  evented.serve(srv_arena, workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_plugin, &router) catch {
-    console.eprintln("error: dam-provider-podman server failed")
-    return 1
+    console.println("dam-provider-podman listening on http://127.0.0.1:{} (podman={})", port, podman_bin)
+    evented.serve(workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_plugin, &router) catch {
+      console.eprintln("error: dam-provider-podman server failed")
+      return 1
+    }
   }
   return 0
 }

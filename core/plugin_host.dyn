@@ -234,8 +234,9 @@ fn inherit_plugin_env(p: *const ProviderSpec) []str in region {
   return select_plugin_env(p.name, p.binary, p.env, current_environ())
 }
 
-pub fn auto_discover_stack_plugins(stack: *StackSpec) in region {
+pub fn auto_discover_stack_plugins(stack: *StackSpec) in region keep {
   provs: [..]ProviderSpec
+  #reserve(&provs, stack.providers.len)
   for p in stack.providers {
     #push(&provs, p)
   }
@@ -249,107 +250,122 @@ pub fn auto_discover_stack_plugins(stack: *StackSpec) in region {
       }
     }
     if already { continue }
-    cand_bin := strings.format("dam-provider-{}", r.provider_name)
-    exe := resolve_plugin_binary(stack.base_dir, cand_bin)
-    if exe.len > 0 {
-      #push(&provs, .{
-        kind: "plugin",
-        name: r.provider_name,
-        binary: cand_bin,
-      })
+    region scratch {
+      cand_bin := strings.format("dam-provider-{}", r.provider_name)
+      exe := resolve_plugin_binary(stack.base_dir, cand_bin)
+      if exe.len > 0 {
+        in keep {
+          #push(&provs, .{
+            kind: "plugin",
+            name: r.provider_name,
+            binary: #clone(cand_bin),
+          })
+        }
+      }
     }
   }
   stack.providers = provs[..]
 }
 
-pub fn start_stack_plugins(stack: *StackSpec) PluginRuntime in region {
+pub fn start_stack_plugins(stack: *StackSpec) PluginRuntime in region keep {
   auto_discover_stack_plugins(stack)
   started: [..]ManagedPlugin
+  #reserve(&started, stack.providers.len)
   pid_seed := #cast(u16, 19400 + (#cast(u64, process.process_id()) % 1000) * 8)
 
   for i in 0..stack.providers.len {
     p := &stack.providers[i]
     if p.kind != "plugin" { continue }
 
-    exe := resolve_plugin_binary(stack.base_dir, p.binary)
-    if exe.len == 0 {
-      rt := PluginRuntime{ plugins: started[..], ok: false, error: strings.format("plugin provider '{}': binary '{}' not found", p.name, p.binary) }
-      stop_stack_plugins(&rt)
-      return rt
-    }
+    err_msg: str = ""
+    region scratch {
+      exe := resolve_plugin_binary(stack.base_dir, p.binary)
+      if exe.len == 0 {
+        in keep { err_msg = strings.format("plugin provider '{}': binary '{}' not found", p.name, p.binary) }
+      } else {
+        port := ephemeral_port()
+        if port == 0 { port = pick_free_port(pid_seed + #cast(u16, i * 2)) }
+        argv: [..]str
+        #reserve(&argv, 3 + p.args.len)
+        #push(&argv, exe)
+        #push(&argv, "--port")
+        #push(&argv, strings.format("{}", port))
+        for a in p.args {
+          #push(&argv, a)
+        }
 
-    port := ephemeral_port()
-    if port == 0 { port = pick_free_port(pid_seed + #cast(u16, i * 2)) }
-    argv: [..]str
-    #push(&argv, exe)
-    #push(&argv, "--port")
-    #push(&argv, strings.format("{}", port))
-    for a in p.args {
-      #push(&argv, a)
-    }
-
-    dev_null := fs.open("/dev/null") catch {
-      rt := PluginRuntime{ plugins: started[..], ok: false, error: "failed to open /dev/null for plugin" }
-      stop_stack_plugins(&rt)
-      return rt
-    }
-    child := process.spawn(exe, argv[..], .{
-      input: process.redirect(dev_null.descriptor),
-      output: process.redirect(dev_null.descriptor),
-      error: process.redirect(dev_null.descriptor),
-      environment: inherit_plugin_env(p),
-      group: true,
-    }) catch {
-      fs.close(&dev_null)
-      rt := PluginRuntime{ plugins: started[..], ok: false, error: strings.format("plugin provider '{}': failed to spawn '{}'", p.name, exe) }
-      stop_stack_plugins(&rt)
-      return rt
-    }
-    fs.close(&dev_null)
-
-    #push(&started, .{
-      name: p.name,
-      pid: child.handle,
-      port: port,
-    })
-
-    if !wait_plugin_healthy(port) {
-      rt := PluginRuntime{
-        plugins: started[..],
-        ok: false,
-        error: strings.format("plugin provider '{}' ({}) did not become healthy on :{}", p.name, exe, port),
+        dev_ok := true
+        dev_null := fs.open("/dev/null") catch {
+          dev_ok = false
+          break fs.File{}
+        }
+        if !dev_ok {
+          err_msg = "failed to open /dev/null for plugin"
+        } else {
+          spawn_ok := true
+          no_child: *process.Child = nil
+          child := process.spawn(exe, argv[..], .{
+            input: process.redirect(dev_null.descriptor),
+            output: process.redirect(dev_null.descriptor),
+            error: process.redirect(dev_null.descriptor),
+            environment: inherit_plugin_env(p),
+            group: true,
+          }) catch {
+            spawn_ok = false
+            break no_child
+          }
+          fs.close(&dev_null)
+          if !spawn_ok {
+            in keep { err_msg = strings.format("plugin provider '{}': failed to spawn '{}'", p.name, exe) }
+          } else {
+            in keep {
+              #push(&started, .{
+                name: p.name,
+                pid: child.handle,
+                port: port,
+              })
+            }
+            if !wait_plugin_healthy(port) {
+              in keep { err_msg = strings.format("plugin provider '{}' ({}) did not become healthy on :{}", p.name, exe, port) }
+            } else {
+              // Healthy, but the plugin itself exited: something else answers on its port.
+              no_wait := unix.Waited{}
+              w := unix.wait(child.handle, true) catch no_wait
+              if w.process == child.handle {
+                started[started.len - 1].pid = 0
+                in keep { err_msg = strings.format("plugin provider '{}' ({}) exited at start: port :{} is taken", p.name, exe, port) }
+              } else {
+                // Rewrite provider spec in memory so engine dispatches over HTTP seamlessly.
+                in keep {
+                  p.kind = "http"
+                  p.endpoint = strings.format("http://127.0.0.1:{}", port)
+                }
+              }
+            }
+          }
+        }
       }
+    }
+    if err_msg.len > 0 {
+      rt := PluginRuntime{ plugins: started[..], ok: false, error: err_msg }
       stop_stack_plugins(&rt)
       return rt
     }
-    // Healthy, but the plugin itself exited: something else answers on its port.
-    no_wait := unix.Waited{}
-    w := unix.wait(child.handle, true) catch no_wait
-    if w.process == child.handle {
-      started[started.len - 1].pid = 0
-      rt := PluginRuntime{
-        plugins: started[..],
-        ok: false,
-        error: strings.format("plugin provider '{}' ({}) exited at start: port :{} is taken", p.name, exe, port),
-      }
-      stop_stack_plugins(&rt)
-      return rt
-    }
-
-    // Rewrite provider spec in memory so engine dispatches over HTTP seamlessly.
-    p.kind = "http"
-    p.endpoint = strings.format("http://127.0.0.1:{}", port)
   }
 
   // Replacement rules (`GET /info`) of every HTTP provider, launched or declared.
   for i in 0..stack.providers.len {
     p := &stack.providers[i]
     if p.kind == "http" {
-      body := fetch_provider_info_body(p)
-      p.replace_rules = parse_provider_info(body)
-      p.limits = parse_provider_limits(body)
-      p.binary_props = parse_provider_binary(body)
-      p.info_read = true
+      region scratch {
+        body := fetch_provider_info_body(p)
+        in keep {
+          p.replace_rules = parse_provider_info(body)
+          p.limits = parse_provider_limits(body)
+          p.binary_props = parse_provider_binary(body)
+          p.info_read = true
+        }
+      }
     }
   }
 

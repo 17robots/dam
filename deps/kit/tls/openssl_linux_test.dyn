@@ -1,0 +1,267 @@
+#target(kernel: linux)
+
+use c "heap/c"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/socket"
+use "std/process"
+use "std/testing"
+use "std/time"
+
+fn test_lazy_load_and_client_context() {
+  testing.expect(available(), "OpenSSL 3/4 should be lazily loadable on Linux")
+  testing.expect(available(), "repeated available() check should remain true")
+
+  ctx := client_config_alloc() catch {
+    testing.expect(false, "client_config_alloc should succeed")
+    return
+  }
+  testing.expect(ctx != nil, "client context should be non-nil")
+  testing.expect(ssl_ctx_ctrl(ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil) == 1, "setting TLS 1.2 min version succeeds")
+  config_release(&ctx)
+  testing.expect(ctx == nil, "config_release clears handle")
+  config_release(&ctx)
+
+  // Low-level method + context lifecycle.
+  method := tls_client_method()
+  testing.expect(method != nil, "tls_client_method returns non-nil")
+  raw_ctx := ssl_ctx_new(method)
+  testing.expect(raw_ctx != nil, "ssl_ctx_new returns non-nil")
+  testing.expect(ssl_ctx_set_default_verify_paths(raw_ctx) == 1, "default verify paths succeed")
+  ssl_ctx_set_verify(raw_ctx, SslVerifyNone, nil)
+  ssl_ctx_free(raw_ctx)
+}
+
+fn test_error_string_and_missing_server_files() {
+  region {
+    err_clear_error()
+    testing.expect(err_get_error() == 0, "err_clear_error empties error queue")
+
+    got_code: u64 = 0
+    _ = server_config_alloc("/nonexistent/kit-tls-cert.pem", "/nonexistent/kit-tls-key.pem") catch err {
+      case err {
+        .Library(code) => {
+          got_code = #bitcast(usize, code)
+        }
+        _ => {}
+      }
+      break nil
+    }
+    testing.expect(got_code != 0, "missing cert/key fails with non-zero OpenSSL error code")
+    msg := error_string(got_code)
+    testing.expect(msg.len > 0, "error_string formats non-empty OpenSSL error message")
+
+    ok_ptr := x509_verify_cert_error_string(0)
+    testing.expect(ok_ptr != nil, "x509_verify_cert_error_string(0) returns non-nil")
+  }
+}
+
+fn test_server_context_handshake_alpn_and_evented() {
+  region {
+    dir := strings.format("/tmp/kit-tls-test-{}", time.monotonic_ns())
+    fs.make_directory(dir) catch {
+      testing.expect(false, "create temp dir should succeed")
+      return
+    }
+    cert_path := strings.format("{}/cert.pem", dir)
+    key_path := strings.format("{}/key.pem", dir)
+    defer {
+      fs.remove(cert_path) catch {}
+      fs.remove(key_path) catch {}
+      fs.remove_directory(dir) catch {}
+    }
+
+    // Generate an ephemeral self-signed ECDSA cert for localhost.
+    cap := process.capture_text(
+      "/bin/sh",
+      [
+        "/bin/sh",
+        "-c",
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout \"$1\" -out \"$2\" -days 1 -subj \"/CN=localhost\" -addext \"subjectAltName=DNS:localhost,IP:127.0.0.1\" >/dev/null 2>&1",
+        "kit-tls-gen",
+        key_path,
+        cert_path,
+      ],
+      .{},
+      .{ timeout: 30 * time.Second, output_limit: 8192, error_limit: 8192 },
+    ) catch {
+      testing.expect(false, "spawning openssl to generate test cert should succeed")
+      return
+    }
+    testing.expect(cap.exit.finished && cap.exit.code == 0, "openssl self-signed cert generation succeeded")
+
+    server_ctx := server_config_alloc(cert_path, key_path) catch {
+      testing.expect(false, "server_config_alloc should succeed")
+      return
+    }
+    defer config_release(&server_ctx)
+
+    testing.expect(ssl_ctx_ctrl(server_ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil) == 1, "min TLS 1.2 on server ctx")
+    offer_http2(server_ctx) catch {
+      testing.expect(false, "offer_http2 should succeed")
+      return
+    }
+
+    tr := evented_transport(server_ctx)
+    testing.expect(tr.data == server_ctx && tr.needs_native_threads, "evented_transport binds server context")
+
+    leaf := ssl_ctx_get0_certificate(server_ctx)
+    testing.expect(leaf != nil, "ssl_ctx_get0_certificate returns loaded cert")
+    subj := certificate_subject(leaf) catch ""
+    testing.expect(strings.contains(subj, "localhost"), "certificate_subject contains localhost")
+
+    pk := x509_get_x509_pubkey(leaf)
+    testing.expect(pk != nil, "x509_get_x509_pubkey returns pubkey")
+    der_len := i2d_x509_pubkey(pk, nil)
+    testing.expect(der_len > 0, "i2d_x509_pubkey reports positive DER length")
+    der_buf := #alloc([]u8, #cast(usize, der_len))
+    der_ptr: rawptr = #cast(rawptr, &der_buf[0])
+    testing.expect(i2d_x509_pubkey(pk, &der_ptr) == der_len, "i2d_x509_pubkey encodes DER bytes")
+
+    // Custom CA client context trusting our ephemeral self-signed cert.
+    client_ctx := ssl_ctx_new(tls_client_method())
+    testing.expect(client_ctx != nil, "client ssl_ctx_new succeeds")
+    defer config_release(&client_ctx)
+    cert_z := c.string_from_bytes(#cast([]const u8, cert_path)) catch {
+      testing.expect(false, "cert path c-string")
+      return
+    }
+    testing.expect(ssl_ctx_load_verify_locations(client_ctx, cert_z, nil) == 1, "load test CA")
+    ssl_ctx_set_verify(client_ctx, SslVerifyPeer, nil)
+
+    // Loopback TCP pair for a nonblocking client/server TLS handshake.
+    bind_sa := socket.ipv4(127, 0, 0, 1, 0)
+    ln := net.listen_tcp_ipv4(&bind_sa, 4) catch {
+      testing.expect(false, "listen_tcp_ipv4 should succeed")
+      return
+    }
+    defer net.listener_close(&ln)
+
+    addr := socket.Address{}
+    socket.local_address(ln.descriptor, &addr) catch {
+      testing.expect(false, "local_address should succeed")
+      return
+    }
+    port: u16 = (#cast(u16, addr.bytes[2]) << 8) | #cast(u16, addr.bytes[3])
+    local_sa := socket.ipv4(127, 0, 0, 1, port)
+    client_sock := net.connect_tcp_ipv4(&local_sa) catch {
+      testing.expect(false, "connect_tcp_ipv4 should succeed")
+      return
+    }
+    defer net.connection_close(&client_sock)
+
+    server_sock := net.listener_accept(&ln) catch {
+      testing.expect(false, "listener_accept should succeed")
+      return
+    }
+    defer net.connection_close(&server_sock)
+
+    socket.nonblocking(client_sock.descriptor, true) catch {}
+    socket.nonblocking(server_sock.descriptor, true) catch {}
+
+    client_ssl := client_connection_alloc(client_ctx, client_sock.descriptor, "localhost") catch {
+      testing.expect(false, "client_connection_alloc should succeed")
+      return
+    }
+    defer connection_release(&client_ssl)
+
+    server_ssl := server_connection_alloc(server_ctx, server_sock.descriptor) catch {
+      testing.expect(false, "server_connection_alloc should succeed")
+      return
+    }
+    defer connection_release(&server_ssl)
+
+    set_alpn_protocols(client_ssl, "\x02h2\x08http/1.1") catch {
+      testing.expect(false, "set_alpn_protocols should succeed")
+      return
+    }
+
+    c_done := false
+    s_done := false
+    for _ in 0..200 {
+      if !c_done {
+        cw := handshake(client_ssl) catch {
+          testing.expect(false, "client handshake failed")
+          return
+        }
+        if cw == .Nothing { c_done = true }
+      }
+      if !s_done {
+        sw := server_handshake(server_ssl) catch {
+          testing.expect(false, "server handshake failed")
+          return
+        }
+        if sw == .Nothing { s_done = true }
+      }
+      if c_done && s_done { break }
+      time.sleep(1 * time.Millisecond)
+    }
+    testing.expect(c_done && s_done, "nonblocking client/server TLS handshake completed")
+    testing.expect(#cast(str, selected_alpn(client_ssl)) == "h2", "client negotiated ALPN h2")
+    testing.expect(#cast(str, selected_alpn(server_ssl)) == "h2", "server negotiated ALPN h2")
+    testing.expect(ssl_get_verify_result(client_ssl) == 0, "server cert verified cleanly")
+
+    peer := peer_certificate_alloc(client_ssl)
+    testing.expect(peer != nil, "client received peer certificate")
+    certificate_release(&peer)
+    testing.expect(peer == nil, "certificate_release clears handle")
+
+    // Encrypted data round-trip (client -> server -> client).
+    msg := "hello-kit-tls"
+    w_att := write(client_ssl, #cast([]const u8, msg)) catch {
+      testing.expect(false, "client write failed")
+      return
+    }
+    testing.expect(w_att.want == .Nothing && w_att.count == msg.len, "client wrote full message")
+
+    buf: [64]u8
+    got: usize = 0
+    for _ in 0..100 {
+      r_att := read(server_ssl, buf[..]) catch {
+        testing.expect(false, "server read failed")
+        return
+      }
+      if r_att.want == .Nothing && r_att.count > 0 {
+        got = r_att.count
+        break
+      }
+      time.sleep(1 * time.Millisecond)
+    }
+    testing.expect(got == msg.len && #cast(str, buf[..got]) == msg, "server read decrypted message")
+
+    // Verify blocking reader/writer wrappers construct cleanly.
+    _ = reader(&client_ssl)
+    _ = writer(&client_ssl)
+
+    _ = shutdown(client_ssl) catch .Nothing
+    _ = shutdown(server_ssl) catch .Nothing
+
+    if quic_available() {
+      qctx := quic_context(cert_path, key_path) catch {
+        testing.expect(false, "quic_context should succeed when quic_available() is true")
+        return
+      }
+      q := quic(qctx)
+      testing.expect(q.data == qctx, "quic() binds context")
+      config_release(&qctx)
+    }
+  }
+}
+
+fn test_binary_does_not_eagerly_link_openssl() {
+  region {
+    cap := process.capture_text(
+      "/bin/sh",
+      ["/bin/sh", "-c", "ldd /proc/$PPID/exe"],
+      .{},
+      .{ timeout: 10 * time.Second, output_limit: 32768, error_limit: 8192 },
+    ) catch {
+      testing.expect(false, "running ldd on test binary should succeed")
+      return
+    }
+    testing.expect(cap.exit.finished && cap.exit.code == 0, "ldd exited cleanly")
+    testing.expect(!strings.contains(cap.output, "libssl"), "test binary must not eagerly link libssl")
+    testing.expect(!strings.contains(cap.output, "libcrypto"), "test binary must not eagerly link libcrypto")
+  }
+}

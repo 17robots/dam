@@ -329,33 +329,36 @@ fn find_lock_entry(entries: []const ModLockEntry, key: str) *const ModLockEntry 
 
 // --- tree hash ---
 
-fn collect_tree(dir: str, rel: str, out: *[..]str, err: *str) in region {
+fn collect_tree(dir: str, rel: str, out: *[..]str, err: *str) in region keep {
   entries := fs.list(dir) catch {
     err.* = strings.format("cannot list '{}'", dir)
     return
   }
   for e in entries {
     if e.name == "." || e.name == ".." { continue }
-    name := #clone(e.name)
-    full := strings.format("{}/{}", dir, name)
-    r := if rel.len > 0 { strings.format("{}/{}", rel, name) } else { name }
-    md := fs.link_metadata(full) catch {
-      err.* = strings.format("cannot stat '{}'", full)
-      return
+    region scratch {
+      name := #clone(e.name)
+      full := strings.format("{}/{}", dir, name)
+      r := if rel.len > 0 { strings.format("{}/{}", rel, name) } else { name }
+      md_ok := true
+      md := fs.link_metadata(full) catch {
+        md_ok = false
+        in keep { err.* = strings.format("cannot stat '{}'", full) }
+        break fs.Metadata{}
+      }
+      if md_ok {
+        if fs.is_symbolic_link(md) {
+          in keep { err.* = strings.format("'{}' is a symbolic link", full) }
+        } else if fs.is_directory(md) {
+          in keep { collect_tree(full, r, out, err) }
+        } else if fs.is_file(md) {
+          in keep { #push(out, #clone(r)) }
+        } else {
+          in keep { err.* = strings.format("'{}' is not a regular file", full) }
+        }
+      }
     }
-    if fs.is_symbolic_link(md) {
-      err.* = strings.format("'{}' is a symbolic link", full)
-      return
-    }
-    if fs.is_directory(md) {
-      collect_tree(full, r, out, err)
-      if err.len > 0 { return }
-    } else if fs.is_file(md) {
-      #push(out, r)
-    } else {
-      err.* = strings.format("'{}' is not a regular file", full)
-      return
-    }
+    if err.len > 0 { return }
   }
 }
 
@@ -509,11 +512,12 @@ fn run_git(c: *FetchCtx, args: []const str) RunOut in region {
 }
 
 fn run_git_env(c: *FetchCtx, args: []const str, env: []str) RunOut in region {
+  pre: [8]str = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "submodule.recurse=false"]
   argv: [..]str
+  #reserve(&argv, 1 + pre.len + args.len)
   #push(&argv, c.git)
   // No hooks, no fsmonitor, no ext:: transport, no submodules: nothing from the
   // repository runs.
-  pre: [8]str = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "submodule.recurse=false"]
   for p in pre { #push(&argv, p) }
   for a in args { #push(&argv, a) }
   cap := process.capture(c.git,
@@ -538,7 +542,7 @@ fn tar_entry_path(e: *const tar.Entry) str in region {
 
 // Unpacks a tar archive into `dir`: regular files and directories only (any link,
 // device or FIFO is refused), never outside `dir`, within the size limits.
-pub fn extract_tar(data: []const u8, dir: str, err: *str) in region {
+pub fn extract_tar(data: []const u8, dir: str, err: *str) in region keep {
   err.* = ""
   rd := tar.reader(data)
   files: usize = 0
@@ -549,44 +553,43 @@ pub fn extract_tar(data: []const u8, dir: str, err: *str) in region {
       return
     }
     if rd.ended { break }
-    p := tar_entry_path(&e)
-    for strings.starts_with(p, "./") { p = p[2..] }
-    clean := clean_tree_path(p)
-    if clean.len == 0 { continue }
-    if !safe_tree_path(clean) {
-      err.* = strings.format("refusing archive entry '{}': outside the tree", p)
-      return
+    region scratch {
+      p := tar_entry_path(&e)
+      for strings.starts_with(p, "./") { p = p[2..] }
+      clean := clean_tree_path(p)
+      if clean.len > 0 {
+        if !safe_tree_path(clean) {
+          in keep { err.* = strings.format("refusing archive entry '{}': outside the tree", p) }
+        } else {
+          full := mod_join(dir, clean)
+          k := e.kind
+          if k == '5' {
+            fs.make_directory_all(full) catch {
+              in keep { err.* = strings.format("cannot create '{}'", full) }
+            }
+          } else if k == '0' || k == 0 || k == '7' {
+            files += 1
+            total += e.data.len
+            if files > ModuleMaxFiles || total > ModuleMaxBytes {
+              in keep { err.* = strings.format("the archive is over the limit ({} files, {} MiB)", ModuleMaxFiles, ModuleMaxBytes / (1024 * 1024)) }
+            } else {
+              parent := dir_of(full)
+              fs.make_directory_all(parent) catch {}
+              if fs.exists(full) {
+                in keep { err.* = strings.format("refusing archive entry '{}': it is in the archive twice", p) }
+              } else {
+                fs.write_all(full, e.data) catch {
+                  in keep { err.* = strings.format("cannot write '{}'", full) }
+                }
+              }
+            }
+          } else if k != 'g' && k != 'x' {
+            in keep { err.* = strings.format("refusing archive entry '{}': links and special files are not allowed in a module", p) }
+          }
+        }
+      }
     }
-    full := mod_join(dir, clean)
-    k := e.kind
-    if k == '5' {
-      fs.make_directory_all(full) catch {
-        err.* = strings.format("cannot create '{}'", full)
-        return
-      }
-    } else if k == '0' || k == 0 || k == '7' {
-      files += 1
-      total += e.data.len
-      if files > ModuleMaxFiles || total > ModuleMaxBytes {
-        err.* = strings.format("the archive is over the limit ({} files, {} MiB)", ModuleMaxFiles, ModuleMaxBytes / (1024 * 1024))
-        return
-      }
-      parent := dir_of(full)
-      fs.make_directory_all(parent) catch {}
-      if fs.exists(full) {
-        err.* = strings.format("refusing archive entry '{}': it is in the archive twice", p)
-        return
-      }
-      fs.write_all(full, e.data) catch {
-        err.* = strings.format("cannot write '{}'", full)
-        return
-      }
-    } else if k == 'g' || k == 'x' {
-      continue
-    } else {
-      err.* = strings.format("refusing archive entry '{}': links and special files are not allowed in a module", p)
-      return
-    }
+    if err.len > 0 { return }
   }
 }
 
@@ -656,10 +659,7 @@ fn fetch_git(c: *FetchCtx, src: *const ModSource, old: *const ModLockEntry, out:
       src.ref,
     ]
     for cand in cands {
-      ra: [5]str = ["-C", repo, "rev-parse", "-q", "--verify"]
-      ra2: [..]str
-      for a in ra { #push(&ra2, a) }
-      #push(&ra2, strings.format("{}^{{commit}}", cand))
+      ra2: [6]str = ["-C", repo, "rev-parse", "-q", "--verify", strings.format("{}^{{commit}}", cand)]
       rr := run_git(c, ra2[..])
       if rr.ok {
         want = trim_ascii(#cast(str, rr.output))
@@ -869,6 +869,7 @@ fn walk_modules(c: *FetchCtx, file: str, depth: usize) in region {
 // proxies, url rewrites); reading the tree out of dam's own repository needs none.
 fn archive_environment(env: []str) []str in region {
   out: [..]str
+  #reserve(&out, env.len + 3)
   for e in env {
     if strings.starts_with(e, "GIT_CONFIG") || strings.starts_with(e, "GIT_ATTR_") { continue }
     #push(&out, e)
@@ -916,10 +917,11 @@ pub fn modules_get(stack_path: str, update: bool) ModulesGetResult in region {
   cache_root := mod_join(root, ModuleCacheDir)
   listed := fs.list(cache_root) catch []
   for d in listed {
-    name := #clone(d.name)
-    if name == "." || name == ".." || used_has(&c, name) { continue }
-    if name.len == 16 && is_hex(name) {
-      fs.remove_tree_in(mod_join(cache_root, name)) catch {}
+    region scratch {
+      name := #clone(d.name)
+      if name != "." && name != ".." && !used_has(&c, name) && name.len == 16 && is_hex(name) {
+        fs.remove_tree_in(mod_join(cache_root, name)) catch {}
+      }
     }
   }
   return .{ ok: true, lock_path: lock_path, lines: c.lines[..] }

@@ -210,7 +210,7 @@ fn known_output_attr_ok(kind: str, attr: str) bool {
 // Builds the resource dependency DAG from both implicit `${ref.<res>.<attr>}` refs
 // and explicit `depends_on` lists, checks for unknown refs & cycles, and computes
 // deterministic topological apply & reverse destroy orders.
-pub fn build_graph(stack: *const StackSpec) ResourceGraph in region {
+pub fn build_graph(stack: *const StackSpec) ResourceGraph in region keep {
   n := stack.resources.len
   if n == 0 { return .{ ok: true } }
 
@@ -246,226 +246,256 @@ pub fn build_graph(stack: *const StackSpec) ResourceGraph in region {
 
   for i in 0..n {
     r := &stack.resources[i]
+    err_msg: str = ""
 
-    // Explicit depends_on (supports wildcard `<base>[*]`)
-    for dep in r.depends_on {
-      if strings.ends_with(dep, "[*]") && dep.len > 3 {
-        base_name := dep[..dep.len - 3]
-        found_any := false
-        head_u := base_head[base_name] catch n
-        if head_u < n {
-          cur: isize = #cast(isize, head_u)
-          for cur >= 0 {
-            u := #cast(usize, cur)
-            found_any = true
-            if u == i {
-              return .{ ok: false, error: strings.format("resource '{}' cannot depend on itself", r.address) }
-            }
-            ek := edge_key(u, i)
-            if !(ek in seen_edges) {
-              seen_edges[ek] = true
-              indegree[i] += 1
-              #push(&edge_u, u)
-              #push(&edge_v, i)
-              #push(&edges, .{ from: stack.resources[u].address, to: r.address })
-            }
-            cur = base_next[u]
-          }
-        }
-        if !found_any {
-          ub := unexpanded_base(stack.resources, &addr_idx, base_name)
-          if ub >= 0 && #cast(usize, ub) != i {
-            found_any = true
-            u := #cast(usize, ub)
-            ek := edge_key(u, i)
-            if !(ek in seen_edges) {
-              seen_edges[ek] = true
-              indegree[i] += 1
-              #push(&edge_u, u)
-              #push(&edge_v, i)
-              #push(&edges, .{ from: stack.resources[u].address, to: r.address })
+    region scratch {
+      // Explicit depends_on (supports wildcard `<base>[*]`)
+      for dep in r.depends_on {
+        if err_msg.len > 0 { break }
+        if strings.ends_with(dep, "[*]") && dep.len > 3 {
+          base_name := dep[..dep.len - 3]
+          found_any := false
+          head_u := base_head[base_name] catch n
+          if head_u < n {
+            cur: isize = #cast(isize, head_u)
+            for cur >= 0 {
+              u := #cast(usize, cur)
+              found_any = true
+              if u == i {
+                in keep { err_msg = strings.format("resource '{}' cannot depend on itself", r.address) }
+                break
+              }
+              ek := edge_key(u, i)
+              if !(ek in seen_edges) {
+                in keep {
+                  seen_edges[ek] = true
+                  indegree[i] += 1
+                  #push(&edge_u, u)
+                  #push(&edge_v, i)
+                  #push(&edges, .{ from: stack.resources[u].address, to: r.address })
+                }
+              }
+              cur = base_next[u]
             }
           }
+          if err_msg.len > 0 { break }
+          if !found_any {
+            ub := unexpanded_base(stack.resources, &addr_idx, base_name)
+            if ub >= 0 && #cast(usize, ub) != i {
+              found_any = true
+              u := #cast(usize, ub)
+              ek := edge_key(u, i)
+              if !(ek in seen_edges) {
+                in keep {
+                  seen_edges[ek] = true
+                  indegree[i] += 1
+                  #push(&edge_u, u)
+                  #push(&edge_v, i)
+                  #push(&edges, .{ from: stack.resources[u].address, to: r.address })
+                }
+              }
+            }
+          }
+          if !found_any {
+            in keep { err_msg = strings.format("resource '{}' depends_on unknown wildcard '{}'", r.address, dep) }
+            break
+          }
+          continue
         }
-        if !found_any {
-          return .{
-            ok: false,
-            error: strings.format("resource '{}' depends_on unknown wildcard '{}'", r.address, dep),
+        region dep_scratch {
+          dep_targets := ref_targets(stack.resources, &addr_idx, &base_head, base_next, dep)
+          if dep_targets.len == 0 {
+            in keep { err_msg = strings.format("resource '{}' depends_on unknown resource '{}'", r.address, dep) }
+          } else {
+            for u in dep_targets {
+              if u == i {
+                in keep { err_msg = strings.format("resource '{}' cannot depend on itself", r.address) }
+                break
+              }
+              ek := edge_key(u, i)
+              if !(ek in seen_edges) {
+                in keep {
+                  seen_edges[ek] = true
+                  indegree[i] += 1
+                  #push(&edge_u, u)
+                  #push(&edge_v, i)
+                  #push(&edges, .{ from: stack.resources[u].address, to: r.address })
+                }
+              }
+            }
           }
         }
-        continue
+        if err_msg.len > 0 { break }
       }
-      dep_targets := ref_targets(stack.resources, &addr_idx, &base_head, base_next, dep)
-      if dep_targets.len == 0 {
-        return .{
-          ok: false,
-          error: strings.format("resource '{}' depends_on unknown resource '{}'", r.address, dep),
-        }
-      }
-      for u in dep_targets {
-        if u == i {
-          return .{
-            ok: false,
-            error: strings.format("resource '{}' cannot depend on itself", r.address),
-          }
-        }
-        ek := edge_key(u, i)
-        if !(ek in seen_edges) {
-          seen_edges[ek] = true
-          indegree[i] += 1
-          #push(&edge_u, u)
-          #push(&edge_v, i)
-          #push(&edges, .{ from: stack.resources[u].address, to: r.address })
-        }
-      }
-    }
 
-    // A malformed `??` chain fails here, before any of its references count.
-    serr := defaults_syntax_error(r.props)
-    for kv in r.triggers {
-      if serr.len == 0 { serr = defaults_syntax_error_text(kv.value) }
-    }
-    if serr.len > 0 {
-      return .{ ok: false, error: strings.format("resource '{}': {}", r.address, serr) }
-    }
+      if err_msg.len == 0 {
+        // A malformed `??` chain fails here, before any of its references count.
+        serr := defaults_syntax_error(r.props)
+        for kv in r.triggers {
+          if serr.len == 0 { serr = defaults_syntax_error_text(kv.value) }
+        }
+        if serr.len > 0 {
+          in keep { err_msg = strings.format("resource '{}': {}", r.address, serr) }
+        }
+      }
 
-    // Implicit ${ref.<res>.<attr>} edges (supports wildcard `${ref.<base>[*].<attr>}`)
-    refs := extract_resource_refs(r.props)
-    for dep in refs {
-      if strings.ends_with(dep, "[*]") && dep.len > 3 {
-        base_name := dep[..dep.len - 3]
-        found_any := false
-        head_u := base_head[base_name] catch n
-        if head_u < n {
-          cur: isize = #cast(isize, head_u)
-          for cur >= 0 {
-            u := #cast(usize, cur)
-            found_any = true
-            if u == i {
-              return .{ ok: false, error: strings.format("resource '{}' cannot reference itself", r.address) }
+      if err_msg.len == 0 {
+        // Implicit ${ref.<res>.<attr>} edges (supports wildcard `${ref.<base>[*].<attr>}`)
+        refs := extract_resource_refs(r.props)
+        for dep in refs {
+          if err_msg.len > 0 { break }
+          if strings.ends_with(dep, "[*]") && dep.len > 3 {
+            base_name := dep[..dep.len - 3]
+            found_any := false
+            head_u := base_head[base_name] catch n
+            if head_u < n {
+              cur: isize = #cast(isize, head_u)
+              for cur >= 0 {
+                u := #cast(usize, cur)
+                found_any = true
+                if u == i {
+                  in keep { err_msg = strings.format("resource '{}' cannot reference itself", r.address) }
+                  break
+                }
+                ek := edge_key(u, i)
+                if !(ek in seen_edges) {
+                  in keep {
+                    seen_edges[ek] = true
+                    indegree[i] += 1
+                    #push(&edge_u, u)
+                    #push(&edge_v, i)
+                    #push(&edges, .{ from: stack.resources[u].address, to: r.address })
+                  }
+                }
+                cur = base_next[u]
+              }
             }
-            ek := edge_key(u, i)
-            if !(ek in seen_edges) {
-              seen_edges[ek] = true
-              indegree[i] += 1
-              #push(&edge_u, u)
-              #push(&edge_v, i)
-              #push(&edges, .{ from: stack.resources[u].address, to: r.address })
+            if err_msg.len > 0 { break }
+            if !found_any {
+              ub := unexpanded_base(stack.resources, &addr_idx, base_name)
+              if ub >= 0 && #cast(usize, ub) != i {
+                found_any = true
+                u := #cast(usize, ub)
+                ek := edge_key(u, i)
+                if !(ek in seen_edges) {
+                  in keep {
+                    seen_edges[ek] = true
+                    indegree[i] += 1
+                    #push(&edge_u, u)
+                    #push(&edge_v, i)
+                    #push(&edges, .{ from: stack.resources[u].address, to: r.address })
+                  }
+                }
+              }
             }
-            cur = base_next[u]
+            if !found_any {
+              in keep { err_msg = strings.format("resource '{}' references unknown wildcard '{}'", r.address, dep) }
+              break
+            }
+            continue
           }
-        }
-        if !found_any {
-          ub := unexpanded_base(stack.resources, &addr_idx, base_name)
-          if ub >= 0 && #cast(usize, ub) != i {
-            found_any = true
-            u := #cast(usize, ub)
-            ek := edge_key(u, i)
-            if !(ek in seen_edges) {
-              seen_edges[ek] = true
-              indegree[i] += 1
-              #push(&edge_u, u)
-              #push(&edge_v, i)
-              #push(&edges, .{ from: stack.resources[u].address, to: r.address })
+          region ref_scratch {
+            ref_us := ref_targets(stack.resources, &addr_idx, &base_head, base_next, dep)
+            if ref_us.len == 0 {
+              in keep { err_msg = unknown_ref_error(stack, strings.format("resource '{}'", r.address), dep) }
+            } else {
+              for u in ref_us {
+                if u == i {
+                  in keep { err_msg = strings.format("resource '{}' cannot reference itself", r.address) }
+                  break
+                }
+                ek := edge_key(u, i)
+                if !(ek in seen_edges) {
+                  in keep {
+                    seen_edges[ek] = true
+                    indegree[i] += 1
+                    #push(&edge_u, u)
+                    #push(&edge_v, i)
+                    #push(&edges, .{ from: stack.resources[u].address, to: r.address })
+                  }
+                }
+              }
             }
           }
+          if err_msg.len > 0 { break }
         }
-        if !found_any {
-          return .{
-            ok: false,
-            error: strings.format("resource '{}' references unknown wildcard '{}'", r.address, dep),
-          }
-        }
-        continue
       }
-      ref_us := ref_targets(stack.resources, &addr_idx, &base_head, base_next, dep)
-      if ref_us.len == 0 {
-        return .{
-          ok: false,
-          error: unknown_ref_error(stack, strings.format("resource '{}'", r.address), dep),
+
+      if err_msg.len == 0 {
+        // A data source switched off by its `when` is not read: like a switched-off
+        // resource, only an output (absent) may name it, not a resource.
+        off_ds := switched_off_data_ref(stack, r)
+        if off_ds.len > 0 {
+          in keep { err_msg = switched_off_ref_error(strings.format("resource '{}'", r.address), off_ds) }
         }
       }
-      for u in ref_us {
-        if u == i {
-          return .{
-            ok: false,
-            error: strings.format("resource '{}' cannot reference itself", r.address),
+
+      if err_msg.len == 0 {
+        // Static validation of `${ref.<res>.<attr>}` attribute names for known built-in/provider resource kinds
+        attr_refs := extract_resource_attr_refs(r.props)
+        for ar in attr_refs {
+          tidx := index_of_address_map(&addr_idx, ar.resource)
+          if tidx >= 0 {
+            target_res := &stack.resources[#cast(usize, tidx)]
+            if !known_output_attr_ok(target_res.kind, ar.attr) {
+              in keep {
+                err_msg = strings.format("resource '{}' references unknown attribute '{}' on '{}' (kind {})", r.address, ar.attr, ar.resource, target_res.kind)
+              }
+              break
+            }
           }
-        }
-        ek := edge_key(u, i)
-        if !(ek in seen_edges) {
-          seen_edges[ek] = true
-          indegree[i] += 1
-          #push(&edge_u, u)
-          #push(&edge_v, i)
-          #push(&edges, .{ from: stack.resources[u].address, to: r.address })
         }
       }
     }
-    // A data source switched off by its `when` is not read: like a switched-off
-    // resource, only an output (absent) may name it, not a resource.
-    off_ds := switched_off_data_ref(stack, r)
-    if off_ds.len > 0 {
-      return .{ ok: false, error: switched_off_ref_error(strings.format("resource '{}'", r.address), off_ds) }
-    }
-    // Static validation of `${ref.<res>.<attr>}` attribute names for known built-in/provider resource kinds
-    attr_refs := extract_resource_attr_refs(r.props)
-    for ar in attr_refs {
-      tidx := index_of_address_map(&addr_idx, ar.resource)
-      if tidx >= 0 {
-        target_res := &stack.resources[#cast(usize, tidx)]
-        if !known_output_attr_ok(target_res.kind, ar.attr) {
-          return .{
-            ok: false,
-            error: strings.format("resource '{}' references unknown attribute '{}' on '{}' (kind {})", r.address, ar.attr, ar.resource, target_res.kind),
-          }
-        }
-      }
-    }
+    if err_msg.len > 0 { return .{ ok: false, error: err_msg } }
   }
 
   // Validate output references point to real resources and valid attributes too.
   for out in stack.outputs {
-    oserr := defaults_syntax_error(out.value)
-    if oserr.len > 0 {
-      return .{ ok: false, error: strings.format("output '{}': {}", out.name, oserr) }
-    }
-    refs := extract_resource_refs(out.value)
-    for dep in refs {
-      // An output naming a switched-off resource is absent, not an error.
-      if ref_switched_off(stack, dep) { continue }
-      if strings.ends_with(dep, "[*]") && dep.len > 3 {
-        base_name := dep[..dep.len - 3]
-        found_any := base_name in base_head
-        if !found_any && unexpanded_base(stack.resources, &addr_idx, base_name) >= 0 { found_any = true }
-        if !found_any {
-          return .{
-            ok: false,
-            error: strings.format("output '{}' references unknown wildcard '{}'", out.name, dep),
+    err_msg: str = ""
+    region scratch {
+      oserr := defaults_syntax_error(out.value)
+      if oserr.len > 0 {
+        in keep { err_msg = strings.format("output '{}': {}", out.name, oserr) }
+      }
+      if err_msg.len == 0 {
+        refs := extract_resource_refs(out.value)
+        for dep in refs {
+          // An output naming a switched-off resource is absent, not an error.
+          if ref_switched_off(stack, dep) { continue }
+          if strings.ends_with(dep, "[*]") && dep.len > 3 {
+            base_name := dep[..dep.len - 3]
+            found_any := base_name in base_head
+            if !found_any && unexpanded_base(stack.resources, &addr_idx, base_name) >= 0 { found_any = true }
+            if !found_any {
+              in keep { err_msg = strings.format("output '{}' references unknown wildcard '{}'", out.name, dep) }
+              break
+            }
+            continue
           }
-        }
-        continue
-      }
-      if ref_targets(stack.resources, &addr_idx, &base_head, base_next, dep).len == 0 {
-        return .{
-          ok: false,
-          error: strings.format("output '{}' references unknown resource '{}'", out.name, dep),
-        }
-      }
-    }
-    o_attr_refs := extract_resource_attr_refs(out.value)
-    for ar in o_attr_refs {
-      tidx := index_of_address_map(&addr_idx, ar.resource)
-      if tidx >= 0 {
-        target_res := &stack.resources[#cast(usize, tidx)]
-        if !known_output_attr_ok(target_res.kind, ar.attr) {
-          return .{
-            ok: false,
-            error: strings.format("output '{}' references unknown attribute '{}' on '{}' (kind {})", out.name, ar.attr, ar.resource, target_res.kind),
+          if ref_targets(stack.resources, &addr_idx, &base_head, base_next, dep).len == 0 {
+            in keep { err_msg = strings.format("output '{}' references unknown resource '{}'", out.name, dep) }
+            break
           }
         }
       }
+      if err_msg.len == 0 {
+        o_attr_refs := extract_resource_attr_refs(out.value)
+        for ar in o_attr_refs {
+          tidx := index_of_address_map(&addr_idx, ar.resource)
+          if tidx >= 0 {
+            target_res := &stack.resources[#cast(usize, tidx)]
+            if !known_output_attr_ok(target_res.kind, ar.attr) {
+              in keep {
+                err_msg = strings.format("output '{}' references unknown attribute '{}' on '{}' (kind {})", out.name, ar.attr, ar.resource, target_res.kind)
+              }
+              break
+            }
+          }
+        }
+      }
     }
+    if err_msg.len > 0 { return .{ ok: false, error: err_msg } }
   }
 
   // Build CSR outgoing adjacency lists: adj_to[head[u]..head[u+1]] are targets depending on u.
@@ -604,7 +634,7 @@ pub fn format_graph_dot(stack: *const StackSpec, graph: *const ResourceGraph) st
 // reads), the expanded stack too, so a reference to an instance that does not
 // exist (`${ref.conn[c].token}` with `for_each = [a, b]`) fails here and not
 // first at plan. The result's counts are those of the stack as written.
-pub fn build_validation_graph(stack: *const StackSpec, inputs: []const InputValue) ResourceGraph in region {
+pub fn build_validation_graph(stack: *const StackSpec, inputs: []const InputValue) ResourceGraph in region keep {
   base := build_graph(stack)
   if !base.ok { return base }
   no_live: []ResourceOutputsEntry
@@ -618,10 +648,17 @@ pub fn build_validation_graph(stack: *const StackSpec, inputs: []const InputValu
   // once the inputs resolve them (values known only later are left to plan).
   for r in expanded.resources {
     if !r.schema_deferred { continue }
-    ev := eval_value_mode(r.props, inputs, no_live, nil, true, false, SecretsUnknown)
-    if !ev.ok { continue }
-    serr := check_resolved_props(expanded, &r, ev.value)
-    if serr.len > 0 { return .{ ok: false, error: serr } }
+    err_msg: str = ""
+    region scratch {
+      ev := eval_value_mode(r.props, inputs, no_live, nil, true, false, SecretsUnknown)
+      if ev.ok {
+        serr := check_resolved_props(expanded, &r, ev.value)
+        if serr.len > 0 {
+          in keep { err_msg = #clone(serr) }
+        }
+      }
+    }
+    if err_msg.len > 0 { return .{ ok: false, error: err_msg } }
   }
   return base
 }

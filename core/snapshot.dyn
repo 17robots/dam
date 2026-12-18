@@ -149,7 +149,7 @@ fn add_taint(ctx: *RedactCtx, s: str) in region {
   for t in ctx.taint[..] {
     if t == s { return }
   }
-  #push(&ctx.taint, s)
+  #push(&ctx.taint, #clone(s))
 }
 
 fn is_tainted(ctx: *const RedactCtx, s: str) bool {
@@ -316,6 +316,7 @@ fn redact_dcf_text(ctx: *RedactCtx, text: str, extra: []const str, under: bool, 
 /// build_redacted_snapshot keeps and redacts what the stack reads).
 pub fn snapshot_data_from_reads(stack: *const StackSpec, res: *const DataEvalResult) []SnapshotData in region {
   out: [..]SnapshotData
+  #reserve(&out, res.entries.len)
   for i in 0..res.entries.len {
     e := &res.entries[i]
     name := e.address
@@ -417,6 +418,7 @@ fn stack_data_uses(stack: *const StackSpec) []DataAttrUse in region {
   uses: [..]DataAttrUse
   for r in stack.resources {
     extra: [..]str
+    #reserve(&extra, r.sensitive.len)
     for s2 in r.sensitive { #push(&extra, s2) }
     for rule in provider_replace_rules(stack, r.provider_name) {
       if rule.credential && (rule.kind == r.kind || rule.kind == "*") { #push(&extra, rule.key) }
@@ -455,7 +457,7 @@ fn data_attr_sensitive(uses: []const DataAttrUse, name: str, attr: str) bool {
 /// started, their credential props.
 /// `data` holds the data sources the pull read, with their full outputs:
 /// only the attributes the stack reads are kept, redacted.
-pub fn build_redacted_snapshot(store: *const StateStore, stack: *const StackSpec, workspace: str, source: str, data: []const SnapshotData) RedactedSnapshot in region {
+pub fn build_redacted_snapshot(store: *const StateStore, stack: *const StackSpec, workspace: str, source: str, data: []const SnapshotData) RedactedSnapshot in region keep {
   rows := list_resources(store) catch {
     return .{ ok: false, error: "cannot read the state's resources" }
   }
@@ -518,74 +520,102 @@ pub fn build_redacted_snapshot(store: *const StateStore, stack: *const StackSpec
     for sv in d.secret_values { add_taint(&ctx, sv) }
   }
   for d in data {
-    dv := parse_stored_dcf(d.outputs_dcf)
-    if dcf.kind(dv) != .Table { continue }
-    c := dv.first
-    for c != nil {
-      if data_use(uses, d.name, c.key) != nil && data_attr_sensitive(uses, d.name, c.key) { taint_all_leaves(&ctx, c) }
-      c = c.next
+    region scratch {
+      dv := parse_stored_dcf(d.outputs_dcf)
+      if dcf.kind(dv) == .Table {
+        c := dv.first
+        for c != nil {
+          if data_use(uses, d.name, c.key) != nil && data_attr_sensitive(uses, d.name, c.key) {
+            in keep { taint_all_leaves(&ctx, c) }
+          }
+          c = c.next
+        }
+      }
     }
   }
 
   out_rows: [..]ResourceState
+  #reserve(&out_rows, rows.len)
   for r in rows {
     nr := r
-    extra := row_sensitive_keys(stack, &r)
-    changed := false
-    pv := redact_dcf_text(&ctx, r.props_dcf, extra, false, &changed)
-    if changed { nr.props_dcf = dcf.format_value(pv) }
-    ov := redact_dcf_text(&ctx, r.outputs_dcf, extra, false, &changed)
-    for e in eph[..] {
-      if e.address != r.address { continue }
-      for key in e.keys {
-        if dcf.is_missing(dcf.get(ov, key)) {
-          table_add(ov, key, make_string_val(RedactedMarker))
-          changed = true
+    region scratch {
+      extra := row_sensitive_keys(stack, &r)
+      changed := false
+      pv := redact_dcf_text(&ctx, r.props_dcf, extra, false, &changed)
+      if changed {
+        pfmt := dcf.format_value(pv)
+        in keep { nr.props_dcf = #clone(pfmt) }
+      }
+      ov := redact_dcf_text(&ctx, r.outputs_dcf, extra, false, &changed)
+      for e in eph[..] {
+        if e.address != r.address { continue }
+        for key in e.keys {
+          if dcf.is_missing(dcf.get(ov, key)) {
+            table_add(ov, key, make_string_val(RedactedMarker))
+            changed = true
+          }
         }
       }
+      if changed {
+        ofmt := dcf.format_value(ov)
+        in keep { nr.outputs_dcf = #clone(ofmt) }
+      }
     }
-    if changed { nr.outputs_dcf = dcf.format_value(ov) }
     #push(&out_rows, nr)
   }
   out_outs: [..]OutputState
+  #reserve(&out_outs, outs.len)
   for o in outs {
     no := o
     if o.value_dcf.len > 0 {
-      changed := false
-      vv := redact_dcf_text(&ctx, o.value_dcf, [], o.sensitive, &changed)
-      if changed { no.value_dcf = trim_ascii(dcf.format_value(vv)) }
+      region scratch {
+        changed := false
+        vv := redact_dcf_text(&ctx, o.value_dcf, [], o.sensitive, &changed)
+        if changed {
+          vfmt := trim_ascii(dcf.format_value(vv))
+          in keep { no.value_dcf = #clone(vfmt) }
+        }
+      }
     }
     #push(&out_outs, no)
   }
 
   out_data: [..]SnapshotData
+  #reserve(&out_data, data.len)
   for d in data {
     if d.props_hash.len == 0 { continue }
-    dv := parse_stored_dcf(d.outputs_dcf)
-    kept := make_table_val()
-    if dcf.kind(dv) == .Table {
-      c := dv.first
-      for c != nil {
-        if data_use(uses, d.name, c.key) != nil {
-          if data_attr_sensitive(uses, d.name, c.key) {
-            ctx.count += 1
-            table_add(kept, c.key, make_string_val(RedactedMarker))
-          } else {
-            table_add(kept, c.key, redact_tree(&ctx, c, c.key, [], false))
+    out_dcf: str = ""
+    region scratch {
+      dv := parse_stored_dcf(d.outputs_dcf)
+      kept := make_table_val()
+      if dcf.kind(dv) == .Table {
+        c := dv.first
+        for c != nil {
+          if data_use(uses, d.name, c.key) != nil {
+            if data_attr_sensitive(uses, d.name, c.key) {
+              ctx.count += 1
+              table_add(kept, c.key, make_string_val(RedactedMarker))
+            } else {
+              table_add(kept, c.key, redact_tree(&ctx, c, c.key, [], false))
+            }
           }
+          c = c.next
         }
-        c = c.next
       }
+      kfmt := dcf.format_value(kept)
+      in keep { out_dcf = #clone(kfmt) }
     }
-    #push(&out_data, .{ name: d.name, kind: d.kind, props_hash: d.props_hash, outputs_dcf: dcf.format_value(kept) })
+    #push(&out_data, .{ name: d.name, kind: d.kind, props_hash: d.props_hash, outputs_dcf: out_dcf })
   }
 
   provs: [..]SnapshotProvider
+  #reserve(&provs, stack.providers.len)
   for p in stack.providers {
     if p.replace_rules.len > 0 { #push(&provs, .{ name: p.name, rules: p.replace_rules }) }
   }
   // Runs oldest first, as `dam history` numbers them.
   asc: [..]RunRecord
+  #reserve(&asc, runs.len)
   ri := runs.len
   for ri > 0 {
     ri -= 1
@@ -991,6 +1021,7 @@ pub fn use_snapshot_provider_rules(stack: *StackSpec, snap: *const RedactedSnaps
   // kind) gets an entry here too: without it, its credential props would
   // count in the hashes and diffs, and no recorded lookup would match.
   provs: [..]ProviderSpec
+  #reserve(&provs, stack.providers.len + snap.providers.len)
   for p in stack.providers {
     #push(&provs, p)
   }
@@ -1102,6 +1133,7 @@ pub fn snapshot_diff_view(old_text: str, new: *const dcf.Value) SnapshotDiffView
 /// Top-level keys of `keys` whose old or new value a snapshot plan can't know.
 pub fn snapshot_comparable_keys(keys: []const str, old: *const dcf.Value, new: *const dcf.Value) []str in region {
   out: [..]str
+  #reserve(&out, keys.len)
   for k in keys {
     ov := dcf.get(old, k)
     nv := dcf.get(new, k)

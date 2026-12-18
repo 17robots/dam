@@ -9,8 +9,10 @@ use dcf "../deps/dcf"
 use kit "../deps/kit"
 
 fn collect_policy_files(args: []str) []str in region {
+  flags := collect_repeated_flag(args, "--policy")
   list: [..]str
-  for p in collect_repeated_flag(args, "--policy") {
+  #reserve(&list, flags.len + 1)
+  for p in flags {
     #push(&list, p)
   }
   env_p := kit.trim_ascii(kit.env_or("DAM_POLICY_FILE", ""))
@@ -952,7 +954,7 @@ fn cmd_destroy(args: []str) i32 in region {
 
 // dam cost <stack.dcf>... --prices prices.dcf [--plan saved.json] [--ceiling N|cloud=N]... [--approved approved.dcf [--phase NAME]] [--max-ceiling N] [--json]
 // Exit 0 when the gate passes (or no ceiling was given), 1 when it fails, 2 on usage errors.
-fn cmd_cost(args: []str) i32 in region {
+fn cmd_cost(args: []str) i32 in region keep {
   usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf> [--phase NAME]] [--max-ceiling N] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]"
   paths := all_positionals(args)
   prices_path := find_flag(args, "--prices", "")
@@ -1008,6 +1010,7 @@ fn cmd_cost(args: []str) i32 in region {
   // input (one no stack declares is an error); `--var STACK:key=value` to the
   // stack named STACK only.
   stacks: [..]core.StackSpec
+  #reserve(&stacks, paths.len)
   for path in paths {
     loaded := load_stack_cli(path, args)
     if !loaded.ok {
@@ -1046,56 +1049,91 @@ fn cmd_cost(args: []str) i32 in region {
 
   lines: [..]core.CostLine
   stack_names: [..]str
+  #reserve(&stack_names, stacks.len)
   for si in 0..stacks.len {
     loaded := core.StackLoadResult{ ok: true, stack: stacks[si] }
     #push(&stack_names, loaded.stack.name)
-    stack_vars: [..]core.KvPair
-    for cv in base_vars {
-      scoped := false
-      for c in cv.key {
-        if c == ':' { scoped = true }
+    cost_err: str = ""
+    region scratch {
+      stack_vars: [..]core.KvPair
+      for cv in base_vars {
+        scoped := false
+        for c in cv.key {
+          if c == ':' { scoped = true }
+        }
+        declared := false
+        for d in loaded.stack.inputs {
+          if d.name == cv.key { declared = true }
+        }
+        if scoped || declared || paths.len == 1 { #push(&stack_vars, cv) }
       }
-      declared := false
-      for d in loaded.stack.inputs {
-        if d.name == cv.key { declared = true }
+      cli_vars: []core.KvPair = stack_vars[..]
+      vars_file := base_vars_file
+      has_plan := false
+      changes: []core.PolicyChange
+      if plan_path.len > 0 {
+        pf := core.SavedPlanFile{}
+        perr := load_plan_for_check(plan_path, &loaded.stack, args, &pf)
+        if perr.len > 0 {
+          in keep { cost_err = #clone(perr) }
+        } else {
+          if cli_vars.len == 0 && vars_file == nil {
+            cli_vars = pf.vars
+            vars_file = pf.vars_file
+          }
+          has_plan = true
+          changes = core.saved_plan_policy_changes(&pf)
+        }
       }
-      if scoped || declared || paths.len == 1 { #push(&stack_vars, cv) }
+      if cost_err.len == 0 {
+        db_path := resolve_state_path(args, loaded.stack.state_path)
+        rows: []core.ResourceState
+        if fs.exists(db_path) {
+          st_ok := true
+          store := core.open_sqlite_store(db_path) catch {
+            st_ok = false
+            break core.StateStore{}
+          }
+          if !st_ok {
+            in keep { cost_err = strings.format("cannot open state store '{}'", db_path) }
+          } else {
+            empty_rows: []core.ResourceState
+            rows = core.list_resources(&store) catch empty_rows
+            core.close_store(&store)
+          }
+        }
+        if cost_err.len == 0 {
+          if loaded.stack.state_driver == "s3" {
+            core.errln("note: stack '{}' keeps its state in S3; dam cost reads the local copy at {}", loaded.stack.name, db_path)
+          }
+          stack_lines: [..]core.CostLine
+          err := core.cost_stack_lines(&loaded.stack, cli_vars, vars_file, rows, has_plan, changes, &book, &stack_lines)
+          if err != "" {
+            in keep { cost_err = #clone(err) }
+          } else {
+            in keep {
+              for ln in stack_lines[..] {
+                #push(&lines, .{
+                  stack: #clone(ln.stack),
+                  address: #clone(ln.address),
+                  kind: #clone(ln.kind),
+                  cloud: #clone(ln.cloud),
+                  has_current: ln.has_current,
+                  current: ln.current,
+                  has_planned: ln.has_planned,
+                  planned: ln.planned,
+                  basis: #clone(ln.basis),
+                  status: #clone(ln.status),
+                  error: #clone(ln.error),
+                })
+              }
+            }
+          }
+        }
+      }
     }
-    cli_vars: []core.KvPair = stack_vars[..]
-    vars_file := base_vars_file
-    has_plan := false
-    changes: []core.PolicyChange
-    if plan_path.len > 0 {
-      pf := core.SavedPlanFile{}
-      perr := load_plan_for_check(plan_path, &loaded.stack, args, &pf)
-      if perr.len > 0 {
-        core.errln("error: {}", perr)
-        return 1
-      }
-      if cli_vars.len == 0 && vars_file == nil {
-        cli_vars = pf.vars
-        vars_file = pf.vars_file
-      }
-      has_plan = true
-      changes = core.saved_plan_policy_changes(&pf)
-    }
-    db_path := resolve_state_path(args, loaded.stack.state_path)
-    rows: []core.ResourceState
-    if fs.exists(db_path) {
-      store := core.open_sqlite_store(db_path) catch {
-        core.errln("error: cannot open state store '{}'", db_path)
-        return 1
-      }
-      empty_rows: []core.ResourceState
-      rows = core.list_resources(&store) catch empty_rows
-      core.close_store(&store)
-    }
-    if loaded.stack.state_driver == "s3" {
-      core.errln("note: stack '{}' keeps its state in S3; dam cost reads the local copy at {}", loaded.stack.name, db_path)
-    }
-    err := core.cost_stack_lines(&loaded.stack, cli_vars, vars_file, rows, has_plan, changes, &book, &lines)
-    if err != "" {
-      core.errln("error: {}", err)
+    if cost_err.len > 0 {
+      core.errln("error: {}", cost_err)
       return 1
     }
   }

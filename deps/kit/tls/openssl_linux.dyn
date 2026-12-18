@@ -1,0 +1,1131 @@
+#target(kernel: linux)
+#link("c")
+// Lazy-loaded OpenSSL 3/4 adapter for Linux via libc dlopen/dlsym.
+//
+// Importing this module adds ZERO `#link("ssl")` / `#link("crypto")` entries so binaries
+// do not eagerly link libssl or libcrypto at startup. OpenSSL is loaded once on first use
+// (thread-safely) from libssl.so.3 / libcrypto.so.3 (falling back to .so.4, then .so).
+
+use io "core/io"
+use "core/sync/atomic"
+use c "heap/c"
+use evented "std/net/http/evented"
+use "std/sync"
+
+extern fn native_dlopen "dlopen"(path: *const u8, flags: i32) rawptr
+extern fn native_dlsym "dlsym"(handle: rawptr, name: *const u8) rawptr
+extern fn native_dlclose "dlclose"(handle: rawptr) i32
+
+pub type Context = rawptr
+pub type Connection = rawptr
+pub type Certificate = rawptr
+
+/// What a nonblocking connection waits for before the call can proceed.
+/// Blocking connections never report a want.
+pub enum Want { Nothing, Read, Write }
+
+/// A read or write result: bytes moved, or what the connection waits for.
+pub struct Attempt { count: usize, want: Want }
+
+// Common OpenSSL constants used by callers.
+pub const SslCtrlSetMinProtoVersion: i32 = 123
+pub const Tls12Version: i64 = 0x0303
+pub const SslCtrlSetTlsextServernameCb: i32 = 53
+pub const SslCtrlSetTlsextServernameArg: i32 = 54
+pub const SslCtrlSetTlsextHostname: i32 = 55
+pub const TlsextNametypeHostName: i32 = 0
+pub const SslTlsextErrOk: i32 = 0
+pub const SslVerifyNone: i32 = 0
+pub const SslVerifyPeer: i32 = 1
+pub const SslVerifyFailIfNoPeerCert: i32 = 2
+pub const SslFiletypePem: i32 = 1
+pub const SslErrorWantRead: i32 = 2
+pub const SslErrorWantWrite: i32 = 3
+pub const SslErrorZeroReturn: i32 = 6
+
+const RtldLazyLocal: i32 = 1
+const LoadUnloaded: u32 = 0
+const LoadOk: u32 = 1
+const LoadFailed: u32 = 2
+const HostnameNameType: i64 = 0
+const AlpnErrOk: i32 = 0
+const AlpnErrNoack: i32 = 3
+
+// QUIC constants (OpenSSL 3.5+).
+const ModePartialWrite: i64 = 1
+const ControlMode: i32 = 33
+const AcceptNoBlock: u64 = 1
+const StreamUni: u64 = 1
+const StreamNoBlock: u64 = 2
+const WriteConclude: u64 = 1
+const StreamStateFinished: i32 = 3
+const StreamStateResetRemote: i32 = 5
+const ValueClassGeneric: u32 = 0
+const ValueWriteBufferAvailable: u32 = 9
+const ShutdownNoBlock: u64 = 4
+
+struct OpenSslApi {
+  // libssl
+  tls_client_method: fn() rawptr,
+  tls_server_method: fn() rawptr,
+  ssl_ctx_new: fn(method: rawptr) rawptr,
+  ssl_ctx_free: fn(ctx: rawptr),
+  ssl_ctx_ctrl: fn(ctx: rawptr, cmd: i32, larg: i64, parg: rawptr) i64,
+  ssl_ctx_callback_ctrl: fn(ctx: rawptr, cmd: i32, cb: rawptr) i64,
+  ssl_ctx_set_default_verify_paths: fn(ctx: rawptr) i32,
+  ssl_ctx_load_verify_locations: fn(ctx: rawptr, ca_file: *const u8, ca_path: *const u8) i32,
+  ssl_ctx_set_verify: fn(ctx: rawptr, mode: i32, cb: rawptr),
+  ssl_ctx_use_certificate_chain_file: fn(ctx: rawptr, file: *const u8) i32,
+  ssl_ctx_use_private_key_file: fn(ctx: rawptr, file: *const u8, typ: i32) i32,
+  ssl_ctx_check_private_key: fn(ctx: rawptr) i32,
+  ssl_ctx_get0_certificate: fn(ctx: rawptr) rawptr,
+  ssl_ctx_set_alpn_select_cb: fn(ctx: rawptr, cb: fn(rawptr, *rawptr, *u8, *const u8, u32, rawptr) i32, arg: rawptr),
+  ssl_new: fn(ctx: rawptr) rawptr,
+  ssl_free: fn(ssl: rawptr),
+  ssl_set_fd: fn(ssl: rawptr, fd: i32) i32,
+  ssl_set_bio: fn(ssl: rawptr, rbio: rawptr, wbio: rawptr),
+  ssl_ctrl: fn(ssl: rawptr, cmd: i32, larg: i64, parg: rawptr) i64,
+  ssl_get0_param: fn(ssl: rawptr) rawptr,
+  ssl_get_servername: fn(ssl: rawptr, typ: i32) *const u8,
+  ssl_set_ssl_ctx: fn(ssl: rawptr, ctx: rawptr) rawptr,
+  ssl_connect: fn(ssl: rawptr) i32,
+  ssl_accept: fn(ssl: rawptr) i32,
+  ssl_read: fn(ssl: rawptr, buf: rawptr, num: i32) i32,
+  ssl_read_ex: fn(ssl: rawptr, buf: rawptr, num: usize, readbytes: *usize) i32,
+  ssl_write: fn(ssl: rawptr, buf: rawptr, num: i32) i32,
+  ssl_write_ex: fn(ssl: rawptr, buf: rawptr, num: usize, written: *usize) i32,
+  ssl_shutdown: fn(ssl: rawptr) i32,
+  ssl_pending: fn(ssl: rawptr) i32,
+  ssl_has_pending: fn(ssl: rawptr) i32,
+  ssl_get_error: fn(ssl: rawptr, ret: i32) i32,
+  ssl_get_verify_result: fn(ssl: rawptr) i64,
+  ssl_get1_peer_certificate: fn(ssl: rawptr) rawptr,
+  ssl_set_alpn_protos: fn(ssl: rawptr, protos: *const u8, protos_len: u32) i32,
+  ssl_get0_alpn_selected: fn(ssl: rawptr, data: *rawptr, length: *u32),
+
+  // libcrypto
+  x509_free: fn(x: rawptr),
+  x509_get_subject_name: fn(x: rawptr) rawptr,
+  x509_name_oneline: fn(name: rawptr, buf: *u8, size: i32) *u8,
+  x509_get_x509_pubkey: fn(x: rawptr) rawptr,
+  i2d_x509_pubkey: fn(pk: rawptr, out: *rawptr) i32,
+  x509_verify_param_set1_host: fn(param: rawptr, name: *const u8, namelen: usize) i32,
+  x509_verify_param_set1_ip_asc: fn(param: rawptr, ipasc: *const u8) i32,
+  x509_verify_cert_error_string: fn(code: i64) *const u8,
+  err_get_error: fn() u64,
+  err_clear_error: fn(),
+  err_error_string_n: fn(code: u64, buf: *u8, length: usize),
+  crypto_free: fn(ptr: rawptr, file: *const u8, line: i32),
+  bio_new_dgram: fn(fd: i32, close_flag: i32) rawptr,
+  bio_addr_new: fn() rawptr,
+  bio_addr_free: fn(addr: rawptr),
+  bio_addr_family: fn(addr: rawptr) i32,
+  bio_addr_rawaddress: fn(addr: rawptr, dest: rawptr, length: *usize) i32,
+  bio_addr_rawport: fn(addr: rawptr) u16,
+}
+
+struct TimeValue { seconds: i64, microseconds: i64 }
+struct StreamResetArguments { code: u64 }
+struct ShutdownArguments { code: u64, reason: *const u8 }
+struct CloseInfo { error_code: u64, frame_type: u64, reason: rawptr, reason_length: usize, flags: u32 }
+
+struct QuicApi {
+  quic_server_method: fn() rawptr,
+  ssl_new_listener: fn(context: rawptr, flags: u64) rawptr,
+  ssl_set_blocking_mode: fn(ssl: rawptr, blocking: i32) i32,
+  ssl_handle_events: fn(ssl: rawptr) i32,
+  ssl_get_event_timeout: fn(ssl: rawptr, value: *TimeValue, infinite: *i32) i32,
+  ssl_accept_connection: fn(ssl: rawptr, flags: u64) rawptr,
+  ssl_accept_stream: fn(ssl: rawptr, flags: u64) rawptr,
+  ssl_new_stream: fn(ssl: rawptr, flags: u64) rawptr,
+  ssl_get_stream_id: fn(ssl: rawptr) u64,
+  ssl_set_default_stream_mode: fn(ssl: rawptr, mode: u32) i32,
+  ssl_set_incoming_stream_policy: fn(ssl: rawptr, policy: i32, code: u64) i32,
+  ssl_write_ex2: fn(ssl: rawptr, source: rawptr, length: usize, flags: u64, written: *usize) i32,
+  ssl_get_stream_read_state: fn(ssl: rawptr) i32,
+  ssl_stream_reset: fn(ssl: rawptr, arguments: *StreamResetArguments, size: usize) i32,
+  ssl_shutdown_ex: fn(ssl: rawptr, flags: u64, arguments: *ShutdownArguments, size: usize) i32,
+  ssl_get_value_uint: fn(ssl: rawptr, class: u32, id: u32, value: *u64) i32,
+  ssl_get_conn_close_info: fn(ssl: rawptr, info: *CloseInfo, size: usize) i32,
+  ssl_get_peer_addr: fn(ssl: rawptr, address: rawptr) i32,
+}
+
+g_load_lock: sync.Mutex = .{}
+g_load_state: atomic.AtomicU32 = .{}
+g_ssl_handle: rawptr = nil
+g_crypto_handle: rawptr = nil
+g_api: OpenSslApi = .{}
+
+g_quic_state: atomic.AtomicU32 = .{}
+g_quic_api: QuicApi = .{}
+
+fn sym(handle: rawptr, name: []const u8, complete: *bool) rawptr {
+  found := native_dlsym(handle, &name[0])
+  if found == nil { complete.* = false }
+  return found
+}
+
+fn try_load_pair(crypto_name: []const u8, ssl_name: []const u8) bool {
+  crypto_h := native_dlopen(&crypto_name[0], RtldLazyLocal)
+  if crypto_h == nil { return false }
+  ssl_h := native_dlopen(&ssl_name[0], RtldLazyLocal)
+  if ssl_h == nil {
+    _ = native_dlclose(crypto_h)
+    return false
+  }
+
+  complete := true
+  t: OpenSslApi = .{}
+  t.tls_client_method = #cast(fn() rawptr, sym(ssl_h, "TLS_client_method\x00", &complete))
+  t.tls_server_method = #cast(fn() rawptr, sym(ssl_h, "TLS_server_method\x00", &complete))
+  t.ssl_ctx_new = #cast(fn(rawptr) rawptr, sym(ssl_h, "SSL_CTX_new\x00", &complete))
+  t.ssl_ctx_free = #cast(fn(rawptr), sym(ssl_h, "SSL_CTX_free\x00", &complete))
+  t.ssl_ctx_ctrl = #cast(fn(rawptr, i32, i64, rawptr) i64, sym(ssl_h, "SSL_CTX_ctrl\x00", &complete))
+  t.ssl_ctx_callback_ctrl = #cast(fn(rawptr, i32, rawptr) i64, sym(ssl_h, "SSL_CTX_callback_ctrl\x00", &complete))
+  t.ssl_ctx_set_default_verify_paths = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_CTX_set_default_verify_paths\x00", &complete))
+  t.ssl_ctx_load_verify_locations = #cast(fn(rawptr, *const u8, *const u8) i32, sym(ssl_h, "SSL_CTX_load_verify_locations\x00", &complete))
+  t.ssl_ctx_set_verify = #cast(fn(rawptr, i32, rawptr), sym(ssl_h, "SSL_CTX_set_verify\x00", &complete))
+  t.ssl_ctx_use_certificate_chain_file = #cast(fn(rawptr, *const u8) i32, sym(ssl_h, "SSL_CTX_use_certificate_chain_file\x00", &complete))
+  t.ssl_ctx_use_private_key_file = #cast(fn(rawptr, *const u8, i32) i32, sym(ssl_h, "SSL_CTX_use_PrivateKey_file\x00", &complete))
+  t.ssl_ctx_check_private_key = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_CTX_check_private_key\x00", &complete))
+  t.ssl_ctx_get0_certificate = #cast(fn(rawptr) rawptr, sym(ssl_h, "SSL_CTX_get0_certificate\x00", &complete))
+  t.ssl_ctx_set_alpn_select_cb = #cast(fn(rawptr, fn(rawptr, *rawptr, *u8, *const u8, u32, rawptr) i32, rawptr), sym(ssl_h, "SSL_CTX_set_alpn_select_cb\x00", &complete))
+  t.ssl_new = #cast(fn(rawptr) rawptr, sym(ssl_h, "SSL_new\x00", &complete))
+  t.ssl_free = #cast(fn(rawptr), sym(ssl_h, "SSL_free\x00", &complete))
+  t.ssl_set_fd = #cast(fn(rawptr, i32) i32, sym(ssl_h, "SSL_set_fd\x00", &complete))
+  t.ssl_set_bio = #cast(fn(rawptr, rawptr, rawptr), sym(ssl_h, "SSL_set_bio\x00", &complete))
+  t.ssl_ctrl = #cast(fn(rawptr, i32, i64, rawptr) i64, sym(ssl_h, "SSL_ctrl\x00", &complete))
+  t.ssl_get0_param = #cast(fn(rawptr) rawptr, sym(ssl_h, "SSL_get0_param\x00", &complete))
+  t.ssl_get_servername = #cast(fn(rawptr, i32) *const u8, sym(ssl_h, "SSL_get_servername\x00", &complete))
+  t.ssl_set_ssl_ctx = #cast(fn(rawptr, rawptr) rawptr, sym(ssl_h, "SSL_set_SSL_CTX\x00", &complete))
+  t.ssl_connect = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_connect\x00", &complete))
+  t.ssl_accept = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_accept\x00", &complete))
+  t.ssl_read = #cast(fn(rawptr, rawptr, i32) i32, sym(ssl_h, "SSL_read\x00", &complete))
+  t.ssl_read_ex = #cast(fn(rawptr, rawptr, usize, *usize) i32, sym(ssl_h, "SSL_read_ex\x00", &complete))
+  t.ssl_write = #cast(fn(rawptr, rawptr, i32) i32, sym(ssl_h, "SSL_write\x00", &complete))
+  t.ssl_write_ex = #cast(fn(rawptr, rawptr, usize, *usize) i32, sym(ssl_h, "SSL_write_ex\x00", &complete))
+  t.ssl_shutdown = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_shutdown\x00", &complete))
+  t.ssl_pending = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_pending\x00", &complete))
+  t.ssl_has_pending = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_has_pending\x00", &complete))
+  t.ssl_get_error = #cast(fn(rawptr, i32) i32, sym(ssl_h, "SSL_get_error\x00", &complete))
+  t.ssl_get_verify_result = #cast(fn(rawptr) i64, sym(ssl_h, "SSL_get_verify_result\x00", &complete))
+  t.ssl_get1_peer_certificate = #cast(fn(rawptr) rawptr, sym(ssl_h, "SSL_get1_peer_certificate\x00", &complete))
+  t.ssl_set_alpn_protos = #cast(fn(rawptr, *const u8, u32) i32, sym(ssl_h, "SSL_set_alpn_protos\x00", &complete))
+  t.ssl_get0_alpn_selected = #cast(fn(rawptr, *rawptr, *u32), sym(ssl_h, "SSL_get0_alpn_selected\x00", &complete))
+
+  t.x509_free = #cast(fn(rawptr), sym(crypto_h, "X509_free\x00", &complete))
+  t.x509_get_subject_name = #cast(fn(rawptr) rawptr, sym(crypto_h, "X509_get_subject_name\x00", &complete))
+  t.x509_name_oneline = #cast(fn(rawptr, *u8, i32) *u8, sym(crypto_h, "X509_NAME_oneline\x00", &complete))
+  t.x509_get_x509_pubkey = #cast(fn(rawptr) rawptr, sym(crypto_h, "X509_get_X509_PUBKEY\x00", &complete))
+  t.i2d_x509_pubkey = #cast(fn(rawptr, *rawptr) i32, sym(crypto_h, "i2d_X509_PUBKEY\x00", &complete))
+  t.x509_verify_param_set1_host = #cast(fn(rawptr, *const u8, usize) i32, sym(crypto_h, "X509_VERIFY_PARAM_set1_host\x00", &complete))
+  t.x509_verify_param_set1_ip_asc = #cast(fn(rawptr, *const u8) i32, sym(crypto_h, "X509_VERIFY_PARAM_set1_ip_asc\x00", &complete))
+  t.x509_verify_cert_error_string = #cast(fn(i64) *const u8, sym(crypto_h, "X509_verify_cert_error_string\x00", &complete))
+  t.err_get_error = #cast(fn() u64, sym(crypto_h, "ERR_get_error\x00", &complete))
+  t.err_clear_error = #cast(fn(), sym(crypto_h, "ERR_clear_error\x00", &complete))
+  t.err_error_string_n = #cast(fn(u64, *u8, usize), sym(crypto_h, "ERR_error_string_n\x00", &complete))
+  t.crypto_free = #cast(fn(rawptr, *const u8, i32), sym(crypto_h, "CRYPTO_free\x00", &complete))
+  t.bio_new_dgram = #cast(fn(i32, i32) rawptr, sym(crypto_h, "BIO_new_dgram\x00", &complete))
+  t.bio_addr_new = #cast(fn() rawptr, sym(crypto_h, "BIO_ADDR_new\x00", &complete))
+  t.bio_addr_free = #cast(fn(rawptr), sym(crypto_h, "BIO_ADDR_free\x00", &complete))
+  t.bio_addr_family = #cast(fn(rawptr) i32, sym(crypto_h, "BIO_ADDR_family\x00", &complete))
+  t.bio_addr_rawaddress = #cast(fn(rawptr, rawptr, *usize) i32, sym(crypto_h, "BIO_ADDR_rawaddress\x00", &complete))
+  t.bio_addr_rawport = #cast(fn(rawptr) u16, sym(crypto_h, "BIO_ADDR_rawport\x00", &complete))
+
+  if !complete {
+    _ = native_dlclose(ssl_h)
+    _ = native_dlclose(crypto_h)
+    return false
+  }
+  g_api = t
+  g_ssl_handle = ssl_h
+  g_crypto_handle = crypto_h
+  return true
+}
+
+fn load_openssl_slow() bool {
+  sync.lock(&g_load_lock)
+  defer sync.unlock(&g_load_lock)
+  state := atomic.load_u32(&g_load_state, atomic.Acquire)
+  if state == LoadOk { return true }
+  if state == LoadFailed { return false }
+
+  crypto_names: [3][]const u8 = ["libcrypto.so.3\x00", "libcrypto.so.4\x00", "libcrypto.so\x00"]
+  ssl_names: [3][]const u8 = ["libssl.so.3\x00", "libssl.so.4\x00", "libssl.so\x00"]
+  for i in 0..3 {
+    if try_load_pair(crypto_names[i], ssl_names[i]) {
+      atomic.store_u32(&g_load_state, LoadOk, atomic.Release)
+      return true
+    }
+  }
+  atomic.store_u32(&g_load_state, LoadFailed, atomic.Release)
+  return false
+}
+
+fn ensure_loaded() bool {
+  state := atomic.load_u32(&g_load_state, atomic.Acquire)
+  if state == LoadOk { return true }
+  if state == LoadFailed { return false }
+  return load_openssl_slow()
+}
+
+fn load_quic_slow() bool {
+  if !ensure_loaded() { return false }
+  sync.lock(&g_load_lock)
+  defer sync.unlock(&g_load_lock)
+  state := atomic.load_u32(&g_quic_state, atomic.Acquire)
+  if state == LoadOk { return true }
+  if state == LoadFailed { return false }
+
+  ssl_h := g_ssl_handle
+  if ssl_h == nil {
+    atomic.store_u32(&g_quic_state, LoadFailed, atomic.Release)
+    return false
+  }
+  complete := true
+  q: QuicApi = .{}
+  q.quic_server_method = #cast(fn() rawptr, sym(ssl_h, "OSSL_QUIC_server_method\x00", &complete))
+  q.ssl_new_listener = #cast(fn(rawptr, u64) rawptr, sym(ssl_h, "SSL_new_listener\x00", &complete))
+  q.ssl_set_blocking_mode = #cast(fn(rawptr, i32) i32, sym(ssl_h, "SSL_set_blocking_mode\x00", &complete))
+  q.ssl_handle_events = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_handle_events\x00", &complete))
+  q.ssl_get_event_timeout = #cast(fn(rawptr, *TimeValue, *i32) i32, sym(ssl_h, "SSL_get_event_timeout\x00", &complete))
+  q.ssl_accept_connection = #cast(fn(rawptr, u64) rawptr, sym(ssl_h, "SSL_accept_connection\x00", &complete))
+  q.ssl_accept_stream = #cast(fn(rawptr, u64) rawptr, sym(ssl_h, "SSL_accept_stream\x00", &complete))
+  q.ssl_new_stream = #cast(fn(rawptr, u64) rawptr, sym(ssl_h, "SSL_new_stream\x00", &complete))
+  q.ssl_get_stream_id = #cast(fn(rawptr) u64, sym(ssl_h, "SSL_get_stream_id\x00", &complete))
+  q.ssl_set_default_stream_mode = #cast(fn(rawptr, u32) i32, sym(ssl_h, "SSL_set_default_stream_mode\x00", &complete))
+  q.ssl_set_incoming_stream_policy = #cast(fn(rawptr, i32, u64) i32, sym(ssl_h, "SSL_set_incoming_stream_policy\x00", &complete))
+  q.ssl_write_ex2 = #cast(fn(rawptr, rawptr, usize, u64, *usize) i32, sym(ssl_h, "SSL_write_ex2\x00", &complete))
+  q.ssl_get_stream_read_state = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_get_stream_read_state\x00", &complete))
+  q.ssl_stream_reset = #cast(fn(rawptr, *StreamResetArguments, usize) i32, sym(ssl_h, "SSL_stream_reset\x00", &complete))
+  q.ssl_shutdown_ex = #cast(fn(rawptr, u64, *ShutdownArguments, usize) i32, sym(ssl_h, "SSL_shutdown_ex\x00", &complete))
+  q.ssl_get_value_uint = #cast(fn(rawptr, u32, u32, *u64) i32, sym(ssl_h, "SSL_get_value_uint\x00", &complete))
+  q.ssl_get_conn_close_info = #cast(fn(rawptr, *CloseInfo, usize) i32, sym(ssl_h, "SSL_get_conn_close_info\x00", &complete))
+  q.ssl_get_peer_addr = #cast(fn(rawptr, rawptr) i32, sym(ssl_h, "SSL_get_peer_addr\x00", &complete))
+  if !complete {
+    atomic.store_u32(&g_quic_state, LoadFailed, atomic.Release)
+    return false
+  }
+  g_quic_api = q
+  atomic.store_u32(&g_quic_state, LoadOk, atomic.Release)
+  return true
+}
+
+fn ensure_quic_loaded() bool {
+  state := atomic.load_u32(&g_quic_state, atomic.Acquire)
+  if state == LoadOk { return true }
+  if state == LoadFailed { return false }
+  return load_quic_slow()
+}
+
+/// Lazily loads OpenSSL 3/4 and returns true when available on this host.
+pub fn available() bool {
+  return ensure_loaded()
+}
+
+/// Lazily loads OpenSSL 3.5+ QUIC server symbols and returns true when available.
+pub fn quic_available() bool {
+  return ensure_quic_loaded()
+}
+
+// --- Low-level OpenSSL wrappers ---
+
+pub fn tls_client_method() rawptr {
+  if !ensure_loaded() { return nil }
+  return g_api.tls_client_method()
+}
+
+pub fn tls_server_method() rawptr {
+  if !ensure_loaded() { return nil }
+  return g_api.tls_server_method()
+}
+
+pub fn ssl_ctx_new(method: rawptr) rawptr {
+  if !ensure_loaded() { return nil }
+  return g_api.ssl_ctx_new(method)
+}
+
+pub fn ssl_ctx_free(ctx: rawptr) {
+  if ctx == nil || !ensure_loaded() { return }
+  g_api.ssl_ctx_free(ctx)
+}
+
+pub fn ssl_ctx_ctrl(ctx: rawptr, cmd: i32, larg: i64, parg: rawptr) i64 {
+  if ctx == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_ctx_ctrl(ctx, cmd, larg, parg)
+}
+
+pub fn ssl_ctx_callback_ctrl(ctx: rawptr, cmd: i32, cb: rawptr) i64 {
+  if ctx == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_ctx_callback_ctrl(ctx, cmd, cb)
+}
+
+pub fn ssl_ctx_set_default_verify_paths(ctx: rawptr) i32 {
+  if ctx == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_ctx_set_default_verify_paths(ctx)
+}
+
+pub fn ssl_ctx_load_verify_locations(ctx: rawptr, ca_file: *const u8, ca_path: *const u8) i32 {
+  if ctx == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_ctx_load_verify_locations(ctx, ca_file, ca_path)
+}
+
+pub fn ssl_ctx_set_verify(ctx: rawptr, mode: i32, cb: rawptr) {
+  if ctx == nil || !ensure_loaded() { return }
+  g_api.ssl_ctx_set_verify(ctx, mode, cb)
+}
+
+pub fn ssl_ctx_use_certificate_chain_file(ctx: rawptr, file: *const u8) i32 {
+  if ctx == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_ctx_use_certificate_chain_file(ctx, file)
+}
+
+pub fn ssl_ctx_use_private_key_file(ctx: rawptr, file: *const u8, typ: i32) i32 {
+  if ctx == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_ctx_use_private_key_file(ctx, file, typ)
+}
+
+pub fn ssl_ctx_check_private_key(ctx: rawptr) i32 {
+  if ctx == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_ctx_check_private_key(ctx)
+}
+
+pub fn ssl_ctx_get0_certificate(ctx: rawptr) rawptr {
+  if ctx == nil || !ensure_loaded() { return nil }
+  return g_api.ssl_ctx_get0_certificate(ctx)
+}
+
+pub fn ssl_ctx_set_alpn_select_cb(ctx: rawptr, cb: fn(rawptr, *rawptr, *u8, *const u8, u32, rawptr) i32, arg: rawptr) {
+  if ctx == nil || !ensure_loaded() { return }
+  g_api.ssl_ctx_set_alpn_select_cb(ctx, cb, arg)
+}
+
+pub fn ssl_new(ctx: rawptr) rawptr {
+  if ctx == nil || !ensure_loaded() { return nil }
+  return g_api.ssl_new(ctx)
+}
+
+pub fn ssl_free(ssl: rawptr) {
+  if ssl == nil || !ensure_loaded() { return }
+  g_api.ssl_free(ssl)
+}
+
+pub fn ssl_set_fd(ssl: rawptr, fd: i32) i32 {
+  if ssl == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_set_fd(ssl, fd)
+}
+
+pub fn ssl_ctrl(ssl: rawptr, cmd: i32, larg: i64, parg: rawptr) i64 {
+  if ssl == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_ctrl(ssl, cmd, larg, parg)
+}
+
+pub fn ssl_get0_param(ssl: rawptr) rawptr {
+  if ssl == nil || !ensure_loaded() { return nil }
+  return g_api.ssl_get0_param(ssl)
+}
+
+pub fn ssl_get_servername(ssl: rawptr, typ: i32) *const u8 {
+  if ssl == nil || !ensure_loaded() { return nil }
+  return g_api.ssl_get_servername(ssl, typ)
+}
+
+pub fn ssl_set_ssl_ctx(ssl: rawptr, ctx: rawptr) rawptr {
+  if ssl == nil || ctx == nil || !ensure_loaded() { return nil }
+  return g_api.ssl_set_ssl_ctx(ssl, ctx)
+}
+
+pub fn ssl_connect(ssl: rawptr) i32 {
+  if ssl == nil || !ensure_loaded() { return -1 }
+  return g_api.ssl_connect(ssl)
+}
+
+pub fn ssl_accept(ssl: rawptr) i32 {
+  if ssl == nil || !ensure_loaded() { return -1 }
+  return g_api.ssl_accept(ssl)
+}
+
+pub fn ssl_read(ssl: rawptr, buf: rawptr, num: i32) i32 {
+  if ssl == nil || !ensure_loaded() { return -1 }
+  return g_api.ssl_read(ssl, buf, num)
+}
+
+pub fn ssl_read_ex(ssl: rawptr, buf: rawptr, num: usize, readbytes: *usize) i32 {
+  if ssl == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_read_ex(ssl, buf, num, readbytes)
+}
+
+pub fn ssl_write(ssl: rawptr, buf: rawptr, num: i32) i32 {
+  if ssl == nil || !ensure_loaded() { return -1 }
+  return g_api.ssl_write(ssl, buf, num)
+}
+
+pub fn ssl_write_ex(ssl: rawptr, buf: rawptr, num: usize, written: *usize) i32 {
+  if ssl == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_write_ex(ssl, buf, num, written)
+}
+
+pub fn ssl_shutdown(ssl: rawptr) i32 {
+  if ssl == nil || !ensure_loaded() { return -1 }
+  return g_api.ssl_shutdown(ssl)
+}
+
+pub fn ssl_pending(ssl: rawptr) i32 {
+  if ssl == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_pending(ssl)
+}
+
+pub fn ssl_has_pending(ssl: rawptr) i32 {
+  if ssl == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_has_pending(ssl)
+}
+
+pub fn ssl_get_error(ssl: rawptr, ret: i32) i32 {
+  if ssl == nil || !ensure_loaded() { return 0 }
+  return g_api.ssl_get_error(ssl, ret)
+}
+
+pub fn ssl_get_verify_result(ssl: rawptr) i64 {
+  if ssl == nil || !ensure_loaded() { return -1 }
+  return g_api.ssl_get_verify_result(ssl)
+}
+
+pub fn ssl_get1_peer_certificate(ssl: rawptr) rawptr {
+  if ssl == nil || !ensure_loaded() { return nil }
+  return g_api.ssl_get1_peer_certificate(ssl)
+}
+
+pub fn ssl_set_alpn_protos(ssl: rawptr, protos: *const u8, protos_len: u32) i32 {
+  if ssl == nil || !ensure_loaded() { return -1 }
+  return g_api.ssl_set_alpn_protos(ssl, protos, protos_len)
+}
+
+pub fn ssl_get0_alpn_selected(ssl: rawptr, data: *rawptr, length: *u32) {
+  if ssl == nil || !ensure_loaded() { return }
+  g_api.ssl_get0_alpn_selected(ssl, data, length)
+}
+
+pub fn x509_free(x: rawptr) {
+  if x == nil || !ensure_loaded() { return }
+  g_api.x509_free(x)
+}
+
+pub fn x509_get_subject_name(x: rawptr) rawptr {
+  if x == nil || !ensure_loaded() { return nil }
+  return g_api.x509_get_subject_name(x)
+}
+
+pub fn x509_name_oneline(name: rawptr, buf: *u8, size: i32) *u8 {
+  if name == nil || !ensure_loaded() { return nil }
+  return g_api.x509_name_oneline(name, buf, size)
+}
+
+pub fn x509_get_x509_pubkey(x: rawptr) rawptr {
+  if x == nil || !ensure_loaded() { return nil }
+  return g_api.x509_get_x509_pubkey(x)
+}
+
+pub fn i2d_x509_pubkey(pk: rawptr, out: *rawptr) i32 {
+  if pk == nil || !ensure_loaded() { return -1 }
+  return g_api.i2d_x509_pubkey(pk, out)
+}
+
+pub fn x509_verify_param_set1_host(param: rawptr, name: *const u8, namelen: usize) i32 {
+  if param == nil || !ensure_loaded() { return 0 }
+  return g_api.x509_verify_param_set1_host(param, name, namelen)
+}
+
+pub fn x509_verify_param_set1_ip_asc(param: rawptr, ipasc: *const u8) i32 {
+  if param == nil || !ensure_loaded() { return 0 }
+  return g_api.x509_verify_param_set1_ip_asc(param, ipasc)
+}
+
+pub fn x509_verify_cert_error_string(code: i64) *const u8 {
+  if !ensure_loaded() { return nil }
+  return g_api.x509_verify_cert_error_string(code)
+}
+
+pub fn err_get_error() u64 {
+  if !ensure_loaded() { return 0 }
+  return g_api.err_get_error()
+}
+
+pub fn err_clear_error() {
+  if !ensure_loaded() { return }
+  g_api.err_clear_error()
+}
+
+pub fn err_error_string_n(code: u64, buf: *u8, length: usize) {
+  if buf == nil || length == 0 || !ensure_loaded() { return }
+  g_api.err_error_string_n(code, buf, length)
+}
+
+pub fn crypto_free(ptr: rawptr, file: *const u8, line: i32) {
+  if ptr == nil || !ensure_loaded() { return }
+  g_api.crypto_free(ptr, file, line)
+}
+
+// --- High-level TLS API (matching std/net/tls) ---
+
+fn provider_failed() io.IoErr {
+  return .Library(#bitcast(isize, #cast(usize, g_api.err_get_error())))
+}
+
+fn stalled(connection: Connection, result: i32) Want!io.IoErr {
+  code := g_api.ssl_get_error(connection, result)
+  if code == SslErrorWantRead { return .Read }
+  if code == SslErrorWantWrite { return .Write }
+  fail provider_failed()
+}
+
+/// Loads default trust roots and enables peer-certificate verification.
+pub fn client_config_alloc() Context!io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  g_api.err_clear_error()
+  method := g_api.tls_client_method()
+  if method == nil { fail provider_failed() }
+  context := g_api.ssl_ctx_new(method)
+  if context == nil { fail provider_failed() }
+  if g_api.ssl_ctx_set_default_verify_paths(context) != 1 {
+    g_api.ssl_ctx_free(context)
+    fail provider_failed()
+  }
+  g_api.ssl_ctx_set_verify(context, SslVerifyPeer, nil)
+  return context
+}
+
+fn server_context_from_paths(certificate: *const u8, key: *const u8) Context!io.IoErr {
+  g_api.err_clear_error()
+  method := g_api.tls_server_method()
+  if method == nil { fail provider_failed() }
+  context := g_api.ssl_ctx_new(method)
+  if context == nil { fail provider_failed() }
+  if g_api.ssl_ctx_use_certificate_chain_file(context, certificate) != 1 ||
+    g_api.ssl_ctx_use_private_key_file(context, key, SslFiletypePem) != 1 ||
+    g_api.ssl_ctx_check_private_key(context) != 1 {
+    g_api.ssl_ctx_free(context)
+    fail provider_failed()
+  }
+  return context
+}
+
+/// Creates a server context from PEM certificate chain and private key files.
+pub fn server_config_alloc(certificate: str, key: str) Context!io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  cert_buf: [4096]u8
+  key_buf: [4096]u8
+  cert_path := try c.string_into(cert_buf[..], #cast([]const u8, certificate))
+  key_path := try c.string_into(key_buf[..], #cast([]const u8, key))
+  return try server_context_from_paths(cert_path, key_path)
+}
+
+/// Frees the context and clears the handle; releasing a cleared handle does nothing.
+pub fn config_release(context: *Context) {
+  value := context.*
+  context.* = nil
+  if value != nil && ensure_loaded() {
+    g_api.ssl_ctx_free(value)
+  }
+}
+
+/// Allocates a client TLS connection configured for hostname verification and SNI.
+pub fn client_connection_alloc(context: Context, descriptor: isize, hostname: str) Connection!io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  if context == nil || descriptor < 0 || descriptor > #max(i32) || hostname.len == 0 {
+    fail .InvalidInput
+  }
+  name_buf: [512]u8
+  name := try c.string_into(name_buf[..], #cast([]const u8, hostname))
+  g_api.err_clear_error()
+  connection := g_api.ssl_new(context)
+  if connection == nil { fail provider_failed() }
+  parameters := g_api.ssl_get0_param(connection)
+  configured := g_api.ssl_set_fd(connection, #cast(i32, descriptor)) == 1 && parameters != nil
+  if configured {
+    configured = g_api.x509_verify_param_set1_host(parameters, name, hostname.len) == 1
+  }
+  if configured {
+    configured = g_api.ssl_ctrl(connection, SslCtrlSetTlsextHostname, HostnameNameType, #cast(rawptr, name)) == 1
+  }
+  if !configured {
+    g_api.ssl_free(connection)
+    fail provider_failed()
+  }
+  return connection
+}
+
+/// Allocates a server TLS connection bound to `descriptor`.
+pub fn server_connection_alloc(context: Context, descriptor: isize) Connection!io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  if context == nil || descriptor < 0 || descriptor > #max(i32) { fail .InvalidInput }
+  g_api.err_clear_error()
+  connection := g_api.ssl_new(context)
+  if connection == nil { fail provider_failed() }
+  if g_api.ssl_set_fd(connection, #cast(i32, descriptor)) != 1 {
+    g_api.ssl_free(connection)
+    fail provider_failed()
+  }
+  return connection
+}
+
+/// Frees the connection and clears the handle. The underlying socket stays open.
+pub fn connection_release(connection: *Connection) {
+  value := connection.*
+  connection.* = nil
+  if value != nil && ensure_loaded() {
+    g_api.ssl_free(value)
+  }
+}
+
+/// Runs the client handshake. Nonblocking sockets may return `.Read` or `.Write`.
+pub fn handshake(connection: Connection) Want!io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  if connection == nil { fail .InvalidInput }
+  g_api.err_clear_error()
+  connected := g_api.ssl_connect(connection)
+  verified := g_api.ssl_get_verify_result(connection)
+  if verified != 0 { fail .PermissionDenied }
+  if connected != 1 { return try stalled(connection, connected) }
+  return .Nothing
+}
+
+/// Runs the server handshake. Nonblocking sockets may return `.Read` or `.Write`.
+pub fn server_handshake(connection: Connection) Want!io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  if connection == nil { fail .InvalidInput }
+  g_api.err_clear_error()
+  accepted := g_api.ssl_accept(connection)
+  if accepted != 1 { return try stalled(connection, accepted) }
+  return .Nothing
+}
+
+/// Reads available decrypted bytes; count 0 with `.Nothing` indicates close_notify.
+pub fn read(connection: Connection, destination: []u8) Attempt!io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  if connection == nil { fail .InvalidInput }
+  if destination.len == 0 { return Attempt{} }
+  count: usize = 0
+  g_api.err_clear_error()
+  result := g_api.ssl_read_ex(connection, #cast(rawptr, &destination[0]), destination.len, &count)
+  if result != 1 {
+    if g_api.ssl_get_error(connection, result) == SslErrorZeroReturn { return Attempt{} }
+    return Attempt{ want: try stalled(connection, result) }
+  }
+  return Attempt{ count: count }
+}
+
+/// Encrypts and writes bytes; nonblocking sockets may return a Want.
+pub fn write(connection: Connection, source: []const u8) Attempt!io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  if connection == nil { fail .InvalidInput }
+  if source.len == 0 { return Attempt{} }
+  count: usize = 0
+  g_api.err_clear_error()
+  result := g_api.ssl_write_ex(connection, #cast(rawptr, &source[0]), source.len, &count)
+  if result != 1 { return Attempt{ want: try stalled(connection, result) } }
+  return Attempt{ count: count }
+}
+
+/// Sends close_notify. `.Read` means sent and waiting for the peer's close_notify.
+pub fn shutdown(connection: Connection) Want!io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  if connection == nil { fail .InvalidInput }
+  g_api.err_clear_error()
+  result := g_api.ssl_shutdown(connection)
+  if result == 1 { return .Nothing }
+  if result == 0 { return .Read }
+  return try stalled(connection, result)
+}
+
+fn bytes_equal(left: []const u8, right: []const u8) bool {
+  for i in 0..left.len {
+    if left[i] != right[i] { return false }
+  }
+  return true
+}
+
+fn alpn_select(_connection: rawptr, out: *rawptr, out_length: *u8, offered: *const u8, offered_length: u32, argument: rawptr) i32 {
+  preference := #cast(*const []const u8, argument).*
+  if offered == nil || offered_length == 0 { return AlpnErrNoack }
+  client := #slice(offered, offered_length)
+  at: usize = 0
+  for at < preference.len {
+    length := #cast(usize, preference[at])
+    if length == 0 || length > preference.len - at - 1 { return AlpnErrNoack }
+    wanted := preference[at + 1..at + 1 + length]
+    at += 1 + length
+    index: usize = 0
+    for index < client.len {
+      size := #cast(usize, client[index])
+      if size > client.len - index - 1 { break }
+      candidate := client[index + 1..index + 1 + size]
+      if size == length && bytes_equal(candidate, wanted) {
+        out.* = #cast(rawptr, &client[index + 1])
+        out_length.* = #cast(u8, size)
+        return AlpnErrOk
+      }
+      index += 1 + size
+    }
+  }
+  return AlpnErrNoack
+}
+
+/// Sets client ALPN protocols in OpenSSL length-prefixed wire format.
+pub fn set_alpn_protocols(connection: Connection, protocols: []const u8) !io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  valid := connection != nil && protocols.len != 0 && protocols.len <= 4294967295
+  index: usize = 0
+  for valid && index < protocols.len {
+    length := #cast(usize, protocols[index])
+    index += 1
+    if length == 0 || length > protocols.len - index {
+      valid = false
+    }
+    index += length
+  }
+  if !valid { fail .InvalidInput }
+  g_api.err_clear_error()
+  if g_api.ssl_set_alpn_protos(connection, &protocols[0], #cast(u32, protocols.len)) != 0 {
+    fail provider_failed()
+  }
+}
+
+/// Server ALPN selection callback; `preference` must outlive `context`.
+pub fn server_alpn(context: Context, preference: *const []const u8) !io.IoErr {
+  if !ensure_loaded() { fail .Unsupported }
+  if context == nil || preference == nil || preference.*.len == 0 { fail .InvalidInput }
+  g_api.ssl_ctx_set_alpn_select_cb(context, alpn_select, #cast(rawptr, preference))
+}
+
+/// Borrows the negotiated ALPN protocol bytes from `connection`.
+pub fn selected_alpn(connection: Connection) []const u8 {
+  if connection == nil || !ensure_loaded() { return "" }
+  selected: rawptr = nil
+  length: u32 = 0
+  g_api.ssl_get0_alpn_selected(connection, &selected, &length)
+  if selected == nil || length == 0 { return "" }
+  return #slice(#cast(*const u8, selected), length)
+}
+
+/// Returns the peer's X509 certificate (caller owns; nil if none).
+pub fn peer_certificate_alloc(connection: Connection) Certificate {
+  if connection == nil || !ensure_loaded() { return nil }
+  return g_api.ssl_get1_peer_certificate(connection)
+}
+
+/// Frees a certificate handle and clears it.
+pub fn certificate_release(certificate: *Certificate) {
+  value := certificate.*
+  certificate.* = nil
+  if value != nil && ensure_loaded() {
+    g_api.x509_free(value)
+  }
+}
+
+/// Formats the certificate subject into the active region.
+pub fn certificate_subject(certificate: Certificate) str!io.IoErr in region {
+  if !ensure_loaded() { fail .Unsupported }
+  if certificate == nil { fail .InvalidInput }
+  g_api.err_clear_error()
+  name := g_api.x509_get_subject_name(certificate)
+  if name == nil { fail provider_failed() }
+  text := g_api.x509_name_oneline(name, nil, 0)
+  if text == nil { fail provider_failed() }
+  defer g_api.crypto_free(#cast(rawptr, text), nil, 0)
+  length: usize = 0
+  for (#cast(*const u8, #cast(usize, text) + length)).* != 0 {
+    length += 1
+  }
+  output := #alloc([]u8, length)
+  source := c.array(text, length)
+  for i in 0..length {
+    output[i] = source[i]
+  }
+  return #cast(str, output)
+}
+
+/// OpenSSL's text for an error code, copied into the active region.
+pub fn error_string(code: u64) str in region {
+  if !ensure_loaded() { return "" }
+  buf: [256]u8
+  g_api.err_error_string_n(code, &buf[0], buf.len)
+  length: usize = 0
+  for length < buf.len && buf[length] != 0 {
+    length += 1
+  }
+  output := #alloc([]u8, length)
+  for i in 0..length {
+    output[i] = buf[i]
+  }
+  return #cast(str, output)
+}
+
+fn reader_read(data: rawptr, destination: []u8) usize!io.IoErr {
+  result := try read(#cast(*Connection, data).*, destination)
+  if result.want != .Nothing { fail .WouldBlock }
+  return result.count
+}
+
+fn writer_write(data: rawptr, source: []const u8) usize!io.IoErr {
+  connection := #cast(*Connection, data)
+  total: usize = 0
+  for total < source.len {
+    result := try write(connection.*, source[total..])
+    if result.want != .Nothing { fail .WouldBlock }
+    if result.count == 0 { fail .System(0) }
+    total += result.count
+  }
+  return total
+}
+
+/// Blocking io.Reader borrowing `connection`.
+pub fn reader(connection: *Connection) io.Reader {
+  return io.Reader{ data: connection, read: reader_read }
+}
+
+/// Blocking io.Writer borrowing `connection`.
+pub fn writer(connection: *Connection) io.Writer {
+  return io.Writer{ data: connection, write: writer_write }
+}
+
+// --- Evented HTTP/1.1 + HTTP/2 transport (matching std/net/http/evented/tls) ---
+
+alpn_http2: []const u8 = "\x02h2\x08http/1.1"
+alpn_h3: []const u8 = "\x02h3"
+
+/// Builds an `evented.Transport` backed by lazily-loaded OpenSSL.
+pub fn evented_transport(context: Context) evented.Transport {
+  return evented.Transport{
+    data: context,
+    open: transport_open,
+    handshake: transport_handshake,
+    read: transport_read,
+    write: transport_write,
+    close: transport_close,
+    protocol: transport_protocol,
+    needs_native_threads: true,
+  }
+}
+
+/// Offers HTTP/2 ("h2") then HTTP/1.1 ("http/1.1") via ALPN on `context`.
+pub fn offer_http2(context: Context) !io.IoErr {
+  try server_alpn(context, &alpn_http2)
+}
+
+fn transport_protocol(session: rawptr) []const u8 {
+  return selected_alpn(session)
+}
+
+fn transport_io(attempt: Attempt) evented.TransportIo {
+  if attempt.want == .Read { return evented.TransportIo{ status: .WouldRead } }
+  if attempt.want == .Write { return evented.TransportIo{ status: .WouldWrite } }
+  return evented.TransportIo{ count: attempt.count }
+}
+
+fn transport_open(data: rawptr, descriptor: isize) rawptr {
+  return server_connection_alloc(data, descriptor) catch nil
+}
+
+fn transport_handshake(session: rawptr) evented.TransportIo!io.IoErr {
+  wanted := try server_handshake(session)
+  return transport_io(Attempt{ want: wanted })
+}
+
+fn transport_read(session: rawptr, destination: []u8) evented.TransportIo!io.IoErr {
+  attempt := try read(session, destination)
+  result := transport_io(attempt)
+  if result.status == .Ok && result.count == 0 && destination.len > 0 {
+    return evented.TransportIo{ status: .End }
+  }
+  return result
+}
+
+fn transport_write(session: rawptr, source: []const u8) evented.TransportIo!io.IoErr {
+  attempt := try write(session, source)
+  return transport_io(attempt)
+}
+
+fn transport_close(session: rawptr) {
+  connection := session
+  _ = shutdown(connection) catch .Nothing
+  connection_release(&connection)
+}
+
+// --- Evented HTTP/3 / QUIC transport (OpenSSL 3.5+, matching std/net/http/evented/tls) ---
+
+/// Creates a QUIC server context offering "h3" via ALPN from PEM files.
+/// Release with `config_release` after `evented.join` returns.
+pub fn quic_context(certificate: str, key: str) Context!io.IoErr {
+  if !ensure_quic_loaded() { fail .Unsupported }
+  cert_buf: [4096]u8
+  key_buf: [4096]u8
+  cert_path := try c.string_into(cert_buf[..], #cast([]const u8, certificate))
+  key_path := try c.string_into(key_buf[..], #cast([]const u8, key))
+  g_api.err_clear_error()
+  method := g_quic_api.quic_server_method()
+  if method == nil { fail provider_failed() }
+  context := g_api.ssl_ctx_new(method)
+  if context == nil { fail provider_failed() }
+  if g_api.ssl_ctx_use_certificate_chain_file(context, cert_path) != 1 ||
+    g_api.ssl_ctx_use_private_key_file(context, key_path, SslFiletypePem) != 1 ||
+    g_api.ssl_ctx_check_private_key(context) != 1 {
+    g_api.ssl_ctx_free(context)
+    fail provider_failed()
+  }
+  _ = g_api.ssl_ctx_ctrl(context, ControlMode, ModePartialWrite, nil)
+  server_alpn(context, &alpn_h3) catch err {
+    g_api.ssl_ctx_free(context)
+    fail err
+  }
+  return context
+}
+
+/// Builds an `evented.Quic` stack for `evented.Config.quic`.
+pub fn quic(context: Context) evented.Quic {
+  return evented.Quic{
+    data: context,
+    listen: quic_listen,
+    handle_events: quic_handle_events,
+    accept_connection: quic_accept_connection,
+    accept_stream: quic_accept_stream,
+    open_stream: quic_open_stream,
+    read: quic_read,
+    write: quic_write,
+    writable: quic_writable,
+    reset: quic_reset_stream,
+    closed: quic_closed,
+    free: quic_free,
+    close: quic_close,
+    peer: quic_peer,
+    close_listener: quic_free,
+  }
+}
+
+fn quic_listen(data: rawptr, descriptor: isize) rawptr {
+  if !ensure_quic_loaded() { return nil }
+  if descriptor < 0 || descriptor > #max(i32) { return nil }
+  listener := g_quic_api.ssl_new_listener(data, 0)
+  if listener == nil { return nil }
+  bio := g_api.bio_new_dgram(#cast(i32, descriptor), 0)
+  if bio == nil {
+    g_api.ssl_free(listener)
+    return nil
+  }
+  g_api.ssl_set_bio(listener, bio, bio)
+  if g_quic_api.ssl_set_blocking_mode(listener, 0) != 1 {
+    g_api.ssl_free(listener)
+    return nil
+  }
+  return listener
+}
+
+fn quic_handle_events(listener: rawptr) i64 {
+  _ = g_quic_api.ssl_handle_events(listener)
+  value := TimeValue{}
+  infinite: i32 = 0
+  if g_quic_api.ssl_get_event_timeout(listener, &value, &infinite) != 1 || infinite != 0 { return -1 }
+  return value.seconds * 1000 + (value.microseconds + 999) / 1000
+}
+
+fn quic_accept_connection(listener: rawptr) rawptr {
+  connection := g_quic_api.ssl_accept_connection(listener, AcceptNoBlock)
+  if connection == nil { return nil }
+  _ = g_quic_api.ssl_set_default_stream_mode(connection, 0)
+  _ = g_quic_api.ssl_set_incoming_stream_policy(connection, 1, 0)
+  _ = g_quic_api.ssl_set_blocking_mode(connection, 0)
+  return connection
+}
+
+fn quic_accept_stream(connection: rawptr) evented.QuicStream {
+  stream := g_quic_api.ssl_accept_stream(connection, AcceptNoBlock)
+  if stream == nil { return evented.QuicStream{} }
+  id := g_quic_api.ssl_get_stream_id(stream)
+  return evented.QuicStream{ handle: stream, id: id, unidirectional: (id & 2) != 0 }
+}
+
+fn quic_open_stream(connection: rawptr) rawptr {
+  return g_quic_api.ssl_new_stream(connection, StreamUni | StreamNoBlock)
+}
+
+fn quic_read(stream: rawptr, destination: []u8) evented.QuicIo!io.IoErr {
+  if destination.len == 0 { return evented.QuicIo{} }
+  count: usize = 0
+  result := g_api.ssl_read_ex(stream, #cast(rawptr, &destination[0]), destination.len, &count)
+  if result == 1 { return evented.QuicIo{ count: count } }
+  code := g_api.ssl_get_error(stream, result)
+  if code == SslErrorWantRead { return evented.QuicIo{ status: .WouldBlock } }
+  if code == SslErrorZeroReturn { return evented.QuicIo{ status: .End } }
+  state := g_quic_api.ssl_get_stream_read_state(stream)
+  if state == StreamStateFinished { return evented.QuicIo{ status: .End } }
+  if state == StreamStateResetRemote {
+    g_api.err_clear_error()
+    fail .Interrupted
+  }
+  fail provider_failed()
+}
+
+fn quic_write(stream: rawptr, source: []const u8, conclude: bool) evented.QuicIo!io.IoErr {
+  flags: u64 = if conclude { WriteConclude } else { 0 }
+  written: usize = 0
+  pointer: rawptr = if source.len > 0 { #cast(rawptr, &source[0]) } else { nil }
+  result := g_quic_api.ssl_write_ex2(stream, pointer, source.len, flags, &written)
+  if result == 1 { return evented.QuicIo{ count: written } }
+  code := g_api.ssl_get_error(stream, result)
+  if code == SslErrorWantWrite || code == SslErrorWantRead {
+    return evented.QuicIo{ count: written, status: .WouldBlock }
+  }
+  fail provider_failed()
+}
+
+fn quic_writable(stream: rawptr) usize {
+  value: u64 = 0
+  if g_quic_api.ssl_get_value_uint(stream, ValueClassGeneric, ValueWriteBufferAvailable, &value) != 1 {
+    return 0
+  }
+  return #cast(usize, value)
+}
+
+fn quic_reset_stream(stream: rawptr, code: u64) {
+  arguments := StreamResetArguments{ code: code }
+  _ = g_quic_api.ssl_stream_reset(stream, &arguments, #sizeof(StreamResetArguments))
+}
+
+fn quic_closed(connection: rawptr) bool {
+  info := CloseInfo{}
+  return g_quic_api.ssl_get_conn_close_info(connection, &info, #sizeof(CloseInfo)) == 1
+}
+
+fn quic_free(ssl: rawptr) {
+  if ssl != nil && ensure_loaded() {
+    g_api.ssl_free(ssl)
+  }
+}
+
+fn quic_close(connection: rawptr, code: u64) {
+  if connection == nil { return }
+  arguments := ShutdownArguments{ code: code }
+  _ = g_quic_api.ssl_shutdown_ex(connection, ShutdownNoBlock, &arguments, #sizeof(ShutdownArguments))
+  g_api.ssl_free(connection)
+}
+
+fn quic_peer(connection: rawptr, destination: []u8) usize {
+  address := g_api.bio_addr_new()
+  if address == nil || destination.len < 28 { return 0 }
+  defer g_api.bio_addr_free(address)
+  if g_quic_api.ssl_get_peer_addr(connection, address) != 1 { return 0 }
+  raw: [16]u8
+  length: usize = 16
+  if g_api.bio_addr_rawaddress(address, #cast(rawptr, &raw[0]), &length) != 1 { return 0 }
+  port := g_api.bio_addr_rawport(address)
+  for i in 0..28 { destination[i] = 0 }
+  family := g_api.bio_addr_family(address)
+  destination[0] = #cast(u8, family)
+  destination[2] = #cast(u8, port)
+  destination[3] = port >> 8
+  if length == 4 {
+    for i in 0..4 { destination[4 + i] = raw[i] }
+    return 16
+  }
+  for i in 0..16 { destination[8 + i] = raw[i] }
+  return 28
+}

@@ -325,7 +325,7 @@ fn layer_postconditions(
   live: []const ResourceOutputsEntry,
   store: *const StateStore,
   opts: *const EngineOptions,
-) str in region {
+) str in region keep {
   env := CondEnv{ inputs: inputs, live: live, store: store }
   fails: [..]str
   no_spec: *const ResourceSpec = nil
@@ -333,20 +333,25 @@ fn layer_postconditions(
     if opts.targets.len > 0 && !targeted(opts.targets, addr) { continue }
     spec := spec_map.*[addr] catch no_spec
     if spec == nil || spec.conditions == nil { continue }
-    r := eval_conditions(spec.conditions, "postcondition", strings.format("resource '{}'", addr), self_ref_prefix(addr), &env)
-    if r.failures.len == 0 { continue }
-    done: str = ""
-    for t in tasks[..] {
-      if t.address != addr { continue }
-      done = "updated"
-      if t.is_create { done = "created" }
-      if t.is_replace { done = "replaced" }
-    }
-    for f in r.failures {
-      if done.len > 0 {
-        #push(&fails, strings.format("{}; the object was {} and is kept in state", f, done))
-      } else {
-        #push(&fails, f)
+    region scratch {
+      r := eval_conditions(spec.conditions, "postcondition", strings.format("resource '{}'", addr), self_ref_prefix(addr), &env)
+      if r.failures.len > 0 {
+        done: str = ""
+        for t in tasks[..] {
+          if t.address != addr { continue }
+          done = "updated"
+          if t.is_create { done = "created" }
+          if t.is_replace { done = "replaced" }
+        }
+        in keep {
+          for f in r.failures {
+            if done.len > 0 {
+              #push(&fails, strings.format("{}; the object was {} and is kept in state", f, done))
+            } else {
+              #push(&fails, #clone(f))
+            }
+          }
+        }
       }
     }
   }
@@ -369,7 +374,7 @@ pub fn apply_stack_opts(
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
-) ApplyResult in region {
+) ApplyResult in region keep {
   lock_err := take_state_lock(store)
   if lock_err.len > 0 { return .{ ok: false, error: lock_err } }
   defer release_lock(store)
@@ -504,6 +509,7 @@ pub fn apply_stack_opts(
   // 1. Apply resources wave-by-wave (independent resources within a layer run in parallel)
   for layer in graph.apply_layers {
     wave_evals: [..]WaveEvalItem
+    #reserve(&wave_evals, layer.len)
     wave_reads: [..]ReadTask
 
     for addr in layer {
@@ -556,9 +562,16 @@ pub fn apply_stack_opts(
         }
         state_base = masked.value
       }
-      props_for_state_dcf := dcf.format_value(redacted_view(state_base, prev, ignore))
-      full_dcf := dcf.format_value(effective_val)
-      full_props_dcf: str = if props_for_state_dcf != full_dcf { full_dcf } else { "" }
+      props_for_state_dcf: str = ""
+      full_props_dcf: str = ""
+      region scratch {
+        p_state := dcf.format_value(redacted_view(state_base, prev, ignore))
+        full_dcf := dcf.format_value(effective_val)
+        in keep {
+          props_for_state_dcf = #clone(p_state)
+          if p_state != full_dcf { full_props_dcf = #clone(full_dcf) }
+        }
+      }
       desired_hash := desired_props_hash(provider_replace_rules(stack, spec.provider_name), spec, effective_val, prev)
 
       forced_replace := prev != nil && targeted(opts.replace, addr)
@@ -644,17 +657,28 @@ pub fn apply_stack_opts(
           if !r_exists {
             need_create = true
           } else if drift_hit || prev.props_hash != item.desired_hash || prev.kind != spec.kind {
-            rkeys: []str
-            old_full := parse_stored_dcf(prev_full_props_cached(&int_secrets, prev))
-            if prev.kind == spec.kind {
-              rkeys = replacement_keys(provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, item.effective_val, drift_hit, r_dkeys, ignore)
-              rkeys = with_read_replace_keys(rkeys, r_rkeys, ignore)
-            }
-            if rkeys.len > 0 {
-              rep_err := check_unplanned_replace(&plan, stack_in.name, spec, addr, rkeys, old_full, opts)
-              if rep_err.len > 0 {
-                return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: rep_err }
+            rep_err: str = ""
+            is_rep := false
+            region scratch {
+              rkeys: []str
+              old_full := parse_stored_dcf(prev_full_props_cached(&int_secrets, prev))
+              if prev.kind == spec.kind {
+                rkeys = replacement_keys(provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, item.effective_val, drift_hit, r_dkeys, ignore)
+                rkeys = with_read_replace_keys(rkeys, r_rkeys, ignore)
               }
+              if rkeys.len > 0 {
+                re := check_unplanned_replace(&plan, stack_in.name, spec, addr, rkeys, old_full, opts)
+                if re.len > 0 {
+                  in keep { rep_err = #clone(re) }
+                } else {
+                  is_rep = true
+                }
+              }
+            }
+            if rep_err.len > 0 {
+              return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: rep_err }
+            }
+            if is_rep {
               need_replace = true
             } else {
               need_update = true
@@ -705,10 +729,11 @@ pub fn apply_stack_opts(
         state_write_end()
       }
     } else if tasks.len > 1 {
-      notify := #alloc(WaveNotify)
-      notify.mu = sync.mutex()
-      notify.cond = sync.condition()
-      notify.completed_count = 0
+      notify := WaveNotify{
+        mu: sync.mutex(),
+        cond: sync.condition(),
+        completed_count: 0,
+      }
       slots_busy: [16]bool
       slot_task: [16]usize
       slot_thread: [16]*posix.Thread
@@ -732,7 +757,7 @@ pub fn apply_stack_opts(
           ti := next_to_launch
           next_to_launch += 1
           tasks[ti].slot = &worker_slots[slot]
-          tasks[ti].notify = notify
+          tasks[ti].notify = &notify
           sync.lock(tasks[ti].ready_lock)
           no_t: *posix.Thread = nil
           th := posix.spawn<ApplyTask>(run_apply_task, &tasks[ti], .{ stack_size: 512 * 1024 }) catch no_t
@@ -822,17 +847,23 @@ pub fn apply_stack_opts(
         return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason() }
       }
       st := &osel.items[oi]
-      op_started := api_op_start(stack.name, st.address, st.kind, "delete")
-      del := provider_delete(stack, state_for_delete_cached(&int_secrets, st))
-      api_op_end(stack.name, st.address, st.kind, "delete", op_started, del.ok, del.error, st.provider_id)
-      if !del.ok {
+      del_err: str = ""
+      region scratch {
+        op_started := api_op_start(stack.name, st.address, st.kind, "delete")
+        del := provider_delete(stack, state_for_delete_cached(&int_secrets, st))
+        api_op_end(stack.name, st.address, st.kind, "delete", op_started, del.ok, del.error, st.provider_id)
+        if !del.ok {
+          in keep { del_err = strings.format("destroy orphan '{}': {}", st.address, del.error) }
+        }
+      }
+      if del_err.len > 0 {
         return .{
           plan: plan,
           created: created,
           updated: updated,
           destroyed: destroyed,
           ok: false,
-          error: strings.format("destroy orphan '{}': {}", st.address, del.error),
+          error: del_err,
         }
       }
       state_write_begin()

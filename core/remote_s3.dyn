@@ -373,125 +373,173 @@ fn sleep_unless_interrupted(secs: i64) bool {
   return !interrupted()
 }
 
-fn s3_take_lock(conn: *S3StateConn) str in region {
+fn s3_take_lock(conn: *S3StateConn) str in region keep {
   lock_uri := strings.format("s3://{}/{}", conn.bucket, conn.lock_key)
   lease := lock_lease_secs()
   me := new_lock_owner(lease)
   host := this_host()
   lc := conn.*
   lc.timeout_secs = lock_request_timeout_secs(lease)
+  err_out: str = ""
+  acquired := false
   for attempt in 0..4 {
     _ = attempt
-    fence := fence_from_now(lease)
-    chk := s3_signed_request(&lc, "GET", lc.lock_key, "")
-    server_now := s3_server_now(&chk)
-    me.acquired_at = server_now
-    me.lease_until = server_now + lease
-    body := lock_owner_json(&me)
-    if chk.status == 200 && kit.trim_ascii(chk.body).len > 0 {
-      cur := lock_owner_from_json(chk.body)
-      probe := probe_lock_owner(&cur, &host)
-      j := judge_lock(&cur, &host, &probe, server_now)
-      if !lock_takeover_allowed(&j) {
-        return strings.format("S3 remote state is locked by {} (lock object {}; {}); {}", describe_lock_owner(&cur), lock_uri, j.why, lock_wait_hint(&cur, &j))
-      }
-      if j.verdict == .Expired {
-        if lc.no_cond {
-          return strings.format("S3 remote state is locked by {} (lock object {}): {}, but with DAM_S3_CONDITIONAL=off dam takes over no lock by its lease (two runs could both take it); `dam state force-unlock` clears it once no dam run is active", describe_lock_owner(&cur), lock_uri, j.why)
+    region scratch {
+      fence := fence_from_now(lease)
+      chk := s3_signed_request(&lc, "GET", lc.lock_key, "")
+      server_now := s3_server_now(&chk)
+      me.acquired_at = server_now
+      me.lease_until = server_now + lease
+      body := lock_owner_json(&me)
+      if chk.status == 200 && kit.trim_ascii(chk.body).len > 0 {
+        cur := lock_owner_from_json(chk.body)
+        probe := probe_lock_owner(&cur, &host)
+        j := judge_lock(&cur, &host, &probe, server_now)
+        if !lock_takeover_allowed(&j) {
+          in keep {
+            err_out = strings.format("S3 remote state is locked by {} (lock object {}; {}); {}", describe_lock_owner(&cur), lock_uri, j.why, lock_wait_hint(&cur, &j))
+          }
+          break
         }
-        if chk.date <= 0 {
-          return strings.format("S3 remote state is locked by {} (lock object {}): {} by this host's clock, but the endpoint sends no Date header, so dam cannot judge the lease by the endpoint's clock; `dam state force-unlock` clears it once no dam run is active", describe_lock_owner(&cur), lock_uri, j.why)
+        if j.verdict == .Expired {
+          if lc.no_cond {
+            in keep {
+              err_out = strings.format("S3 remote state is locked by {} (lock object {}): {}, but with DAM_S3_CONDITIONAL=off dam takes over no lock by its lease (two runs could both take it); `dam state force-unlock` clears it once no dam run is active", describe_lock_owner(&cur), lock_uri, j.why)
+            }
+            break
+          }
+          if chk.date <= 0 {
+            in keep {
+              err_out = strings.format("S3 remote state is locked by {} (lock object {}): {} by this host's clock, but the endpoint sends no Date header, so dam cannot judge the lease by the endpoint's clock; `dam state force-unlock` clears it once no dam run is active", describe_lock_owner(&cur), lock_uri, j.why)
+            }
+            break
+          }
         }
-      }
-      if chk.etag.len == 0 && !lc.no_cond {
-        return strings.format("S3 remote state is locked by {} (lock object {}): {}, but the endpoint sent no ETag to replace it by; delete that object if no dam run is active", describe_lock_owner(&cur), lock_uri, j.why)
-      }
-      // Replacing a stale lock needs If-Match to work, or two runs could both
-      // take it. A dead owner on this host cannot renew, so when the probe
-      // cannot be written its lock is still taken, then read back after a
-      // settle; another host's lock never is.
-      settle := lc.no_cond
-      if !lc.no_cond {
-        perr := ""
-        pr := s3_prove_if_match(&lc, &perr)
-        if pr == 2 || (pr == 1 && j.verdict != .Dead) {
-          return strings.format("S3 remote state is locked by {} (lock object {}): {}, but {}; `dam state lock-test` checks the endpoint, and `dam state force-unlock` clears the lock once no dam run is active", describe_lock_owner(&cur), lock_uri, j.why, perr)
+        if chk.etag.len == 0 && !lc.no_cond {
+          in keep {
+            err_out = strings.format("S3 remote state is locked by {} (lock object {}): {}, but the endpoint sent no ETag to replace it by; delete that object if no dam run is active", describe_lock_owner(&cur), lock_uri, j.why)
+          }
+          break
         }
-        if pr == 1 {
-          errln("warning: {}, so the endpoint's If-Match support is unverified; taking over the lock of a process that is gone from this host, and reading it back after {}s", perr, S3SettleSecs)
-          settle = true
+        // Replacing a stale lock needs If-Match to work, or two runs could both
+        // take it. A dead owner on this host cannot renew, so when the probe
+        // cannot be written its lock is still taken, then read back after a
+        // settle; another host's lock never is.
+        settle := lc.no_cond
+        if !lc.no_cond {
+          perr := ""
+          pr := s3_prove_if_match(&lc, &perr)
+          if pr == 2 || (pr == 1 && j.verdict != .Dead) {
+            in keep {
+              err_out = strings.format("S3 remote state is locked by {} (lock object {}): {}, but {}; `dam state lock-test` checks the endpoint, and `dam state force-unlock` clears the lock once no dam run is active", describe_lock_owner(&cur), lock_uri, j.why, perr)
+            }
+            break
+          }
+          if pr == 1 {
+            errln("warning: {}, so the endpoint's If-Match support is unverified; taking over the lock of a process that is gone from this host, and reading it back after {}s", perr, S3SettleSecs)
+            settle = true
+          }
         }
-      }
-      if j.verdict == .Dead {
-        // A dead holder sends nothing more (its state writes reset on close,
-        // so the kernel delivers nothing it left queued), but S3 may still be
-        // committing a request it had fully received: wait for that before
-        // the pull. The check before the first wave confirms it.
-        errln("note: {} is no longer running; waiting {}s for a state write it may have left in flight to land before taking over the S3 state lock {}", describe_lock_owner(&cur), S3DeadSettleSecs, lock_uri)
-        if !sleep_unless_interrupted(S3DeadSettleSecs) {
-          return strings.format("interrupted while waiting to take over the S3 state lock {}", lock_uri)
+        if j.verdict == .Dead {
+          // A dead holder sends nothing more (its state writes reset on close,
+          // so the kernel delivers nothing it left queued), but S3 may still be
+          // committing a request it had fully received: wait for that before
+          // the pull. The check before the first wave confirms it.
+          errln("note: {} is no longer running; waiting {}s for a state write it may have left in flight to land before taking over the S3 state lock {}", describe_lock_owner(&cur), S3DeadSettleSecs, lock_uri)
+          if !sleep_unless_interrupted(S3DeadSettleSecs) {
+            in keep {
+              err_out = strings.format("interrupted while waiting to take over the S3 state lock {}", lock_uri)
+            }
+            break
+          }
+          again := s3_signed_request(&lc, "GET", lc.lock_key, "")
+          if again.status != 200 || again.etag != chk.etag { continue }
+          fence = fence_from_now(lease)
+          server_now = s3_server_now(&again)
+          me.acquired_at = server_now
+          me.lease_until = server_now + lease
+          body = lock_owner_json(&me)
         }
-        again := s3_signed_request(&lc, "GET", lc.lock_key, "")
-        if again.status != 200 || again.etag != chk.etag { continue }
-        fence = fence_from_now(lease)
-        server_now = s3_server_now(&again)
-        me.acquired_at = server_now
-        me.lease_until = server_now + lease
-        body = lock_owner_json(&me)
-      }
-      if j.verdict == .Expired {
-        // The holder's requests ended by its fence, but S3 may still commit
-        // one it had fully received (a PutObject, a CompleteMultipartUpload):
-        // wait for that before taking the lock, so the pull that follows sees
-        // it. Then the lock must be as it was, and the lease starts afresh.
-        settle_secs := s3_takeover_settle_secs(lease)
-        errln("note: the lease of {} on the S3 state lock {} expired; waiting {}s for a state write it may still have in flight to land before taking the lock over", describe_lock_owner(&cur), lock_uri, settle_secs)
-        if !sleep_unless_interrupted(settle_secs) {
-          return strings.format("interrupted while waiting to take over the S3 state lock {}", lock_uri)
+        if j.verdict == .Expired {
+          // The holder's requests ended by its fence, but S3 may still commit
+          // one it had fully received (a PutObject, a CompleteMultipartUpload):
+          // wait for that before taking the lock, so the pull that follows sees
+          // it. Then the lock must be as it was, and the lease starts afresh.
+          settle_secs := s3_takeover_settle_secs(lease)
+          errln("note: the lease of {} on the S3 state lock {} expired; waiting {}s for a state write it may still have in flight to land before taking the lock over", describe_lock_owner(&cur), lock_uri, settle_secs)
+          if !sleep_unless_interrupted(settle_secs) {
+            in keep {
+              err_out = strings.format("interrupted while waiting to take over the S3 state lock {}", lock_uri)
+            }
+            break
+          }
+          again := s3_signed_request(&lc, "GET", lc.lock_key, "")
+          if again.status != 200 || again.etag != chk.etag { continue }
+          fence = fence_from_now(lease)
+          server_now = s3_server_now(&again)
+          me.acquired_at = server_now
+          me.lease_until = server_now + lease
+          body = lock_owner_json(&me)
         }
-        again := s3_signed_request(&lc, "GET", lc.lock_key, "")
-        if again.status != 200 || again.etag != chk.etag { continue }
-        fence = fence_from_now(lease)
-        server_now = s3_server_now(&again)
-        me.acquired_at = server_now
-        me.lease_until = server_now + lease
-        body = lock_owner_json(&me)
+        put := s3_signed_request_cond(&lc, "PUT", lc.lock_key, body, .{ name: "if-match", value: chk.etag })
+        if put.status == 412 || put.status == 409 { continue }
+        if !put.ok {
+          if s3_cond_rejected(put) && !lc.no_cond {
+            in keep {
+              err_out = strings.format("cannot take over the S3 state lock {}: {}", lock_uri, s3_cond_hint("PUT (If-Match)", put.status))
+            }
+            break
+          }
+          in keep {
+            err_out = strings.format("cannot take over the S3 state lock {}: HTTP {} (needs s3:PutObject)", lock_uri, put.status)
+          }
+          break
+        }
+        etag := ""
+        if !s3_confirm_lock(&lc, me.token, &etag) { continue }
+        if settle {
+          // Without proof that If-Match works, another run's write may land a
+          // moment later: wait, and read the lock again.
+          time.sleep(S3SettleSecs * time.Second)
+          if !s3_confirm_lock(&lc, me.token, &etag) { continue }
+        }
+        errln("note: took over the S3 state lock {} of {}: {}", lock_uri, describe_lock_owner(&cur), j.why)
+        in keep { s3_note_held(conn, &me, #clone(body), etag, fence) }
+        acquired = true
+        break
       }
-      put := s3_signed_request_cond(&lc, "PUT", lc.lock_key, body, .{ name: "if-match", value: chk.etag })
-      if put.status == 412 || put.status == 409 { continue }
-      if !put.ok {
-        if s3_cond_rejected(put) && !lc.no_cond { return strings.format("cannot take over the S3 state lock {}: {}", lock_uri, s3_cond_hint("PUT (If-Match)", put.status)) }
-        return strings.format("cannot take over the S3 state lock {}: HTTP {} (needs s3:PutObject)", lock_uri, put.status)
+      if chk.status != 200 && chk.status != 404 && chk.status != 403 {
+        in keep {
+          err_out = strings.format("cannot check the S3 state lock {}: HTTP {}", lock_uri, chk.status)
+        }
+        break
       }
+      lk := s3_signed_request_cond(&lc, "PUT", lc.lock_key, body, .{ name: "if-none-match", value: "*" })
+      if lk.status == 412 || lk.status == 409 { continue }
+      if !lk.ok {
+        if s3_cond_rejected(lk) && !lc.no_cond {
+          in keep {
+            err_out = strings.format("cannot create the S3 state lock {}: {}", lock_uri, s3_cond_hint("PUT (If-None-Match)", lk.status))
+          }
+          break
+        }
+        in keep {
+          err_out = strings.format("cannot create the S3 state lock {}: HTTP {} (needs s3:PutObject)", lock_uri, lk.status)
+        }
+        break
+      }
+      // Without conditional writes, a run that wrote a moment later wins: give
+      // it the time to land before reading back.
+      if lc.no_cond { time.sleep(time.Second) }
       etag := ""
       if !s3_confirm_lock(&lc, me.token, &etag) { continue }
-      if settle {
-        // Without proof that If-Match works, another run's write may land a
-        // moment later: wait, and read the lock again.
-        time.sleep(S3SettleSecs * time.Second)
-        if !s3_confirm_lock(&lc, me.token, &etag) { continue }
-      }
-      errln("note: took over the S3 state lock {} of {}: {}", lock_uri, describe_lock_owner(&cur), j.why)
-      s3_note_held(conn, &me, body, etag, fence)
-      return ""
+      in keep { s3_note_held(conn, &me, #clone(body), etag, fence) }
+      acquired = true
+      break
     }
-    if chk.status != 200 && chk.status != 404 && chk.status != 403 {
-      return strings.format("cannot check the S3 state lock {}: HTTP {}", lock_uri, chk.status)
-    }
-    lk := s3_signed_request_cond(&lc, "PUT", lc.lock_key, body, .{ name: "if-none-match", value: "*" })
-    if lk.status == 412 || lk.status == 409 { continue }
-    if !lk.ok {
-      if s3_cond_rejected(lk) && !lc.no_cond { return strings.format("cannot create the S3 state lock {}: {}", lock_uri, s3_cond_hint("PUT (If-None-Match)", lk.status)) }
-      return strings.format("cannot create the S3 state lock {}: HTTP {} (needs s3:PutObject)", lock_uri, lk.status)
-    }
-    // Without conditional writes, a run that wrote a moment later wins: give
-    // it the time to land before reading back.
-    if lc.no_cond { time.sleep(time.Second) }
-    etag := ""
-    if !s3_confirm_lock(&lc, me.token, &etag) { continue }
-    s3_note_held(conn, &me, body, etag, fence)
-    return ""
   }
+  if acquired { return "" }
+  if err_out.len > 0 { return err_out }
   return strings.format("S3 remote state is locked by another dam run (lock object {} exists)", lock_uri)
 }
 

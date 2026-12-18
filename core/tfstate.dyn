@@ -213,7 +213,7 @@ pub fn import_tfstate(
   cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
   dry_run: bool,
-) TfImportResult in region {
+) TfImportResult in region keep {
   st := parse_tfstate(text)
   if !st.ok { return .{ ok: false, error: st.error } }
 
@@ -307,95 +307,101 @@ pub fn import_tfstate(
         tfs_item(&items, e.tf_addr, addr, "would adopt", spec.kind)
         continue
       }
-      ev := eval_value(spec.props, in_res.inputs, live_outs[..], store, false, false)
-      if !ev.ok {
-        tfs_item(&items, e.tf_addr, addr, "failed", ev.error)
-        failed += 1
-        continue
-      }
-      shown := ev.value
-      full_props_dcf: str = ""
-      if ev.has_sensitive {
-        masked := eval_value(spec.props, in_res.inputs, live_outs[..], store, false, true)
-        if !masked.ok {
-          tfs_item(&items, e.tf_addr, addr, "failed", masked.error)
+      region scratch {
+        ev := eval_value(spec.props, in_res.inputs, live_outs[..], store, false, false)
+        if !ev.ok {
+          in keep { tfs_item(&items, e.tf_addr, addr, "failed", #clone(ev.error)) }
           failed += 1
           continue
         }
-        shown = masked.value
-        full_props_dcf = dcf.format_value(ev.value)
+        shown := ev.value
+        full_props_dcf: str = ""
+        if ev.has_sensitive {
+          masked := eval_value(spec.props, in_res.inputs, live_outs[..], store, false, true)
+          if !masked.ok {
+            in keep { tfs_item(&items, e.tf_addr, addr, "failed", #clone(masked.error)) }
+            failed += 1
+            continue
+          }
+          shown = masked.value
+          full_props_dcf = dcf.format_value(ev.value)
+        }
+        props_hash := desired_props_hash(provider_replace_rules(stack, spec.provider_name), spec, ev.value, nil)
+        private := ""
+        if strings.starts_with(spec.kind, "tf.") { private = tfstate_private(&st, e) }
+        probe := ResourceState{
+          address: addr,
+          kind: spec.kind,
+          provider: spec.provider_name,
+          provider_id: "",
+          props_dcf: dcf.format_value(ev.value),
+          props_hash: props_hash,
+          status: "imported",
+          updated_at: now_unix_secs(),
+          private: private,
+        }
+        live := provider_read(stack, &probe, ev.value, nil)
+        if !live.ok {
+          in keep { tfs_item(&items, e.tf_addr, addr, "failed", strings.format("provider read failed: {}", live.error)) }
+          failed += 1
+          continue
+        }
+        if !live.exists {
+          in keep { tfs_item(&items, e.tf_addr, addr, "failed", "the object no longer exists (tofu refresh found it gone)") }
+          failed += 1
+          continue
+        }
+        detail := live.provider_id
+        if live.drifted && live.drifted_keys.len > 0 {
+          detail = strings.format("{}; differs from the stack in {}: dam plan shows the update", detail, tfs_join(live.drifted_keys))
+        } else if live.drifted {
+          detail = strings.format("{}; differs from the stack: dam plan shows the update", detail)
+        }
+        if live.replace_keys.len > 0 {
+          detail = strings.format("{}; a change of {} replaces it", detail, tfs_join(live.replace_keys))
+        }
+        outs_dcf := if live.outputs != nil { dcf.format_value(live.outputs) } else { "" }
+        eph_dcf := ""
+        if live.ephemeral_outputs != nil && dcf.kind(live.ephemeral_outputs) == .Table && live.ephemeral_outputs.first != nil {
+          eph_dcf = dcf.format_value(live.ephemeral_outputs)
+        }
+        keep_private := live.private
+        if keep_private.len == 0 { keep_private = private }
+        rec := ResourceState{
+          address: addr,
+          kind: spec.kind,
+          provider: spec.provider_name,
+          provider_id: live.provider_id,
+          props_dcf: dcf.format_value(shown),
+          props_hash: props_hash,
+          outputs_dcf: outs_dcf,
+          status: "ready",
+          updated_at: now_unix_secs(),
+          depends_on: deps_for_state(&graph, addr),
+          stack: stack_in.name,
+        }
+        store_begin(store)
+        put_resource(store, &rec) catch {
+          store_rollback(store)
+          in keep { tfs_item(&items, e.tf_addr, addr, "failed", "cannot write the state store") }
+          failed += 1
+          continue
+        }
+        if !save_internal_secret(store, "props", addr, full_props_dcf) || !save_internal_secret(store, "private", addr, keep_private) || !save_internal_secret(store, "ephemeral", addr, eph_dcf) {
+          store_rollback(store)
+          in keep { tfs_item(&items, e.tf_addr, addr, "failed", "cannot write the object's secret props to the state store") }
+          failed += 1
+          continue
+        }
+        store_commit(store)
+        in keep {
+          kept_outs := if live.outputs != nil { clone_dcf_node(live.outputs) } else { nil }
+          kept_eph := if live.ephemeral_outputs != nil { clone_dcf_node(live.ephemeral_outputs) } else { nil }
+          upsert_live_output_with_ephemeral(&live_outs, addr, kept_outs, kept_eph)
+          tfs_item(&items, e.tf_addr, addr, "adopted", #clone(detail))
+        }
+        adopted += 1
       }
-      props_hash := desired_props_hash(provider_replace_rules(stack, spec.provider_name), spec, ev.value, nil)
-      private := ""
-      if strings.starts_with(spec.kind, "tf.") { private = tfstate_private(&st, e) }
-      probe := ResourceState{
-        address: addr,
-        kind: spec.kind,
-        provider: spec.provider_name,
-        provider_id: "",
-        props_dcf: dcf.format_value(ev.value),
-        props_hash: props_hash,
-        status: "imported",
-        updated_at: now_unix_secs(),
-        private: private,
-      }
-      live := provider_read(stack, &probe, ev.value, nil)
-      if !live.ok {
-        tfs_item(&items, e.tf_addr, addr, "failed", strings.format("provider read failed: {}", live.error))
-        failed += 1
-        continue
-      }
-      if !live.exists {
-        tfs_item(&items, e.tf_addr, addr, "failed", "the object no longer exists (tofu refresh found it gone)")
-        failed += 1
-        continue
-      }
-      detail := live.provider_id
-      if live.drifted && live.drifted_keys.len > 0 {
-        detail = strings.format("{}; differs from the stack in {}: dam plan shows the update", detail, tfs_join(live.drifted_keys))
-      } else if live.drifted {
-        detail = strings.format("{}; differs from the stack: dam plan shows the update", detail)
-      }
-      if live.replace_keys.len > 0 {
-        detail = strings.format("{}; a change of {} replaces it", detail, tfs_join(live.replace_keys))
-      }
-      outs_dcf := if live.outputs != nil { dcf.format_value(live.outputs) } else { "" }
-      eph_dcf := ""
-      if live.ephemeral_outputs != nil && dcf.kind(live.ephemeral_outputs) == .Table && live.ephemeral_outputs.first != nil {
-        eph_dcf = dcf.format_value(live.ephemeral_outputs)
-      }
-      keep_private := live.private
-      if keep_private.len == 0 { keep_private = private }
-      rec := ResourceState{
-        address: addr,
-        kind: spec.kind,
-        provider: spec.provider_name,
-        provider_id: live.provider_id,
-        props_dcf: dcf.format_value(shown),
-        props_hash: props_hash,
-        outputs_dcf: outs_dcf,
-        status: "ready",
-        updated_at: now_unix_secs(),
-        depends_on: deps_for_state(&graph, addr),
-        stack: stack_in.name,
-      }
-      store_begin(store)
-      put_resource(store, &rec) catch {
-        store_rollback(store)
-        tfs_item(&items, e.tf_addr, addr, "failed", "cannot write the state store")
-        failed += 1
-        continue
-      }
-      if !save_internal_secret(store, "props", addr, full_props_dcf) || !save_internal_secret(store, "private", addr, keep_private) || !save_internal_secret(store, "ephemeral", addr, eph_dcf) {
-        store_rollback(store)
-        tfs_item(&items, e.tf_addr, addr, "failed", "cannot write the object's secret props to the state store")
-        failed += 1
-        continue
-      }
-      store_commit(store)
-      upsert_live_output_with_ephemeral(&live_outs, addr, live.outputs, live.ephemeral_outputs)
-      tfs_item(&items, e.tf_addr, addr, "adopted", detail)
-      adopted += 1
     }
   }
   skipped: usize = 0

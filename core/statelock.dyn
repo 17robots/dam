@@ -48,7 +48,7 @@ fn set_held_token(store: *const StateStore, token: str) {
 
 // Takes the state lock for this process. Returns "" or why it is not free
 // (naming the holder). Taking over a dead or expired lock prints a note.
-pub fn take_state_lock(store: *const StateStore) str in region {
+pub fn take_state_lock(store: *const StateStore) str in region keep {
   me := new_lock_owner(lock_lease_secs())
   host := this_host()
   for attempt in 0..4 {
@@ -61,26 +61,36 @@ pub fn take_state_lock(store: *const StateStore) str in region {
       return ""
     }
     if ins < 0 { return "cannot write the state lock (the state file is busy or read-only)" }
-    cur := LockOwner{}
-    found := read_state_lock(store, &cur)
-    if !found { continue }
-    probe := probe_lock_owner(&cur, &host)
-    j := judge_lock(&cur, &host, &probe, now_unix_secs())
-    if !lock_takeover_allowed(&j) && !j.same_host && cur.token.len > 0 && !same_clock(&cur, &host) {
-      return strings.format("state is locked by another dam process: {} ({}); a run on this host does not take over another host's lock on a local state file; if no dam run is active, `dam state force-unlock` clears it", describe_lock_owner(&cur), j.why)
+    err_out: str = ""
+    acquired := false
+    region scratch {
+      cur := LockOwner{}
+      found := read_state_lock(store, &cur)
+      if found {
+        probe := probe_lock_owner(&cur, &host)
+        j := judge_lock(&cur, &host, &probe, now_unix_secs())
+        if !lock_takeover_allowed(&j) && !j.same_host && cur.token.len > 0 && !same_clock(&cur, &host) {
+          in keep {
+            err_out = strings.format("state is locked by another dam process: {} ({}); a run on this host does not take over another host's lock on a local state file; if no dam run is active, `dam state force-unlock` clears it", describe_lock_owner(&cur), j.why)
+          }
+        } else if !lock_takeover_allowed(&j) {
+          in keep { err_out = state_locked_message(&cur, &j) }
+        } else if j.verdict == .Expired && !same_clock(&cur, &host) {
+          // A state file on a shared filesystem: its lease was written by the
+          // other host's clock, which this one cannot judge.
+          in keep {
+            err_out = strings.format("state is locked by another dam process: {} ({} by this host's clock, but the lock was taken on another host, whose clock a local state file's lease cannot be judged against); if no dam run is active, `dam state force-unlock` clears it", describe_lock_owner(&cur), j.why)
+          }
+        } else if take_over_lock_row(store, &cur, &me) {
+          set_held_token(store, me.token)
+          lease_track_local(store.db_path, me.token, fence)
+          errln("note: took over the state lock of {}: {}", describe_lock_owner(&cur), j.why)
+          acquired = true
+        }
+      }
     }
-    if !lock_takeover_allowed(&j) { return state_locked_message(&cur, &j) }
-    if j.verdict == .Expired && !same_clock(&cur, &host) {
-      // A state file on a shared filesystem: its lease was written by the
-      // other host's clock, which this one cannot judge.
-      return strings.format("state is locked by another dam process: {} ({} by this host's clock, but the lock was taken on another host, whose clock a local state file's lease cannot be judged against); if no dam run is active, `dam state force-unlock` clears it", describe_lock_owner(&cur), j.why)
-    }
-    if take_over_lock_row(store, &cur, &me) {
-      set_held_token(store, me.token)
-      lease_track_local(store.db_path, me.token, fence)
-      errln("note: took over the state lock of {}: {}", describe_lock_owner(&cur), j.why)
-      return ""
-    }
+    if acquired { return "" }
+    if err_out.len > 0 { return err_out }
     // Another run took it first, or its owner released it: look again.
   }
   return "state is locked by another dam process"

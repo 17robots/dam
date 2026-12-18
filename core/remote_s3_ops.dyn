@@ -283,7 +283,7 @@ pub fn s3_push_state_guarded(conn: *S3StateConn, path: str, lease_secs: i64) i32
 // other than this run, and the run stops, as when its lock is lost. 1 pushed,
 // 0 the lock or the state is no longer this run's (lock_lost says why), -1
 // not pushed.
-pub fn s3_upload_state(conn: *S3StateConn, path: str) i32 in region {
+pub fn s3_upload_state(conn: *S3StateConn, path: str) i32 in region keep {
   raw := fs.read_all(path, 32 * (1024 * 1024)) catch { return -1 }
   payload: str = ""
   if conn.encrypt {
@@ -293,71 +293,88 @@ pub fn s3_upload_state(conn: *S3StateConn, path: str) i32 in region {
     payload = base64.encode_str(raw)
   }
   mine := kit.sha256_hex(payload)
+  rc: i32 = -1
   for attempt in 0..2 {
     _ = attempt
-    w := s3_write_state(conn, payload)
-    if w.fenced {
-      if lock_lost() { return 0 }
-      return -1
-    }
-    put := w.resp
-    if put.ok {
-      s3_state_adopt(conn, put.etag)
-      return 1
-    }
-    // Failed before the request that makes it visible: nothing can land.
-    if !w.committed {
-      if put.cut.cut { errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cut_advice(put.cut, strings.format("a part of the multipart state upload ({})", s3_bytes_text(put.cut.size)), false)) }
-      return -1
-    }
-    if put.status == 412 || put.status == 409 {
-      if conn.token.len > 0 {
-        lk := s3_signed_request(conn, "GET", conn.lock_key, "")
-        if lk.status != 200 && lk.status != 404 { return -1 }
-        if lk.status == 404 || lock_owner_from_json(lk.body).token != conn.token {
-          note_lock_lost(strings.format("the S3 state lock s3://{}/{} is no longer this run's, and the remote state was changed by another run", conn.bucket, conn.lock_key))
-          return 0
+    region scratch {
+      w := s3_write_state(conn, payload)
+      if w.fenced {
+        rc = if lock_lost() { 0 } else { -1 }
+        break
+      }
+      put := w.resp
+      if put.ok {
+        in keep { s3_state_adopt(conn, put.etag) }
+        rc = 1
+        break
+      }
+      // Failed before the request that makes it visible: nothing can land.
+      if !w.committed {
+        if put.cut.cut { errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cut_advice(put.cut, strings.format("a part of the multipart state upload ({})", s3_bytes_text(put.cut.size)), false)) }
+        rc = -1
+        break
+      }
+      if put.status == 412 || put.status == 409 {
+        if conn.token.len > 0 {
+          lk := s3_signed_request(conn, "GET", conn.lock_key, "")
+          if lk.status != 200 && lk.status != 404 {
+            rc = -1
+            break
+          }
+          if lk.status == 404 || lock_owner_from_json(lk.body).token != conn.token {
+            note_lock_lost(strings.format("the S3 state lock s3://{}/{} is no longer this run's, and the remote state was changed by another run", conn.bucket, conn.lock_key))
+            rc = 0
+            break
+          }
         }
+        there := ""
+        etag := ""
+        if !s3_state_hash(conn, &there, &etag) {
+          rc = -1
+          break
+        }
+        if there == mine {
+          in keep { s3_state_adopt(conn, etag) }
+          rc = 1
+          break
+        }
+        if conn.state_pending.len > 0 && there == conn.state_pending && etag.len > 0 {
+          // This run's earlier upload landed after all: push over it.
+          in keep { s3_state_adopt(conn, etag) }
+          continue
+        }
+        note_lock_lost(strings.format("the remote state s3://{}/{} was changed by something other than this run while it held the lock (`dam state push`, or a tool other than dam), so this run does not overwrite it", conn.bucket, conn.key))
+        rc = 0
+        break
       }
-      there := ""
-      etag := ""
-      if !s3_state_hash(conn, &there, &etag) { return -1 }
-      if there == mine {
-        s3_state_adopt(conn, etag)
-        return 1
+      if put.status == 0 || put.status >= 500 {
+        there := ""
+        etag := ""
+        if s3_state_hash(conn, &there, &etag) && there == mine {
+          in keep { s3_state_adopt(conn, etag) }
+          rc = 1
+          break
+        }
+        conn.state_pending = mine
+        if put.cut.cut {
+          // A single PUT although the state is larger than a part: the endpoint
+          // failed the conditional multipart check.
+          single := payload.len > s3_part_size() && !conn.no_cond && g_mp_verdict == 2
+          errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cut_advice(put.cut, strings.format("the state upload ({})", s3_bytes_text(put.cut.size)), single))
+        }
+        rc = -1
+        break
       }
-      if conn.state_pending.len > 0 && there == conn.state_pending && etag.len > 0 {
-        // This run's earlier upload landed after all: push over it.
-        s3_state_adopt(conn, etag)
-        continue
+      if s3_cond_rejected(put) && s3_state_cond(conn).name.len > 0 && !conn.no_cond {
+        errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cond_hint("PUT (If-Match)", put.status))
+      } else {
+        errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_error_text(put))
       }
-      note_lock_lost(strings.format("the remote state s3://{}/{} was changed by something other than this run while it held the lock (`dam state push`, or a tool other than dam), so this run does not overwrite it", conn.bucket, conn.key))
-      return 0
+      rc = -1
+      break
     }
-    if put.status == 0 || put.status >= 500 {
-      there := ""
-      etag := ""
-      if s3_state_hash(conn, &there, &etag) && there == mine {
-        s3_state_adopt(conn, etag)
-        return 1
-      }
-      conn.state_pending = mine
-      if put.cut.cut {
-        // A single PUT although the state is larger than a part: the endpoint
-        // failed the conditional multipart check.
-        single := payload.len > s3_part_size() && !conn.no_cond && g_mp_verdict == 2
-        errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cut_advice(put.cut, strings.format("the state upload ({})", s3_bytes_text(put.cut.size)), single))
-      }
-      return -1
-    }
-    if s3_cond_rejected(put) && s3_state_cond(conn).name.len > 0 && !conn.no_cond {
-      errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cond_hint("PUT (If-Match)", put.status))
-    } else {
-      errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_error_text(put))
-    }
-    return -1
   }
-  return -1
+  return rc
 }
 
 // Why a state write cut off at the lease fence failed, and what to change:
@@ -489,7 +506,7 @@ fn s3_write_state(conn: *S3StateConn, payload: str) S3Write in region {
 // before the fence and ended by it, then CompleteMultipartUpload with the
 // state's condition, also ended by it. An upload that is not completed never
 // becomes visible; it is aborted.
-fn s3_write_multipart(conn: *S3StateConn, payload: str, part: usize) S3Write in region {
+fn s3_write_multipart(conn: *S3StateConn, payload: str, part: usize) S3Write in region keep {
   d := s3_write_deadline(conn)
   if d < 0 { return .{ fenced: true } }
   wc := conn.*
@@ -499,36 +516,50 @@ fn s3_write_multipart(conn: *S3StateConn, payload: str, part: usize) S3Write in 
   if !init.ok || id.len == 0 { return .{ resp: .{ status: init.status, body: init.body } } }
   upload := s3_uri_encode(id)
   etags: [..]str
+  #reserve(&etags, (payload.len + part - 1) / part)
   n: usize = 0
   at: usize = 0
   for at < payload.len {
     end := at + part
     if end > payload.len { end = payload.len }
     n += 1
-    q := strings.format("partNumber={}&uploadId={}", n, upload)
-    pr := S3Resp{}
-    sent := false
-    for attempt in 0..2 {
-      _ = attempt
-      d = s3_write_deadline(conn)
-      if d < 0 {
+    part_fenced := false
+    part_failed := false
+    fail_resp := S3Resp{}
+    region scratch {
+      q := strings.format("partNumber={}&uploadId={}", n, upload)
+      pr := S3Resp{}
+      sent := false
+      for attempt in 0..2 {
+        _ = attempt
+        d = s3_write_deadline(conn)
+        if d < 0 {
+          part_fenced = true
+          break
+        }
+        wc = conn.*
+        wc.deadline_ns = d
+        pr = s3_request(&wc, "PUT", conn.key, q, payload[at..end], .{})
+        if pr.ok && pr.etag.len > 0 {
+          sent = true
+          break
+        }
+        if pr.status != 0 && pr.status < 500 { break }
+      }
+      if part_fenced {
         s3_abort_multipart(conn, conn.key, upload)
-        return .{ fenced: true }
+      } else if !sent {
+        s3_abort_multipart(conn, conn.key, upload)
+        in keep {
+          fail_resp = .{ status: pr.status, body: #clone(pr.body), cut: pr.cut }
+        }
+        part_failed = true
+      } else {
+        in keep { #push(&etags, #clone(pr.etag)) }
       }
-      wc = conn.*
-      wc.deadline_ns = d
-      pr = s3_request(&wc, "PUT", conn.key, q, payload[at..end], .{})
-      if pr.ok && pr.etag.len > 0 {
-        sent = true
-        break
-      }
-      if pr.status != 0 && pr.status < 500 { break }
     }
-    if !sent {
-      s3_abort_multipart(conn, conn.key, upload)
-      return .{ resp: .{ status: pr.status, body: pr.body, cut: pr.cut } }
-    }
-    #push(&etags, #clone(pr.etag))
+    if part_fenced { return .{ fenced: true } }
+    if part_failed { return .{ resp: fail_resp } }
     at = end
   }
   xml := strings.Builder{}

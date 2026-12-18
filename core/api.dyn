@@ -56,6 +56,7 @@ nocopy struct ApiState {
   diags: [..]ApiDiag,
   stacks: [..]ApiStackResult,
   in_stack: bool,
+  finished: bool,
 }
 
 g_api: ApiState
@@ -174,6 +175,7 @@ pub fn api_message_address(msg: str) str {
 }
 
 fn api_record_diag(st: *ApiState, severity: str, text: str, addr: str) {
+  if st.finished { return }
   in st.mem {
     owned := #clone(text)
     owned_addr := #clone(addr)
@@ -217,7 +219,7 @@ fn api_store_payload(st: *ApiState, payload: str) {
 pub fn api_set_result(payload: str) {
   if !g_api.on || !g_api.ready { return }
   sync.lock(&g_api.lock)
-  api_store_payload(&g_api, payload)
+  if !g_api.finished { api_store_payload(&g_api, payload) }
   sync.unlock(&g_api.lock)
 }
 
@@ -231,7 +233,7 @@ fn api_push_extra(st: *ApiState, key: str, value_json: str) {
 pub fn api_add_field(key: str, value_json: str) {
   if !g_api.on || !g_api.ready { return }
   sync.lock(&g_api.lock)
-  api_push_extra(&g_api, key, value_json)
+  if !g_api.finished { api_push_extra(&g_api, key, value_json) }
   sync.unlock(&g_api.lock)
 }
 
@@ -268,7 +270,7 @@ fn api_push_stack(st: *ApiState, key: str, exit_code: i32) {
 pub fn api_stack_end(key: str, exit_code: i32) {
   if !g_api.on || !g_api.ready { return }
   sync.lock(&g_api.lock)
-  api_push_stack(&g_api, key, exit_code)
+  if !g_api.finished { api_push_stack(&g_api, key, exit_code) }
   sync.unlock(&g_api.lock)
 }
 
@@ -298,12 +300,70 @@ fn api_write_event_locked(line: str) {
   }
 }
 
+fn api_format_event_prefix(buf: *[96]u8, seq: u64) str {
+  head := "{\"schema\":\""
+  mid := "\",\"seq\":"
+  n: usize = 0
+  for i in 0..head.len {
+    buf.*[n] = head[i]
+    n += 1
+  }
+  for i in 0..ApiEventSchema.len {
+    buf.*[n] = ApiEventSchema[i]
+    n += 1
+  }
+  for i in 0..mid.len {
+    buf.*[n] = mid[i]
+    n += 1
+  }
+  digits: [24]u8
+  dn: usize = 0
+  v := seq
+  if v == 0 {
+    digits[0] = '0'
+    dn = 1
+  } else {
+    for v > 0 {
+      digits[dn] = '0' + #cast(u8, v % 10)
+      dn += 1
+      v /= 10
+    }
+  }
+  for k in 0..dn {
+    buf.*[n] = digits[dn - 1 - k]
+    n += 1
+  }
+  return #cast(str, buf.*[..n])
+}
+
+fn api_write_event_parts_locked(prefix: str, tail: str) {
+  if g_api.has_events_file {
+    w := fs.writer(&g_api.events_file)
+    io.write_str(w, prefix) catch {}
+    io.write_str(w, tail) catch {}
+  } else {
+    console.print("{}{}", prefix, tail)
+  }
+}
+
 // Emits one event; `fields` is `,"key":value...` (or ""). Safe from any thread:
 // the line is built in `arena` (the caller's).
 pub fn api_emit(kind: str, fields: str) in region {
   if !g_api.events { return }
+  dt := time.date_time(time.realtime_now(), 0)
+  tail := strings.format(",\"time\":\"{}\",\"elapsed_ms\":{},\"type\":\"{}\"{}}}\n",
+    time.format_iso8601(&dt),
+    api_now_ms(),
+    kind,
+    fields,
+  )
   sync.lock(&g_api.lock)
-  if g_api.events { api_write_event_locked(api_event_line(kind, fields)) }
+  if g_api.events {
+    g_api.seq += 1
+    pbuf: [96]u8
+    prefix := api_format_event_prefix(&pbuf, g_api.seq)
+    api_write_event_parts_locked(prefix, tail)
+  }
   sync.unlock(&g_api.lock)
 }
 
@@ -332,10 +392,14 @@ fn api_op_fields(stack: str, address: str, kind: str, op: str) str in region {
 pub fn api_plan_events(plan: *const StackPlan, phase: str) in region {
   if !g_api.events { return }
   for it in plan.items {
-    api_emit("resource_planned", strings.format(",\"stack\":{},{}", json.write_string(plan.stack_name), api_plan_item_fields(&it)))
+    region scratch {
+      api_emit("resource_planned", strings.format(",\"stack\":{},{}", json.write_string(plan.stack_name), api_plan_item_fields(&it)))
+    }
   }
   for w in plan.warnings {
-    api_emit("check_warning", strings.format(",\"stack\":{},\"message\":{}", json.write_string(plan.stack_name), json.write_string(w)))
+    region scratch {
+      api_emit("check_warning", strings.format(",\"stack\":{},\"message\":{}", json.write_string(plan.stack_name), json.write_string(w)))
+    }
   }
   api_emit("summary", strings.format(",\"stack\":{},\"phase\":{},{}", json.write_string(plan.stack_name), json.write_string(phase), api_plan_counts(plan)))
 }
@@ -498,17 +562,21 @@ pub fn api_finish(exit_code: i32) in region {
   if g_api.events {
     api_emit("run_end", strings.format(",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(g_api.command), ok, exit_code, duration))
   }
+  do_json := false
   sync.lock(&g_api.lock)
-  if g_api.json {
-    // Under the lock: other threads may still record diagnostics.
-    console.println("{}", api_result_line(exit_code, ok, duration))
-  }
+  // Mark finished under the lock so no other thread can mutate g_api while
+  // the final result line is formatted and printed outside the lock.
+  g_api.finished = true
+  do_json = g_api.json
   g_api.events = false
   if g_api.has_events_file {
     fs.close(&g_api.events_file)
     g_api.has_events_file = false
   }
   sync.unlock(&g_api.lock)
+  if do_json {
+    console.println("{}", api_result_line(exit_code, ok, duration))
+  }
 }
 
 fn api_result_line(exit_code: i32, ok: bool, duration: i64) str in region {

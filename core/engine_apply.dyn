@@ -444,21 +444,27 @@ pub fn apply_stack_opts(
   // 0a. Execute declarative `moved` blocks atomically in state before reconciling resources!
   empty_rs := ResourceState{}
   for m in stack_in.moved {
-    has_from := true
-    _ = get_resource(store, m.from_addr) catch {
-      has_from = false
-      break empty_rs
-    }
-    has_to := true
-    _ = get_resource(store, m.to_addr) catch {
-      has_to = false
-      break empty_rs
-    }
-    if has_from && !has_to {
-      move_resource(store, m.from_addr, m.to_addr) catch {
-        return .{ plan: plan, ok: false, error: strings.format("failed to migrate moved resource '{}' -> '{}'", m.from_addr, m.to_addr) }
+    move_err: str = ""
+    region scratch {
+      has_from := true
+      _ = get_resource(store, m.from_addr) catch {
+        has_from = false
+        break empty_rs
+      }
+      has_to := true
+      _ = get_resource(store, m.to_addr) catch {
+        has_to = false
+        break empty_rs
+      }
+      if has_from && !has_to {
+        move_resource(store, m.from_addr, m.to_addr) catch {
+          in keep {
+            move_err = strings.format("failed to migrate moved resource '{}' -> '{}'", m.from_addr, m.to_addr)
+          }
+        }
       }
     }
+    if move_err.len > 0 { return .{ plan: plan, ok: false, error: move_err } }
   }
 
   // 0b. Evaluate read-only `data` sources & expand `when`/`count`/`for_each` (reused from plan when available).
@@ -479,6 +485,7 @@ pub fn apply_stack_opts(
   deps_map := build_deps_map(&graph)
   defer #clear(&deps_map)
   plan_reads: map[str]*const PlanReadCache
+  #reserve(&plan_reads, bundle.reads.len)
   for i in 0..bundle.reads.len {
     plan_reads[bundle.reads[i].addr] = &bundle.reads[i]
   }
@@ -505,12 +512,14 @@ pub fn apply_stack_opts(
 
   // Reusable worker regions across all waves (capped at MaxWaveWorkers).
   worker_slots: [16]WorkerSlot
+  wave_evals: [..]WaveEvalItem
+  wave_reads: [..]ReadTask
 
   // 1. Apply resources wave-by-wave (independent resources within a layer run in parallel)
   for layer in graph.apply_layers {
-    wave_evals: [..]WaveEvalItem
+    #clear(&wave_evals)
     #reserve(&wave_evals, layer.len)
-    wave_reads: [..]ReadTask
+    #clear(&wave_reads)
 
     for addr in layer {
       if run_stopping() {
@@ -607,105 +616,115 @@ pub fn apply_stack_opts(
     }
 
     // Any resources in this wave whose plan read could not be reused are read in parallel.
-    if wave_reads.len > 0 {
-      run_parallel_reads(wave_reads[..])
-      if run_stopping() {
-        return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason() }
-      }
-    }
-
     tasks: [..]ApplyTask
-    for item in wave_evals[..] {
-      addr := item.addr
-      spec := item.spec
-      prev := item.prev
-      ignore := spec.lifecycle.ignore_changes
-      need_create := prev == nil
-      need_update := false
-      need_replace := item.forced_replace
-      prev_pid: str = ""
-      if prev != nil {
-        prev_pid = prev.provider_id
-        if !item.forced_replace {
-          r_exists := true
-          r_drifted := false
-          r_dkeys: []str
-          r_rkeys: []str
-          if item.cached_read != nil {
-            r_exists = item.cached_read.exists
-            r_drifted = item.cached_read.drifted
-            r_dkeys = item.cached_read.drifted_keys
-            r_rkeys = item.cached_read.replace_keys
-          } else {
-            rt := &wave_reads[#cast(usize, item.read_idx)]
-            if !rt.res.ok {
-              return .{
-                plan: plan,
-                created: created,
-                updated: updated,
-                destroyed: destroyed,
-                ok: false,
-                error: strings.format("resource '{}': provider read failed: {}", addr, rt.copied_err),
+    wave_err: str = ""
+    wave_stopped := false
+    region read_scratch {
+      if wave_reads.len > 0 {
+        run_parallel_reads(wave_reads[..])
+        if run_stopping() {
+          wave_stopped = true
+        }
+      }
+      if !wave_stopped {
+        for item in wave_evals[..] {
+          addr := item.addr
+          spec := item.spec
+          prev := item.prev
+          ignore := spec.lifecycle.ignore_changes
+          need_create := prev == nil
+          need_update := false
+          need_replace := item.forced_replace
+          prev_pid: str = ""
+          if prev != nil {
+            prev_pid = prev.provider_id
+            if !item.forced_replace {
+              r_exists := true
+              r_drifted := false
+              r_dkeys: []str
+              r_rkeys: []str
+              if item.cached_read != nil {
+                r_exists = item.cached_read.exists
+                r_drifted = item.cached_read.drifted
+                r_dkeys = item.cached_read.drifted_keys
+                r_rkeys = item.cached_read.replace_keys
+              } else {
+                rt := &wave_reads[#cast(usize, item.read_idx)]
+                if !rt.res.ok {
+                  in keep {
+                    wave_err = strings.format("resource '{}': provider read failed: {}", addr, rt.copied_err)
+                  }
+                  break
+                }
+                r_exists = rt.res.exists
+                r_drifted = rt.res.drifted
+                r_dkeys = rt.copied_drift_keys
+                r_rkeys = rt.copied_replace_keys
               }
-            }
-            r_exists = rt.res.exists
-            r_drifted = rt.res.drifted
-            r_dkeys = rt.copied_drift_keys
-            r_rkeys = rt.copied_replace_keys
-          }
-          drift_hit := drift_counts(r_drifted, r_dkeys, ignore)
-          if !r_exists {
-            need_create = true
-          } else if drift_hit || prev.props_hash != item.desired_hash || prev.kind != spec.kind {
-            rep_err: str = ""
-            is_rep := false
-            region scratch {
-              rkeys: []str
-              old_full := parse_stored_dcf(prev_full_props_cached(&int_secrets, prev))
-              if prev.kind == spec.kind {
-                rkeys = replacement_keys(provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, item.effective_val, drift_hit, r_dkeys, ignore)
-                rkeys = with_read_replace_keys(rkeys, r_rkeys, ignore)
-              }
-              if rkeys.len > 0 {
-                re := check_unplanned_replace(&plan, stack_in.name, spec, addr, rkeys, old_full, opts)
-                if re.len > 0 {
-                  in keep { rep_err = #clone(re) }
+              drift_hit := drift_counts(r_drifted, r_dkeys, ignore)
+              if !r_exists {
+                need_create = true
+              } else if drift_hit || prev.props_hash != item.desired_hash || prev.kind != spec.kind {
+                rep_err: str = ""
+                is_rep := false
+                region scratch {
+                  rkeys: []str
+                  old_full := parse_stored_dcf(prev_full_props_cached(&int_secrets, prev))
+                  if prev.kind == spec.kind {
+                    rkeys = replacement_keys(provider_replace_rules(stack, spec.provider_name), spec.kind, old_full, item.effective_val, drift_hit, r_dkeys, ignore)
+                    rkeys = with_read_replace_keys(rkeys, r_rkeys, ignore)
+                  }
+                  if rkeys.len > 0 {
+                    re := check_unplanned_replace(&plan, stack_in.name, spec, addr, rkeys, old_full, opts)
+                    if re.len > 0 {
+                      in keep { rep_err = #clone(re) }
+                    } else {
+                      is_rep = true
+                    }
+                  }
+                }
+                if rep_err.len > 0 {
+                  wave_err = rep_err
+                  break
+                }
+                if is_rep {
+                  need_replace = true
                 } else {
-                  is_rep = true
+                  need_update = true
                 }
               }
             }
-            if rep_err.len > 0 {
-              return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: rep_err }
-            }
-            if is_rep {
-              need_replace = true
-            } else {
-              need_update = true
+          }
+
+          if need_create || need_update || need_replace {
+            in keep {
+              #push(&tasks, .{
+                stack: stack,
+                spec: spec,
+                address: addr,
+                is_create: need_create,
+                is_replace: need_replace,
+                create_before_destroy: spec.lifecycle.create_before_destroy,
+                prev_state: state_for_delete_cached(&int_secrets, prev),
+                prev_raw: prev,
+                prev_provider_id: prev_pid,
+                desired_props: item.effective_val,
+                props_for_state_dcf: item.props_for_state_dcf,
+                full_props_dcf: item.full_props_dcf,
+                desired_hash: item.desired_hash,
+                depends_on: deps_map[addr] catch "",
+                ready_lock: new_ready_lock(),
+              })
             }
           }
         }
       }
-
-      if need_create || need_update || need_replace {
-        #push(&tasks, .{
-          stack: stack,
-          spec: spec,
-          address: addr,
-          is_create: need_create,
-          is_replace: need_replace,
-          create_before_destroy: spec.lifecycle.create_before_destroy,
-          prev_state: state_for_delete_cached(&int_secrets, prev),
-          prev_raw: prev,
-          prev_provider_id: prev_pid,
-          desired_props: item.effective_val,
-          props_for_state_dcf: item.props_for_state_dcf,
-          full_props_dcf: item.full_props_dcf,
-          desired_hash: item.desired_hash,
-          depends_on: deps_map[addr] catch "",
-          ready_lock: new_ready_lock(),
-        })
-      }
+    }
+    if wave_stopped {
+      return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason() }
+    }
+    if wave_err.len > 0 {
+      return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: wave_err }
     }
 
     // After a signal, no operation of this wave starts; nor when the remote
@@ -758,14 +777,12 @@ pub fn apply_stack_opts(
           next_to_launch += 1
           tasks[ti].slot = &worker_slots[slot]
           tasks[ti].notify = &notify
-          sync.lock(tasks[ti].ready_lock)
           no_t: *posix.Thread = nil
           th := posix.spawn<ApplyTask>(run_apply_task, &tasks[ti], .{ stack_size: 512 * 1024 }) catch no_t
           slot_thread[slot] = th
           slot_task[slot] = ti
           slots_busy[slot] = true
           in_flight += 1
-          sync.unlock(tasks[ti].ready_lock)
           if th == nil {
             run_apply_task(&tasks[ti])
           }
@@ -802,7 +819,9 @@ pub fn apply_stack_opts(
         }
       }
     }
-    state_checkpoint(store)
+    region scratch {
+      state_checkpoint(store)
+    }
     if layer_err.len > 0 {
       return .{
         plan: plan,
@@ -873,7 +892,9 @@ pub fn apply_stack_opts(
       state_write_end()
       destroyed += 1
     }
-    state_checkpoint(store)
+    region scratch {
+      state_checkpoint(store)
+    }
   }
 
   // 3. Evaluate & persist this stack's outputs (other stacks sharing the file keep theirs),

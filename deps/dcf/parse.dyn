@@ -1,4 +1,5 @@
 // The DCF parser: text to a Value tree, or the first syntax error.
+use "core/encoding/binary"
 use cfmt "core/fmt"
 use "core/parse"
 use "core/slice"
@@ -19,6 +20,8 @@ struct Parser {
   problem: *Problem,
   imp: *ImportContext,
   current_path: str,
+  rule_source_meta: *RuleMeta,
+  is_ascii: bool,
 }
 
 // Parses source into a Value table (without filesystem imports).
@@ -267,8 +270,23 @@ fn load_data_import(state: *Parser, import_path: str, use_line: usize, use_col: 
 // Checks that the text is UTF-8 and steps over a byte order mark.
 fn begin(state: *Parser) !Err {
   source := state.source
-  valid := utf8.valid_prefix(source)
-  if valid < source.len {
+  n := source.len
+  offset: usize = 0
+  for n - offset >= 16 {
+    w0 := binary.load_u64_le(source[offset..offset + 8])
+    w1 := binary.load_u64_le(source[offset + 8..offset + 16])
+    if ((w0 | w1) & 0x8080808080808080) != 0 { break }
+    offset += 16
+  }
+  for offset < n && source[offset] < 128 {
+    offset += 1
+  }
+  if offset == n {
+    state.is_ascii = true
+    return
+  }
+  valid := offset + utf8.valid_prefix(source[offset..])
+  if valid < n {
     for i in 0..valid {
       if source[i] == '\n' {
         state.line += 1
@@ -278,13 +296,14 @@ fn begin(state: *Parser) !Err {
     state.at = valid
     try failure(state, "the text is not valid UTF-8")
   }
-  if source.len >= 3 && source[0] == 0xef && source[1] == 0xbb && source[2] == 0xbf {
+  if n >= 3 && source[0] == 0xef && source[1] == 0xbb && source[2] == 0xbf {
     state.at = 3
     state.line_start = 3
   }
 }
 
 fn column_of(state: *Parser, offset: usize) usize {
+  if state.is_ascii { return offset - state.line_start + 1 }
   if state.col == 0 || state.col_line_start != state.line_start || offset < state.col_at {
     state.col_line_start = state.line_start
     state.col_at = state.line_start
@@ -347,44 +366,98 @@ fn control(byte: u8) bool {
 
 // Spaces, tabs and a comment, up to the end of the line.
 fn skip_space(state: *Parser) !Err {
-  for !ended(state) {
-    byte := peek(state)
+  src := state.source
+  n := src.len
+  at := state.at
+  for at < n {
+    byte := src[at]
     if byte == ' ' || byte == '\t' {
-      state.at += 1
+      at += 1
       continue
     }
-    if byte == '/' && peek_at(state, 1) == '/' {
-      for !ended(state) && peek(state) != '\n' && peek(state) != '\r' {
-        if control(peek(state)) { try failure(state, "control character in a comment") }
-        state.at += 1
+    if byte == '/' && at + 1 < n && src[at + 1] == '/' {
+      at += 2
+      for at < n {
+        c := src[at]
+        if c == '\n' || c == '\r' { break }
+        if control(c) {
+          state.at = at
+          try failure(state, "control character in a comment")
+        }
+        at += 1
       }
       continue
     }
-    return
+    break
   }
+  state.at = at
 }
 
 // One line ending, if there is one here. A carriage return must start CRLF.
 fn newline(state: *Parser) bool!Err {
-  if peek(state) == '\r' {
-    if peek_at(state, 1) != '\n' { try failure(state, "carriage return without line feed") }
-    state.at += 1
+  src := state.source
+  n := src.len
+  at := state.at
+  if at >= n { return false }
+  if src[at] == '\r' {
+    if at + 1 >= n || src[at + 1] != '\n' { try failure(state, "carriage return without line feed") }
+    at += 1
   }
-  if peek(state) != '\n' { return false }
-  state.at += 1
+  if src[at] != '\n' { return false }
+  at += 1
+  state.at = at
   state.line += 1
-  state.line_start = state.at
+  state.line_start = at
   return true
 }
 
 // Spaces, comments and line endings. Whether any line ended.
 fn skip_blank(state: *Parser) bool!Err {
+  src := state.source
+  n := src.len
+  at := state.at
   any := false
-  for {
-    try skip_space(state)
-    if !(try newline(state)) { return any }
-    any = true
+  for at < n {
+    byte := src[at]
+    if byte == ' ' || byte == '\t' {
+      at += 1
+      continue
+    }
+    if byte == '\n' {
+      at += 1
+      state.line += 1
+      state.line_start = at
+      any = true
+      continue
+    }
+    if byte == '\r' {
+      if at + 1 >= n || src[at + 1] != '\n' {
+        state.at = at
+        try failure(state, "carriage return without line feed")
+      }
+      at += 2
+      state.line += 1
+      state.line_start = at
+      any = true
+      continue
+    }
+    if byte == '/' && at + 1 < n && src[at + 1] == '/' {
+      at += 2
+      for at < n {
+        c := src[at]
+        if c == '\n' || c == '\r' { break }
+        if control(c) {
+          state.at = at
+          try failure(state, "control character in a comment")
+        }
+        at += 1
+      }
+      continue
+    }
+    break
   }
+  state.at = at
+  return any
 }
 
 // What may follow a member or item: a comma, line endings, or both.
@@ -445,8 +518,11 @@ fn members(state: *Parser, table: *Value, closing: u8) !Err in region {
       return
     }
     if peek(state) == ',' { try failure(state, "expected a key") }
-    if at_data_use_member(state) || at_data_extend_member(state) {
-      try member_import(state, table, at_data_extend_member(state))
+    b := peek(state)
+    if b == 'u' && at_data_use_member(state) {
+      try member_import(state, table, false)
+    } else if b == 'e' && at_data_extend_member(state) {
+      try member_import(state, table, true)
     } else {
       try member(state, table)
     }
@@ -500,34 +576,47 @@ fn token_preview(state: *const Parser, start: usize) str {
 // A bare word at state.at. It ends at whitespace, ",", "]", "}", the end of
 // the line or the text, or at extra when extra is not 0 ("|" in schema types).
 fn word(state: *Parser, extra: u8) str!Err in region {
+  src := state.source
+  n := src.len
   start := state.at
-  for word_byte(peek(state)) {
-    if peek(state) == '/' && peek_at(state, 1) == '/' {
+  at := start
+  for at < n {
+    ch := src[at]
+    if !word_byte(ch) { break }
+    if ch == '/' && at + 1 < n && src[at + 1] == '/' {
       preview := token_preview(state, start)
       state.at = start
       try failure(state, strings.format("a bare word cannot contain \"//\": quote \"{}\"", preview))
     }
-    state.at += 1
+    at += 1
   }
-  byte := peek(state)
-  ends := ended(state) || byte == ' ' || byte == '\t' || byte == ',' || byte == ']' || byte == '}' || byte == '\n' || byte == '\r'
-  if !ends && (extra == 0 || byte != extra) { try failure(state, "unexpected character in a bare word: quote the string") }
-  return state.source[start..state.at]
+  state.at = at
+  if at < n {
+    byte := src[at]
+    ends := byte == ' ' || byte == '\t' || byte == ',' || byte == ']' || byte == '}' || byte == '\n' || byte == '\r'
+    if !ends && (extra == 0 || byte != extra) { try failure(state, "unexpected character in a bare word: quote the string") }
+  }
+  return src[start..at]
 }
 
 // One key segment: a quoted key or a bare key.
 fn key_segment(state: *Parser) str!Err in region {
-  if peek(state) == '"' {
+  src := state.source
+  n := src.len
+  at := state.at
+  if at < n && src[at] == '"' {
     key := try quoted(state)
     if key.len == 0 { try failure(state, "a quoted key cannot be empty") }
     return key
   }
-  if !bare_key_start(peek(state)) { try failure(state, "expected a key") }
-  start := state.at
-  for bare_key_byte(peek(state)) {
-    state.at += 1
+  if at >= n || !bare_key_start(src[at]) { try failure(state, "expected a key") }
+  start := at
+  at += 1
+  for at < n && bare_key_byte(src[at]) {
+    at += 1
   }
-  return state.source[start..state.at]
+  state.at = at
+  return src[start..at]
 }
 
 // The table a dotted key's segment names inside table, made on first use.
@@ -652,7 +741,7 @@ fn read_value(state: *Parser) *Value!Err in region {
     state.depth -= 1
     return value
   }
-  if at_data_use_value(state) {
+  if byte == 'u' && at_data_use_value(state) {
     use_line := state.line
     use_col := column_of(state, state.at)
     raw_path := try parse_data_import_path(state, 3, "use")
@@ -950,11 +1039,44 @@ fn digits(state: *Parser, base: u64, clean: []u8, length: *usize, has_underscore
 
 fn number(state: *Parser) *Value!Err in region {
   value := node(state, Kind.Integer)
+  src := state.source
+  n := src.len
   start := state.at
-  // The number's characters without underscores; never longer than the text.
-  end := state.at
-  for end < state.source.len && (bare_key_byte(state.source[end]) || state.source[end] == '.' || state.source[end] == '-' ||
-      state.source[end] == '+') {
+  at := start
+  // Fast path: plain decimal integer (optional '-', digits, no '_', '.', 'e'/'E', prefix, or suffix).
+  neg := false
+  if at < n && src[at] == '-' {
+    neg = true
+    at += 1
+  }
+  if at < n && digit_byte(src[at]) {
+    first_digit := src[at]
+    mag: u64 = first_digit - '0'
+    dstart := at
+    at += 1
+    overflow := false
+    for at < n && digit_byte(src[at]) {
+      d: u64 = src[at] - '0'
+      if mag > (0xffffffffffffffff - d) / 10 {
+        overflow = true
+        break
+      }
+      mag = mag * 10 + d
+      at += 1
+    }
+    if !overflow && (at >= n || !word_byte(src[at])) {
+      if first_digit == '0' && at - dstart > 1 {
+        state.at = dstart
+        try failure(state, "a number cannot start with 0")
+      }
+      state.at = at
+      value.negative = neg
+      return try finish_integer(state, value, mag, start, true)
+    }
+  }
+  // General path: prefixes (0x/0o/0b), underscores, floats, durations, sizes, or errors.
+  end := start
+  for end < n && (bare_key_byte(src[end]) || src[end] == '.' || src[end] == '-' || src[end] == '+') {
     end += 1
   }
   clean_stack: [128]u8

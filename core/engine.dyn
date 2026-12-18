@@ -146,6 +146,7 @@ struct StackResources {
 
 fn split_by_stack(all: []const ResourceState, stack_name: str, allow_other: bool) StackResources in region {
   own: [..]ResourceState
+  #reserve(&own, all.len)
   other: [..]ResourceState
   for st in all {
     if allow_other || owned_by(&st, stack_name) {
@@ -232,6 +233,8 @@ fn build_deps_map(graph: *const ResourceGraph) map[str]str in region {
   out: map[str]str
   if graph.edges.len == 0 { return #take(&out) }
   head: map[str]usize
+  defer #clear(&head)
+  #reserve(&head, graph.apply_order.len)
   next_e := #alloc([]isize, graph.edges.len)
   for i in 0..graph.edges.len { next_e[i] = -1 }
   ei := graph.edges.len
@@ -298,119 +301,130 @@ fn stored_dep_contains(depends_on: str, addr: str) bool {
 // for an instance, each base before a `[`), in sorted tables searched by
 // binary search, so the cost is O((n + E*k) log n) for E edges of at most k
 // instances each, not O(n^2*E).
-fn destroy_layers_for(states: []const ResourceState, extra_edges: []const GraphEdge) [][]usize in region {
+fn destroy_layers_for(states: []const ResourceState, extra_edges: []const GraphEdge) [][]usize in region keep {
   n := states.len
   out: [..][]usize
   if n == 0 { return out[..] }
-  exact_arr: [..]KeyIndex
-  #reserve(&exact_arr, n)
-  pattern_arr: [..]KeyIndex
-  #reserve(&pattern_arr, n)
-  for i in 0..n {
-    a := states[i].address
-    #push(&exact_arr, .{ key: a, idx: i })
-    #push(&pattern_arr, .{ key: a, idx: i })
-    // `address_matches(p, a)`: `a` is `p[...]`, i.e. `p` ends just before a `[`.
-    if a.len > 1 && a[a.len - 1] == ']' {
-      for k in 0..(a.len - 1) {
-        if a[k] == '[' { #push(&pattern_arr, .{ key: a[..k], idx: i }) }
-      }
-    }
-  }
-  exact := exact_arr[..]
-  pattern := pattern_arr[..]
-  sort.sort_by(exact, key_index_less)
-  sort.sort_by(pattern, key_index_less)
-
-  // (i, j) pairs, duplicates included: i may be deleted only after j (j depends on i).
-  pair_i: [..]usize
-  pair_j: [..]usize
-  for j in 0..n {
-    deps := states[j].depends_on
-    start: usize = 0
-    for start < deps.len {
-      end := start
-      for end < deps.len && deps[end] != '\n' { end += 1 }
-      if end > start {
-        lo := key_lower_bound(exact, deps[start..end])
-        for x in lo..key_upper_bound(exact, deps[start..end], lo) {
-          #push(&pair_i, exact[x].idx)
-          #push(&pair_j, j)
+  #reserve(&out, n)
+  region scratch {
+    exact_arr: [..]KeyIndex
+    #reserve(&exact_arr, n)
+    pattern_arr: [..]KeyIndex
+    #reserve(&pattern_arr, n * 2)
+    for i in 0..n {
+      a := states[i].address
+      #push(&exact_arr, .{ key: a, idx: i })
+      #push(&pattern_arr, .{ key: a, idx: i })
+      // `address_matches(p, a)`: `a` is `p[...]`, i.e. `p` ends just before a `[`.
+      if a.len > 1 && a[a.len - 1] == ']' {
+        for k in 0..(a.len - 1) {
+          if a[k] == '[' { #push(&pattern_arr, .{ key: a[..k], idx: i }) }
         }
       }
-      start = end + 1
     }
-  }
-  for e in extra_edges {
-    f_lo := key_lower_bound(pattern, e.from)
-    f_hi := key_upper_bound(pattern, e.from, f_lo)
-    t_lo := key_lower_bound(pattern, e.to)
-    t_hi := key_upper_bound(pattern, e.to, t_lo)
-    for t in t_lo..t_hi {
-      for f in f_lo..f_hi {
-        #push(&pair_i, pattern[f].idx)
-        #push(&pair_j, pattern[t].idx)
-      }
-    }
-  }
+    exact := exact_arr[..]
+    pattern := pattern_arr[..]
+    sort.sort_by(exact, key_index_less)
+    sort.sort_by(pattern, key_index_less)
 
-  // Bucket the pairs by j, then drop duplicates and self-edges within each
-  // bucket: waiting[first[j]..first[j + 1]] are the i that wait for j.
-  bucket := #alloc([]usize, n + 1)
-  for j in pair_j[..] { bucket[j + 1] += 1 }
-  for j in 0..n { bucket[j + 1] += bucket[j] }
-  fill := #alloc([]usize, n)
-  raw := #alloc([]usize, pair_i.len)
-  for p in 0..pair_i.len {
-    j := pair_j[p]
-    raw[bucket[j] + fill[j]] = pair_i[p]
-    fill[j] += 1
-  }
-  waits := #alloc([]usize, n)
-  // seen_for[i] == j + 1 once the pair (i, j) is counted.
-  seen_for := #alloc([]usize, n)
-  first := #alloc([]usize, n + 1)
-  waiting := #alloc([]usize, pair_i.len)
-  kept: usize = 0
-  for j in 0..n {
-    first[j] = kept
-    for p in bucket[j]..bucket[j + 1] {
-      i := raw[p]
-      if i == j || seen_for[i] == j + 1 { continue }
-      seen_for[i] = j + 1
-      waiting[kept] = i
-      kept += 1
-      waits[i] += 1
+    // (i, j) pairs, duplicates included: i may be deleted only after j (j depends on i).
+    pair_i: [..]usize
+    pair_j: [..]usize
+    #reserve(&pair_i, n + extra_edges.len)
+    #reserve(&pair_j, n + extra_edges.len)
+    for j in 0..n {
+      deps := states[j].depends_on
+      start: usize = 0
+      for start < deps.len {
+        end := start
+        for end < deps.len && deps[end] != '\n' { end += 1 }
+        if end > start {
+          lo := key_lower_bound(exact, deps[start..end])
+          for x in lo..key_upper_bound(exact, deps[start..end], lo) {
+            #push(&pair_i, exact[x].idx)
+            #push(&pair_j, j)
+          }
+        }
+        start = end + 1
+      }
     }
-  }
-  first[n] = kept
+    for e in extra_edges {
+      f_lo := key_lower_bound(pattern, e.from)
+      f_hi := key_upper_bound(pattern, e.from, f_lo)
+      t_lo := key_lower_bound(pattern, e.to)
+      t_hi := key_upper_bound(pattern, e.to, t_lo)
+      for t in t_lo..t_hi {
+        for f in f_lo..f_hi {
+          #push(&pair_i, pattern[f].idx)
+          #push(&pair_j, pattern[t].idx)
+        }
+      }
+    }
 
-  done := #alloc([]bool, n)
-  remaining := n
-  for remaining > 0 {
-    layer: [..]usize
-    k := n
-    for k > 0 {
-      k -= 1
-      if !done[k] && waits[k] == 0 { #push(&layer, k) }
+    // Bucket the pairs by j, then drop duplicates and self-edges within each
+    // bucket: waiting[first[j]..first[j + 1]] are the i that wait for j.
+    bucket := #alloc([]usize, n + 1)
+    for j in pair_j[..] { bucket[j + 1] += 1 }
+    for j in 0..n { bucket[j + 1] += bucket[j] }
+    fill := #alloc([]usize, n)
+    raw := #alloc([]usize, pair_i.len)
+    for p in 0..pair_i.len {
+      j := pair_j[p]
+      raw[bucket[j] + fill[j]] = pair_i[p]
+      fill[j] += 1
     }
-    if layer.len == 0 {
-      k2 := n
-      for k2 > 0 {
-        k2 -= 1
-        if !done[k2] { #push(&layer, k2) }
+    waits := #alloc([]usize, n)
+    // seen_for[i] == j + 1 once the pair (i, j) is counted.
+    seen_for := #alloc([]usize, n)
+    first := #alloc([]usize, n + 1)
+    waiting := #alloc([]usize, pair_i.len)
+    kept: usize = 0
+    for j in 0..n {
+      first[j] = kept
+      for p in bucket[j]..bucket[j + 1] {
+        i := raw[p]
+        if i == j || seen_for[i] == j + 1 { continue }
+        seen_for[i] = j + 1
+        waiting[kept] = i
+        kept += 1
+        waits[i] += 1
       }
     }
-    for idx in layer[..] {
-      done[idx] = true
-      remaining -= 1
-    }
-    for idx in layer[..] {
-      for p in first[idx]..first[idx + 1] {
-        waits[waiting[p]] -= 1
+    first[n] = kept
+
+    done := #alloc([]bool, n)
+    remaining := n
+    layer_buf: [..]usize
+    #reserve(&layer_buf, n)
+    for remaining > 0 {
+      #clear(&layer_buf)
+      k := n
+      for k > 0 {
+        k -= 1
+        if !done[k] && waits[k] == 0 { #push(&layer_buf, k) }
+      }
+      if layer_buf.len == 0 {
+        k2 := n
+        for k2 > 0 {
+          k2 -= 1
+          if !done[k2] { #push(&layer_buf, k2) }
+        }
+      }
+      for idx in layer_buf[..] {
+        done[idx] = true
+        remaining -= 1
+      }
+      for idx in layer_buf[..] {
+        for p in first[idx]..first[idx + 1] {
+          waits[waiting[p]] -= 1
+        }
+      }
+      in keep {
+        dst := #alloc([]usize, layer_buf.len)
+        for li in 0..layer_buf.len { dst[li] = layer_buf[li] }
+        #push(&out, dst)
       }
     }
-    #push(&out, layer[..])
   }
   return out[..]
 }
@@ -673,26 +687,38 @@ fn save_internal_secret(store: *const StateStore, kind: str, address: str, value
   return true
 }
 
+fn resource_state_copy_with(st: *const ResourceState, props_dcf: str, private: str) *const ResourceState in region {
+  cp := #alloc(ResourceState)
+  cp.* = .{
+    address: st.address,
+    kind: st.kind,
+    provider: st.provider,
+    provider_id: st.provider_id,
+    props_dcf: props_dcf,
+    props_hash: st.props_hash,
+    outputs_dcf: st.outputs_dcf,
+    status: st.status,
+    updated_at: st.updated_at,
+    depends_on: st.depends_on,
+    stack: st.stack,
+    private: private,
+  }
+  return cp
+}
+
 fn state_for_delete_cached(secrets: *const map[str]str, st: *const ResourceState) *const ResourceState in region {
   if st == nil { return st }
   full := lookup_internal_secret(secrets, "props", st.address)
   private := lookup_internal_secret(secrets, "private", st.address)
   if full.len == 0 && private.len == 0 { return st }
-  cp := #alloc(ResourceState)
-  cp.* = st.*
-  if full.len > 0 { cp.props_dcf = full }
-  cp.private = private
-  return cp
+  return resource_state_copy_with(st, if full.len > 0 { full } else { st.props_dcf }, private)
 }
 
 fn state_with_private_cached(secrets: *const map[str]str, st: *const ResourceState) *const ResourceState in region {
   if st == nil { return st }
   private := lookup_internal_secret(secrets, "private", st.address)
   if private.len == 0 { return st }
-  cp := #alloc(ResourceState)
-  cp.* = st.*
-  cp.private = private
-  return cp
+  return resource_state_copy_with(st, st.props_dcf, private)
 }
 
 // State keeps a redacted props snapshot when secrets were involved; delete calls
@@ -702,11 +728,7 @@ fn state_for_delete(store: *const StateStore, st: *const ResourceState) *const R
   full := get_internal_secret(store, "props", st.address)
   private := get_internal_secret(store, "private", st.address)
   if full.len == 0 && private.len == 0 { return st }
-  cp := #alloc(ResourceState)
-  cp.* = st.*
-  if full.len > 0 { cp.props_dcf = full }
-  cp.private = private
-  return cp
+  return resource_state_copy_with(st, if full.len > 0 { full } else { st.props_dcf }, private)
 }
 
 // `st` with the provider's private data for the object, for a read (props as stored).
@@ -714,10 +736,7 @@ fn state_with_private(store: *const StateStore, st: *const ResourceState) *const
   if st == nil || store == nil { return st }
   private := get_internal_secret(store, "private", st.address)
   if private.len == 0 { return st }
-  cp := #alloc(ResourceState)
-  cp.* = st.*
-  cp.private = private
-  return cp
+  return resource_state_copy_with(st, st.props_dcf, private)
 }
 
 // The private data to keep for `address` after a create, replace or update: what

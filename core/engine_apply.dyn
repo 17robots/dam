@@ -158,14 +158,19 @@ fn commit_apply_task(
     return strings.format("{} '{}': {}", verb, t.address, t.res.error)
   }
   dep_err: str = if t.deposed_err.len > 0 { #clone(t.deposed_err) } else { "" }
-  pid_copy := strings.format("{}", t.res.provider_id)
+  pid_copy := #clone(t.res.provider_id)
   // Persisted state gets ONLY non-ephemeral outputs (zero plaintext secrets in `.dam/state.db`).
   outs_dcf := dcf.format_value(t.res.outputs)
-  outs_copy := parse_stored_dcf(outs_dcf)
+  outs_copy: *const dcf.Value = if t.res.outputs != nil { clone_dcf_node(t.res.outputs) } else { make_table_val() }
   eph_copy: *const dcf.Value = nil
+  has_fresh_eph := t.res.ephemeral_outputs != nil && dcf.kind(t.res.ephemeral_outputs) == .Table && t.res.ephemeral_outputs.first != nil
   eph_dcf := ephemeral_for_commit(store, t.address, !t.is_create && !t.is_replace, t.res.ephemeral_outputs)
   private_new := private_for_commit(store, t.address, !t.is_create && !t.is_replace, #clone(t.res.private))
-  if eph_dcf.len > 0 { eph_copy = parse_stored_dcf(eph_dcf) }
+  if has_fresh_eph {
+    eph_copy = clone_dcf_node(t.res.ephemeral_outputs)
+  } else if eph_dcf.len > 0 {
+    eph_copy = parse_stored_dcf(eph_dcf)
+  }
 
   // Record the old object before the new record overwrites its encrypted props.
   deposed_at: str = if dep_err.len > 0 && t.prev_raw != nil { keep_deposed(store, t, stack_name) } else { "" }
@@ -497,11 +502,22 @@ pub fn apply_stack_opts(
   state_map := build_state_map(tracked)
   defer #clear(&state_map)
   live_outs := build_live_outputs_map_cached(&int_secrets, tracked)
+  live_cap := live_outs.len + ds_entries.len + graph.apply_order.len
+  #reserve(&live_outs, live_cap)
   for de in ds_entries { #push(&live_outs, de) }
   live_idx: map[str]usize
-  #reserve(&live_idx, live_outs.len)
+  defer #clear(&live_idx)
+  #reserve(&live_idx, live_cap)
   for i in 0..live_outs.len {
     live_idx[live_outs[i].address] = i
+  }
+  in_map: map[str]*const InputValue
+  defer #clear(&in_map)
+  eval_idx := EvalIndex{ outputs_idx: &live_idx }
+  if inputs.len >= 16 {
+    #reserve(&in_map, inputs.len)
+    for i in 0..inputs.len { in_map[inputs[i].name] = &inputs[i] }
+    eval_idx.inputs_map = &in_map
   }
   no_spec: *const ResourceSpec = nil
   no_state: *const ResourceState = nil
@@ -520,6 +536,7 @@ pub fn apply_stack_opts(
     #clear(&wave_evals)
     #reserve(&wave_evals, layer.len)
     #clear(&wave_reads)
+    if tracked.len > 0 { #reserve(&wave_reads, layer.len) }
 
     for addr in layer {
       if run_stopping() {
@@ -529,7 +546,7 @@ pub fn apply_stack_opts(
       spec := spec_map[addr] catch no_spec
       if spec == nil { continue }
 
-      eval_res := eval_value(spec.props, inputs, live_outs[..], store, false, false)
+      eval_res := eval_value_mode_indexed(spec.props, inputs, live_outs[..], &eval_idx, store, false, false, SecretsRequired)
       if !eval_res.ok {
         return .{
           plan: plan,
@@ -565,7 +582,7 @@ pub fn apply_stack_opts(
       // Redacted snapshot stored in SQLite when sensitive values were used so plaintext secrets stay out of state.
       state_base := eval_res.value
       if eval_res.has_sensitive {
-        masked := eval_value(spec.props, inputs, live_outs[..], store, false, true)
+        masked := eval_value_mode_indexed(spec.props, inputs, live_outs[..], &eval_idx, store, false, true, SecretsRequired)
         if !masked.ok {
           return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: strings.format("resource '{}': {}", addr, masked.error) }
         }
@@ -574,11 +591,16 @@ pub fn apply_stack_opts(
       props_for_state_dcf: str = ""
       full_props_dcf: str = ""
       region scratch {
-        p_state := dcf.format_value(redacted_view(state_base, prev, ignore))
-        full_dcf := dcf.format_value(effective_val)
-        in keep {
-          props_for_state_dcf = #clone(p_state)
-          if p_state != full_dcf { full_props_dcf = #clone(full_dcf) }
+        rv := redacted_view(state_base, prev, ignore)
+        p_state := dcf.format_value(rv)
+        if rv == effective_val {
+          in keep { props_for_state_dcf = #clone(p_state) }
+        } else {
+          full_dcf := dcf.format_value(effective_val)
+          in keep {
+            props_for_state_dcf = #clone(p_state)
+            if p_state != full_dcf { full_props_dcf = #clone(full_dcf) }
+          }
         }
       }
       desired_hash := desired_props_hash(provider_replace_rules(stack, spec.provider_name), spec, effective_val, prev)
@@ -617,6 +639,7 @@ pub fn apply_stack_opts(
 
     // Any resources in this wave whose plan read could not be reused are read in parallel.
     tasks: [..]ApplyTask
+    #reserve(&tasks, wave_evals.len)
     wave_err: str = ""
     wave_stopped := false
     region read_scratch {
@@ -913,7 +936,7 @@ pub fn apply_stack_opts(
       eval_outs[oi] = .{ name: out.name, value: AbsentOutputValue, sensitive: false }
       continue
     }
-    ev := eval_value(out.value, inputs, live_outs[..], store, false, false)
+    ev := eval_value_mode_indexed(out.value, inputs, live_outs[..], &eval_idx, store, false, false, SecretsRequired)
     if !ev.ok {
       return .{ ok: false, error: strings.format("output '{}': {}", out.name, ev.error) }
     }

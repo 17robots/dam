@@ -82,7 +82,7 @@ release() {
     *) bash "$sign" sign "$w/keys/a.pem" "$d/SHA256SUMS.txt" "$comment" ;;
   esac
   case "$mode" in
-    tamper-sums) sed -i 's/^./0/' "$d/SHA256SUMS.txt" ;;
+    tamper-sums) sed -i -e 's/^0/1/; t' -e 's/^./0/' "$d/SHA256SUMS.txt" ;;
     tamper-archive) echo junk >> "$d/$name.tar.gz" ;;
   esac
 }

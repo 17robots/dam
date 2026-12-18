@@ -8,6 +8,7 @@ use "heap/encoding/base64"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
+use "std/sync"
 use "std/time"
 use kit "../deps/kit"
 
@@ -359,7 +360,10 @@ pub fn s3_upload_state(conn: *S3StateConn, path: str) i32 in region keep {
         if put.cut.cut {
           // A single PUT although the state is larger than a part: the endpoint
           // failed the conditional multipart check.
-          single := payload.len > s3_part_size() && !conn.no_cond && g_mp_verdict == 2
+          mp_st := sync.acquire(&g_mp_cache)
+          mp_verdict := mp_st.verdict
+          sync.release(&g_mp_cache)
+          single := payload.len > s3_part_size() && !conn.no_cond && mp_verdict == 2
           errln("error: cannot push the state to s3://{}/{}: {}", conn.bucket, conn.key, s3_cut_advice(put.cut, strings.format("the state upload ({})", s3_bytes_text(put.cut.size)), single))
         }
         rc = -1
@@ -461,11 +465,13 @@ fn s3_write_deadline(conn: *S3StateConn) i64 in region {
   if !lease_tracked_s3_fence(conn, &f) {
     lease := lock_lease_secs()
     if lock_fence_left_secs(&conn.fence, time.monotonic_ns(), kit.now_unix_secs()) < lease / 2 {
+      rc := conn.*
       nf := LockFence{}
-      if s3_renew_lock(conn, lease, &nf) == 0 {
+      if s3_renew_lock(&rc, lease, &nf) == 0 {
         note_lock_lost(strings.format("the S3 state lock s3://{}/{} is no longer this run's (its lease lapsed, or another run took it over)", conn.bucket, conn.lock_key))
         return -1
       }
+      conn.fence = rc.fence
     }
     f = conn.fence
   }
@@ -631,20 +637,31 @@ fn s3_multipart_if_match_check(conn: *const S3StateConn, key: str, why: *str) i3
 }
 
 // What this process found out about conditional multipart completion, for one
-// endpoint, bucket and lock (g_mp_id): 0 not checked, 1 honoured, 2 not.
-g_mp_id: [1024]u8
-g_mp_id_len: usize = 0
-g_mp_verdict: i32 = 0
+// endpoint, bucket and lock (id): 0 not checked, 1 honoured, 2 not.
+struct S3MultipartCache {
+  id: [1024]u8,
+  id_len: usize,
+  verdict: i32,
+}
+
+g_mp_cache: sync.Locked<S3MultipartCache>
 
 // Whether a state of `size` bytes may go up as a multipart upload: only when
 // CompleteMultipartUpload is known to honour If-Match on this endpoint (a probe
 // on KEY.lock.probe checks it once per process). Otherwise it goes up in a
-// single PUT, whose If-Match the lock relies on anyway, with a warning. Pushes
-// are serialized (push_mu), so the cache needs no lock.
+// single PUT, whose If-Match the lock relies on anyway, with a warning.
 fn s3_multipart_trusted(conn: *const S3StateConn, size: usize) bool in region {
   if conn.no_cond { return true }
   id := strings.format("{}|{}|{}", conn.endpoint, conn.bucket, conn.lock_key)
-  if g_mp_verdict != 0 && id.len == g_mp_id_len && id == #cast(str, g_mp_id[..g_mp_id_len]) { return g_mp_verdict == 1 }
+  mp_hit := false
+  mp_trusted := false
+  mp_rd := sync.acquire(&g_mp_cache)
+  if mp_rd.verdict != 0 && id.len == mp_rd.id_len && id == #cast(str, mp_rd.id[..mp_rd.id_len]) {
+    mp_hit = true
+    mp_trusted = mp_rd.verdict == 1
+  }
+  sync.release(&g_mp_cache)
+  if mp_hit { return mp_trusted }
   probe := strings.format("{}.probe", conn.lock_key)
   pc := conn.*
   pc.deadline_ns = 0
@@ -661,12 +678,14 @@ fn s3_multipart_trusted(conn: *const S3StateConn, size: usize) bool in region {
   if v != 0 {
     errln("warning: {}; so dam does not rely on a conditional multipart upload there, and pushes the state ({} bytes) in a single PUT instead (`dam state lock-test` checks the endpoint)", why, size)
   }
+  mp_wr := sync.acquire(&g_mp_cache)
   n := id.len
-  if n > g_mp_id.len { n = g_mp_id.len }
-  for i in 0..n { g_mp_id[i] = id[i] }
-  g_mp_id_len = n
-  g_mp_verdict = 2
-  if v == 0 { g_mp_verdict = 1 }
+  if n > mp_wr.id.len { n = mp_wr.id.len }
+  for i in 0..n { mp_wr.id[i] = id[i] }
+  mp_wr.id_len = n
+  mp_wr.verdict = 2
+  if v == 0 { mp_wr.verdict = 1 }
+  sync.release(&g_mp_cache)
   return v == 0
 }
 

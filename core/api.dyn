@@ -9,6 +9,7 @@
 // under a lock, so the engine's workers can emit them too.
 
 use "core/io"
+use "core/slice"
 use atomic "core/sync/atomic"
 use json "heap/encoding/json"
 use "heap/strings"
@@ -44,7 +45,6 @@ nocopy struct ApiState {
   events_stdout: bool,
   events_file: fs.File,
   has_events_file: bool,
-  lock: sync.Mutex,
   seq: u64,
   command: str,
   started: time.Instant,
@@ -59,45 +59,69 @@ nocopy struct ApiState {
   finished: bool,
 }
 
-g_api: ApiState
+g_api: sync.Locked<ApiState>
+g_api_on: atomic.AtomicU32
+g_api_json: atomic.AtomicU32
+g_api_events: atomic.AtomicU32
 
 fn api_init_state(st: *ApiState, command: str) {
   in st.mem {
     st.command = #clone(command)
   }
   st.started = time.monotonic_now()
-  st.lock = sync.mutex()
   st.ready = true
+}
+
+fn api_open_events_file(st: *ApiState, events_file: str) bool {
+  in st.mem {
+    epath := #clone(events_file)
+    st.events_file = fs.append(epath) catch { return false }
+    st.has_events_file = true
+  }
+  return true
 }
 
 // Sets up the interface for one command. `events` is "" (none), "jsonl" (to
 // stdout, unless `events_file` names a file to append to). "" or the error.
 pub fn api_init(command: str, json_out: bool, events: str, events_file: str) str in region {
-  // Its own region, used only under g_api.lock: the signal watcher and other
+  // Its own region, used only under g_api: the signal watcher and other
   // threads record diagnostics and events while the main thread allocates
   // from its own region.
-  api_init_state(&g_api, command)
-  g_api.json = json_out
+  st := sync.acquire(&g_api)
+  api_init_state(st, command)
+  st.json = json_out
   if events.len > 0 && events != "jsonl" {
+    sync.release(&g_api)
     return strings.format("--events takes jsonl, not '{}'", events)
   }
   if events_file.len > 0 && events.len == 0 { events = "jsonl" }
   if events.len > 0 {
-    g_api.events = true
+    st.events = true
     if events_file.len > 0 && events_file != "-" {
-      g_api.events_file = fs.append(events_file) catch {
-        g_api.events = false
+      if !api_open_events_file(st, events_file) {
+        st.events = false
+        sync.release(&g_api)
         return strings.format("cannot open --events-file '{}'", events_file)
       }
-      g_api.has_events_file = true
     } else {
-      g_api.events_stdout = true
+      st.events_stdout = true
       // Events on stdout make stdout machine-only: the result ends the stream.
-      g_api.json = true
+      st.json = true
     }
   }
-  g_api.on = g_api.json || g_api.events
+  st.on = st.json || st.events
+  atomic.store_u32(&g_api_json, if st.json { 1 } else { 0 }, atomic.SeqCst)
+  atomic.store_u32(&g_api_events, if st.events { 1 } else { 0 }, atomic.SeqCst)
+  atomic.store_u32(&g_api_on, if st.on && st.ready { 1 } else { 0 }, atomic.SeqCst)
+  sync.release(&g_api)
   return ""
+}
+
+fn api_copy_cmd(dst: []u8, src: str) usize {
+  n := src.len
+  if n > dst.len { n = dst.len }
+  if n > 0 { _ = slice.copy(dst[..n], src[..n]) }
+  return n
 }
 
 // Emits run_start (with events on). Call once the signal watcher is installed:
@@ -105,22 +129,27 @@ pub fn api_init(command: str, json_out: bool, events: str, events_file: str) str
 // before the watcher would end dam at once, without run_interrupted or a
 // result.
 pub fn api_run_start() in region {
-  if g_api.events {
-    api_emit("run_start", strings.format(",\"command\":{},\"dam_version\":{}", json.write_string(g_api.command), json.write_string(dam_version())))
+  if atomic.load_u32(&g_api_events, atomic.SeqCst) != 0 {
+    cmd_buf: [128]u8
+    st := sync.acquire(&g_api)
+    cmd_n := api_copy_cmd(cmd_buf[..], st.command)
+    sync.release(&g_api)
+    cmd := #cast(str, cmd_buf[..cmd_n])
+    api_emit("run_start", strings.format(",\"command\":{},\"dam_version\":{}", json.write_string(cmd), json.write_string(dam_version())))
   }
 }
 
 pub fn api_json() bool {
-  return g_api.json
+  return atomic.load_u32(&g_api_json, atomic.SeqCst) != 0
 }
 
 pub fn api_events() bool {
-  return g_api.events
+  return atomic.load_u32(&g_api_events, atomic.SeqCst) != 0
 }
 
 // Human output: stdout, or stderr when stdout is for JSON.
 pub fn out(template: str, arguments: ...any) {
-  if g_api.json {
+  if atomic.load_u32(&g_api_json, atomic.SeqCst) != 0 {
     io.print_arguments(console.stderr(), template, arguments) catch {}
   } else {
     io.print_arguments(console.stdout(), template, arguments) catch {}
@@ -128,7 +157,7 @@ pub fn out(template: str, arguments: ...any) {
 }
 
 pub fn outln(template: str, arguments: ...any) {
-  if g_api.json {
+  if atomic.load_u32(&g_api_json, atomic.SeqCst) != 0 {
     io.println_arguments(console.stderr(), template, arguments) catch {}
   } else {
     io.println_arguments(console.stdout(), template, arguments) catch {}
@@ -138,7 +167,7 @@ pub fn outln(template: str, arguments: ...any) {
 // A message on stderr, recorded as a diagnostic of the result (and a
 // `diagnostic` event) when the machine interface is on.
 pub fn errln(template: str, arguments: ...any) {
-  if !g_api.on || !g_api.ready {
+  if atomic.load_u32(&g_api_on, atomic.SeqCst) == 0 {
     io.println_arguments(console.stderr(), template, arguments) catch {}
     return
   }
@@ -177,17 +206,18 @@ pub fn api_message_address(msg: str) str {
 fn api_record_diag(st: *ApiState, severity: str, text: str, addr: str) {
   if st.finished { return }
   in st.mem {
+    owned_sev := #clone(severity)
     owned := #clone(text)
     owned_addr := #clone(addr)
-    #push(&st.diags, .{ severity: severity, message: owned, address: owned_addr })
+    #push(&st.diags, .{ severity: owned_sev, message: owned, address: owned_addr })
     if st.events {
-      api_write_event_locked(api_event_line("diagnostic", api_diag_fields(severity, owned, owned_addr)))
+      api_write_event_locked(st, api_event_line(st, "diagnostic", api_diag_fields(severity, owned, owned_addr)))
     }
   }
 }
 
 pub fn api_diagnostic(severity: str, msg: str) {
-  if !g_api.on || !g_api.ready { return }
+  if atomic.load_u32(&g_api_on, atomic.SeqCst) == 0 { return }
   text := msg
   for text.len > 0 && (text[text.len - 1] == '\n' || text[text.len - 1] == ' ') { text = text[..text.len - 1] }
   if text.len == 0 { return }
@@ -196,10 +226,10 @@ pub fn api_diagnostic(severity: str, msg: str) {
   for pre in prefixes {
     if strings.starts_with(text, pre) { text = text[pre.len..] }
   }
-  sync.lock(&g_api.lock)
   addr := api_message_address(text)
-  api_record_diag(&g_api, severity, text, addr)
-  sync.unlock(&g_api.lock)
+  st := sync.acquire(&g_api)
+  api_record_diag(st, severity, text, addr)
+  sync.release(&g_api)
 }
 
 fn api_diag_fields(severity: str, msg: str, addr: str) str in region {
@@ -217,10 +247,10 @@ fn api_store_payload(st: *ApiState, payload: str) {
 
 // The command's own result fields: a JSON object.
 pub fn api_set_result(payload: str) {
-  if !g_api.on || !g_api.ready { return }
-  sync.lock(&g_api.lock)
-  if !g_api.finished { api_store_payload(&g_api, payload) }
-  sync.unlock(&g_api.lock)
+  if atomic.load_u32(&g_api_on, atomic.SeqCst) == 0 { return }
+  st := sync.acquire(&g_api)
+  if !st.finished { api_store_payload(st, payload) }
+  sync.release(&g_api)
 }
 
 fn api_push_extra(st: *ApiState, key: str, value_json: str) {
@@ -231,10 +261,10 @@ fn api_push_extra(st: *ApiState, key: str, value_json: str) {
 
 // An extra result field (`"policy": {...}`), its value JSON.
 pub fn api_add_field(key: str, value_json: str) {
-  if !g_api.on || !g_api.ready { return }
-  sync.lock(&g_api.lock)
-  if !g_api.finished { api_push_extra(&g_api, key, value_json) }
-  sync.unlock(&g_api.lock)
+  if atomic.load_u32(&g_api_on, atomic.SeqCst) == 0 { return }
+  st := sync.acquire(&g_api)
+  if !st.finished { api_push_extra(st, key, value_json) }
+  sync.release(&g_api)
 }
 
 // JSON text on one line (re-encoded), or "null" when it does not parse.
@@ -245,16 +275,20 @@ pub fn api_compact(text: str) str in region {
 
 // The command's exit code 2 reports changes or drift.
 pub fn api_changes() {
-  g_api.changes = true
+  st := sync.acquire(&g_api)
+  st.changes = true
+  sync.release(&g_api)
 }
 
 // A project runs its stacks one after the other: each stack's result goes into
 // the project result's "stacks".
 pub fn api_stack_begin() {
-  g_api.in_stack = true
-  g_api.payload = ""
-  g_api.payload_set = false
-  g_api.changes = false
+  st := sync.acquire(&g_api)
+  st.in_stack = true
+  st.payload = ""
+  st.payload_set = false
+  st.changes = false
+  sync.release(&g_api)
 }
 
 fn api_push_stack(st: *ApiState, key: str, exit_code: i32) {
@@ -268,33 +302,36 @@ fn api_push_stack(st: *ApiState, key: str, exit_code: i32) {
 }
 
 pub fn api_stack_end(key: str, exit_code: i32) {
-  if !g_api.on || !g_api.ready { return }
-  sync.lock(&g_api.lock)
-  if !g_api.finished { api_push_stack(&g_api, key, exit_code) }
-  sync.unlock(&g_api.lock)
+  if atomic.load_u32(&g_api_on, atomic.SeqCst) == 0 { return }
+  st := sync.acquire(&g_api)
+  if !st.finished { api_push_stack(st, key, exit_code) }
+  sync.release(&g_api)
 }
 
 fn api_now_ms() i64 {
-  return time.since(g_api.started) / time.Millisecond
+  st := sync.acquire(&g_api)
+  started := st.started
+  sync.release(&g_api)
+  return time.since(started) / time.Millisecond
 }
 
-fn api_event_line(kind: str, fields: str) str in region {
-  g_api.seq += 1
+fn api_event_line(st: *ApiState, kind: str, fields: str) str in region {
+  st.seq += 1
   dt := time.date_time(time.realtime_now(), 0)
   return strings.format("{{\"schema\":\"{}\",\"seq\":{},\"time\":\"{}\",\"elapsed_ms\":{},\"type\":\"{}\"{}}}\n",
     ApiEventSchema,
-    g_api.seq,
+    st.seq,
     time.format_iso8601(&dt),
-    api_now_ms(),
+    time.since(st.started) / time.Millisecond,
     kind,
     fields,
   )
 }
 
 // Writes an event line; the caller holds the lock (so lines go out in seq order).
-fn api_write_event_locked(line: str) {
-  if g_api.has_events_file {
-    io.write_str(fs.writer(&g_api.events_file), line) catch {}
+fn api_write_event_locked(st: *ApiState, line: str) {
+  if st.has_events_file {
+    io.write_str(fs.writer(&st.events_file), line) catch {}
   } else {
     console.print("{}", line)
   }
@@ -336,9 +373,9 @@ fn api_format_event_prefix(buf: *[96]u8, seq: u64) str {
   return #cast(str, buf.*[..n])
 }
 
-fn api_write_event_parts_locked(prefix: str, tail: str) {
-  if g_api.has_events_file {
-    w := fs.writer(&g_api.events_file)
+fn api_write_event_parts_locked(st: *ApiState, prefix: str, tail: str) {
+  if st.has_events_file {
+    w := fs.writer(&st.events_file)
     io.write_str(w, prefix) catch {}
     io.write_str(w, tail) catch {}
   } else {
@@ -349,7 +386,7 @@ fn api_write_event_parts_locked(prefix: str, tail: str) {
 // Emits one event; `fields` is `,"key":value...` (or ""). Safe from any thread:
 // the line is built in `arena` (the caller's).
 pub fn api_emit(kind: str, fields: str) in region {
-  if !g_api.events { return }
+  if atomic.load_u32(&g_api_events, atomic.SeqCst) == 0 { return }
   dt := time.date_time(time.realtime_now(), 0)
   tail := strings.format(",\"time\":\"{}\",\"elapsed_ms\":{},\"type\":\"{}\"{}}}\n",
     time.format_iso8601(&dt),
@@ -357,26 +394,26 @@ pub fn api_emit(kind: str, fields: str) in region {
     kind,
     fields,
   )
-  sync.lock(&g_api.lock)
-  if g_api.events {
-    g_api.seq += 1
+  st := sync.acquire(&g_api)
+  if st.events {
+    st.seq += 1
     pbuf: [96]u8
-    prefix := api_format_event_prefix(&pbuf, g_api.seq)
-    api_write_event_parts_locked(prefix, tail)
+    prefix := api_format_event_prefix(&pbuf, st.seq)
+    api_write_event_parts_locked(st, prefix, tail)
   }
-  sync.unlock(&g_api.lock)
+  sync.release(&g_api)
 }
 
 // Resource operations (engine workers).
 pub fn api_op_start(stack: str, address: str, kind: str, op: str) time.Instant in region {
   now := time.monotonic_now()
-  if !g_api.events { return now }
+  if atomic.load_u32(&g_api_events, atomic.SeqCst) == 0 { return now }
   api_emit("resource_op_start", api_op_fields(stack, address, kind, op))
   return now
 }
 
 pub fn api_op_end(stack: str, address: str, kind: str, op: str, started: time.Instant, ok: bool, err: str, provider_id: str) in region {
-  if !g_api.events { return }
+  if atomic.load_u32(&g_api_events, atomic.SeqCst) == 0 { return }
   f := strings.format("{},\"ok\":{},\"duration_ms\":{}", api_op_fields(stack, address, kind, op), ok, time.since(started) / time.Millisecond)
   if provider_id.len > 0 { f = strings.format("{},\"provider_id\":{}", f, json.write_string(provider_id)) }
   if !ok { f = strings.format("{},\"error\":{}", f, json.write_string(err)) }
@@ -390,7 +427,7 @@ fn api_op_fields(stack: str, address: str, kind: str, op: str) str in region {
 // What a plan does to each resource, as `resource_planned` events, then its
 // check warnings as `check_warning` events and its counts as a `summary`.
 pub fn api_plan_events(plan: *const StackPlan, phase: str) in region {
-  if !g_api.events { return }
+  if atomic.load_u32(&g_api_events, atomic.SeqCst) == 0 { return }
   for it in plan.items {
     region scratch {
       api_emit("resource_planned", strings.format(",\"stack\":{},{}", json.write_string(plan.stack_name), api_plan_item_fields(&it)))
@@ -501,7 +538,7 @@ fn api_output_value_json(o: *const OutputState) str in region {
 
 // An `outputs` event for a stack's outputs in `store`.
 pub fn api_outputs_event(store: *const StateStore, stack_name: str) in region {
-  if !g_api.events { return }
+  if atomic.load_u32(&g_api_events, atomic.SeqCst) == 0 { return }
   outs := list_outputs(store, stack_name) catch []
   api_emit("outputs", strings.format(",\"stack\":{},\"outputs\":{}", json.write_string(stack_name), api_outputs_json(outs)))
 }
@@ -552,52 +589,58 @@ pub fn api_claim_finish(owner: u32) bool {
 // the first call does anything; later events are dropped.
 pub fn api_finish(exit_code: i32) in region {
   if atomic.exchange_u32(&g_api_finished, 1, atomic.SeqCst) != 0 { return }
-  if !g_api.on { return }
-  ok := api_ok(exit_code, g_api.changes, g_api.payload_set)
-  if g_api.stacks.len > 0 {
+  if atomic.load_u32(&g_api_on, atomic.SeqCst) == 0 { return }
+  cmd_buf: [128]u8
+  st := sync.acquire(&g_api)
+  ok := api_ok(exit_code, st.changes, st.payload_set)
+  if st.stacks.len > 0 {
     // A project is ok when its own exit code says so.
-    ok = exit_code == 0 || (exit_code == 2 && g_api.changes)
+    ok = exit_code == 0 || (exit_code == 2 && st.changes)
   }
-  duration := api_now_ms()
-  if g_api.events {
-    api_emit("run_end", strings.format(",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(g_api.command), ok, exit_code, duration))
+  duration := time.since(st.started) / time.Millisecond
+  has_events := st.events
+  cmd_n := api_copy_cmd(cmd_buf[..], st.command)
+  sync.release(&g_api)
+  cmd := #cast(str, cmd_buf[..cmd_n])
+  if has_events {
+    api_emit("run_end", strings.format(",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(cmd), ok, exit_code, duration))
   }
-  do_json := false
-  sync.lock(&g_api.lock)
+  st2 := sync.acquire(&g_api)
   // Mark finished under the lock so no other thread can mutate g_api while
   // the final result line is formatted and printed outside the lock.
-  g_api.finished = true
-  do_json = g_api.json
-  g_api.events = false
-  if g_api.has_events_file {
-    fs.close(&g_api.events_file)
-    g_api.has_events_file = false
+  st2.finished = true
+  do_json := st2.json
+  st2.events = false
+  atomic.store_u32(&g_api_events, 0, atomic.SeqCst)
+  if st2.has_events_file {
+    fs.close(&st2.events_file)
+    st2.has_events_file = false
   }
-  sync.unlock(&g_api.lock)
+  sync.release(&g_api)
   if do_json {
-    console.println("{}", api_result_line(exit_code, ok, duration))
+    console.println("{}", api_result_line(st2, exit_code, ok, duration))
   }
 }
 
-fn api_result_line(exit_code: i32, ok: bool, duration: i64) str in region {
+fn api_result_line(st: *const ApiState, exit_code: i32, ok: bool, duration: i64) str in region {
   b := strings.Builder{}
-  strings.push_format(&b, "{{\"schema\":\"{}\",\"command\":{},\"ok\":{},\"exit_code\":{},\"dam_version\":{},\"duration_ms\":{}", ApiResultSchema, json.write_string(g_api.command), ok, exit_code, json.write_string(dam_version()), duration)
-  if g_api.payload_set { strings.push(&b, api_payload_fields(g_api.payload)) }
-  for e in g_api.extra[..] { strings.push(&b, e) }
+  strings.push_format(&b, "{{\"schema\":\"{}\",\"command\":{},\"ok\":{},\"exit_code\":{},\"dam_version\":{},\"duration_ms\":{}", ApiResultSchema, json.write_string(st.command), ok, exit_code, json.write_string(dam_version()), duration)
+  if st.payload_set { strings.push(&b, api_payload_fields(st.payload)) }
+  for e in st.extra[..] { strings.push(&b, e) }
   strings.push(&b, interrupt_result_field())
-  if g_api.stacks.len > 0 {
+  if st.stacks.len > 0 {
     strings.push(&b, ",\"stacks\":[")
-    for i in 0..g_api.stacks.len {
+    for i in 0..st.stacks.len {
       if i > 0 { strings.push(&b, ",") }
-      strings.push_format(&b, "{{\"key\":{},\"ok\":{},\"exit_code\":{}{}}}", json.write_string(g_api.stacks[i].key), api_ok(g_api.stacks[i].exit_code, g_api.stacks[i].changes, true), g_api.stacks[i].exit_code, api_payload_fields(g_api.stacks[i].payload))
+      strings.push_format(&b, "{{\"key\":{},\"ok\":{},\"exit_code\":{}{}}}", json.write_string(st.stacks[i].key), api_ok(st.stacks[i].exit_code, st.stacks[i].changes, true), st.stacks[i].exit_code, api_payload_fields(st.stacks[i].payload))
     }
     strings.push(&b, "]")
   }
   strings.push(&b, ",\"diagnostics\":[")
-  for i in 0..g_api.diags.len {
+  for i in 0..st.diags.len {
     if i > 0 { strings.push(&b, ",") }
     strings.push(&b, "{")
-    strings.push(&b, api_diag_fields(g_api.diags[i].severity, g_api.diags[i].message, g_api.diags[i].address)[1..])
+    strings.push(&b, api_diag_fields(st.diags[i].severity, st.diags[i].message, st.diags[i].address)[1..])
     strings.push(&b, "}")
   }
   strings.push(&b, "]}")

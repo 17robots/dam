@@ -4,6 +4,7 @@
 // `http_do_with_pool` for persistent keep-alive TCP/TLS connection reuse.
 
 use "core/io"
+use "core/slice"
 use "heap/strings"
 use "std/net/http"
 use "std/time"
@@ -93,6 +94,33 @@ pub fn http_do(
   return try http_do_pooled(&pool, method, url, headers, body)
 }
 
+fn is_redirect_status(status: u16) bool {
+  return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn wrap_http_resp(resp: http.ClientResponse) HttpResp {
+  return .{
+    status: resp.status,
+    raw: resp.raw,
+    body: resp.body,
+    ok: resp.status >= 200 && resp.status < 300,
+  }
+}
+
+struct RedirectPolicy {
+  downgrade: bool,
+  same_origin: bool,
+}
+
+fn inspect_redirect(from: str, to: str) RedirectPolicy {
+  uf := http.parse_url(from) catch { return .{ downgrade: false, same_origin: false } }
+  ut := http.parse_url(to) catch { return .{ downgrade: uf.secure, same_origin: false } }
+  return .{
+    downgrade: uf.secure && !ut.secure,
+    same_origin: uf.secure == ut.secure && uf.port == ut.port && strings.equal_ascii_fold(uf.host, ut.host),
+  }
+}
+
 fn http_do_pooled(
   pool: *http.ClientPool,
   method: str,
@@ -100,32 +128,52 @@ fn http_do_pooled(
   headers: []const http.Header,
   body: []const u8,
 ) HttpResp!io.IoErr in region out {
-  region req_mem {
+  // Fast path: hop 0 allocates directly into `out` — zero scratch regions and zero `#clone`
+  // copy on the common non-redirect path.
+  first := try http.client_fetch(pool, url, method, headers, body, 0)
+  if !is_redirect_status(first.status) { return wrap_http_resp(first) }
+  first_loc := http.client_header(&first, "Location") catch ""
+  if first_loc.len == 0 { return wrap_http_resp(first) }
+
+  req_buf: [2048]u8
+  region req_mem(req_buf[..]) {
     cur_url: str = url
     cur_method: str = method
     cur_body: []const u8 = body
     cur_hdrs: []const http.Header = headers
 
-    hop: u32 = 0
+    next := resolve_location(cur_url, first_loc)
+    policy := inspect_redirect(cur_url, next)
+    if policy.downgrade { return wrap_http_resp(first) }
+    if !policy.same_origin {
+      cur_hdrs = without_authorization(cur_hdrs)
+    }
+    if first.status == 303 || ((first.status == 301 || first.status == 302) && cur_method == "POST") {
+      cur_method = "GET"
+      cur_body = []
+    }
+    cur_url = next
+
+    hop: u32 = 1
     for {
       region hop_mem {
         resp := try http.client_fetch(pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
-        is_redir := resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308
+        if !is_redirect_status(resp.status) || hop >= 5 {
+          in out { return copy_http_resp(&resp) }
+        }
         loc := http.client_header(&resp, "Location") catch ""
-        if !is_redir || loc.len == 0 || hop >= 5 {
+        if loc.len == 0 {
           in out { return copy_http_resp(&resp) }
         }
-        next: str = ""
+        next_url: str = ""
         in req_mem {
-          next = resolve_location(cur_url, loc)
-          if strings.contains(loc, "://") {
-            next = #clone(next)
-          }
+          next_url = resolve_location(cur_url, loc)
         }
-        if is_tls_downgrade(cur_url, next) {
+        hop_policy := inspect_redirect(cur_url, next_url)
+        if hop_policy.downgrade {
           in out { return copy_http_resp(&resp) }
         }
-        if !same_origin(cur_url, next) {
+        if !hop_policy.same_origin {
           in req_mem {
             cur_hdrs = without_authorization(cur_hdrs)
           }
@@ -134,7 +182,7 @@ fn http_do_pooled(
           cur_method = "GET"
           cur_body = []
         }
-        cur_url = next
+        cur_url = next_url
         hop += 1
       }
     }
@@ -193,21 +241,36 @@ fn url_origin(url: str) str {
   return url[..end]
 }
 
+fn concat2(a: str, b: str) str in region {
+  buf := #alloc([]u8, a.len + b.len)
+  if a.len > 0 { _ = slice.copy(buf[..a.len], a) }
+  if b.len > 0 { _ = slice.copy(buf[a.len..], b) }
+  return #cast(str, buf)
+}
+
+fn concat3(a: str, b: str, c: str) str in region {
+  buf := #alloc([]u8, a.len + b.len + c.len)
+  if a.len > 0 { _ = slice.copy(buf[..a.len], a) }
+  if b.len > 0 { _ = slice.copy(buf[a.len..a.len + b.len], b) }
+  if c.len > 0 { _ = slice.copy(buf[a.len + b.len..], c) }
+  return #cast(str, buf)
+}
+
 /// Resolves a `Location` header value against `base`.
 pub fn resolve_location(base: str, loc: str) str in region {
-  if strings.contains(loc, "://") { return loc }
+  if strings.contains(loc, "://") { return #clone(loc) }
   origin := url_origin(base)
   if strings.starts_with(loc, "//") {
     sep := strings.find(base, "://") catch 0
-    return strings.format("{}:{}", base[..sep], loc)
+    return concat3(base[..sep], ":", loc)
   }
-  if loc.len > 0 && loc[0] == '/' { return strings.format("{}{}", origin, loc) }
+  if loc.len > 0 && loc[0] == '/' { return concat2(origin, loc) }
   path := base[origin.len..]
   q := strings.find_byte(path, '?') catch path.len
   path = path[..q]
   slash := strings.find_last_byte(path, '/') catch path.len
-  if slash >= path.len { return strings.format("{}/{}", origin, loc) }
-  return strings.format("{}{}{}", origin, path[..slash + 1], loc)
+  if slash >= path.len { return concat3(origin, "/", loc) }
+  return concat3(origin, path[..slash + 1], loc)
 }
 
 /// Returns the value of response header `name` (case-insensitive), or `""` when absent.

@@ -35,6 +35,7 @@ struct RuleMeta {
   index: *RuleIndex,
   alias_line: u32,
   alias_column: u32,
+  shared: bool,
 }
 
 // The rule for one key. A table's rules chain through fields and next; item
@@ -125,6 +126,22 @@ fn rule_set_flag(r: *Rule, flag: u8, on: bool) {
 fn rule_ensure_meta(r: *Rule) *RuleMeta in region {
   if r.meta == nil {
     r.meta = #alloc(RuleMeta)
+  } else if r.meta.shared {
+    old := r.meta
+    m := #alloc(RuleMeta)
+    m.* = .{
+      use_path: old.use_path,
+      use_resolved: old.use_resolved,
+      source_path: old.source_path,
+      alias_name: old.alias_name,
+      tag_key: old.tag_key,
+      uses: old.uses,
+      index: old.index,
+      alias_line: old.alias_line,
+      alias_column: old.alias_column,
+      shared: false,
+    }
+    r.meta = m
   }
   return r.meta
 }
@@ -132,6 +149,19 @@ fn rule_ensure_meta(r: *Rule) *RuleMeta in region {
 fn rule_set_source_path(r: *Rule, path: str) in region {
   if path.len == 0 { return }
   rule_ensure_meta(r).source_path = path
+}
+
+fn rule_set_source_meta(r: *Rule, meta: *RuleMeta, path: str) in region {
+  if meta != nil {
+    if r.meta == nil {
+      r.meta = meta
+      return
+    }
+    if r.meta.source_path == path { return }
+  }
+  if path.len > 0 {
+    rule_ensure_meta(r).source_path = path
+  }
 }
 
 fn rule_index_insert_raw(slots: []*Rule, r: *Rule) {
@@ -322,7 +352,12 @@ fn parse_schema_internal(source: str, current_path: str, imp: *ImportContext, pr
     imp.stack[imp.depth] = current_path
     imp.depth += 1
   }
-  state := Parser{ source: source, line: 1, problem: problem }
+  source_meta: *RuleMeta = nil
+  if current_path.len > 0 {
+    source_meta = #alloc(RuleMeta)
+    source_meta.* = .{ source_path: current_path, shared: true }
+  }
+  state := Parser{ source: source, line: 1, problem: problem, rule_source_meta: source_meta }
   begin(&state) catch err {
     if current_path.len > 0 { imp.depth -= 1 }
     fail err
@@ -331,7 +366,7 @@ fn parse_schema_internal(source: str, current_path: str, imp: *ImportContext, pr
   result.root.accepts = Type.Table
   result.root.line = 1
   result.root.column = 1
-  rule_set_source_path(&result.root, current_path)
+  rule_set_source_meta(&result.root, source_meta, current_path)
   checker := Checker{ problem: problem, err: Err.Schema }
   aliases_head: *Alias = nil
   aliases_tail: *Alias = nil
@@ -351,20 +386,66 @@ fn parse_schema_internal(source: str, current_path: str, imp: *ImportContext, pr
 
 fn clone_rule_node(src: *const Rule) *Rule in region {
   dst := #alloc(Rule)
-  dst.* = src.*
-  dst.next = nil
+  meta: *RuleMeta = nil
   if src.meta != nil {
-    m := #alloc(RuleMeta)
-    m.* = src.meta.*
-    dst.meta = m
+    if src.meta.shared {
+      meta = src.meta
+    } else {
+      m := #alloc(RuleMeta)
+      m.* = .{
+        use_path: src.meta.use_path,
+        use_resolved: src.meta.use_resolved,
+        source_path: src.meta.source_path,
+        alias_name: src.meta.alias_name,
+        tag_key: src.meta.tag_key,
+        uses: src.meta.uses,
+        index: src.meta.index,
+        alias_line: src.meta.alias_line,
+        alias_column: src.meta.alias_column,
+        shared: false,
+      }
+      meta = m
+    }
+  }
+  dst.* = .{
+    name: src.name,
+    doc: src.doc,
+    default: src.default,
+    min: src.min,
+    max: src.max,
+    one_of: src.one_of,
+    fields: src.fields,
+    next: nil,
+    item: src.item,
+    value: src.value,
+    key_rule: src.key_rule,
+    rest: src.rest,
+    variants: src.variants,
+    meta: meta,
+    line: src.line,
+    column: src.column,
+    accepts: src.accepts,
+    format: src.format,
+    required: src.required,
+    optional: src.optional,
+    flags: src.flags,
   }
   return dst
 }
 
 fn clone_alias_node(src: *const Alias) *Alias in region {
   dst := #alloc(Alias)
-  dst.* = src.*
-  dst.next = nil
+  dst.* = .{
+    name: src.name,
+    doc: src.doc,
+    source_path: src.source_path,
+    rule: src.rule,
+    next: nil,
+    line: src.line,
+    column: src.column,
+    from_use: src.from_use,
+    overridable: src.overridable,
+  }
   return dst
 }
 
@@ -666,30 +747,51 @@ fn line_is_blank_before(state: *const Parser) bool {
 // /// lines directly above it.
 fn docs(state: *Parser) Doc!Err in region {
   doc := Doc{}
+  first_line: str = ""
+  multi := false
   output: strings.Builder
+  src := state.source
+  n := src.len
   for {
-    for peek(state) == ' ' || peek(state) == '\t' {
-      state.at += 1
+    at := state.at
+    for at < n && (src[at] == ' ' || src[at] == '\t') {
+      at += 1
     }
-    if peek(state) == '/' && peek_at(state, 1) == '/' {
-      if doc.present && (peek_at(state, 2) != '/' || state.line != doc.last_line + 1) { try misplaced_doc(state, &doc) }
-      if peek_at(state, 2) == '/' {
+    state.at = at
+    if at + 1 < n && src[at] == '/' && src[at + 1] == '/' {
+      if doc.present && (at + 2 >= n || src[at + 2] != '/' || state.line != doc.last_line + 1) { try misplaced_doc(state, &doc) }
+      if at + 2 < n && src[at + 2] == '/' {
         if !line_is_blank_before(state) { try failure(state, "a /// doc goes on its own line, directly above a member") }
-        if doc.present {
-          strings.push(&output, "\n")
-        } else {
+        had_doc := doc.present
+        if !had_doc {
           doc.present = true
           doc.line = state.line
-          doc.column = column_of(state, state.at)
+          doc.column = column_of(state, at)
         }
-        state.at += 3
-        if peek(state) == ' ' { state.at += 1 }
-        start := state.at
-        for !ended(state) && peek(state) != '\n' && peek(state) != '\r' {
-          if control(peek(state)) { try failure(state, "control character in a comment") }
-          state.at += 1
+        at += 3
+        if at < n && src[at] == ' ' { at += 1 }
+        start := at
+        for at < n && src[at] != '\n' && src[at] != '\r' {
+          if control(src[at]) {
+            state.at = at
+            try failure(state, "control character in a comment")
+          }
+          at += 1
         }
-        strings.push(&output, state.source[start..state.at])
+        state.at = at
+        piece := src[start..at]
+        if !had_doc {
+          first_line = piece
+        } else if !multi {
+          multi = true
+          strings.reserve(&output, first_line.len + 1 + piece.len + 64)
+          strings.push(&output, first_line)
+          strings.push_byte(&output, '\n')
+          strings.push(&output, piece)
+        } else {
+          strings.push_byte(&output, '\n')
+          strings.push(&output, piece)
+        }
         doc.last_line = state.line
       } else {
         try skip_space(state)
@@ -698,7 +800,7 @@ fn docs(state: *Parser) Doc!Err in region {
     if !(try newline(state)) { break }
   }
   if doc.present && state.line != doc.last_line + 1 { try misplaced_doc(state, &doc) }
-  doc.text = strings.text(&output)
+  doc.text = if multi { strings.text(&output) } else { first_line }
   return doc
 }
 
@@ -961,7 +1063,7 @@ fn parse_type_alias(state: *Parser, checker: *Checker, aliases_head: **Alias, al
   rule.name = name
   rule.line = #cast(u32, alias_line)
   rule.column = #cast(u32, alias_column)
-  rule_set_source_path(rule, current_path)
+  rule_set_source_meta(rule, state.rule_source_meta, current_path)
   rule.doc = doc.text
   for {
     try schema_space(state)
@@ -1020,12 +1122,13 @@ fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **
       index_out.* = flist.index
       return flist.first
     }
-    if peek(state) == ',' { try failure(state, "expected a key") }
-    if is_use_start(state) {
+    b := peek(state)
+    if b == ',' { try failure(state, "expected a key") }
+    if b == 'u' && is_use_start(state) {
       try parse_use_splice(state, checker, closing, &flist, uses_head, uses_tail, aliases_head, aliases_tail, rest_out, &doc, imp, current_path, false)
-    } else if is_extend_start(state) {
+    } else if b == 'e' && is_extend_start(state) {
       try parse_use_splice(state, checker, closing, &flist, uses_head, uses_tail, aliases_head, aliases_tail, rest_out, &doc, imp, current_path, true)
-    } else if strings.starts_with(state.source[state.at..], "...") {
+    } else if b == '.' && strings.starts_with(state.source[state.at..], "...") {
       rest_line := state.line
       rest_column := column_of(state, state.at)
       if rest_out.* != nil && !rule_overridable(rest_out.*) {
@@ -1040,7 +1143,7 @@ fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **
       r.name = "..."
       r.line = #cast(u32, rest_line)
       r.column = #cast(u32, rest_column)
-      rule_set_source_path(r, current_path)
+      rule_set_source_meta(r, state.rule_source_meta, current_path)
       r.doc = doc.text
       for {
         try schema_space(state)
@@ -1060,7 +1163,7 @@ fn type_members(state: *Parser, checker: *Checker, closing: u8, aliases_head: **
       }
       try validate(checker, r)
       rest_out.* = r
-    } else if closing == 0 && is_type_alias_start(state) {
+    } else if closing == 0 && b == 't' && is_type_alias_start(state) {
       try parse_type_alias(state, checker, aliases_head, aliases_tail, &doc, imp, current_path)
     } else {
       existing: *Rule = nil
@@ -1122,7 +1225,7 @@ fn type_member(state: *Parser, checker: *Checker, siblings: *const RuleFieldList
   rule.name = key
   rule.line = #cast(u32, key_line)
   rule.column = #cast(u32, key_column)
-  rule_set_source_path(rule, current_path)
+  rule_set_source_meta(rule, state.rule_source_meta, current_path)
   rule.doc = doc.text
   rule.optional = optional
   try schema_space(state)
@@ -1437,7 +1540,7 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
   v := #alloc(Rule)
   v.line = #cast(u32, state.line)
   v.column = #cast(u32, column_of(state, state.at))
-  rule_set_source_path(v, current_path)
+  rule_set_source_meta(v, state.rule_source_meta, current_path)
   byte := peek(state)
   if byte == '{' {
     state.at += 1
@@ -1461,7 +1564,7 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
     try validate(checker, v)
     return v
   }
-  if strings.starts_with(state.source[state.at..], "map{") || strings.starts_with(state.source[state.at..], "map(") {
+  if byte == 'm' && (strings.starts_with(state.source[state.at..], "map{") || strings.starts_with(state.source[state.at..], "map(")) {
     state.at += 3
     v.accepts = Type.Map
     if peek(state) == '(' {
@@ -1665,7 +1768,7 @@ fn finish_type_union(state: *Parser, checker: *Checker, aliases: *Alias, first_v
   u.accepts = Type.Union
   u.line = first_variant.line
   u.column = first_variant.column
-  rule_set_source_path(u, current_path)
+  rule_set_source_meta(u, state.rule_source_meta, current_path)
   head: *Rule = nil
   tail: *Rule = nil
   append_union_variant(&head, &tail, first_variant)
@@ -1687,7 +1790,7 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
   rule := #alloc(Rule)
   rule.line = #cast(u32, state.line)
   rule.column = #cast(u32, column_of(state, state.at))
-  rule_set_source_path(rule, current_path)
+  rule_set_source_meta(rule, state.rule_source_meta, current_path)
   byte := peek(state)
   if byte == '{' {
     state.at += 1
@@ -1720,7 +1823,7 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
     }
     return rule
   }
-  if strings.starts_with(state.source[state.at..], "map{") || strings.starts_with(state.source[state.at..], "map(") {
+  if byte == 'm' && (strings.starts_with(state.source[state.at..], "map{") || strings.starts_with(state.source[state.at..], "map(")) {
     state.at += 3
     rule.accepts = Type.Map
     if peek(state) == '(' {
@@ -1739,7 +1842,7 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
     }
     return rule
   }
-  if strings.starts_with(state.source[state.at..], "map[") {
+  if byte == 'm' && strings.starts_with(state.source[state.at..], "map[") {
     state.at += 3
     try failure(state, "expected \"{\" after \"map\": DCF 0.3 uses map { TYPE } (dcf migrate-schema converts 0.2 schemas)")
   }

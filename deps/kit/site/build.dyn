@@ -15,14 +15,20 @@ const SplitCssParts: []const str = ["theme.css", "layout.css", "content.css", "h
 fn make_dirs(base: str, rel: str) !io.IoErr {
   dir := path.dirname(rel)
   if dir.len == 0 || dir == "." { return }
-  region scratch {
-    current := base
+  buf: [1024]u8
+  region scratch(buf[..]) {
+    current := strings.make_builder(base.len + dir.len + 2)
+    strings.push(&current, base)
     parts := strings.splitter(dir, "/")
     for strings.next(&parts) {
       part := parts.item
       if part.len == 0 { continue }
-      current = path.join(current, part)
-      try fs.make_directory(current)
+      cur := strings.text(&current)
+      if cur.len > 0 && cur[cur.len - 1] != '/' {
+        strings.push_byte(&current, '/')
+      }
+      strings.push(&current, part)
+      try fs.make_directory(strings.text(&current))
     }
   }
 }
@@ -32,12 +38,32 @@ fn first_line(text: str) str {
   return strings.strip_prefix(line, "# ")
 }
 
-fn load_version(root: str, fallback: str) str in region out {
+fn read_first_line(file_path: str) str!io.IoErr in region out {
+  f := try fs.open(file_path)
+  defer fs.close(&f)
+  head_buf: [512]u8
+  n := try fs.read(&f, head_buf[..])
+  chunk := #cast(str, head_buf[..n])
+  if n < head_buf.len || (strings.find_byte(chunk, '\n') catch n) < n {
+    return #clone(first_line(chunk))
+  }
   region scratch {
-    text := fs.read_text(path.join(root, "core/VERSION")) catch {
-      return fallback
+    full := try fs.read_text(file_path)
+    in out {
+      return #clone(first_line(full))
     }
-    ver := strings.strip_prefix(strings.trim(text), "v")
+  }
+}
+
+fn load_version(root: str, fallback: str) str in region out {
+  path_buf: [1024]u8
+  region scratch(path_buf[..]) {
+    ver_path := path.join(root, "core/VERSION")
+    f := fs.open(ver_path) catch { return fallback }
+    defer fs.close(&f)
+    buf: [128]u8
+    n := fs.read(&f, buf[..]) catch { return fallback }
+    ver := strings.strip_prefix(strings.trim(#cast(str, buf[..n])), "v")
     if ver.len == 0 { return fallback }
     in out {
       return #clone(ver)
@@ -72,10 +98,11 @@ fn read_pages(cfg: *const Config, root: str) []Page!io.IoErr in region out {
     raw_label := strings.trim(entry[gap..])
 
     title: str = ""
-    region scratch {
-      text := try fs.read_text(path.join(root, source))
+    path_buf: [1024]u8
+    region scratch(path_buf[..]) {
+      src_path := path.join(root, source)
       in out {
-        title = #clone(first_line(text))
+        title = try read_first_line(src_path)
       }
     }
 
@@ -93,6 +120,11 @@ fn read_pages(cfg: *const Config, root: str) []Page!io.IoErr in region out {
   return pages[..idx]
 }
 
+fn clone_nonempty(s: str) str in region {
+  if s.len == 0 { return "" }
+  return #clone(s)
+}
+
 fn build_page(site: *Site, index: usize) !io.IoErr in region keep {
   region scratch {
     page := site.pages[index]
@@ -101,20 +133,28 @@ fn build_page(site: *Site, index: usize) !io.IoErr in region keep {
       site: site,
       page: index,
     }
+    #reserve(&r.headings, 16)
+    #reserve(&r.ids, 16)
+    #reserve(&r.entries, 16)
     add_entry(&r, "", page.title)
-    body: Out
+    body := make_out(source.len * 2 + 512)
     markdown(&r, &body, source)
-    html: Out
-    page_frame(&r, &html, written(&body))
-    try make_dirs(site.output, page.output)
+    body_text := written(&body)
+    html := make_out(body_text.len + site.pages.len * 72 + 2560)
+    page_frame(&r, &html, body_text)
+    if path.dirname(page.output) != "docs" {
+      try make_dirs(site.output, page.output)
+    }
     try fs.write_text(path.join(site.output, page.output), written(&html))
     in keep {
-      for entry in r.entries {
+      #reserve(&site.entries, site.entries.len + r.entries.len)
+      for idx in 0..r.entries.len {
+        entry := r.entries[idx]
         #push(&site.entries, .{
           page: entry.page,
-          anchor: #clone(entry.anchor),
-          title: #clone(entry.title),
-          excerpt: #clone(entry.excerpt),
+          anchor: clone_nonempty(entry.anchor),
+          title: if idx == 0 { page.title } else { clone_nonempty(entry.title) },
+          excerpt: clone_nonempty(entry.excerpt),
         })
       }
     }
@@ -123,7 +163,7 @@ fn build_page(site: *Site, index: usize) !io.IoErr in region keep {
 
 fn build_search(site: *const Site) !io.IoErr {
   region scratch {
-    o: Out
+    o := make_out(site.pages.len * 72 + site.entries.len * 180 + 256)
     raw(&o, "{\"pages\":[")
     for index in 0..site.pages.len {
       page := site.pages[index]
@@ -157,7 +197,8 @@ fn build_search(site: *const Site) !io.IoErr {
 
 fn copy_assets(site: *const Site) !io.IoErr {
   region scratch {
-    buffer := #alloc([]u8, 64 * 1024)
+    copy_buf: [8192]u8
+    buffer := copy_buf[..]
     assets_dir := path.join(site.root, "site/assets")
 
     // site.js is embedded in kit/site (override if the repo keeps a custom one).
@@ -178,14 +219,15 @@ fn copy_assets(site: *const Site) !io.IoErr {
     if fs.exists(single_css) {
       _ = try fs.copy_file(single_css, path.join(site.output, "site.css"), buffer)
     } else if fs.exists(theme_css) {
-      merged: strings.Builder
+      theme_bytes := try fs.read_all(theme_css, MaxPageBytes)
+      merged := strings.make_builder(BaseCssSrc.len + theme_bytes.len + 2)
       strings.push(&merged, BaseCssSrc)
       strings.push_byte(&merged, '\n')
-      strings.push_bytes(&merged, try fs.read_all(theme_css, MaxPageBytes))
+      strings.push_bytes(&merged, theme_bytes)
       strings.push_byte(&merged, '\n')
       try fs.write_all(path.join(site.output, "site.css"), strings.bytes(&merged))
     } else if fs.exists(css_dir) {
-      merged: strings.Builder
+      merged := strings.make_builder(32 * 1024)
       for part in SplitCssParts {
         chunk := try fs.read_all(path.join(css_dir, part), MaxPageBytes)
         strings.push_bytes(&merged, chunk)
@@ -225,11 +267,12 @@ pub fn run(cfg: *const Config, render_home: fn(*Out, *const Site) in region) i32
     fs.make_directory(output) catch err { return report(cfg.tool, output, err) }
     docs_dir := path.join(output, "docs")
     fs.make_directory(docs_dir) catch err { return report(cfg.tool, docs_dir, err) }
+    #reserve(&site.entries, pages.len * 6)
     for index in 0..pages.len {
       build_page(&site, index) catch err { return report(cfg.tool, pages[index].source, err) }
     }
     region scratch {
-      html: Out
+      html := make_out(8192)
       render_home(&html, &site)
       fs.write_text(path.join(output, "index.html"), written(&html)) catch err {
         return report(cfg.tool, "index.html", err)

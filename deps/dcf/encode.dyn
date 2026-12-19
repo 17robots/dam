@@ -2,27 +2,73 @@
 // deriving DCF schemas directly from Dyn structs via #typeof.
 use cfmt "core/fmt"
 use "core/reflect"
+use "core/slice"
 use "heap/strings"
+
+// Flat region-backed byte buffer using bulk slice.copy instead of byte-by-byte pushes.
+struct OutBuf {
+  buf: []u8,
+  len: usize,
+}
+
+fn outbuf_make(cap: usize) OutBuf in region {
+  n: usize = if cap < 64 { 64 } else { cap }
+  return .{ buf: #alloc([]u8, n), len: 0 }
+}
+
+fn outbuf_grow(b: *OutBuf, need: usize) in region {
+  new_cap: usize = if b.buf.len < 64 { 64 } else { b.buf.len * 2 }
+  for new_cap < need { new_cap *= 2 }
+  next := #alloc([]u8, new_cap)
+  if b.len > 0 { _ = slice.copy(next[..b.len], b.buf[..b.len]) }
+  b.buf = next
+}
+
+fn outbuf_push(b: *OutBuf, s: str) in region {
+  n := s.len
+  if n == 0 { return }
+  if b.len + n > b.buf.len { outbuf_grow(b, b.len + n) }
+  _ = slice.copy(b.buf[b.len..b.len + n], #cast([]const u8, s))
+  b.len += n
+}
+
+fn outbuf_push_bytes(b: *OutBuf, s: []const u8) in region {
+  n := s.len
+  if n == 0 { return }
+  if b.len + n > b.buf.len { outbuf_grow(b, b.len + n) }
+  _ = slice.copy(b.buf[b.len..b.len + n], s)
+  b.len += n
+}
+
+fn outbuf_push_byte(b: *OutBuf, ch: u8) in region {
+  if b.len >= b.buf.len { outbuf_grow(b, b.len + 1) }
+  b.buf[b.len] = ch
+  b.len += 1
+}
+
+fn outbuf_text(b: *const OutBuf) str {
+  return #cast(str, b.buf[..b.len])
+}
 
 const EncSpaces: str = "                                                                "
 
-fn enc_indent(out: *strings.Builder, spaces: usize) in region {
+fn enc_indent(out: *OutBuf, spaces: usize) in region {
   rem := spaces
   for rem >= EncSpaces.len {
-    strings.push(out, EncSpaces)
+    outbuf_push(out, EncSpaces)
     rem -= EncSpaces.len
   }
-  if rem > 0 { strings.push(out, EncSpaces[..rem]) }
+  if rem > 0 { outbuf_push(out, EncSpaces[..rem]) }
 }
 
-fn enc_u64(out: *strings.Builder, v: u64) in region {
+fn enc_u64(out: *OutBuf, v: u64) in region {
   buf: [24]u8
-  strings.push_bytes(out, cfmt.u64_decimal_to(buf[..], v))
+  outbuf_push_bytes(out, cfmt.u64_decimal_to(buf[..], v))
 }
 
-fn enc_i64(out: *strings.Builder, v: i64) in region {
+fn enc_i64(out: *OutBuf, v: i64) in region {
   buf: [24]u8
-  strings.push_bytes(out, cfmt.i64_decimal_to(buf[..], v))
+  outbuf_push_bytes(out, cfmt.i64_decimal_to(buf[..], v))
 }
 
 fn enc_bare_key(text: str) bool {
@@ -34,127 +80,134 @@ fn enc_bare_key(text: str) bool {
 }
 
 fn enc_bare_word(text: str) bool {
-  if text.len == 0 || text == "true" || text == "false" || text == "use" || text == "extend" || strings.contains(text, "//") {
+  n := text.len
+  if n == 0 { return false }
+  if n <= 6 && (text == "true" || text == "false" || text == "use" || text == "extend") {
     return false
   }
   first := text[0]
   if first == '.' {
-    if text.len > 1 && digit_byte(text[1]) { return false }
+    if n > 1 && digit_byte(text[1]) { return false }
   } else if !bare_key_start(first) && first != '/' { return false }
-  for byte in text {
+  prev: u8 = 0
+  for i in 0..n {
+    byte := text[i]
     if !word_byte(byte) { return false }
+    if byte == '/' && prev == '/' { return false }
+    prev = byte
   }
   return true
 }
 
-fn enc_quoted(out: *strings.Builder, text: str) in region {
+fn enc_quoted(out: *OutBuf, text: str) in region {
   digits := "0123456789abcdef"
-  strings.push_byte(out, '"')
+  outbuf_push_byte(out, '"')
   start: usize = 0
-  for i in 0..text.len {
+  n := text.len
+  for i in 0..n {
     byte := text[i]
     if byte != '"' && byte != '\\' && byte >= 0x20 && byte != 0x7f { continue }
-    if i > start { strings.push(out, text[start..i]) }
+    if i > start { outbuf_push(out, text[start..i]) }
     start = i + 1
     if byte == '"' {
-      strings.push(out, "\\\"")
+      outbuf_push(out, "\\\"")
     } else if byte == '\\' {
-      strings.push(out, "\\\\")
+      outbuf_push(out, "\\\\")
     } else if byte == '\n' {
-      strings.push(out, "\\n")
+      outbuf_push(out, "\\n")
     } else if byte == '\r' {
-      strings.push(out, "\\r")
+      outbuf_push(out, "\\r")
     } else if byte == '\t' {
-      strings.push(out, "\\t")
+      outbuf_push(out, "\\t")
     } else {
-      strings.push_bytes(out, ['\\', 'u', '{', digits[byte >> 4], digits[byte & 15], '}'])
+      outbuf_push_bytes(out, ['\\', 'u', '{', digits[byte >> 4], digits[byte & 15], '}'])
     }
   }
-  if text.len > start { strings.push(out, text[start..]) }
-  strings.push_byte(out, '"')
+  if n > start { outbuf_push(out, text[start..]) }
+  outbuf_push_byte(out, '"')
 }
 
-fn enc_key(out: *strings.Builder, key: str) in region {
+fn enc_key(out: *OutBuf, key: str) in region {
   if enc_bare_key(key) {
-    strings.push(out, key)
+    outbuf_push(out, key)
   } else {
     enc_quoted(out, key)
   }
 }
 
-fn enc_string(out: *strings.Builder, text: str) in region {
+fn enc_string(out: *OutBuf, text: str) in region {
   if enc_bare_word(text) {
-    strings.push(out, text)
+    outbuf_push(out, text)
   } else {
     enc_quoted(out, text)
   }
 }
 
-fn enc_duration(out: *strings.Builder, ns: u64) in region {
+fn enc_duration(out: *OutBuf, ns: u64) in region {
   if ns == 0 {
-    strings.push(out, "0ns")
+    outbuf_push(out, "0ns")
     return
   }
   if ns % 86400000000000 == 0 {
     enc_u64(out, ns / 86400000000000)
-    strings.push_byte(out, 'd')
+    outbuf_push_byte(out, 'd')
   } else if ns % 3600000000000 == 0 {
     enc_u64(out, ns / 3600000000000)
-    strings.push_byte(out, 'h')
+    outbuf_push_byte(out, 'h')
   } else if ns % 60000000000 == 0 {
     enc_u64(out, ns / 60000000000)
-    strings.push_byte(out, 'm')
+    outbuf_push_byte(out, 'm')
   } else if ns % 1000000000 == 0 {
     enc_u64(out, ns / 1000000000)
-    strings.push_byte(out, 's')
+    outbuf_push_byte(out, 's')
   } else if ns % 1000000 == 0 {
     enc_u64(out, ns / 1000000)
-    strings.push(out, "ms")
+    outbuf_push(out, "ms")
   } else if ns % 1000 == 0 {
     enc_u64(out, ns / 1000)
-    strings.push(out, "us")
+    outbuf_push(out, "us")
   } else {
     enc_u64(out, ns)
-    strings.push(out, "ns")
+    outbuf_push(out, "ns")
   }
 }
 
-fn enc_size(out: *strings.Builder, n: u64) in region {
+fn enc_size(out: *OutBuf, n: u64) in region {
   if n == 0 {
-    strings.push(out, "0B")
+    outbuf_push(out, "0B")
     return
   }
   if n % 1099511627776 == 0 {
     enc_u64(out, n / 1099511627776)
-    strings.push(out, "TiB")
+    outbuf_push(out, "TiB")
   } else if n % 1073741824 == 0 {
     enc_u64(out, n / 1073741824)
-    strings.push(out, "GiB")
+    outbuf_push(out, "GiB")
   } else if n % 1048576 == 0 {
     enc_u64(out, n / 1048576)
-    strings.push(out, "MiB")
+    outbuf_push(out, "MiB")
   } else if n % 1024 == 0 {
     enc_u64(out, n / 1024)
-    strings.push(out, "KiB")
+    outbuf_push(out, "KiB")
   } else if n % 1000000000000 == 0 {
     enc_u64(out, n / 1000000000000)
-    strings.push(out, "TB")
+    outbuf_push(out, "TB")
   } else if n % 1000000000 == 0 {
     enc_u64(out, n / 1000000000)
-    strings.push(out, "GB")
+    outbuf_push(out, "GB")
   } else if n % 1000000 == 0 {
     enc_u64(out, n / 1000000)
-    strings.push(out, "MB")
+    outbuf_push(out, "MB")
   } else if n % 1000 == 0 {
     enc_u64(out, n / 1000)
-    strings.push(out, "KB")
+    outbuf_push(out, "KB")
   } else {
     enc_u64(out, n)
-    strings.push_byte(out, 'B')
+    outbuf_push_byte(out, 'B')
   }
 }
 
-fn enc_float(out: *strings.Builder, f: f64) !Error in region {
+fn enc_float(out: *OutBuf, f: f64) !Error in region {
   if f != f || f - f != 0.0 {
     fail Error.Data(.{ line: 0, column: 0, message: "DCF cannot encode NaN or Infinity floats" })
   }
@@ -162,9 +215,16 @@ fn enc_float(out: *strings.Builder, f: f64) !Error in region {
   buf := cfmt.buffer(storage[..])
   cfmt.write_f64_shortest(&buf, f)
   s := cfmt.text(&buf)
-  strings.push(out, s)
-  if !strings.contains(s, ".") && !strings.contains(s, "e") && !strings.contains(s, "E") {
-    strings.push(out, ".0")
+  outbuf_push(out, s)
+  has_dot_or_e := false
+  for b in s {
+    if b == '.' || b == 'e' || b == 'E' {
+      has_dot_or_e = true
+      break
+    }
+  }
+  if !has_dot_or_e {
+    outbuf_push(out, ".0")
   }
 }
 
@@ -181,11 +241,12 @@ fn enc_val_inline_list(v: *const Value) bool {
   item := v.first
   for item != nil {
     if !enc_val_is_scalar(item.kind) { return false }
-    if item.kind == Kind.String && strings.contains(item.text, "\n") { return false }
     total += item.text.len + 3
+    if total > 72 { return false }
+    if item.kind == Kind.String && strings.contains(item.text, "\n") { return false }
     item = item.next
   }
-  return total <= 72
+  return true
 }
 
 fn enc_val_inline_table(v: *const Value) bool {
@@ -195,116 +256,152 @@ fn enc_val_inline_table(v: *const Value) bool {
   m := v.first
   for m != nil {
     if !enc_val_is_scalar(m.kind) { return false }
-    if m.kind == Kind.String && strings.contains(m.text, "\n") { return false }
     total += m.key.len + m.text.len + 6
+    if total > 72 { return false }
+    if m.kind == Kind.String && strings.contains(m.text, "\n") { return false }
     m = m.next
   }
-  return total <= 72
+  return true
 }
 
-fn enc_write_value(out: *strings.Builder, value: *const Value, indent: usize) in region {
+fn enc_estimate_value_size(v: *const Value, indent: usize) usize {
+  case kind(v) {
+    Kind.Missing => { return 2 }
+    Kind.String => { return v.text.len + 2 }
+    Kind.Bool => { return 5 }
+    Kind.Integer => { return if v.text.len > 0 { v.text.len } else { 20 } }
+    Kind.Float => { return if v.text.len > 0 { v.text.len } else { 24 } }
+    .Duration, .Size => { return if v.text.len > 0 { v.text.len } else { 24 } }
+    Kind.List => {
+      if v.count == 0 { return 2 }
+      total: usize = 4 + indent
+      item := v.first
+      for item != nil {
+        total += indent + 4 + enc_estimate_value_size(item, indent + 2)
+        item = item.next
+      }
+      return total
+    }
+    Kind.Table => {
+      if v.count == 0 { return 2 }
+      total: usize = 4 + indent
+      m := v.first
+      for m != nil {
+        total += indent + 6 + m.key.len + enc_estimate_value_size(m, indent + 2)
+        m = m.next
+      }
+      return total
+    }
+  }
+}
+
+fn enc_write_value(out: *OutBuf, value: *const Value, indent: usize) in region {
   case kind(value) {
-    Kind.Missing => { strings.push(out, "{}") }
+    Kind.Missing => { outbuf_push(out, "{}") }
     Kind.String => { enc_string(out, value.text) }
     Kind.Bool => {
-      strings.push(out, if value.boolean { "true" } else { "false" })
+      outbuf_push(out, if value.boolean { "true" } else { "false" })
     }
     Kind.Integer => {
-      if value.negative { strings.push_byte(out, '-') }
-      enc_u64(out, value.magnitude)
+      if value.text.len > 0 {
+        outbuf_push(out, value.text)
+      } else {
+        if value.negative { outbuf_push_byte(out, '-') }
+        enc_u64(out, value.magnitude)
+      }
     }
     Kind.Float => {
       if value.text.len > 0 {
-        strings.push(out, value.text)
+        outbuf_push(out, value.text)
       } else {
-        enc_float(out, value.float) catch { strings.push(out, "0.0") }
+        enc_float(out, value.float) catch { outbuf_push(out, "0.0") }
       }
     }
     .Duration => {
       if value.text.len > 0 {
-        strings.push(out, value.text)
+        outbuf_push(out, value.text)
       } else {
         enc_duration(out, value.magnitude)
       }
     }
     .Size => {
       if value.text.len > 0 {
-        strings.push(out, value.text)
+        outbuf_push(out, value.text)
       } else {
         enc_size(out, value.magnitude)
       }
     }
     Kind.List => {
       if value.count == 0 {
-        strings.push(out, "[]")
+        outbuf_push(out, "[]")
         return
       }
       if enc_val_inline_list(value) {
-        strings.push(out, "[")
+        outbuf_push_byte(out, '[')
         item := value.first
         first := true
         for item != nil {
-          if !first { strings.push(out, ", ") }
+          if !first { outbuf_push(out, ", ") }
           first = false
           enc_write_value(out, item, indent)
           item = item.next
         }
-        strings.push(out, "]")
+        outbuf_push_byte(out, ']')
       } else {
-        strings.push(out, "[\n")
+        outbuf_push(out, "[\n")
         item := value.first
         for item != nil {
           enc_indent(out, indent + 2)
           enc_write_value(out, item, indent + 2)
-          strings.push(out, "\n")
+          outbuf_push_byte(out, '\n')
           item = item.next
         }
         enc_indent(out, indent)
-        strings.push(out, "]")
+        outbuf_push_byte(out, ']')
       }
     }
     Kind.Table => {
       if value.count == 0 {
-        strings.push(out, "{}")
+        outbuf_push(out, "{}")
         return
       }
       if enc_val_inline_table(value) {
-        strings.push(out, "{ ")
+        outbuf_push(out, "{ ")
         m := value.first
         first := true
         for m != nil {
-          if !first { strings.push(out, ", ") }
+          if !first { outbuf_push(out, ", ") }
           first = false
           enc_key(out, m.key)
-          strings.push(out, " = ")
+          outbuf_push(out, " = ")
           enc_write_value(out, m, indent)
           m = m.next
         }
-        strings.push(out, " }")
+        outbuf_push(out, " }")
       } else {
-        strings.push(out, "{\n")
+        outbuf_push(out, "{\n")
         enc_write_table_members(out, value, indent + 2)
         enc_indent(out, indent)
-        strings.push(out, "}")
+        outbuf_push_byte(out, '}')
       }
     }
   }
 }
 
-fn enc_write_table_members(out: *strings.Builder, table: *const Value, indent: usize) in region {
+fn enc_write_table_members(out: *OutBuf, table: *const Value, indent: usize) in region {
   m := table.first
   for m != nil {
     enc_indent(out, indent)
     enc_key(out, m.key)
     if m.kind == Kind.Table && m.count > 0 {
-      strings.push(out, " {\n")
+      outbuf_push(out, " {\n")
       enc_write_table_members(out, m, indent + 2)
       enc_indent(out, indent)
-      strings.push(out, "}\n")
+      outbuf_push(out, "}\n")
     } else {
-      strings.push(out, " = ")
+      outbuf_push(out, " = ")
       enc_write_value(out, m, indent)
-      strings.push(out, "\n")
+      outbuf_push_byte(out, '\n')
     }
     m = m.next
   }
@@ -312,14 +409,15 @@ fn enc_write_table_members(out: *strings.Builder, table: *const Value, indent: u
 
 // Formats a parsed (or merged/resolved) Value tree as canonical DCF text.
 pub fn format_value(value: *const Value) str in region {
-  out: strings.Builder
+  est := enc_estimate_value_size(value, 0)
+  out := outbuf_make(est)
   if kind(value) == Kind.Table {
     enc_write_table_members(&out, value, 0)
   } else {
     enc_write_value(&out, value, 0)
-    strings.push(&out, "\n")
+    outbuf_push_byte(&out, '\n')
   }
-  return strings.text(&out)
+  return outbuf_text(&out)
 }
 
 // ------------------------------------------------------------ encoding Dyn values
@@ -336,25 +434,6 @@ fn enc_read_sint(address: usize, size: usize) i64 {
   if size == 2 { return #cast(*const i16, address).* }
   if size == 4 { return #cast(*const i32, address).* }
   return #cast(*const i64, address).*
-}
-
-fn enc_is_table_type(type_id: u64, address: usize) bool {
-  if type_id == #typeof(*const Value).id || type_id == #typeof(Duration).id || type_id == #typeof(Size).id {
-    return false
-  }
-  info := info_of(type_id, address)
-  if info.underlying_id != 0 { return enc_is_table_type(info.underlying_id, address) }
-  if info.kind == TypeKind.Struct { return true }
-  if info.kind == TypeKind.Slice {
-    el := info_of(info.element_id, 0)
-    return is_map_entry_struct(el)
-  }
-  if info.kind == TypeKind.Pointer {
-    ptr := #cast(*const usize, address).*
-    if ptr == 0 { return false }
-    return enc_is_table_type(info.element_id, ptr)
-  }
-  return false
 }
 
 fn enc_has_present_fields(info: TypeInfo, address: usize) bool {
@@ -375,14 +454,16 @@ fn enc_has_present_fields(info: TypeInfo, address: usize) bool {
   return false
 }
 
-fn enc_value_is_scalar_type(type_id: u64, address: usize) bool {
+fn enc_value_is_scalar_info(type_id: u64, info: TypeInfo, address: usize) bool {
   if type_id == #typeof(Duration).id || type_id == #typeof(Size).id { return true }
   if type_id == #typeof(*const Value).id {
     v := #cast(*const *const Value, address).*
     return v == nil || enc_val_is_scalar(v.kind)
   }
-  info := info_of(type_id, address)
-  if info.underlying_id != 0 { return enc_value_is_scalar_type(info.underlying_id, address) }
+  if info.underlying_id != 0 {
+    sub := info_of(info.underlying_id, address)
+    return enc_value_is_scalar_info(info.underlying_id, sub, address)
+  }
   return case info.kind {
     TypeKind.Bool, TypeKind.Integer, TypeKind.Float, TypeKind.Enum, TypeKind.String => true
     TypeKind.Slice => {
@@ -393,7 +474,7 @@ fn enc_value_is_scalar_type(type_id: u64, address: usize) bool {
   }
 }
 
-fn enc_struct_members(out: *strings.Builder, info: TypeInfo, address: usize, indent: usize) !Error in region {
+fn enc_struct_members(out: *OutBuf, info: TypeInfo, address: usize, indent: usize) !Error in region {
   for field in info.fields {
     faddr := address + #cast(usize, field.value)
     if field.type_id == #typeof(*const Value).id {
@@ -402,14 +483,14 @@ fn enc_struct_members(out: *strings.Builder, info: TypeInfo, address: usize, ind
       enc_indent(out, indent)
       enc_key(out, #cast(str, field.name))
       if v.kind == Kind.Table && v.count > 0 {
-        strings.push(out, " {\n")
+        outbuf_push(out, " {\n")
         enc_write_table_members(out, v, indent + 2)
         enc_indent(out, indent)
-        strings.push(out, "}\n")
+        outbuf_push(out, "}\n")
       } else {
-        strings.push(out, " = ")
+        outbuf_push(out, " = ")
         enc_write_value(out, v, indent)
-        strings.push(out, "\n")
+        outbuf_push_byte(out, '\n')
       }
       continue
     }
@@ -424,7 +505,7 @@ fn enc_struct_members(out: *strings.Builder, info: TypeInfo, address: usize, ind
   }
 }
 
-fn enc_map_members(out: *strings.Builder, el: TypeInfo, base: usize, count: usize, indent: usize) !Error in region {
+fn enc_map_members(out: *OutBuf, el: TypeInfo, base: usize, count: usize, indent: usize) !Error in region {
   key_off := #cast(usize, el.fields[0].value)
   key_is_str := info_of(el.fields[0].type_id, 0).kind == TypeKind.String
   val_off := #cast(usize, el.fields[1].value)
@@ -440,47 +521,69 @@ fn enc_map_members(out: *strings.Builder, el: TypeInfo, base: usize, count: usiz
   }
 }
 
-fn enc_member_entry(out: *strings.Builder, key: str, type_id: u64, address: usize, indent: usize) !Error in region {
+fn enc_member_entry(out: *OutBuf, key: str, type_id: u64, address: usize, indent: usize) !Error in region {
   enc_indent(out, indent)
   enc_key(out, key)
-  if enc_is_table_type(type_id, address) {
-    info := info_of(type_id, address)
-    if info.kind == TypeKind.Struct {
-      if !enc_has_present_fields(info, address) {
-        strings.push(out, " = {}\n")
-      } else {
-        strings.push(out, " {\n")
-        try enc_struct_members(out, info, address, indent + 2)
-        enc_indent(out, indent)
-        strings.push(out, "}\n")
+  if type_id != #typeof(*const Value).id && type_id != #typeof(Duration).id && type_id != #typeof(Size).id {
+    cur_tid := type_id
+    cur_addr := address
+    info := info_of(cur_tid, cur_addr)
+    for {
+      if info.underlying_id != 0 {
+        cur_tid = info.underlying_id
+        info = info_of(cur_tid, cur_addr)
+        continue
       }
-      return
+      if info.kind == TypeKind.Pointer {
+        ptr := #cast(*const usize, cur_addr).*
+        if ptr == 0 { break }
+        cur_tid = info.element_id
+        cur_addr = ptr
+        info = info_of(cur_tid, cur_addr)
+        continue
+      }
+      break
     }
-    if info.kind == TypeKind.Slice {
-      el := info_of(info.element_id, 0)
-      base := #cast(*const usize, address).*
-      count := #cast(*const usize, address + #sizeof(usize)).*
-      if count == 0 {
-        strings.push(out, " = {}\n")
-      } else {
-        strings.push(out, " {\n")
-        try enc_map_members(out, el, base, count, indent + 2)
-        enc_indent(out, indent)
-        strings.push(out, "}\n")
+    if cur_tid != #typeof(*const Value).id && cur_tid != #typeof(Duration).id && cur_tid != #typeof(Size).id {
+      if info.kind == TypeKind.Struct {
+        if !enc_has_present_fields(info, cur_addr) {
+          outbuf_push(out, " = {}\n")
+        } else {
+          outbuf_push(out, " {\n")
+          try enc_struct_members(out, info, cur_addr, indent + 2)
+          enc_indent(out, indent)
+          outbuf_push(out, "}\n")
+        }
+        return
       }
-      return
+      if info.kind == TypeKind.Slice {
+        el := info_of(info.element_id, 0)
+        if is_map_entry_struct(el) {
+          base := #cast(*const usize, cur_addr).*
+          count := #cast(*const usize, cur_addr + #sizeof(usize)).*
+          if count == 0 {
+            outbuf_push(out, " = {}\n")
+          } else {
+            outbuf_push(out, " {\n")
+            try enc_map_members(out, el, base, count, indent + 2)
+            enc_indent(out, indent)
+            outbuf_push(out, "}\n")
+          }
+          return
+        }
+      }
     }
   }
-  strings.push(out, " = ")
+  outbuf_push(out, " = ")
   try enc_any_value(out, type_id, address, indent)
-  strings.push(out, "\n")
+  outbuf_push_byte(out, '\n')
 }
 
-fn enc_any_value(out: *strings.Builder, type_id: u64, address: usize, indent: usize) !Error in region {
+fn enc_any_value(out: *OutBuf, type_id: u64, address: usize, indent: usize) !Error in region {
   if type_id == #typeof(*const Value).id {
     v := #cast(*const *const Value, address).*
     if v == nil || v.kind == Kind.Missing {
-      strings.push(out, "{}")
+      outbuf_push(out, "{}")
     } else {
       enc_write_value(out, v, indent)
     }
@@ -503,7 +606,7 @@ fn enc_any_value(out: *strings.Builder, type_id: u64, address: usize, indent: us
   }
   case info.kind {
     TypeKind.Bool => {
-      strings.push(out, if #cast(*const bool, address).* { "true" } else { "false" })
+      outbuf_push(out, if #cast(*const bool, address).* { "true" } else { "false" })
     }
     TypeKind.Integer => {
       if info.signed {
@@ -560,29 +663,29 @@ fn enc_any_value(out: *strings.Builder, type_id: u64, address: usize, indent: us
       count := #cast(*const usize, address + #sizeof(usize)).*
       if is_map_entry_struct(el) {
         if count == 0 {
-          strings.push(out, "{}")
+          outbuf_push(out, "{}")
         } else {
-          strings.push(out, "{\n")
+          outbuf_push(out, "{\n")
           try enc_map_members(out, el, base, count, indent + 2)
           enc_indent(out, indent)
-          strings.push(out, "}")
+          outbuf_push_byte(out, '}')
         }
         return
       }
-      try enc_list_items(out, info.element_id, el.size, base, count, indent)
+      try enc_list_items(out, info.element_id, el, base, count, indent)
     }
     TypeKind.Array => {
       el := info_of(info.element_id, 0)
-      try enc_list_items(out, info.element_id, el.size, address, info.length, indent)
+      try enc_list_items(out, info.element_id, el, address, info.length, indent)
     }
     TypeKind.Struct => {
       if !enc_has_present_fields(info, address) {
-        strings.push(out, "{}")
+        outbuf_push(out, "{}")
       } else {
-        strings.push(out, "{\n")
+        outbuf_push(out, "{\n")
         try enc_struct_members(out, info, address, indent + 2)
         enc_indent(out, indent)
-        strings.push(out, "}")
+        outbuf_push_byte(out, '}')
       }
     }
     _ => {
@@ -591,19 +694,19 @@ fn enc_any_value(out: *strings.Builder, type_id: u64, address: usize, indent: us
   }
 }
 
-fn enc_list_items(out: *strings.Builder, el_tid: u64, el_size: usize, base: usize, count: usize, indent: usize) !Error in region {
+fn enc_list_items(out: *OutBuf, el_tid: u64, el: TypeInfo, base: usize, count: usize, indent: usize) !Error in region {
   if count == 0 {
-    strings.push(out, "[]")
+    outbuf_push(out, "[]")
     return
   }
-  inline := count <= 6 && enc_value_is_scalar_type(el_tid, base)
+  el_size := el.size
+  inline := count <= 6 && enc_value_is_scalar_info(el_tid, el, base)
   if inline {
     // Check strings for newlines before inlining.
-    el := info_of(el_tid, 0)
     if el.kind == TypeKind.String {
       for i in 0..count {
         s := #cast(*const str, base + i * el_size).*
-        if strings.contains(s, "\n") || s.len > 32 {
+        if s.len > 32 || strings.contains(s, "\n") {
           inline = false
           break
         }
@@ -611,7 +714,7 @@ fn enc_list_items(out: *strings.Builder, el_tid: u64, el_size: usize, base: usiz
     } else if el.kind == TypeKind.Slice {
       for i in 0..count {
         s := #cast(*const []const u8, base + i * el_size).*
-        if strings.contains(#cast(str, s), "\n") || s.len > 32 {
+        if s.len > 32 || strings.contains(#cast(str, s), "\n") {
           inline = false
           break
         }
@@ -619,21 +722,21 @@ fn enc_list_items(out: *strings.Builder, el_tid: u64, el_size: usize, base: usiz
     }
   }
   if inline {
-    strings.push(out, "[")
+    outbuf_push_byte(out, '[')
     for i in 0..count {
-      if i > 0 { strings.push(out, ", ") }
+      if i > 0 { outbuf_push(out, ", ") }
       try enc_any_value(out, el_tid, base + i * el_size, indent)
     }
-    strings.push(out, "]")
+    outbuf_push_byte(out, ']')
   } else {
-    strings.push(out, "[\n")
+    outbuf_push(out, "[\n")
     for i in 0..count {
       enc_indent(out, indent + 2)
       try enc_any_value(out, el_tid, base + i * el_size, indent + 2)
-      strings.push(out, "\n")
+      outbuf_push_byte(out, '\n')
     }
     enc_indent(out, indent)
-    strings.push(out, "]")
+    outbuf_push_byte(out, ']')
   }
 }
 
@@ -643,30 +746,31 @@ pub fn encode<T>(value: T) str!Error in region {
   copy := value
   view: any = copy
   _ = view
-  out: strings.Builder
   info := info_of(#typeof(T).id, #cast(usize, &copy))
+  init_cap: usize = if info.kind == TypeKind.Struct { info.fields.len * 64 + 256 } else { 128 }
+  out := outbuf_make(init_cap)
   if info.kind == TypeKind.Struct {
     try enc_struct_members(&out, info, #cast(usize, &copy), 0)
   } else {
     try enc_any_value(&out, #typeof(T).id, #cast(usize, &copy), 0)
-    strings.push(&out, "\n")
+    outbuf_push_byte(&out, '\n')
   }
-  return strings.text(&out)
+  return outbuf_text(&out)
 }
 
 // ------------------------------------------------------------ struct-first schema_of<T>
 
-fn schema_emit_type(out: *strings.Builder, type_id: u64, indent: usize) !Error in region {
+fn schema_emit_type(out: *OutBuf, type_id: u64, indent: usize) !Error in region {
   if type_id == #typeof(*const Value).id {
-    strings.push(out, "any")
+    outbuf_push(out, "any")
     return
   }
   if type_id == #typeof(Duration).id {
-    strings.push(out, "duration")
+    outbuf_push(out, "duration")
     return
   }
   if type_id == #typeof(Size).id {
-    strings.push(out, "size")
+    outbuf_push(out, "size")
     return
   }
   info := info_of(type_id, 0)
@@ -675,29 +779,29 @@ fn schema_emit_type(out: *strings.Builder, type_id: u64, indent: usize) !Error i
     return
   }
   case info.kind {
-    TypeKind.Bool => { strings.push(out, "bool") }
+    TypeKind.Bool => { outbuf_push(out, "bool") }
     TypeKind.Integer => {
       if info.signed {
         if info.size == 1 {
-          strings.push(out, "i8")
+          outbuf_push(out, "i8")
         } else if info.size == 2 {
-          strings.push(out, "i16")
+          outbuf_push(out, "i16")
         } else if info.size == 4 {
-          strings.push(out, "i32")
+          outbuf_push(out, "i32")
         } else if info.size == 8 {
-          strings.push(out, "i64")
+          outbuf_push(out, "i64")
         } else {
           fail Error.Schema(.{ message: strings.format("DCF schema cannot represent integer type {}", info.name) })
         }
       } else {
         if info.size == 1 {
-          strings.push(out, "u8")
+          outbuf_push(out, "u8")
         } else if info.size == 2 {
-          strings.push(out, "u16")
+          outbuf_push(out, "u16")
         } else if info.size == 4 {
-          strings.push(out, "u32")
+          outbuf_push(out, "u32")
         } else if info.size == 8 {
-          strings.push(out, "u64")
+          outbuf_push(out, "u64")
         } else {
           fail Error.Schema(.{ message: strings.format("DCF schema cannot represent integer type {}", info.name) })
         }
@@ -705,9 +809,9 @@ fn schema_emit_type(out: *strings.Builder, type_id: u64, indent: usize) !Error i
     }
     TypeKind.Float => {
       if info.size == 4 {
-        strings.push(out, "f32")
+        outbuf_push(out, "f32")
       } else if info.size == 8 {
-        strings.push(out, "f64")
+        outbuf_push(out, "f64")
       } else {
         fail Error.Schema(.{ message: strings.format("DCF schema cannot represent float type {}", info.name) })
       }
@@ -720,41 +824,44 @@ fn schema_emit_type(out: *strings.Builder, type_id: u64, indent: usize) !Error i
         if v.type_id != 0 {
           fail Error.Schema(.{ message: strings.format("schema_of does not support payload enum {}", info.name) })
         }
-        if i > 0 { strings.push(out, " | ") }
+        if i > 0 { outbuf_push(out, " | ") }
         enc_string(out, #cast(str, v.name))
       }
     }
-    TypeKind.String => { strings.push(out, "string") }
+    TypeKind.String => { outbuf_push(out, "string") }
     TypeKind.Slice => {
       el := info_of(info.element_id, 0)
       if el.kind == TypeKind.Integer && el.size == 1 {
-        strings.push(out, "string")
+        outbuf_push(out, "string")
         return
       }
       if is_map_entry_struct(el) {
-        strings.push(out, "map { ")
+        outbuf_push(out, "map { ")
         try schema_emit_type(out, el.fields[1].type_id, indent)
-        strings.push(out, " }")
+        outbuf_push(out, " }")
         return
       }
-      strings.push(out, "[")
+      outbuf_push_byte(out, '[')
       try schema_emit_type(out, info.element_id, indent)
-      strings.push(out, "]")
+      outbuf_push_byte(out, ']')
     }
     TypeKind.Array => {
-      strings.push(out, "[")
+      outbuf_push_byte(out, '[')
       try schema_emit_type(out, info.element_id, indent)
-      strings.push_format(out, "] min {} max {}", info.length, info.length)
+      outbuf_push(out, "] min ")
+      enc_u64(out, info.length)
+      outbuf_push(out, " max ")
+      enc_u64(out, info.length)
     }
     TypeKind.Struct => {
       if info.fields.len == 0 {
-        strings.push(out, "{}")
+        outbuf_push(out, "{}")
         return
       }
-      strings.push(out, "{\n")
+      outbuf_push(out, "{\n")
       try schema_emit_fields(out, info, indent + 2)
       enc_indent(out, indent)
-      strings.push(out, "}")
+      outbuf_push_byte(out, '}')
     }
     _ => {
       fail Error.Schema(.{ message: strings.format("DCF schema cannot represent type {}", info.name) })
@@ -762,23 +869,23 @@ fn schema_emit_type(out: *strings.Builder, type_id: u64, indent: usize) !Error i
   }
 }
 
-fn schema_emit_fields(out: *strings.Builder, info: TypeInfo, indent: usize) !Error in region {
+fn schema_emit_fields(out: *OutBuf, info: TypeInfo, indent: usize) !Error in region {
   for field in info.fields {
     enc_indent(out, indent)
     enc_key(out, #cast(str, field.name))
     if field.type_id == #typeof(*const Value).id {
-      strings.push(out, "?: any\n")
+      outbuf_push(out, "?: any\n")
       continue
     }
     finfo := info_of(field.type_id, 0)
     if finfo.kind == TypeKind.Pointer {
-      strings.push(out, "?: ")
+      outbuf_push(out, "?: ")
       try schema_emit_type(out, finfo.element_id, indent)
-      strings.push(out, "\n")
+      outbuf_push_byte(out, '\n')
     } else {
-      strings.push(out, ": ")
+      outbuf_push(out, ": ")
       try schema_emit_type(out, field.type_id, indent)
-      strings.push(out, "\n")
+      outbuf_push_byte(out, '\n')
     }
   }
 }
@@ -795,7 +902,7 @@ pub fn schema_of<T>() str!Error in region {
   if info.kind != TypeKind.Struct {
     fail Error.Schema(.{ message: strings.format("schema_of requires a struct type, got {}", info.name) })
   }
-  out: strings.Builder
+  out := outbuf_make(info.fields.len * 32 + 64)
   try schema_emit_fields(&out, info, 0)
-  return strings.text(&out)
+  return outbuf_text(&out)
 }

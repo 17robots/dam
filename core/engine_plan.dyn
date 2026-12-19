@@ -29,6 +29,7 @@ struct ReadTask {
   // The props as last applied (provider_read), nil when unknown.
   applied_props: *const dcf.Value,
   ready_lock: *sync.Mutex,
+  want_outputs: bool,
   res: ProviderResult,
   copied_outs_dcf: str,
   copied_err: str,
@@ -46,22 +47,26 @@ fn new_ready_lock() *sync.Mutex in region {
 
 fn copy_read_result(t: *ReadTask, r: *const ProviderResult) in region {
   t.res = .{ ok: r.ok, exists: r.exists, drifted: r.drifted }
-  if r.outputs != nil {
+  if t.want_outputs && r.outputs != nil {
     t.copied_outs_dcf = dcf.format_value(r.outputs)
   }
   if r.error.len > 0 {
     t.copied_err = #clone(r.error)
   }
-  keys := #alloc([]str, r.drifted_keys.len)
-  for i in 0..r.drifted_keys.len {
-    keys[i] = #clone(r.drifted_keys[i])
+  if r.drifted_keys.len > 0 {
+    keys := #alloc([]str, r.drifted_keys.len)
+    for i in 0..r.drifted_keys.len {
+      keys[i] = #clone(r.drifted_keys[i])
+    }
+    t.copied_drift_keys = keys
   }
-  t.copied_drift_keys = keys
-  rkeys := #alloc([]str, r.replace_keys.len)
-  for i in 0..r.replace_keys.len {
-    rkeys[i] = #clone(r.replace_keys[i])
+  if r.replace_keys.len > 0 {
+    rkeys := #alloc([]str, r.replace_keys.len)
+    for i in 0..r.replace_keys.len {
+      rkeys[i] = #clone(r.replace_keys[i])
+    }
+    t.copied_replace_keys = rkeys
   }
-  t.copied_replace_keys = rkeys
 }
 
 fn run_read_job(j: *ReadJob) {
@@ -271,12 +276,31 @@ fn plan_stack_bundle(
   state_map := build_state_map(tracked)
   defer #clear(&state_map)
   live_outs := build_live_outputs_map_cached(&int_secrets, tracked)
-  for de in ds_res.entries { #push(&live_outs, de) }
+  if ds_res.entries.len > 0 {
+    #reserve(&live_outs, live_outs.len + ds_res.entries.len)
+    for de in ds_res.entries { #push(&live_outs, de) }
+  }
+  in_map: map[str]*const InputValue
+  defer #clear(&in_map)
+  out_idx: map[str]usize
+  defer #clear(&out_idx)
+  eval_idx := EvalIndex{}
+  if in_res.inputs.len >= 16 {
+    #reserve(&in_map, in_res.inputs.len)
+    for i in 0..in_res.inputs.len { in_map[in_res.inputs[i].name] = &in_res.inputs[i] }
+    eval_idx.inputs_map = &in_map
+  }
+  if live_outs.len >= 8 {
+    #reserve(&out_idx, live_outs.len)
+    for i in 0..live_outs.len { out_idx[live_outs[i].address] = i }
+    eval_idx.outputs_idx = &out_idx
+  }
 
   // 1. Pre-evaluate desired resources in topological order and fan out live `provider_read` calls in parallel.
   eval_rows: [..]PlanEvalRow
   #reserve(&eval_rows, graph.apply_order.len)
   read_tasks: [..]ReadTask
+  if !opts.no_refresh && tracked.len > 0 { #reserve(&read_tasks, tracked.len) }
   no_spec: *const ResourceSpec = nil
   no_state: *const ResourceState = nil
   for addr in graph.apply_order {
@@ -286,7 +310,7 @@ fn plan_stack_bundle(
 
     secrets_mode := if opts.no_refresh { SecretsOrUnknown } else { SecretsRequired }
     if opts.from_snapshot { secrets_mode = SecretsUnknown }
-    eval_real := eval_value_mode(spec.props, in_res.inputs, live_outs[..], store, true, false, secrets_mode)
+    eval_real := eval_value_mode_indexed(spec.props, in_res.inputs, live_outs[..], &eval_idx, store, true, false, secrets_mode)
     if !eval_real.ok {
       return .{ plan: .{ stack_name: stack.name, ok: false, error: strings.format("resource '{}': {}", addr, eval_real.error) } }
     }
@@ -332,6 +356,7 @@ fn plan_stack_bundle(
 
   cached_reads: [..]PlanReadCache
   if keep_bundle && !opts.no_refresh {
+    #reserve(&cached_reads, read_tasks.len)
     for row in eval_rows[..] {
       if row.read_idx < 0 || row.eval_real.has_unknown { continue }
       was_moved := false
@@ -367,7 +392,7 @@ fn plan_stack_bundle(
       // Redacted view of the desired props for diffs (ignored keys keep the redacted previous snapshot).
       diff_base := eval_real.value
       if eval_real.has_sensitive {
-        masked := eval_value(spec.props, in_res.inputs, live_outs[..], store, true, true)
+        masked := eval_value_mode_indexed(spec.props, in_res.inputs, live_outs[..], &eval_idx, store, true, true, SecretsRequired)
         if !masked.ok {
           in keep { err_msg = strings.format("resource '{}': {}", addr, masked.error) }
         } else {
@@ -382,15 +407,17 @@ fn plan_stack_bundle(
 
         if prev == nil {
           creates += 1
-          create_diffs: [..]str
-          diff_dcf_values(make_table_val(), props_for_diff, "", spec.sensitive, &create_diffs)
           in keep {
+            create_diffs: [..]str
+            if props_for_diff != nil && props_for_diff.count > 0 { #reserve(&create_diffs, props_for_diff.count) }
+            empty_tbl := dcf.Value{ kind: .Table }
+            diff_dcf_values(&empty_tbl, props_for_diff, "", spec.sensitive, &create_diffs)
             #push(&items, .{
               kind: .Create,
               address: addr,
               resource_kind: spec.kind,
               summary: strings.format("create {} ({})", spec.kind, desired_hash),
-              diffs: clone_plan_strs(create_diffs[..]),
+              diffs: create_diffs[..],
               new_hash: desired_hash,
               has_unknown: eval_real.has_unknown,
               has_sensitive: eval_real.has_sensitive,
@@ -642,6 +669,7 @@ fn plan_stack_bundle(
         d_diffs: [..]str
         old_v := parse_stored_dcf(st.props_dcf)
         if dcf.kind(old_v) == .Table {
+          if old_v.count > 0 { #reserve(&d_diffs, old_v.count) }
           diff_dcf_values(old_v, make_table_val(), "", [], &d_diffs)
         }
         in keep {
@@ -665,6 +693,7 @@ fn plan_stack_bundle(
   // 3. Preconditions, postconditions and checks (conditions.dyn), against
   // the values this plan knows: what a changing resource will output is not.
   changed: [..]str
+  #reserve(&changed, creates + updates + drifts + destroys)
   for it in items[..] {
     if it.kind != .Unchanged && it.kind != .Move { #push(&changed, it.address) }
   }

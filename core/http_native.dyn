@@ -2,7 +2,6 @@
 
 use "core/io"
 use "core/slice"
-use atomic "core/sync/atomic"
 use "heap/strings"
 use "std/net"
 use "std/net/dns"
@@ -10,7 +9,6 @@ use "std/net/http"
 use "std/net/socket"
 use tls13 "std/net/tls13"
 use "std/sync"
-use "std/thread/posix"
 use "std/time"
 
 pub struct NativeHttpResp {
@@ -70,6 +68,52 @@ pub fn close_local_http_pools() {
   }
 }
 
+// Thread-safe checkout pool of TLS-verified HTTP/HTTPS ClientPools so repeated
+// requests to Dial KV, KMS, or S3 reuse keep-alive TCP + TLS 1.3 connections
+// instead of performing a fresh TCP + TLS 1.3 handshake per request.
+const RemoteHttpPoolSlots: usize = 8
+
+remote_http_mu: sync.Mutex
+remote_http_pools: [8]http.ClientPool
+remote_http_in_use: [8]bool
+
+pub fn checkout_remote_http_pool(timeout_ns: i64) *http.ClientPool {
+  sync.lock(&remote_http_mu)
+  defer sync.unlock(&remote_http_mu)
+  for i in 0..RemoteHttpPoolSlots {
+    if !remote_http_in_use[i] {
+      remote_http_in_use[i] = true
+      p := &remote_http_pools[i]
+      p.tls_insecure_skip_verify = false
+      p.timeout_ns = timeout_ns
+      return p
+    }
+  }
+  return nil
+}
+
+pub fn checkin_remote_http_pool(pool: *http.ClientPool) {
+  if pool == nil { return }
+  sync.lock(&remote_http_mu)
+  defer sync.unlock(&remote_http_mu)
+  for i in 0..RemoteHttpPoolSlots {
+    if &remote_http_pools[i] == pool {
+      remote_http_in_use[i] = false
+      return
+    }
+  }
+}
+
+pub fn close_remote_http_pools() {
+  sync.lock(&remote_http_mu)
+  defer sync.unlock(&remote_http_mu)
+  for i in 0..RemoteHttpPoolSlots {
+    if !remote_http_in_use[i] {
+      http.pool_close(&remote_http_pools[i])
+    }
+  }
+}
+
 pub fn native_http_do_pooled(
   pool: *http.ClientPool,
   method: str,
@@ -103,23 +147,19 @@ pub fn native_http_do(
   return try native_http_do_until(method, url, headers, body, tls_verify, timeout_secs, 0)
 }
 
-// Ends a request at a deadline: timeout_secs bounds each socket operation, so a
-// slow but steady transfer would otherwise run on. The request owns its
-// connection (no pool that may close it behind the watchdog's back): `fd` is
-// set under `mu` once connected and cleared under `mu` as the connection closes,
-// so the watchdog never resets a descriptor that another thread reuses.
-struct HttpWatchdog {
-  mu: sync.Mutex,
+// Ends a request at a monotonic deadline without spawning a polling watchdog
+// thread: the connection stays non-blocking and every connect/read/write waits
+// in kernel poll(2) for at most `min(op_timeout_ns, deadline_ns - now)`.
+// If the deadline expires, `socket_abort` sends TCP RST (SO_LINGER={1,0} +
+// shutdown) so queued bytes cannot drain late after a lock fence passes.
+struct DeadlineConn {
   fd: isize,
   deadline_ns: i64,
   started_ns: i64,
-  done: atomic.AtomicU32,
-  fired_flag: atomic.AtomicU32,
-  fired: bool,
-  // Bytes the connection's writer handed to the kernel, and, once fired, how
-  // many of them had reached the peer.
-  written: atomic.AtomicU64,
+  op_timeout_ns: i64,
+  written: u64,
   delivered: i64,
+  fired: bool,
 }
 
 // What a request cut off at its deadline had done: for an error that says how
@@ -133,38 +173,59 @@ pub struct HttpCut {
   elapsed_ns: i64,
 }
 
-fn http_watchdog(w: *HttpWatchdog) {
-  for atomic.load_u32(&w.done, atomic.SeqCst) == 0 {
-    if time.monotonic_ns() >= w.deadline_ns {
-      sync.lock(&w.mu)
-      w.fired = true
-      atomic.store_u32(&w.fired_flag, 1, atomic.SeqCst)
-      if w.fd > 2 {
-        sent := #cast(i64, atomic.load_u64(&w.written, atomic.SeqCst)) - socket_unsent(w.fd)
-        if sent > 0 { w.delivered = sent }
-        socket_abort(w.fd)
+fn deadline_abort(dc: *DeadlineConn) {
+  if dc.fired { return }
+  dc.fired = true
+  if dc.fd > 2 {
+    sent := #cast(i64, dc.written) - socket_unsent(dc.fd)
+    if sent > 0 { dc.delivered = sent }
+    socket_abort(dc.fd)
+  }
+}
+
+fn deadline_remaining(dc: *const DeadlineConn) i64 {
+  return dc.deadline_ns - time.monotonic_ns()
+}
+
+fn connect_addr_deadline(family: usize, address: []const u8, dc: *DeadlineConn) net.Connection!io.IoErr {
+  rem := deadline_remaining(dc)
+  if rem <= 0 {
+    deadline_abort(dc)
+    fail .Interrupted
+  }
+  wait_t := dc.op_timeout_ns
+  if rem < wait_t { wait_t = rem }
+  fd := try socket.open(family, socket.SocketStream, 0)
+  errdefer socket.close(fd)
+  try socket.nonblocking(fd, true)
+  in_progress := false
+  socket.connect(fd, address) catch err {
+    if !socket.would_block(err) { fail err }
+    in_progress = true
+  }
+  if in_progress {
+    events := try socket.wait(fd, socket.PollWritable, wait_t)
+    if events == 0 {
+      if deadline_remaining(dc) <= 0 {
+        deadline_abort(dc)
+        fail .Interrupted
       }
-      sync.unlock(&w.mu)
-      return
+      fail .WouldBlock
     }
-    time.sleep(10 * time.Millisecond)
+    try socket.pending_error(fd)
   }
+  return net.connection_from_descriptor(fd)
 }
 
-fn watchdog_expired(w: *HttpWatchdog) bool {
-  if w == nil { return false }
-  return atomic.load_u32(&w.fired_flag, atomic.SeqCst) != 0 || time.monotonic_ns() >= w.deadline_ns
-}
-
-// A TCP connection to host:port, as the std client pool makes one.
-fn native_connect(host: str, port: u16, timeout_ns: i64, w: *HttpWatchdog) net.Connection!io.IoErr in region {
-  if watchdog_expired(w) { fail .Interrupted }
-  dns_t := timeout_ns
-  if w != nil {
-    rem := w.deadline_ns - time.monotonic_ns()
-    if rem <= 0 { fail .Interrupted }
-    if rem < dns_t { dns_t = rem }
+// A non-blocking TCP connection to host:port bounded by dc.deadline_ns.
+fn native_connect_deadline(host: str, port: u16, dc: *DeadlineConn) net.Connection!io.IoErr in region {
+  rem := deadline_remaining(dc)
+  if rem <= 0 {
+    deadline_abort(dc)
+    fail .Interrupted
   }
+  dns_t := dc.op_timeout_ns
+  if rem < dns_t { dns_t = rem }
   ip6_lit := dns.parse_ipv6_literal(host) catch {
     last_err: io.IoErr = .NotFound
     empty4: []dns.Ipv4
@@ -173,9 +234,13 @@ fn native_connect(host: str, port: u16, timeout_ns: i64, w: *HttpWatchdog) net.C
       break empty4
     }
     for ip in ips4 {
-      if watchdog_expired(w) { fail .Interrupted }
+      if deadline_remaining(dc) <= 0 {
+        deadline_abort(dc)
+        fail .Interrupted
+      }
       addr := socket.ipv4(ip.a, ip.b, ip.c, ip.d, port)
-      c := net.connect_tcp_ipv4(&addr) catch err {
+      c := connect_addr_deadline(socket.AddressFamilyIpv4, addr.bytes[..], dc) catch err {
+        if dc.fired { fail .Interrupted }
         last_err = err
         continue
       }
@@ -187,85 +252,132 @@ fn native_connect(host: str, port: u16, timeout_ns: i64, w: *HttpWatchdog) net.C
       break dns.Ipv4{}
     }
     if !is_ip4 {
-      if watchdog_expired(w) { fail .Interrupted }
+      rem6 := deadline_remaining(dc)
+      if rem6 <= 0 {
+        deadline_abort(dc)
+        fail .Interrupted
+      }
+      dns_t6 := dc.op_timeout_ns
+      if rem6 < dns_t6 { dns_t6 = rem6 }
       empty6: []dns.Ipv6
-      ips6 := dns.lookup_ipv6(host, dns_t) catch err {
+      ips6 := dns.lookup_ipv6(host, dns_t6) catch err {
         if last_err == .NotFound { last_err = err }
         break empty6
       }
       for ip6 in ips6 {
-        if watchdog_expired(w) { fail .Interrupted }
+        if deadline_remaining(dc) <= 0 {
+          deadline_abort(dc)
+          fail .Interrupted
+        }
         addr6 := socket.ipv6(ip6.bytes, port, 0)
-        c := net.connect_tcp_ipv6(&addr6) catch err {
+        c := connect_addr_deadline(socket.AddressFamilyIpv6, addr6.bytes[..], dc) catch err {
+          if dc.fired { fail .Interrupted }
           last_err = err
           continue
         }
         return c
       }
     }
+    if deadline_remaining(dc) <= 0 {
+      deadline_abort(dc)
+      fail .Interrupted
+    }
     fail last_err
   }
-  if watchdog_expired(w) { fail .Interrupted }
-  addr6 := socket.ipv6(ip6_lit.bytes, port, 0)
-  return try net.connect_tcp_ipv6(&addr6)
-}
-
-// Whether the watchdog cut the request off; if so, fills cut (when not nil).
-fn http_watchdog_fired(w: *HttpWatchdog, cut: *HttpCut, body_len: usize) bool {
-  sync.lock(&w.mu)
-  fired := w.fired
-  if fired && cut != nil {
-    cut.cut = true
-    cut.size = #cast(i64, body_len)
-    cut.delivered = w.delivered
-    cut.elapsed_ns = w.deadline_ns - w.started_ns
-  }
-  sync.unlock(&w.mu)
-  return fired
-}
-
-// The connection's writer, counting what the kernel took (in pieces, so the
-// count moves during a large body).
-struct CountingWriter {
-  inner: io.Writer,
-  w: *HttpWatchdog,
-}
-
-fn counting_write(data: rawptr, src: []const u8) usize!io.IoErr {
-  cw := #cast(*CountingWriter, data)
-  n := src.len
-  if n > 16 * 1024 { n = 16 * 1024 }
-  got := try cw.inner.write(cw.inner.data, src[..n])
-  _ = atomic.fetch_add_u64(&cw.w.written, got, atomic.SeqCst)
-  return got
-}
-
-// One request over its own connection, ended at w.deadline_ns by the watchdog.
-fn native_http_watched(w: *HttpWatchdog, method: str, url: str, headers: []const http.Header, body: []const u8, tls_verify: bool, t_ns: i64) http.ClientResponse!io.IoErr in region {
-  parsed := http.parse_url(url) catch { fail .InvalidInput }
-  conn := try native_connect(parsed.host, parsed.port, t_ns, w)
-  sync.lock(&w.mu)
-  if w.fired {
-    sync.unlock(&w.mu)
-    net.connection_close(&conn)
+  if deadline_remaining(dc) <= 0 {
+    deadline_abort(dc)
     fail .Interrupted
   }
-  w.fd = conn.descriptor
-  sync.unlock(&w.mu)
-  // Closed under w.mu with w.fd cleared first: this runs before the caller
-  // joins the watchdog, so the watchdog must never see a descriptor number
-  // that has been closed and may already belong to another thread's socket.
+  addr6 := socket.ipv6(ip6_lit.bytes, port, 0)
+  return try connect_addr_deadline(socket.AddressFamilyIpv6, addr6.bytes[..], dc)
+}
+
+fn fill_http_cut(dc: *const DeadlineConn, cut: *HttpCut, body_len: usize) {
+  if dc.fired && cut != nil {
+    cut.cut = true
+    cut.size = #cast(i64, body_len)
+    cut.delivered = dc.delivered
+    cut.elapsed_ns = dc.deadline_ns - dc.started_ns
+  }
+}
+
+fn deadline_write(data: rawptr, src: []const u8) usize!io.IoErr {
+  if src.len == 0 { return 0 }
+  dc := #cast(*DeadlineConn, data)
+  n := src.len
+  if n > 16 * 1024 { n = 16 * 1024 }
+  op_deadline := time.monotonic_ns() + dc.op_timeout_ns
+  for {
+    now := time.monotonic_ns()
+    rem := dc.deadline_ns - now
+    if rem <= 0 {
+      deadline_abort(dc)
+      fail .Interrupted
+    }
+    att := try socket.try_send(dc.fd, src[..n], 0)
+    if !att.blocked {
+      dc.written += att.count
+      return att.count
+    }
+    op_rem := op_deadline - now
+    if op_rem <= 0 { fail .WouldBlock }
+    wait_t := rem
+    if op_rem < wait_t { wait_t = op_rem }
+    ev := try socket.wait(dc.fd, socket.PollWritable, wait_t)
+    if ev == 0 {
+      if time.monotonic_ns() >= dc.deadline_ns {
+        deadline_abort(dc)
+        fail .Interrupted
+      }
+      if time.monotonic_ns() >= op_deadline { fail .WouldBlock }
+    }
+  }
+  return 0
+}
+
+fn deadline_read(data: rawptr, dst: []u8) usize!io.IoErr {
+  if dst.len == 0 { return 0 }
+  dc := #cast(*DeadlineConn, data)
+  op_deadline := time.monotonic_ns() + dc.op_timeout_ns
+  for {
+    now := time.monotonic_ns()
+    rem := dc.deadline_ns - now
+    if rem <= 0 {
+      deadline_abort(dc)
+      fail .Interrupted
+    }
+    att := try socket.try_receive(dc.fd, dst, 0)
+    if !att.blocked {
+      return att.count
+    }
+    op_rem := op_deadline - now
+    if op_rem <= 0 { fail .WouldBlock }
+    wait_t := rem
+    if op_rem < wait_t { wait_t = op_rem }
+    ev := try socket.wait(dc.fd, socket.PollReadable, wait_t)
+    if ev == 0 {
+      if time.monotonic_ns() >= dc.deadline_ns {
+        deadline_abort(dc)
+        fail .Interrupted
+      }
+      if time.monotonic_ns() >= op_deadline { fail .WouldBlock }
+    }
+  }
+  return 0
+}
+
+// One request over its own non-blocking connection, ended at dc.deadline_ns.
+fn native_http_deadline(dc: *DeadlineConn, method: str, url: str, headers: []const http.Header, body: []const u8, tls_verify: bool) http.ClientResponse!io.IoErr in region {
+  parsed := http.parse_url(url) catch { fail .InvalidInput }
+  conn := try native_connect_deadline(parsed.host, parsed.port, dc)
+  dc.fd = conn.descriptor
   defer {
-    sync.lock(&w.mu)
-    w.fd = -1
+    dc.fd = -1
     net.connection_close(&conn)
-    sync.unlock(&w.mu)
   }
   // Keep SO_LINGER={1,0} while the upload is in flight so a SIGKILL sends TCP RST
   // instead of letting the kernel drain queued bytes after the holder died.
   socket_linger_zero(conn.descriptor)
-  try socket.receive_timeout(conn.descriptor, t_ns)
-  try socket.send_timeout(conn.descriptor, t_ns)
   host_hdr := parsed.host
   if strings.contains(host_hdr, ":") && !strings.starts_with(host_hdr, "[") {
     host_hdr = strings.format("[{}]", host_hdr)
@@ -281,12 +393,14 @@ fn native_http_watched(w: *HttpWatchdog, method: str, url: str, headers: []const
     body: body,
     keep_alive: false,
   }
-  cw := #alloc(CountingWriter)
-  cw.inner = net.connection_writer(&conn)
-  cw.w = w
-  out := io.Writer{ data: cw, write: counting_write }
+  in_r := io.Reader{ data: dc, read: deadline_read }
+  out_w := io.Writer{ data: dc, write: deadline_write }
   if !parsed.secure {
-    resp := try http.client_do_with(net.connection_reader(&conn), out, req)
+    resp := try http.client_do_with(in_r, out_w, req)
+    if deadline_remaining(dc) <= 0 {
+      deadline_abort(dc)
+      fail .Interrupted
+    }
     socket_linger_clear(conn.descriptor)
     return resp
   }
@@ -299,11 +413,17 @@ fn native_http_watched(w: *HttpWatchdog, method: str, url: str, headers: []const
     now_unix: now_unix_secs(),
     insecure_skip_verify: !tls_verify,
   }
-  sess := try tls13.client_handshake(net.connection_reader(&conn), out, cfg)
+  sess := try tls13.client_handshake(in_r, out_w, cfg)
   defer {
-    _ = tls13.close_notify(sess) catch {}
+    if !dc.fired {
+      _ = tls13.close_notify(sess) catch {}
+    }
   }
   resp := try http.client_do_with(tls13.reader(sess), tls13.writer(sess), req)
+  if deadline_remaining(dc) <= 0 {
+    deadline_abort(dc)
+    fail .Interrupted
+  }
   socket_linger_clear(conn.descriptor)
   return resp
 }
@@ -338,29 +458,36 @@ pub fn native_http_do_cut(
   t_ns := timeout_secs * time.Second
   if t_ns <= 0 { t_ns = 30 * time.Second }
   if deadline_ns > 0 {
-    if time.monotonic_ns() >= deadline_ns { fail .Interrupted }
-    w := #alloc(HttpWatchdog)
-    w.mu = sync.mutex()
-    w.fd = -1
-    w.deadline_ns = deadline_ns
-    w.started_ns = time.monotonic_ns()
-    no_t: *posix.Thread = nil
-    th := posix.spawn<HttpWatchdog>(http_watchdog, w, .{ stack_size: 64 * 1024 }) catch no_t
-    if th == nil { fail .Interrupted }
-    defer {
-      atomic.store_u32(&w.done, 1, atomic.SeqCst)
-      posix.join(th) catch {}
+    started := time.monotonic_ns()
+    if started >= deadline_ns { fail .Interrupted }
+    dc := #alloc(DeadlineConn)
+    dc.* = .{
+      fd: -1,
+      deadline_ns: deadline_ns,
+      started_ns: started,
+      op_timeout_ns: t_ns,
     }
-    resp := native_http_watched(w, method, url, headers, body, tls_verify, t_ns) catch err {
-      if !http_watchdog_fired(w, cut, body.len) { fail err }
+    resp := native_http_deadline(dc, method, url, headers, body, tls_verify) catch err {
+      fill_http_cut(dc, cut, body.len)
+      if dc.fired { fail .Interrupted }
+      fail err
+    }
+    if dc.fired {
+      fill_http_cut(dc, cut, body.len)
       fail .Interrupted
     }
-    if http_watchdog_fired(w, cut, body.len) { fail .Interrupted }
     return .{
       status: resp.status,
       raw: resp.raw,
       body: resp.body,
       ok: resp.status >= 200 && resp.status < 300,
+    }
+  }
+  if tls_verify {
+    pooled := checkout_remote_http_pool(t_ns)
+    if pooled != nil {
+      defer checkin_remote_http_pool(pooled)
+      return try native_http_do_pooled(pooled, method, url, headers, body, true, timeout_secs)
     }
   }
   pool := http.ClientPool{}

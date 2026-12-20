@@ -9,6 +9,12 @@ use "heap/strings"
 struct OutBuf {
   buf: []u8,
   len: usize,
+  lines: usize,
+  max_lines: usize,
+}
+
+fn outbuf_done(b: *const OutBuf) bool {
+  return b.max_lines > 0 && b.lines > b.max_lines
 }
 
 fn outbuf_make(cap: usize) OutBuf in region {
@@ -349,13 +355,19 @@ fn enc_write_value(out: *OutBuf, value: *const Value, indent: usize) in region {
         outbuf_push_byte(out, ']')
       } else {
         outbuf_push(out, "[\n")
+        out.lines += 1
+        if outbuf_done(out) { return }
         item := value.first
         for item != nil {
+          if outbuf_done(out) { return }
           enc_indent(out, indent + 2)
           enc_write_value(out, item, indent + 2)
+          if outbuf_done(out) { return }
           outbuf_push_byte(out, '\n')
+          out.lines += 1
           item = item.next
         }
+        if outbuf_done(out) { return }
         enc_indent(out, indent)
         outbuf_push_byte(out, ']')
       }
@@ -380,7 +392,10 @@ fn enc_write_value(out: *OutBuf, value: *const Value, indent: usize) in region {
         outbuf_push(out, " }")
       } else {
         outbuf_push(out, "{\n")
+        out.lines += 1
+        if outbuf_done(out) { return }
         enc_write_table_members(out, value, indent + 2)
+        if outbuf_done(out) { return }
         enc_indent(out, indent)
         outbuf_push_byte(out, '}')
       }
@@ -391,17 +406,24 @@ fn enc_write_value(out: *OutBuf, value: *const Value, indent: usize) in region {
 fn enc_write_table_members(out: *OutBuf, table: *const Value, indent: usize) in region {
   m := table.first
   for m != nil {
+    if outbuf_done(out) { return }
     enc_indent(out, indent)
     enc_key(out, m.key)
     if m.kind == Kind.Table && m.count > 0 {
       outbuf_push(out, " {\n")
+      out.lines += 1
+      if outbuf_done(out) { return }
       enc_write_table_members(out, m, indent + 2)
+      if outbuf_done(out) { return }
       enc_indent(out, indent)
       outbuf_push(out, "}\n")
+      out.lines += 1
     } else {
       outbuf_push(out, " = ")
       enc_write_value(out, m, indent)
+      if outbuf_done(out) { return }
       outbuf_push_byte(out, '\n')
+      out.lines += 1
     }
     m = m.next
   }
@@ -416,6 +438,21 @@ pub fn format_value(value: *const Value) str in region {
   } else {
     enc_write_value(&out, value, 0)
     outbuf_push_byte(&out, '\n')
+  }
+  return outbuf_text(&out)
+}
+
+// Formats at most `max_lines + 1` lines of a Value tree without walking or allocating the full tree.
+pub fn format_value_capped(value: *const Value, max_lines: usize) str in region {
+  out := outbuf_make(4096)
+  out.max_lines = max_lines
+  if kind(value) == Kind.Table {
+    enc_write_table_members(&out, value, 0)
+  } else {
+    enc_write_value(&out, value, 0)
+    if !outbuf_done(&out) {
+      outbuf_push_byte(&out, '\n')
+    }
   }
   return outbuf_text(&out)
 }
@@ -777,20 +814,28 @@ fn enc_list_items(out: *OutBuf, el_tid: u64, el: TypeInfo, base: usize, count: u
   }
   st.depth += 1
   el_size := el.size
-  inline := count <= 6 && enc_value_is_scalar_info(el_tid, el, base)
+  inline := count <= 6
   if inline {
-    // Check strings for newlines before inlining.
-    if el.kind == TypeKind.String {
-      for i in 0..count {
-        s := #cast(*const str, base + i * el_size).*
+    for i in 0..count {
+      elem_addr := base + i * el_size
+      if !enc_value_is_scalar_info(el_tid, el, elem_addr) {
+        inline = false
+        break
+      }
+      if el_tid == #typeof(*const Value).id {
+        v := #cast(*const *const Value, elem_addr).*
+        if v != nil && v.kind == Kind.String && (v.text.len > 32 || strings.contains(v.text, "\n")) {
+          inline = false
+          break
+        }
+      } else if el.kind == TypeKind.String {
+        s := #cast(*const str, elem_addr).*
         if s.len > 32 || strings.contains(s, "\n") {
           inline = false
           break
         }
-      }
-    } else if el.kind == TypeKind.Slice {
-      for i in 0..count {
-        s := #cast(*const []const u8, base + i * el_size).*
+      } else if el.kind == TypeKind.Slice {
+        s := #cast(*const []const u8, elem_addr).*
         if s.len > 32 || strings.contains(#cast(str, s), "\n") {
           inline = false
           break
@@ -864,6 +909,18 @@ fn schema_push_type(st: *SchemaEmitState, type_id: u64, name: str) !Error in reg
   st.type_depth += 1
 }
 
+fn enc_schema_choice_bare(text: str) bool {
+  if !enc_bare_word(text) { return false }
+  return !(text == "string" || text == "bool" || text == "int" ||
+    text == "i8" || text == "i16" || text == "i32" || text == "i64" ||
+    text == "u8" || text == "u16" || text == "u32" || text == "u64" ||
+    text == "isize" || text == "usize" || text == "float" ||
+    text == "f32" || text == "f64" || text == "duration" ||
+    text == "size" || text == "any" || text == "map" ||
+    text == "use" || text == "extend" || text == "type" ||
+    text == "min" || text == "max" || text == "format" || text == "required")
+}
+
 fn schema_emit_type(out: *OutBuf, type_id: u64, indent: usize, st: *SchemaEmitState) !Error in region {
   if st.depth >= MaxDepth {
     fail Error.Schema(.{ message: "nesting is too deep for a DCF schema" })
@@ -927,12 +984,18 @@ fn schema_emit_type(out: *OutBuf, type_id: u64, indent: usize, st: *SchemaEmitSt
       if info.variants.len == 0 {
         fail Error.Schema(.{ message: strings.format("enum {} has no variants", info.name) })
       }
+      single := info.variants.len == 1
       for v, i in info.variants {
         if v.type_id != 0 {
           fail Error.Schema(.{ message: strings.format("schema_of does not support payload enum {}", info.name) })
         }
         if i > 0 { outbuf_push(out, " | ") }
-        enc_string(out, #cast(str, v.name))
+        vname := #cast(str, v.name)
+        if !single && enc_schema_choice_bare(vname) {
+          outbuf_push(out, vname)
+        } else {
+          enc_quoted(out, vname)
+        }
       }
     }
     TypeKind.String => { outbuf_push(out, "string") }

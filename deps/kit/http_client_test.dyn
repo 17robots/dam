@@ -1,5 +1,9 @@
+use "heap/strings"
+use "std/net"
 use "std/net/http"
+use "std/net/socket"
 use "std/testing"
+use "std/thread"
 
 fn test_http_redirect_origin_and_downgrade_checks() {
   region {
@@ -59,5 +63,162 @@ fn test_http_client_and_authorization_stripping() {
     buf: [2]u8 = ['o', 'k']
     resp := HttpResp{ status: 200, body: buf[..], ok: true }
     testing.expect(body_str(&resp) == "ok", "body_str returns str view of body")
+  }
+}
+
+struct RedirectServerCtx {
+  ln: net.Listener,
+  expected_requests: usize,
+  reply_location: str,
+  saw_final_get: bool,
+  saw_auth_on_cross_origin: bool,
+}
+
+fn redirect_server_worker(ctx: *RedirectServerCtx) {
+  req_buf: [4096]u8
+  for _ in 0..ctx.expected_requests {
+    conn := net.listener_accept(&ctx.ln) catch { break }
+    n := net.connection_read(&conn, req_buf[..]) catch 0
+    req := #cast(str, req_buf[..n])
+    if strings.starts_with(req, "POST /hop0 ") || strings.starts_with(req, "GET /hop0 ") {
+      region scratch {
+        // Return a non-empty redirect body to verify intermediate hop memory is discarded cleanly.
+        wire := strings.format(
+          "HTTP/1.1 302 Found\r\nLocation: {}\r\nConnection: close\r\nContent-Length: 24\r\n\r\nintermediate-hop-body-00",
+          ctx.reply_location,
+        )
+        _ = net.connection_write(&conn, #cast([]const u8, wire)) catch {}
+      }
+    } else if strings.starts_with(req, "GET /final ") {
+      ctx.saw_final_get = true
+      if strings.contains(req, "Authorization:") || strings.contains(req, "authorization:") {
+        ctx.saw_auth_on_cross_origin = true
+      }
+      wire := "HTTP/1.1 200 OK\r\nX-Final: yes\r\nConnection: close\r\nContent-Length: 14\r\n\r\nfinal-payload!"
+      _ = net.connection_write(&conn, #cast([]const u8, wire)) catch {}
+    } else {
+      wire := "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+      _ = net.connection_write(&conn, #cast([]const u8, wire)) catch {}
+    }
+    net.connection_close(&conn)
+  }
+}
+
+fn listener_port(ln: *const net.Listener) u16 {
+  addr := socket.Address{}
+  socket.local_address(ln.descriptor, &addr) catch { return 0 }
+  return (#cast(u16, addr.bytes[2]) << 8) | #cast(u16, addr.bytes[3])
+}
+
+fn test_http_redirect_adopt_and_cross_origin_auth() {
+  region {
+    bind1 := socket.ipv4(127, 0, 0, 1, 0)
+    ln1 := net.listen_tcp_ipv4(&bind1, 4) catch {
+      testing.expect(false, "listen_tcp_ipv4 #1 should succeed")
+      return
+    }
+    port1 := listener_port(&ln1)
+
+    bind2 := socket.ipv4(127, 0, 0, 1, 0)
+    ln2 := net.listen_tcp_ipv4(&bind2, 4) catch {
+      net.listener_close(&ln1)
+      testing.expect(false, "listen_tcp_ipv4 #2 should succeed")
+      return
+    }
+    port2 := listener_port(&ln2)
+
+    srv1 := RedirectServerCtx{
+      ln: ln1,
+      expected_requests: 1,
+      reply_location: strings.format("http://127.0.0.1:{}/final", port2),
+    }
+    srv2 := RedirectServerCtx{
+      ln: ln2,
+      expected_requests: 1,
+    }
+    t1 := thread.spawn(redirect_server_worker, &srv1, .{}) catch {
+      net.listener_close(&srv1.ln)
+      net.listener_close(&srv2.ln)
+      testing.expect(false, "spawn server 1")
+      return
+    }
+    t2 := thread.spawn(redirect_server_worker, &srv2, .{}) catch {
+      net.listener_close(&srv1.ln)
+      net.listener_close(&srv2.ln)
+      _ = thread.join(t1) catch {}
+      testing.expect(false, "spawn server 2")
+      return
+    }
+
+    client := http_client_make(true, 5)
+    defer http_client_release(&client)
+
+    url := strings.format("http://127.0.0.1:{}/hop0", port1)
+    hdrs: [1]http.Header = [.{ name: "Authorization", value: "Bearer secret-token" }]
+    resp := http_client_do(&client, "POST", url, hdrs[..], "req-body") catch {
+      testing.expect(false, "redirected http_client_do should succeed")
+      break HttpResp{}
+    }
+    _ = thread.join(t1) catch {}
+    _ = thread.join(t2) catch {}
+    net.listener_close(&srv1.ln)
+    net.listener_close(&srv2.ln)
+
+    testing.expect(resp.ok && resp.status == 200, "followed cross-origin redirect to 200")
+    testing.expect(body_str(&resp) == "final-payload!", "adopted final response body intact")
+    testing.expect(http_header(&resp, "x-final") == "yes", "adopted final response header intact")
+    testing.expect(srv2.saw_final_get, "POST -> 302 switched to GET on final hop")
+    testing.expect(!srv2.saw_auth_on_cross_origin, "Authorization stripped on cross-origin redirect")
+    testing.expect(client.pool.tls_anchors.len == 0, "HTTP-only redirect does not load TLS roots")
+  }
+}
+
+fn test_http_to_https_redirect_caches_system_roots() {
+  region {
+    // Bind and close an ephemeral port so the redirected https:// target fails fast with ECONNREFUSED
+    // right after ensure_client_https_roots runs on hop 1.
+    bind_closed := socket.ipv4(127, 0, 0, 1, 0)
+    ln_closed := net.listen_tcp_ipv4(&bind_closed, 1) catch {
+      testing.expect(false, "listen_tcp_ipv4 for closed port")
+      return
+    }
+    closed_port := listener_port(&ln_closed)
+    net.listener_close(&ln_closed)
+
+    bind_srv := socket.ipv4(127, 0, 0, 1, 0)
+    ln_srv := net.listen_tcp_ipv4(&bind_srv, 4) catch {
+      testing.expect(false, "listen_tcp_ipv4 for redirect server")
+      return
+    }
+    srv_port := listener_port(&ln_srv)
+
+    srv := RedirectServerCtx{
+      ln: ln_srv,
+      expected_requests: 2,
+      reply_location: strings.format("https://127.0.0.1:{}/secure", closed_port),
+    }
+    t := thread.spawn(redirect_server_worker, &srv, .{}) catch {
+      net.listener_close(&srv.ln)
+      testing.expect(false, "spawn redirect server")
+      return
+    }
+
+    url := strings.format("http://127.0.0.1:{}/hop0", srv_port)
+
+    // With tls_verify=true, following http:// -> https:// populates client.pool.tls_anchors.
+    verified := http_client_make(true, 5)
+    defer http_client_release(&verified)
+    testing.expect(verified.pool.tls_anchors.len == 0, "starts with empty TLS anchors")
+    _ = http_client_do(&verified, "GET", url, [], "") catch { break HttpResp{} }
+    testing.expect(verified.pool.tls_anchors.len > 0, "http:// -> https:// redirect caches system TLS roots")
+
+    // With tls_verify=false, roots are not loaded.
+    insecure := http_client_make(false, 5)
+    defer http_client_release(&insecure)
+    _ = http_client_do(&insecure, "GET", url, [], "") catch { break HttpResp{} }
+    testing.expect(insecure.pool.tls_anchors.len == 0, "insecure client skips loading system TLS roots")
+
+    _ = thread.join(t) catch {}
+    net.listener_close(&srv.ln)
   }
 }

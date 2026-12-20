@@ -1,0 +1,387 @@
+// Unit tests for performance and memory optimizations:
+// - SOPS file/key/entry caching + per-run SecretCache
+// - Plan Unchanged short-circuit + dynamic atomic-cursor run_parallel_reads
+// - KeyIndex reverse-edge discovery in prepare_destroy --target
+// - Indexed plan.items lookups & OutEdgeIndex dependent invalidation
+// - Keep-alive remote HTTP pooling & threadless nonblocking deadline cuts
+
+use aead "core/crypto/chacha20poly1305"
+use "core/io"
+use atomic "core/sync/atomic"
+use "heap/encoding/base64"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/socket"
+use "std/testing"
+use "std/thread/posix"
+use "std/time"
+use dcf "../deps/dcf"
+
+fn test_perf_sops_file_and_secret_cache() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+
+    key_hex := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    key32 := ds_hex_decode_32(key_hex) catch {
+      testing.expect(false, "decode key")
+      return
+    }
+    nonce1: [12]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    nonce2: [12]u8 = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    tag1: [16]u8
+    tag2: [16]u8
+    p1 := "first-secret-value"
+    p2 := "second-secret-value"
+    c1 := #alloc([]u8, p1.len)
+    c2 := #alloc([]u8, p2.len)
+    aead.seal(c1, tag1[..], p1, "sops:dcf:k1", key32[..], nonce1[..]) catch {
+      testing.expect(false, "seal k1")
+      return
+    }
+    aead.seal(c2, tag2[..], p2, "sops:dcf:k2", key32[..], nonce2[..]) catch {
+      testing.expect(false, "seal k2")
+      return
+    }
+    e1 := strings.format("dial-v1:{}:{}:{}", base64.encode_str(nonce1[..]), base64.encode_str(tag1[..]), base64.encode_str(c1))
+    e2 := strings.format("dial-v1:{}:{}:{}", base64.encode_str(nonce2[..]), base64.encode_str(tag2[..]), base64.encode_str(c2))
+    sfile := tmp_path("/tmp/dam-perf-sops.dcf")
+    fs.write_text(sfile, strings.format("k1 = \"ENC[{}]\"\nk2 = \"ENC[{}]\"\nbad = \"ENC[dial-v1:AAAA:BBBB:CCCC]\"\n", e1, e2)) catch {
+      testing.expect(false, "write sops file")
+      return
+    }
+
+    set_dial_secrets_config(sfile, "", key_hex)
+    defer set_dial_secrets_config("", "", "")
+
+    loads_before := g_sops_cache.file_loads
+    decs_before := g_sops_cache.decrypt_ops
+
+    // 10 repeated lookups across k1 and k2 should read the file once and decrypt each key once.
+    for _ in 0..5 {
+      region scratch {
+        v1 := dial_resolve_secret_fallback("k1") catch ""
+        v2 := dial_resolve_secret_fallback("k2") catch ""
+        testing.expect(v1 == p1, "k1 decrypted value matches")
+        testing.expect(v2 == p2, "k2 decrypted value matches")
+      }
+    }
+    testing.expect(g_sops_cache.file_loads == loads_before + 1, "SOPS file loaded exactly once")
+    testing.expect(g_sops_cache.decrypt_ops == decs_before + 2, "each SOPS key decrypted exactly once")
+
+    // Unrelated broken key still surfaces a decrypt error without poisoning valid keys.
+    bad_err: io.IoErr = .NotFound
+    _ = dial_resolve_secret_fallback("bad") catch err {
+      bad_err = err
+      break ""
+    }
+    testing.expect(bad_err != .NotFound, "broken key surfaces decrypt error")
+
+    // Updating the file on disk invalidates the cache via fs.metadata/fs.unchanged.
+    fs.write_text(sfile, "k1 = \"rotated-plain-secret\"\n") catch {
+      testing.expect(false, "overwrite sops file")
+      return
+    }
+    v1_rot := dial_resolve_secret_fallback("k1") catch ""
+    testing.expect(v1_rot == "rotated-plain-secret", "cache reloaded after file change")
+    testing.expect(g_sops_cache.file_loads == loads_before + 2, "SOPS file reloaded once after change")
+
+    // Per-run SecretCache in EvalIndex caches repeated ${secret.*} tokens across evaluations.
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+    put_secret(&store, "shared_tok", "tok-abc-123") catch {
+      testing.expect(false, "put_secret")
+      return
+    }
+
+    sc: SecretCache
+    defer secret_cache_clear(&sc)
+    idx := EvalIndex{ secrets_cache: &sc }
+    no_in: []InputValue
+    no_out: []ResourceOutputsEntry
+    expr_node := make_string_val("${secret.shared_tok}-${secret.shared_tok}-${secret.shared_tok}")
+    r1 := eval_value_mode_indexed(expr_node, no_in, no_out, &idx, &store, true, false, SecretsRequired)
+    testing.expect(r1.ok && r1.has_sensitive && r1.value.text == "tok-abc-123-tok-abc-123-tok-abc-123", r1.error)
+    r2 := eval_value_mode_indexed(make_string_val("${secret.shared_tok}"), no_in, no_out, &idx, &store, true, false, SecretsRequired)
+    testing.expect(r2.ok && r2.value.text == "tok-abc-123", r2.error)
+    testing.expect(sc.misses == 1 && sc.hits == 3, "SecretCache hit 3 times after 1 miss")
+
+    // Missing secret is also cached and respects SecretsOrUnknown vs SecretsRequired.
+    m1 := eval_value_mode_indexed(make_string_val("${secret.absent_tok}"), no_in, no_out, &idx, &store, true, false, SecretsOrUnknown)
+    testing.expect(m1.ok && m1.has_unknown && strings.contains(m1.value.text, "secret.absent_tok"), m1.error)
+    m2 := eval_value_mode_indexed(make_string_val("${secret.absent_tok}"), no_in, no_out, &idx, &store, true, false, SecretsRequired)
+    testing.expect(!m2.ok && strings.contains(m2.error, "not found"), "cached missing secret fails when required")
+    testing.expect(sc.misses == 2 && sc.hits == 4, "missing secret cached on second lookup")
+  }
+}
+
+fn test_perf_plan_unchanged_short_circuit_and_parallel_reads() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+    put_secret(&store, "api_tok", "super-secret-value") catch {
+      testing.expect(false, "put_secret")
+      return
+    }
+
+    // 25 resources (> 16 worker cap) to exercise the dynamic atomic-cursor read worker pool
+    // and Unchanged short-circuit with sensitive props.
+    b := strings.Builder{}
+    strings.push(&b, "name = perf_stack\nresources {\n")
+    for i in 0..25 {
+      p := tmp_path(strings.format("/tmp/dam-perf-read-{}.txt", i))
+      strings.push_format(&b, "  f{} {{\n    kind = local.file\n    sensitive = [content]\n    props {{ path = \"{}\", content = \"tok=${{secret.api_tok}}-{}\" }}\n  }}\n", i, p, i)
+    }
+    strings.push(&b, "}\n")
+
+    loaded := parse_stack_source(strings.text(&b), "perf.dcf")
+    testing.expect(loaded.ok, loaded.error)
+
+    no_vars: []KvPair
+    ap := apply_stack(&store, &loaded.stack, no_vars, nil)
+    testing.expect(ap.ok && ap.created == 25, ap.error)
+
+    // Live-refresh plan: all 25 resources short-circuit as Unchanged while preserving has_sensitive.
+    pl := plan_stack(&store, &loaded.stack, no_vars, nil)
+    testing.expect(pl.ok && !pl.has_changes && pl.unchanged == 25 && pl.items.len == 25, pl.error)
+    for it in pl.items {
+      testing.expect(it.kind == .Unchanged && it.has_sensitive, "unchanged item preserves has_sensitive")
+    }
+
+    // --refresh=false plan: also short-circuits all 25 resources as Unchanged.
+    nr_opts := EngineOptions{ no_refresh: true }
+    pl_nr := plan_stack_opts(&store, &loaded.stack, no_vars, nil, &nr_opts)
+    testing.expect(pl_nr.ok && !pl_nr.has_changes && pl_nr.unchanged == 25, pl_nr.error)
+
+    // Delete 1 file externally to confirm drift is still caught accurately across the 25 parallel reads.
+    fs.remove(tmp_path("/tmp/dam-perf-read-20.txt")) catch {}
+    pl_drift := plan_stack(&store, &loaded.stack, no_vars, nil)
+    testing.expect(pl_drift.ok && pl_drift.has_changes && pl_drift.drifts == 1 && pl_drift.unchanged == 24, pl_drift.error)
+  }
+}
+
+fn test_perf_prepare_destroy_target_key_index() {
+  region {
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+
+    sb := strings.Builder{}
+    strings.push(&sb, "name = dest_idx\nresources {\n")
+    strings.push(&sb, "  base { kind = local.file, count = 2, props { path = \"/tmp/b-${count.index}\", content = \"b\" } }\n")
+    strings.push(&sb, "  mid { kind = local.file, count = 2, depends_on = [base], props { path = \"/tmp/m-${count.index}\", content = \"m\" } }\n")
+    strings.push(&sb, "  leaf { kind = local.file, count = 2, depends_on = [mid], props { path = \"/tmp/l-${count.index}\", content = \"l\" } }\n")
+    strings.push(&sb, "  other { kind = local.file, count = 20, props { path = \"/tmp/o-${count.index}\", content = \"o\" } }\n")
+    strings.push(&sb, "}\n")
+    loaded := parse_stack_source(strings.text(&sb), "dest_idx.dcf")
+    testing.expect(loaded.ok, loaded.error)
+
+    for i in 0..2 {
+      region scratch {
+        put_resource(&store, &.{ address: strings.format("base[{}]", i), kind: "local.file", provider: "local", provider_id: "id", props_dcf: "", props_hash: "h", outputs_dcf: "", status: "ready", stack: "dest_idx" }) catch {}
+        put_resource(&store, &.{ address: strings.format("mid[{}]", i), kind: "local.file", provider: "local", provider_id: "id", props_dcf: "", props_hash: "h", outputs_dcf: "", status: "ready", stack: "dest_idx" }) catch {}
+        put_resource(&store, &.{ address: strings.format("leaf[{}]", i), kind: "local.file", provider: "local", provider_id: "id", props_dcf: "", props_hash: "h", outputs_dcf: "", status: "ready", stack: "dest_idx" }) catch {}
+      }
+    }
+    for i in 0..20 {
+      region scratch {
+        put_resource(&store, &.{ address: strings.format("other[{}]", i), kind: "local.file", provider: "local", provider_id: "id", props_dcf: "", props_hash: "h", outputs_dcf: "", status: "ready", stack: "dest_idx" }) catch {}
+      }
+    }
+
+    no_vars: []KvPair
+    t1: [1]str = ["base[0]"]
+    opts1 := EngineOptions{ destroy: true, targets: t1[..] }
+    prep1 := prepare_destroy(&store, &loaded.stack, no_vars, nil, &opts1)
+    testing.expect(prep1.ok, prep1.error)
+    // Targeting base[0] must transitively pull mid[0], mid[1], leaf[0], leaf[1] via KeyIndex pattern edges,
+    // without pulling base[1] or any of the 20 unrelated other[*] resources.
+    testing.expect(prep1.victims.len == 5, strings.format("expected 5 victims, got {}", prep1.victims.len))
+    has_b0 := false
+    has_b1 := false
+    has_m0 := false
+    has_l1 := false
+    has_other := false
+    for v in prep1.victims {
+      if v.address == "base[0]" { has_b0 = true }
+      if v.address == "base[1]" { has_b1 = true }
+      if v.address == "mid[0]" { has_m0 = true }
+      if v.address == "leaf[1]" { has_l1 = true }
+      if strings.starts_with(v.address, "other[") { has_other = true }
+    }
+    testing.expect(has_b0 && !has_b1 && has_m0 && has_l1 && !has_other, "KeyIndex reverse edges matched exact dependent closure")
+  }
+}
+
+fn test_perf_apply_plan_item_map_and_out_edge_index() {
+  region {
+    items: [4]ResourcePlanItem = [
+      .{ kind: .Move, address: "db", resource_kind: "local.file" },
+      .{ kind: .Update, address: "db", resource_kind: "local.file", replace: true },
+      .{ kind: .DriftRepair, address: "cache", resource_kind: "local.file", replace: false },
+      .{ kind: .Unchanged, address: "net", resource_kind: "local.file" },
+    ]
+    plan := StackPlan{ items: items[..], ok: true }
+    pmap := build_plan_item_map(&plan)
+    defer #clear(&pmap)
+
+    testing.expect(plan_marks_replace(&plan, &pmap, "db"), "db marked replace (ignoring Move)")
+    testing.expect(!plan_marks_replace(&plan, &pmap, "cache"), "cache not marked replace")
+    testing.expect(!plan_marks_replace(&plan, &pmap, "missing"), "missing not marked replace")
+    testing.expect(plan_marks_action(&plan, &pmap, "db", "replace"), "db action is replace")
+    testing.expect(plan_marks_action(&plan, &pmap, "cache", "drift_repair"), "cache action is drift_repair")
+    testing.expect(!plan_marks_action(&plan, &pmap, "net", "update"), "net action is not update")
+
+    // OutEdgeIndex marks direct dependents without scanning all edges per node.
+    edges: [3]GraphEdge = [
+      .{ from: "a", to: "b" },
+      .{ from: "a", to: "c" },
+      .{ from: "b", to: "d" },
+    ]
+    g := ResourceGraph{ edges: edges[..], ok: true }
+    dirty: map[str]bool
+    defer #clear(&dirty)
+    oidx := OutEdgeIndex{}
+    defer #clear(&oidx.head)
+
+    mark_direct_dependents(&g, &oidx, "a", &dirty)
+    testing.expect(("b" in dirty) && ("c" in dirty) && !("d" in dirty), "direct dependents of a marked")
+    mark_direct_dependents(&g, &oidx, "b", &dirty)
+    testing.expect("d" in dirty, "direct dependent of b marked")
+    mark_direct_dependents(&g, &oidx, "z", &dirty)
+    testing.expect(!("z" in dirty), "unknown node leaves dirty unchanged")
+  }
+}
+
+struct KeepAliveServerArg {
+  listener: net.Listener,
+  accepts: atomic.AtomicU32,
+  reqs: atomic.AtomicU32,
+  expected_reqs: u32,
+}
+
+fn keepalive_test_server(arg: *KeepAliveServerArg) {
+  region {
+    for atomic.load_u32(&arg.reqs, atomic.SeqCst) < arg.expected_reqs {
+      conn := net.listener_accept(&arg.listener) catch { return }
+      _ = atomic.fetch_add_u32(&arg.accepts, 1, atomic.SeqCst)
+      _ = socket.receive_timeout(conn.descriptor, 2 * time.Second) catch {}
+      buf: [4096]u8
+      for atomic.load_u32(&arg.reqs, atomic.SeqCst) < arg.expected_reqs {
+        n := socket.receive(conn.descriptor, buf[..], 0) catch { break }
+        if n == 0 { break }
+        _ = atomic.fetch_add_u32(&arg.reqs, 1, atomic.SeqCst)
+        reply := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+        _ = socket.send(conn.descriptor, #cast([]const u8, reply), 0) catch { break }
+      }
+      net.connection_close(&conn)
+    }
+  }
+}
+
+struct StallServerArg {
+  listener: net.Listener,
+}
+
+fn stall_test_server(arg: *StallServerArg) {
+  conn := net.listener_accept(&arg.listener) catch { return }
+  // Hold the socket open without replying until the client aborts it.
+  buf: [256]u8
+  _ = socket.receive_timeout(conn.descriptor, 2 * time.Second) catch {}
+  _ = socket.receive(conn.descriptor, buf[..], 0) catch 0
+  time.sleep(400 * time.Millisecond)
+  net.connection_close(&conn)
+}
+
+fn test_perf_http_remote_pool_keepalive_and_deadline_cut() {
+  region {
+    close_remote_http_pools()
+    defer close_remote_http_pools()
+
+    // Part A: 3 sequential native_http_do calls reuse a single keep-alive TCP connection.
+    addr_ka := socket.ipv4(127, 0, 0, 1, 0)
+    ln_ka := net.listen_tcp_ipv4(&addr_ka, 16) catch {
+      testing.expect(false, "listen keepalive server")
+      return
+    }
+    var_local := socket.Address{}
+    socket.local_address(ln_ka.descriptor, &var_local) catch {
+      net.listener_close(&ln_ka)
+      testing.expect(false, "local_address")
+      return
+    }
+    port_ka := socket.address_ip(&var_local).port
+
+    ka_arg := #alloc(KeepAliveServerArg)
+    ka_arg.* = .{ listener: ln_ka, accepts: atomic.atomic_u32(0), reqs: atomic.atomic_u32(0), expected_reqs: 3 }
+    th_ka := posix.spawn<KeepAliveServerArg>(keepalive_test_server, ka_arg, .{ stack_size: 128 * 1024 }) catch {
+      net.listener_close(&ln_ka)
+      testing.expect(false, "spawn keepalive server")
+      return
+    }
+    url_ka := strings.format("http://127.0.0.1:{}/v1/kv/get", port_ka)
+    for _ in 0..3 {
+      region scratch {
+        resp := native_http_do("GET", url_ka, [], "", true, 5) catch {
+          testing.expect(false, "keepalive native_http_do failed")
+          break NativeHttpResp{}
+        }
+        testing.expect(resp.ok && #cast(str, resp.body) == "ok", "keepalive response ok")
+      }
+    }
+    close_remote_http_pools()
+    posix.join(th_ka) catch {}
+    net.listener_close(&ka_arg.listener)
+    testing.expect(atomic.load_u32(&ka_arg.accepts, atomic.SeqCst) == 1, "all 3 requests reused 1 keep-alive TCP connection")
+    testing.expect(atomic.load_u32(&ka_arg.reqs, atomic.SeqCst) == 3, "server served all 3 requests")
+
+    // Part B: native_http_do_cut enforces a hard deadline via nonblocking poll without a watchdog thread.
+    addr_st := socket.ipv4(127, 0, 0, 1, 0)
+    ln_st := net.listen_tcp_ipv4(&addr_st, 16) catch {
+      testing.expect(false, "listen stall server")
+      return
+    }
+    st_local := socket.Address{}
+    socket.local_address(ln_st.descriptor, &st_local) catch {
+      net.listener_close(&ln_st)
+      testing.expect(false, "stall local_address")
+      return
+    }
+    port_st := socket.address_ip(&st_local).port
+    st_arg := #alloc(StallServerArg)
+    st_arg.* = .{ listener: ln_st }
+    th_st := posix.spawn<StallServerArg>(stall_test_server, st_arg, .{ stack_size: 128 * 1024 }) catch {
+      net.listener_close(&ln_st)
+      testing.expect(false, "spawn stall server")
+      return
+    }
+
+    url_st := strings.format("http://127.0.0.1:{}/upload", port_st)
+    started := time.monotonic_ns()
+    deadline := started + 150 * time.Millisecond
+    cut := HttpCut{}
+    cut_err: io.IoErr = .NotFound
+    _ = native_http_do_cut("PUT", url_st, [], "payload-bytes", true, 10, deadline, &cut) catch err {
+      cut_err = err
+      break NativeHttpResp{}
+    }
+    elapsed_ms := (time.monotonic_ns() - started) / time.Millisecond
+    posix.join(th_st) catch {}
+    net.listener_close(&st_arg.listener)
+    testing.expect(cut_err == .Interrupted, "deadline cut returns Interrupted")
+    testing.expect(cut.cut && cut.size == 13 && cut.elapsed_ns > 0, "HttpCut populated on deadline cutoff")
+    testing.expect(elapsed_ms >= 100 && elapsed_ms < 1000, strings.format("deadline cut elapsed {}ms", elapsed_ms))
+  }
+}

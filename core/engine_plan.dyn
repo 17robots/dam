@@ -1,6 +1,7 @@
 // plan_stack: reads every resource and data source in parallel, detects drift,
 // and diffs the stack against state into a StackPlan.
 
+use atomic "core/sync/atomic"
 use "heap/strings"
 use "std/sync"
 use "std/thread/posix"
@@ -11,14 +12,16 @@ nocopy struct WorkerSlot {
   thread: *posix.Thread,
 }
 
-nocopy struct ReadSlot {
-  mem: region,
-  res: ProviderResult,
+const MaxReadWorkers: usize = 16
+
+struct ReadPool {
+  tasks: []ReadTask,
+  next_idx: atomic.AtomicUsize,
 }
 
-struct ReadJob {
-  task: *ReadTask,
-  slot: *ReadSlot,
+nocopy struct ReadWorker {
+  pool: *ReadPool,
+  out_mem: region,
 }
 
 // Plans changes for `stack` against `store` (including live drift detection).
@@ -28,7 +31,6 @@ struct ReadTask {
   desired_props: *const dcf.Value,
   // The props as last applied (provider_read), nil when unknown.
   applied_props: *const dcf.Value,
-  ready_lock: *sync.Mutex,
   want_outputs: bool,
   res: ProviderResult,
   copied_outs_dcf: str,
@@ -69,65 +71,85 @@ fn copy_read_result(t: *ReadTask, r: *const ProviderResult) in region {
   }
 }
 
-fn run_read_job(j: *ReadJob) {
-  t := j.task
-  sync.lock(t.ready_lock)
-  sync.unlock(t.ready_lock)
-  in j.slot.mem {
-    r := provider_read(t.stack, t.state, t.desired_props, t.applied_props)
-    sync.lock(t.ready_lock)
-    j.slot.res = r
-    sync.unlock(t.ready_lock)
+fn clone_read_task_into_caller(t: *ReadTask) in region {
+  if t.copied_outs_dcf.len > 0 {
+    t.copied_outs_dcf = #clone(t.copied_outs_dcf)
+  }
+  if t.copied_err.len > 0 {
+    t.copied_err = #clone(t.copied_err)
+  }
+  if t.copied_drift_keys.len > 0 {
+    keys := #alloc([]str, t.copied_drift_keys.len)
+    for i in 0..t.copied_drift_keys.len {
+      keys[i] = #clone(t.copied_drift_keys[i])
+    }
+    t.copied_drift_keys = keys
+  }
+  if t.copied_replace_keys.len > 0 {
+    rkeys := #alloc([]str, t.copied_replace_keys.len)
+    for i in 0..t.copied_replace_keys.len {
+      rkeys[i] = #clone(t.copied_replace_keys[i])
+    }
+    t.copied_replace_keys = rkeys
   }
 }
 
-fn run_parallel_reads(tasks: []ReadTask) in region {
-  if tasks.len == 0 || run_stopping() { return }
-  if tasks.len == 1 {
-    slot: ReadSlot
-    job := ReadJob{ task: &tasks[0], slot: &slot }
-    tasks[0].ready_lock = new_ready_lock()
-    run_read_job(&job)
-    copy_read_result(&tasks[0], &slot.res)
-    return
-  }
-  max_batch: usize = 16
-  slots: [16]ReadSlot
-  jobs: [16]ReadJob
-  threads: [16]*posix.Thread
-  offset: usize = 0
-  for offset < tasks.len {
+fn run_read_worker(w: *ReadWorker) {
+  for {
     // After a signal no new read starts; callers check run_stopping.
     if run_stopping() { break }
-    end := offset + max_batch
-    if end > tasks.len { end = tasks.len }
-    bn := end - offset
-    for i in 0..bn {
-      slots[i].res = .{}
-      #clear(&slots[i].mem)
-      jobs[i] = .{ task: &tasks[offset + i], slot: &slots[i] }
-      tasks[offset + i].ready_lock = new_ready_lock()
-      sync.lock(tasks[offset + i].ready_lock)
-    }
-    for i in 0..bn {
-      no_t: *posix.Thread = nil
-      th := posix.spawn<ReadJob>(run_read_job, &jobs[i], .{ stack_size: 512 * 1024 }) catch no_t
-      threads[i] = th
-      sync.unlock(tasks[offset + i].ready_lock)
-      if th == nil {
-        run_read_job(&jobs[i])
+    idx := atomic.fetch_add_usize(&w.pool.next_idx, 1, atomic.SeqCst)
+    if idx >= w.pool.tasks.len { break }
+    t := &w.pool.tasks[idx]
+    region scratch {
+      r := provider_read(t.stack, t.state, t.desired_props, t.applied_props)
+      in w.out_mem {
+        copy_read_result(t, &r)
       }
     }
-    for i in 0..bn {
+  }
+}
+
+fn run_parallel_reads(tasks: []ReadTask) in region keep {
+  if tasks.len == 0 || run_stopping() { return }
+  if tasks.len == 1 {
+    region scratch {
+      r := provider_read(tasks[0].stack, tasks[0].state, tasks[0].desired_props, tasks[0].applied_props)
+      in keep {
+        copy_read_result(&tasks[0], &r)
+      }
+    }
+    return
+  }
+  nw := tasks.len
+  if nw > MaxReadWorkers { nw = MaxReadWorkers }
+  pool := ReadPool{
+    tasks: tasks,
+    next_idx: atomic.atomic_usize(0),
+  }
+  workers: [16]ReadWorker
+  threads: [16]*posix.Thread
+  spawned: usize = 0
+  for i in 0..nw {
+    workers[i].pool = &pool
+  }
+  for i in 0..nw {
+    no_t: *posix.Thread = nil
+    th := posix.spawn<ReadWorker>(run_read_worker, &workers[i], .{ stack_size: 512 * 1024 }) catch no_t
+    threads[i] = th
+    if th != nil { spawned += 1 }
+  }
+  if spawned == 0 {
+    run_read_worker(&workers[0])
+  } else {
+    for i in 0..nw {
       if threads[i] != nil {
         posix.join(threads[i]) catch {}
       }
-      t := &tasks[offset + i]
-      sync.lock(t.ready_lock)
-      sync.unlock(t.ready_lock)
-      copy_read_result(t, &slots[i].res)
     }
-    offset = end
+  }
+  for i in 0..tasks.len {
+    clone_read_task_into_caller(&tasks[i])
   }
 }
 
@@ -178,7 +200,9 @@ pub fn plan_stack_opts(
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
 ) StackPlan in region {
-  return plan_stack_bundle(store, stack_in, cli_vars, vars_file, opts, false).plan
+  sc: SecretCache
+  defer secret_cache_clear(&sc)
+  return plan_stack_bundle(store, stack_in, cli_vars, vars_file, opts, false, &sc).plan
 }
 
 fn invalidate_live_output(
@@ -227,11 +251,83 @@ fn plan_row_will_recreate_static(
   return rk.len > 0
 }
 
-fn mark_direct_dependents(graph: *const ResourceGraph, from_addr: str, dirty: *map[str]bool) in region {
-  for e in graph.edges {
-    if e.from == from_addr {
-      dirty.*[e.to] = true
+struct OutEdgeIndex {
+  built: bool,
+  head: map[str]usize,
+  next_e: []isize,
+}
+
+fn mark_direct_dependents(graph: *const ResourceGraph, out_idx: *OutEdgeIndex, from_addr: str, dirty: *map[str]bool) in region {
+  if graph.edges.len == 0 { return }
+  if !out_idx.built {
+    out_idx.built = true
+    out_idx.next_e = #alloc([]isize, graph.edges.len)
+    for i in 0..graph.edges.len { out_idx.next_e[i] = -1 }
+    ei := graph.edges.len
+    for ei > 0 {
+      ei -= 1
+      fr := graph.edges[ei].from
+      prev := out_idx.head[fr] catch #max(usize)
+      if prev != #max(usize) {
+        out_idx.next_e[ei] = #cast(isize, prev)
+      }
+      out_idx.head[fr] = ei
     }
+  }
+  cur := out_idx.head[from_addr] catch #max(usize)
+  if cur == #max(usize) { return }
+  pos: isize = #cast(isize, cur)
+  for pos >= 0 {
+    dirty.*[graph.edges[#cast(usize, pos)].to] = true
+    pos = out_idx.next_e[#cast(usize, pos)]
+  }
+}
+
+struct PlanDiffInputs {
+  props_for_diff: *const dcf.Value,
+  prev_for_diff: str,
+  prev_real_for_diff: str,
+  new_real_for_diff: *const dcf.Value,
+  ok: bool,
+  error: str,
+}
+
+fn prepare_plan_diff_inputs(
+  stack: *const StackSpec,
+  row: *const PlanEvalRow,
+  inputs: []const InputValue,
+  live_outs: []const ResourceOutputsEntry,
+  eval_idx: *const EvalIndex,
+  store: *const StateStore,
+  int_secrets: *const map[str]str,
+  opts: *const EngineOptions,
+  need_real: bool,
+) PlanDiffInputs in region {
+  spec := row.spec
+  prev := row.prev
+  diff_base := row.eval_real.value
+  if row.eval_real.has_sensitive {
+    secrets_mode := if opts.no_refresh { SecretsOrUnknown } else { SecretsRequired }
+    if opts.from_snapshot { secrets_mode = SecretsUnknown }
+    masked := eval_value_mode_indexed(spec.props, inputs, live_outs, eval_idx, store, true, true, secrets_mode)
+    if !masked.ok {
+      return .{ ok: false, error: strings.format("resource '{}': {}", row.addr, masked.error) }
+    }
+    diff_base = masked.value
+  }
+  diff_base = mask_sensitive_props(diff_base, spec.sensitive, "")
+  // Credential props (provider /info) never show in a diff.
+  prules := provider_replace_rules(stack, spec.provider_name)
+  props_for_diff := without_credentials(prules, spec.kind, redacted_view(diff_base, prev, spec.lifecycle.ignore_changes))
+  prev_for_diff: str = if prev != nil { without_credentials_text(prules, spec.kind, prev.props_dcf) } else { "" }
+  prev_real_for_diff: str = if need_real && prev != nil && !opts.from_snapshot { without_credentials_text(prules, spec.kind, prev_full_props_cached(int_secrets, prev)) } else { "" }
+  new_real_for_diff: *const dcf.Value = if need_real && !opts.from_snapshot { without_credentials(prules, spec.kind, row.effective_val) } else { nil }
+  return .{
+    props_for_diff: props_for_diff,
+    prev_for_diff: prev_for_diff,
+    prev_real_for_diff: prev_real_for_diff,
+    new_real_for_diff: new_real_for_diff,
+    ok: true,
   }
 }
 
@@ -249,6 +345,7 @@ fn plan_stack_bundle(
   vars_file: *const dcf.Value,
   opts: *const EngineOptions,
   keep_bundle: bool,
+  secret_cache: *SecretCache,
 ) PlanBundle in region keep {
   if opts.destroy {
     return .{ plan: plan_destroy_stack(store, stack_in, cli_vars, vars_file, opts) }
@@ -261,10 +358,11 @@ fn plan_stack_bundle(
   // From a snapshot, the values it recorded stand in for the reads.
   ds_res := DataEvalResult{ ok: true }
   if !opts.no_refresh {
-    ds_res = evaluate_data_sources(stack_in, in_res.inputs, store)
+    ds_opts := DataReadOptions{ secrets_cache: secret_cache }
+    ds_res = evaluate_data_sources_opts(stack_in, in_res.inputs, store, &ds_opts)
     if !ds_res.ok { return .{ plan: .{ stack_name: stack_in.name, ok: false, error: ds_res.error } } }
   } else if opts.from_snapshot && opts.snapshot_data.len > 0 {
-    rec := DataReadOptions{ use_recorded: true, recorded: opts.snapshot_data }
+    rec := DataReadOptions{ use_recorded: true, recorded: opts.snapshot_data, secrets_cache: secret_cache }
     ds_res = evaluate_data_sources_opts(stack_in, in_res.inputs, store, &rec)
   }
 
@@ -303,7 +401,8 @@ fn plan_stack_bundle(
   destroys: usize = 0
   unchanged: usize = 0
 
-  moved_addrs: [..]str
+  moved_set: map[str]bool
+  defer #clear(&moved_set)
   moved_pairs: [..]MovedSpec
   for m in stack.moved {
     if opts.targets.len > 0 && !targeted(opts.targets, m.from_addr) && !targeted(opts.targets, m.to_addr) { continue }
@@ -317,7 +416,7 @@ fn plan_stack_bundle(
       rk := tracked_arr[from_idx].kind
       tracked_arr[from_idx].address = m.to_addr
       moves += 1
-      #push(&moved_addrs, m.to_addr)
+      moved_set[m.to_addr] = true
       #push(&moved_pairs, m)
       #push(&items, .{
         kind: .Move,
@@ -350,7 +449,7 @@ fn plan_stack_bundle(
   defer #clear(&in_map)
   out_idx: map[str]usize
   defer #clear(&out_idx)
-  eval_idx := EvalIndex{}
+  eval_idx := EvalIndex{ secrets_cache: secret_cache }
   if in_res.inputs.len >= 16 {
     #reserve(&in_map, in_res.inputs.len)
     for i in 0..in_res.inputs.len { in_map[in_res.inputs[i].name] = &in_res.inputs[i] }
@@ -433,6 +532,8 @@ fn plan_stack_bundle(
   // be recreated (!exists) or replaced (drift / provider replace_keys).
   dirty: map[str]bool
   defer #clear(&dirty)
+  out_edge_idx := OutEdgeIndex{}
+  defer #clear(&out_edge_idx.head)
   for ri in 0..eval_rows.len {
     row := &eval_rows[ri]
     addr := row.addr
@@ -461,7 +562,7 @@ fn plan_stack_bundle(
       if !(addr in invalidated) && plan_row_will_recreate_static(stack, spec, prev, effective_val, desired_hash, row.forced_replace, eval_real.has_unknown, &int_secrets, opts.from_snapshot) {
         invalidate_live_output(&live_outs, &out_idx, use_out_idx, addr)
         invalidated[addr] = true
-        mark_direct_dependents(&graph, addr, &dirty)
+        mark_direct_dependents(&graph, &out_edge_idx, addr, &dirty)
       }
     }
     if !(addr in invalidated) && prev != nil && row.read_idx >= 0 {
@@ -485,7 +586,7 @@ fn plan_stack_bundle(
         if needs_inv {
           invalidate_live_output(&live_outs, &out_idx, use_out_idx, addr)
           invalidated[addr] = true
-          mark_direct_dependents(&graph, addr, &dirty)
+          mark_direct_dependents(&graph, &out_edge_idx, addr, &dirty)
         }
       }
     }
@@ -496,14 +597,7 @@ fn plan_stack_bundle(
     #reserve(&cached_reads, read_tasks.len)
     for row in eval_rows[..] {
       if row.read_idx < 0 || row.eval_real.has_unknown { continue }
-      was_moved := false
-      for ma in moved_addrs[..] {
-        if ma == row.addr {
-          was_moved = true
-          break
-        }
-      }
-      if was_moved { continue }
+      if row.addr in moved_set { continue }
       rt := &read_tasks[#cast(usize, row.read_idx)]
       if !rt.res.ok { continue }
       #push(&cached_reads, .{
@@ -525,35 +619,18 @@ fn plan_stack_bundle(
     desired_hash := row.desired_hash
     err_msg: str = ""
 
-    region scratch {
-      // Redacted view of the desired props for diffs (ignored keys keep the redacted previous snapshot).
-      diff_base := eval_real.value
-      if eval_real.has_sensitive {
-        secrets_mode := if opts.no_refresh { SecretsOrUnknown } else { SecretsRequired }
-        if opts.from_snapshot { secrets_mode = SecretsUnknown }
-        masked := eval_value_mode_indexed(spec.props, in_res.inputs, live_outs[..], &eval_idx, store, true, true, secrets_mode)
-        if !masked.ok {
-          in keep { err_msg = strings.format("resource '{}': {}", addr, masked.error) }
+    if prev == nil {
+      region scratch {
+        di := prepare_plan_diff_inputs(stack, &row, in_res.inputs, live_outs[..], &eval_idx, store, &int_secrets, opts, false)
+        if !di.ok {
+          in keep { err_msg = #clone(di.error) }
         } else {
-          diff_base = masked.value
-        }
-      }
-      if err_msg.len == 0 {
-        diff_base = mask_sensitive_props(diff_base, spec.sensitive, "")
-        // Credential props (provider /info) never show in a diff.
-        prules := provider_replace_rules(stack, spec.provider_name)
-        props_for_diff := without_credentials(prules, spec.kind, redacted_view(diff_base, prev, spec.lifecycle.ignore_changes))
-        prev_for_diff: str = if prev != nil { without_credentials_text(prules, spec.kind, prev.props_dcf) } else { "" }
-        prev_real_for_diff: str = if prev != nil && !opts.from_snapshot { without_credentials_text(prules, spec.kind, prev_full_props_cached(&int_secrets, prev)) } else { "" }
-        new_real_for_diff: *const dcf.Value = if !opts.from_snapshot { without_credentials(prules, spec.kind, row.effective_val) } else { nil }
-
-        if prev == nil {
           creates += 1
           in keep {
             create_diffs: [..]str
-            if props_for_diff != nil && props_for_diff.count > 0 { #reserve(&create_diffs, props_for_diff.count) }
+            if di.props_for_diff != nil && di.props_for_diff.count > 0 { #reserve(&create_diffs, di.props_for_diff.count) }
             empty_tbl := dcf.Value{ kind: .Table }
-            diff_dcf_values(&empty_tbl, props_for_diff, "", spec.sensitive, &create_diffs)
+            diff_dcf_values(&empty_tbl, di.props_for_diff, "", spec.sensitive, &create_diffs)
             #push(&items, .{
               kind: .Create,
               address: addr,
@@ -565,16 +642,21 @@ fn plan_stack_bundle(
               has_sensitive: eval_real.has_sensitive,
             })
           }
-        } else if row.forced_replace {
-          if spec.lifecycle.prevent_destroy {
-            in keep {
-              err_msg = strings.format("refusing to replace '{}': lifecycle.prevent_destroy is true", addr)
-            }
+        }
+      }
+    } else if row.forced_replace {
+      if spec.lifecycle.prevent_destroy {
+        err_msg = strings.format("refusing to replace '{}': lifecycle.prevent_destroy is true", addr)
+      } else {
+        region scratch {
+          di := prepare_plan_diff_inputs(stack, &row, in_res.inputs, live_outs[..], &eval_idx, store, &int_secrets, opts, true)
+          if !di.ok {
+            in keep { err_msg = #clone(di.error) }
           } else {
             updates += 1
             rep_note: str = "forced via --replace"
             if spec.lifecycle.create_before_destroy { rep_note = "create_before_destroy via --replace" }
-            rep_diffs := compute_prop_diffs_with_real(prev_for_diff, props_for_diff, prev_real_for_diff, new_real_for_diff, spec.sensitive)
+            rep_diffs := compute_prop_diffs_with_real(di.prev_for_diff, di.props_for_diff, di.prev_real_for_diff, di.new_real_for_diff, spec.sensitive)
             in keep {
               #push(&items, .{
                 kind: .Update,
@@ -590,128 +672,154 @@ fn plan_stack_bundle(
               })
             }
           }
-        } else if opts.no_refresh {
-          // From state alone: no read, so no drift and no provider replace rules.
-          // A secret dam could not resolve is unknown; with the redacted diff
-          // showing no change, the resource counts as unchanged.
-          // From a snapshot, values it redacted are not compared (only the props
-          // hash can tell they changed), and the replace rules it recorded apply.
-          nr_new := props_for_diff
-          redacted_paths: []str
-          if opts.from_snapshot {
-            view := snapshot_diff_view(prev_for_diff, props_for_diff)
-            nr_new = view.value
-            redacted_paths = view.redacted_paths
-          }
-          nr_diffs := compute_prop_diffs_with_real(prev_for_diff, nr_new, prev_real_for_diff, new_real_for_diff, spec.sensitive)
-          same_kind := prev.kind == spec.kind
-          if same_kind && prev.props_hash == desired_hash {
-            unchanged += 1
-            in keep {
-              #push(&items, .{
-                kind: .Unchanged,
-                address: addr,
-                resource_kind: spec.kind,
-                summary: strings.format("unchanged ({})", prev.props_hash),
-                old_hash: prev.props_hash,
-                new_hash: desired_hash,
-                has_sensitive: eval_real.has_sensitive,
-              })
-            }
-          } else if same_kind && nr_diffs.len == 0 && eval_real.has_unknown {
-            unchanged += 1
-            nr_note: str = "values dam could not resolve without credentials not compared"
-            if opts.from_snapshot { nr_note = "values redacted in the snapshot or unknown without credentials not compared" }
-            in keep {
-              #push(&items, .{
-                kind: .Unchanged,
-                address: addr,
-                resource_kind: spec.kind,
-                summary: strings.format("unchanged ({}; {})", prev.props_hash, nr_note),
-                old_hash: prev.props_hash,
-                new_hash: desired_hash,
-                has_sensitive: eval_real.has_sensitive,
-              })
-            }
+        }
+      }
+    } else if opts.no_refresh {
+      // Short-circuit unchanged resources before masked re-evaluation,
+      // DCF parse/clone/format, and full property diffing.
+      same_kind := prev.kind == spec.kind
+      if same_kind && prev.props_hash == desired_hash {
+        unchanged += 1
+        #push(&items, .{
+          kind: .Unchanged,
+          address: addr,
+          resource_kind: spec.kind,
+          summary: strings.format("unchanged ({})", prev.props_hash),
+          old_hash: prev.props_hash,
+          new_hash: desired_hash,
+          has_sensitive: eval_real.has_sensitive,
+        })
+      } else {
+        region scratch {
+          di := prepare_plan_diff_inputs(stack, &row, in_res.inputs, live_outs[..], &eval_idx, store, &int_secrets, opts, true)
+          if !di.ok {
+            in keep { err_msg = #clone(di.error) }
           } else {
-            // Every desired value is known and the hash differs, yet the visible
-            // props match: what changed is a value the snapshot redacted (or
-            // masked as `<sensitive>` in state).
-            if same_kind && nr_diffs.len == 0 {
-              hidden_paths := redacted_paths
-              if hidden_paths.len == 0 && opts.from_snapshot {
-                mpaths: [..]str
-                pv := parse_stored_dcf(prev_for_diff)
-                if dcf.kind(pv) == .Table {
-                  c := pv.first
-                  for c != nil {
-                    if strings.contains(format_inline_val(c), "<sensitive>") {
-                      #push(&mpaths, c.key)
-                    }
-                    c = c.next
-                  }
-                }
-                hidden_paths = mpaths[..]
-              }
-              if hidden_paths.len > 0 {
-                one := #alloc([]str, 1)
-                one[0] = strings.format("~ {}: {} -> (changed; the snapshot redacts the old value)", join_paths(hidden_paths), RedactedMarker)
-                nr_diffs = one
-              }
+            // From state alone: no read, so no drift and no provider replace rules.
+            // A secret dam could not resolve is unknown; with the redacted diff
+            // showing no change, the resource counts as unchanged.
+            // From a snapshot, values it redacted are not compared (only the props
+            // hash can tell they changed), and the replace rules it recorded apply.
+            nr_new := di.props_for_diff
+            redacted_paths: []str
+            if opts.from_snapshot {
+              view := snapshot_diff_view(di.prev_for_diff, di.props_for_diff)
+              nr_new = view.value
+              redacted_paths = view.redacted_paths
             }
-            summary := strings.format("update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash)
-            is_replace := false
-            if opts.from_snapshot && same_kind {
-              prev_stored := parse_stored_dcf(prev.props_dcf)
-              rk := replacement_keys(prules, spec.kind, prev_stored, row.effective_val, false, [], spec.lifecycle.ignore_changes)
-              rk = snapshot_comparable_keys(rk, prev_stored, row.effective_val)
-              if rk.len > 0 {
-                note := replacement_note(rk)
-                if spec.lifecycle.prevent_destroy {
-                  in keep {
-                    err_msg = strings.format("refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note)
-                  }
-                } else {
-                  if spec.lifecycle.create_before_destroy { note = strings.format("{}; create_before_destroy", note) }
-                  summary = strings.format("replace {} ({})", spec.kind, note)
-                  is_replace = true
-                }
-              }
-            }
-            if err_msg.len == 0 {
-              updates += 1
+            nr_diffs := compute_prop_diffs_with_real(di.prev_for_diff, nr_new, di.prev_real_for_diff, di.new_real_for_diff, spec.sensitive)
+            if same_kind && nr_diffs.len == 0 && eval_real.has_unknown {
+              unchanged += 1
+              nr_note: str = "values dam could not resolve without credentials not compared"
+              if opts.from_snapshot { nr_note = "values redacted in the snapshot or unknown without credentials not compared" }
               in keep {
                 #push(&items, .{
-                  kind: .Update,
+                  kind: .Unchanged,
                   address: addr,
                   resource_kind: spec.kind,
-                  summary: #clone(summary),
-                  replace: is_replace,
-                  diffs: clone_plan_strs(nr_diffs),
+                  summary: strings.format("unchanged ({}; {})", prev.props_hash, nr_note),
                   old_hash: prev.props_hash,
                   new_hash: desired_hash,
-                  has_unknown: eval_real.has_unknown,
                   has_sensitive: eval_real.has_sensitive,
                 })
               }
+            } else {
+              // Every desired value is known and the hash differs, yet the visible
+              // props match: what changed is a value the snapshot redacted (or
+              // masked as `<sensitive>` in state).
+              if same_kind && nr_diffs.len == 0 {
+                hidden_paths := redacted_paths
+                if hidden_paths.len == 0 && opts.from_snapshot {
+                  mpaths: [..]str
+                  pv := parse_stored_dcf(di.prev_for_diff)
+                  if dcf.kind(pv) == .Table {
+                    c := pv.first
+                    for c != nil {
+                      if strings.contains(format_inline_val(c), "<sensitive>") {
+                        #push(&mpaths, c.key)
+                      }
+                      c = c.next
+                    }
+                  }
+                  hidden_paths = mpaths[..]
+                }
+                if hidden_paths.len > 0 {
+                  one := #alloc([]str, 1)
+                  one[0] = strings.format("~ {}: {} -> (changed; the snapshot redacts the old value)", join_paths(hidden_paths), RedactedMarker)
+                  nr_diffs = one
+                }
+              }
+              summary := strings.format("update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash)
+              is_replace := false
+              if opts.from_snapshot && same_kind {
+                prules := provider_replace_rules(stack, spec.provider_name)
+                prev_stored := parse_stored_dcf(prev.props_dcf)
+                rk := replacement_keys(prules, spec.kind, prev_stored, row.effective_val, false, [], spec.lifecycle.ignore_changes)
+                rk = snapshot_comparable_keys(rk, prev_stored, row.effective_val)
+                if rk.len > 0 {
+                  note := replacement_note(rk)
+                  if spec.lifecycle.prevent_destroy {
+                    in keep {
+                      err_msg = strings.format("refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note)
+                    }
+                  } else {
+                    if spec.lifecycle.create_before_destroy { note = strings.format("{}; create_before_destroy", note) }
+                    summary = strings.format("replace {} ({})", spec.kind, note)
+                    is_replace = true
+                  }
+                }
+              }
+              if err_msg.len == 0 {
+                updates += 1
+                in keep {
+                  #push(&items, .{
+                    kind: .Update,
+                    address: addr,
+                    resource_kind: spec.kind,
+                    summary: #clone(summary),
+                    replace: is_replace,
+                    diffs: clone_plan_strs(nr_diffs),
+                    old_hash: prev.props_hash,
+                    new_hash: desired_hash,
+                    has_unknown: eval_real.has_unknown,
+                    has_sensitive: eval_real.has_sensitive,
+                  })
+                }
+              }
             }
           }
+        }
+      }
+    } else {
+      // Consume parallel provider.read result for out-of-band drift. A failed read
+      // fails the plan: "unchanged" must mean dam saw the live object.
+      rtask := &read_tasks[#cast(usize, row.read_idx)]
+      read_res := rtask.res
+      if !read_res.ok {
+        err_msg = strings.format("resource '{}': provider read failed: {}", addr, rtask.copied_err)
+      } else {
+        ignore := spec.lifecycle.ignore_changes
+        drift_hit := read_res.exists && drift_counts(read_res.drifted, rtask.copied_drift_keys, ignore)
+        props_changed := eval_real.has_unknown || prev.props_hash != desired_hash || prev.kind != spec.kind
+        // Short-circuit unchanged resources before masked re-evaluation,
+        // DCF parse/clone/format, and full property diffing.
+        if read_res.exists && !drift_hit && !props_changed {
+          unchanged += 1
+          #push(&items, .{
+            kind: .Unchanged,
+            address: addr,
+            resource_kind: spec.kind,
+            summary: strings.format("unchanged ({})", prev.props_hash),
+            old_hash: prev.props_hash,
+            new_hash: desired_hash,
+            has_sensitive: eval_real.has_sensitive,
+          })
         } else {
-          // Consume parallel provider.read result for out-of-band drift. A failed read
-          // fails the plan: "unchanged" must mean dam saw the live object.
-          rtask := &read_tasks[#cast(usize, row.read_idx)]
-          read_res := rtask.res
-          if !read_res.ok {
-            in keep {
-              err_msg = strings.format("resource '{}': provider read failed: {}", addr, rtask.copied_err)
-            }
-          } else {
-            ignore := spec.lifecycle.ignore_changes
-            drift_hit := read_res.exists && drift_counts(read_res.drifted, rtask.copied_drift_keys, ignore)
-            props_changed := eval_real.has_unknown || prev.props_hash != desired_hash || prev.kind != spec.kind
+          region scratch {
             // Props the provider declares as not changeable in place (GET /info).
             rkeys: []str
             if read_res.exists && (drift_hit || props_changed) && prev.kind == spec.kind {
+              prules := provider_replace_rules(stack, spec.provider_name)
               old_full := parse_stored_dcf(prev_full_props_cached(&int_secrets, prev))
               rkeys = replacement_keys(prules, spec.kind, old_full, row.effective_val, drift_hit, rtask.copied_drift_keys, ignore)
               rkeys = with_read_replace_keys(rkeys, rtask.copied_replace_keys, ignore)
@@ -723,28 +831,33 @@ fn plan_stack_bundle(
                   err_msg = strings.format("refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note)
                 }
               } else {
-                if spec.lifecycle.create_before_destroy { note = strings.format("{}; create_before_destroy", note) }
-                pk := PlanActionKind.Update
-                if drift_hit {
-                  pk = .DriftRepair
-                  drifts += 1
+                di := prepare_plan_diff_inputs(stack, &row, in_res.inputs, live_outs[..], &eval_idx, store, &int_secrets, opts, true)
+                if !di.ok {
+                  in keep { err_msg = #clone(di.error) }
                 } else {
-                  updates += 1
-                }
-                rep_diffs := compute_prop_diffs_with_real(prev_for_diff, props_for_diff, prev_real_for_diff, new_real_for_diff, spec.sensitive)
-                in keep {
-                  #push(&items, .{
-                    kind: pk,
-                    address: addr,
-                    resource_kind: spec.kind,
-                    summary: strings.format("replace {} ({})", spec.kind, note),
-                    replace: true,
-                    diffs: clone_plan_strs(rep_diffs),
-                    old_hash: prev.props_hash,
-                    new_hash: desired_hash,
-                    has_unknown: eval_real.has_unknown,
-                    has_sensitive: eval_real.has_sensitive,
-                  })
+                  if spec.lifecycle.create_before_destroy { note = strings.format("{}; create_before_destroy", note) }
+                  pk := PlanActionKind.Update
+                  if drift_hit {
+                    pk = .DriftRepair
+                    drifts += 1
+                  } else {
+                    updates += 1
+                  }
+                  rep_diffs := compute_prop_diffs_with_real(di.prev_for_diff, di.props_for_diff, di.prev_real_for_diff, di.new_real_for_diff, spec.sensitive)
+                  in keep {
+                    #push(&items, .{
+                      kind: pk,
+                      address: addr,
+                      resource_kind: spec.kind,
+                      summary: strings.format("replace {} ({})", spec.kind, note),
+                      replace: true,
+                      diffs: clone_plan_strs(rep_diffs),
+                      old_hash: prev.props_hash,
+                      new_hash: desired_hash,
+                      has_unknown: eval_real.has_unknown,
+                      has_sensitive: eval_real.has_sensitive,
+                    })
+                  }
                 }
               }
             } else if !read_res.exists {
@@ -775,34 +888,26 @@ fn plan_stack_bundle(
                   has_sensitive: eval_real.has_sensitive,
                 })
               }
-            } else if eval_real.has_unknown || prev.props_hash != desired_hash || prev.kind != spec.kind {
-              updates += 1
-              diffs := compute_prop_diffs_with_real(prev_for_diff, props_for_diff, prev_real_for_diff, new_real_for_diff, spec.sensitive)
-              in keep {
-                #push(&items, .{
-                  kind: .Update,
-                  address: addr,
-                  resource_kind: spec.kind,
-                  summary: strings.format("update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash),
-                  diffs: clone_plan_strs(diffs),
-                  old_hash: prev.props_hash,
-                  new_hash: desired_hash,
-                  has_unknown: eval_real.has_unknown,
-                  has_sensitive: eval_real.has_sensitive,
-                })
-              }
             } else {
-              unchanged += 1
-              in keep {
-                #push(&items, .{
-                  kind: .Unchanged,
-                  address: addr,
-                  resource_kind: spec.kind,
-                  summary: strings.format("unchanged ({})", prev.props_hash),
-                  old_hash: prev.props_hash,
-                  new_hash: desired_hash,
-                  has_sensitive: eval_real.has_sensitive,
-                })
+              di := prepare_plan_diff_inputs(stack, &row, in_res.inputs, live_outs[..], &eval_idx, store, &int_secrets, opts, true)
+              if !di.ok {
+                in keep { err_msg = #clone(di.error) }
+              } else {
+                updates += 1
+                diffs := compute_prop_diffs_with_real(di.prev_for_diff, di.props_for_diff, di.prev_real_for_diff, di.new_real_for_diff, spec.sensitive)
+                in keep {
+                  #push(&items, .{
+                    kind: .Update,
+                    address: addr,
+                    resource_kind: spec.kind,
+                    summary: strings.format("update {} ({} -> {})", spec.kind, prev.props_hash, desired_hash),
+                    diffs: clone_plan_strs(diffs),
+                    old_hash: prev.props_hash,
+                    new_hash: desired_hash,
+                    has_unknown: eval_real.has_unknown,
+                    has_sensitive: eval_real.has_sensitive,
+                  })
+                }
               }
             }
           }
@@ -878,6 +983,7 @@ fn plan_stack_bundle(
     store: store,
     allow_unknown: true,
     secrets: cond_secrets,
+    secrets_cache: secret_cache,
   }
   warnings: []str
   cerr := plan_conditions(stack, planned[..], changed[..], &cenv, &warnings)

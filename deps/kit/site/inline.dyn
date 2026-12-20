@@ -7,9 +7,26 @@ use "heap/strings"
 
 struct Link {
   found: bool,
-  label: str,
+  label_end: usize,
   destination: str,
   end: usize,
+}
+
+struct BacktickRun {
+  pos: usize,
+  len: usize,
+  close: usize,
+  esc_close: usize,
+}
+
+nocopy struct InlineIndex {
+  source: str,
+  runs: [..]BacktickRun,
+  bracket_match: map[usize]usize,
+  paren_match: map[usize]usize,
+  strong_dp: []usize,
+  em_dp: []usize,
+  has_escaped_backtick: bool,
 }
 
 fn is_punctuation(byte: u8) bool {
@@ -29,20 +46,62 @@ fn backtick_run(text: str, start: usize) usize {
   return end - start
 }
 
-// Where the run of exactly count backticks that closes a code span starts,
-// or text.len when there is none.
-fn code_close(text: str, start: usize, count: usize) usize {
-  i := start
-  for i < text.len {
-    if text[i] == '`' {
-      run := backtick_run(text, i)
-      if run == count { return i }
+// Builds an O(N) table of maximal backtick runs and each run's next matching
+// closing run position (plus `esc_close` when a preceding `\` escapes the first
+// backtick of a multi-backtick run).
+fn build_backtick_runs(runs: *[..]BacktickRun, source: str, has_escaped_backtick: *bool) in region {
+  #reserve(runs, 8)
+  i: usize = 0
+  for i < source.len {
+    if source[i] == '`' {
+      run := backtick_run(source, i)
+      if i > 0 && source[i - 1] == '\\' {
+        has_escaped_backtick.* = true
+      }
+      #push(runs, .{ pos: i, len: run, close: source.len, esc_close: source.len })
       i += run
     } else {
       i += 1
     }
   }
-  return text.len
+  if runs.len == 0 { return }
+  next_by_len: map[usize]usize
+  #reserve(&next_by_len, 8)
+  k := runs.len
+  for k > 0 {
+    k -= 1
+    rlen := runs[k].len
+    runs[k].close = next_by_len[rlen] catch source.len
+    if runs[k].pos > 0 && source[runs[k].pos - 1] == '\\' && rlen >= 2 {
+      runs[k].esc_close = next_by_len[rlen - 1] catch source.len
+    }
+    next_by_len[rlen] = runs[k].pos
+  }
+}
+
+fn find_first_run(runs: []const BacktickRun, lo: usize) usize {
+  left: usize = 0
+  right := runs.len
+  for left < right {
+    mid := left + (right - left) / 2
+    if runs[mid].pos + runs[mid].len <= lo {
+      left = mid + 1
+    } else {
+      right = mid
+    }
+  }
+  return left
+}
+
+fn skip_backtick_run(runs: []const BacktickRun, ri: *usize, pos: usize, end: usize) usize {
+  for ri.* < runs.len && runs[ri.*].pos + runs[ri.*].len <= pos {
+    ri.* += 1
+  }
+  if ri.* >= runs.len { return pos + 1 }
+  r_item := runs[ri.*]
+  run := if pos == r_item.pos { r_item.len } else { r_item.len - 1 }
+  close := if pos == r_item.pos { r_item.close } else { r_item.esc_close }
+  return if close < end { close + run } else { pos + run }
 }
 
 // A code span's text: one space inside each end is padding when both are
@@ -65,95 +124,158 @@ fn is_declaration(code: str) bool {
 
 const DeclarationStarts: []const str = ["fn ", "pub ", "struct ", "enum ", "const ", "type ", "distinct type ", "extern "]
 
-// A link at text[start] == '[': [label](destination).
-fn parse_link(text: str, start: usize) Link {
-  depth: usize = 0
-  j := start
-  for j < text.len {
-    byte := text[j]
-    if byte == '\\' {
-      j += 2
-      continue
-    }
-    if byte == '`' {
-      run := backtick_run(text, j)
-      close := code_close(text, j + run, run)
-      j = if close < text.len { close + run } else { j + run }
-      continue
-    }
-    if byte == '[' {
-      depth += 1
-    } else if byte == ']' {
-      depth -= 1
-      if depth == 0 { break }
-    }
-    j += 1
-  }
-  if j + 1 >= text.len || text[j + 1] != '(' { return .{} }
-  k := j + 2
-  parens: usize = 1
-  for k < text.len {
-    byte := text[k]
-    if byte == '\\' {
-      k += 2
-      continue
-    }
-    if byte == '(' {
-      parens += 1
-    } else if byte == ')' {
-      parens -= 1
-      if parens == 0 { break }
-    }
-    k += 1
-  }
-  if k >= text.len { return .{} }
-  destination := strings.trim(text[j + 2..k])
+// O(1) link lookup at idx.source[start] == '[' within [start..hi).
+fn parse_link_indexed(idx: *const InlineIndex, start: usize, hi: usize) Link {
+  source := idx.source
+  j := idx.bracket_match[start] catch hi
+  if j >= hi || j + 1 >= hi || source[j + 1] != '(' { return .{} }
+  k := idx.paren_match[j + 1] catch hi
+  if k >= hi { return .{} }
+  destination := strings.trim(source[j + 2..k])
   // A title after the target is not shown.
   space := strings.find_byte(destination, ' ') catch destination.len
   destination = destination[..space]
   if destination.len >= 2 && destination[0] == '<' && destination[destination.len - 1] == '>' {
     destination = destination[1..destination.len - 1]
   }
-  return .{ found: true, label: text[start + 1..j], destination: destination, end: k + 1 }
+  return .{ found: true, label_end: j, destination: destination, end: k + 1 }
 }
 
-// The closing ** of a strong span opened before start, or text.len.
-fn strong_close(text: str, start: usize) usize {
-  i := start
-  for i + 1 < text.len {
-    if text[i] == '`' {
-      run := backtick_run(text, i)
-      close := code_close(text, i + run, run)
-      i = if close < text.len { close + run } else { i + run }
-    } else if text[i] == '*' && text[i + 1] == '*' && i > start && !is_space(text[i - 1]) {
-      return i
-    } else {
-      i += 1
+fn label_has_crossing_escaped_backtick(idx: *const InlineIndex, lo: usize, hi: usize) bool {
+  ri := find_first_run(idx.runs[..], lo)
+  for ri < idx.runs.len && idx.runs[ri].pos < hi {
+    r_item := idx.runs[ri]
+    if r_item.pos > 0 && idx.source[r_item.pos - 1] == '\\' && r_item.close >= hi && r_item.close < idx.source.len {
+      return true
     }
+    ri += 1
   }
-  return text.len
+  return false
 }
 
-// The closing * of an emphasis span opened before start, or text.len.
-fn emphasis_close(text: str, start: usize) usize {
-  i := start
-  for i < text.len {
-    byte := text[i]
-    if byte == '`' {
-      run := backtick_run(text, i)
-      close := code_close(text, i + run, run)
-      i = if close < text.len { close + run } else { i + run }
-    } else if byte == '\n' && i + 1 < text.len && text[i + 1] == '\n' {
-      return text.len
-    } else if byte == '*' {
-      after_ok := i + 1 == text.len || !(bytes.ascii_is_alpha(text[i + 1]) || bytes.ascii_is_digit(text[i + 1]))
-      if i > start && !is_space(text[i - 1]) && after_ok { return i }
-      i += 1
-    } else {
-      i += 1
+fn build_inline_index(
+  idx: *InlineIndex,
+  source: str,
+  has_backtick: bool,
+  has_bracket: bool,
+  has_star: bool,
+  has_double_star: bool,
+) in region {
+  idx.source = source
+  if has_backtick {
+    build_backtick_runs(&idx.runs, source, &idx.has_escaped_backtick)
+  }
+  if has_bracket {
+    bstack: [..]usize
+    #reserve(&bstack, 8)
+    #reserve(&idx.bracket_match, 8)
+    has_link_paren := false
+    j: usize = 0
+    ri: usize = 0
+    for j < source.len {
+      byte := source[j]
+      if byte == '\\' {
+        j += 2
+        continue
+      }
+      if byte == '`' {
+        j = skip_backtick_run(idx.runs[..], &ri, j, source.len)
+        continue
+      }
+      if byte == '[' {
+        #push(&bstack, j)
+      } else if byte == ']' {
+        if bstack.len > 0 {
+          open := #pop(&bstack) catch 0
+          idx.bracket_match[open] = j
+          if j + 1 < source.len && source[j + 1] == '(' {
+            has_link_paren = true
+          }
+        }
+      }
+      j += 1
+    }
+    if has_link_paren {
+      pstack: [..]usize
+      #reserve(&pstack, 8)
+      #reserve(&idx.paren_match, 8)
+      k: usize = 0
+      for k < source.len {
+        byte := source[k]
+        if byte == '\\' {
+          k += 2
+          continue
+        }
+        if byte == '(' {
+          #push(&pstack, k)
+        } else if byte == ')' {
+          if pstack.len > 0 {
+            open := #pop(&pstack) catch 0
+            idx.paren_match[open] = k
+          }
+        }
+        k += 1
+      }
     }
   }
-  return text.len
+  if has_double_star {
+    idx.strong_dp = #alloc([]usize, source.len + 1)
+    idx.strong_dp[source.len] = source.len
+    ri := idx.runs.len
+    p := source.len
+    for p > 0 {
+      p -= 1
+      if source[p] == '`' {
+        for ri > 0 && idx.runs[ri - 1].pos + idx.runs[ri - 1].len > p {
+          ri -= 1
+        }
+        r_item := idx.runs[ri]
+        next_p := if p == r_item.pos {
+          if r_item.close < source.len { r_item.close + r_item.len } else { p + r_item.len }
+        } else {
+          p + 1
+        }
+        idx.strong_dp[p] = idx.strong_dp[next_p]
+      } else if p + 1 < source.len && source[p] == '*' && source[p + 1] == '*' && p > 0 && !is_space(source[p - 1]) {
+        idx.strong_dp[p] = p
+      } else {
+        idx.strong_dp[p] = idx.strong_dp[p + 1]
+      }
+    }
+  }
+  if has_star {
+    idx.em_dp = #alloc([]usize, source.len + 1)
+    idx.em_dp[source.len] = source.len
+    ri := idx.runs.len
+    p := source.len
+    for p > 0 {
+      p -= 1
+      byte := source[p]
+      if byte == '`' {
+        for ri > 0 && idx.runs[ri - 1].pos + idx.runs[ri - 1].len > p {
+          ri -= 1
+        }
+        r_item := idx.runs[ri]
+        next_p := if p == r_item.pos {
+          if r_item.close < source.len { r_item.close + r_item.len } else { p + r_item.len }
+        } else {
+          p + 1
+        }
+        idx.em_dp[p] = idx.em_dp[next_p]
+      } else if byte == '\n' && p + 1 < source.len && source[p + 1] == '\n' {
+        idx.em_dp[p] = source.len
+      } else if byte == '*' {
+        after_ok := p + 1 == source.len || !(bytes.ascii_is_alpha(source[p + 1]) || bytes.ascii_is_digit(source[p + 1]))
+        if p > 0 && !is_space(source[p - 1]) && after_ok {
+          idx.em_dp[p] = p
+        } else {
+          idx.em_dp[p] = idx.em_dp[p + 1]
+        }
+      } else {
+        idx.em_dp[p] = idx.em_dp[p + 1]
+      }
+    }
+  }
 }
 
 fn piece(o: *Out, plain: bool, value: str) in region {
@@ -164,20 +286,25 @@ fn piece(o: *Out, plain: bool, value: str) in region {
   }
 }
 
-// Writes text as inline Markdown into o: HTML, or with plain only the words.
-fn inline(r: *Render, o: *Out, source: str, plain: bool) in region {
-  start: usize = 0
-  i: usize = 0
-  for i < source.len {
+fn inline_range(idx: *const InlineIndex, r: *Render, o: *Out, lo: usize, hi: usize, plain: bool) in region {
+  source := idx.source
+  start := lo
+  i := lo
+  ri := if idx.runs.len > 0 { find_first_run(idx.runs[..], lo) } else { 0 }
+  for i < hi {
     byte := source[i]
-    if byte == '\\' && i + 1 < source.len && is_punctuation(source[i + 1]) {
+    if byte == '\\' && i + 1 < hi && is_punctuation(source[i + 1]) {
       piece(o, plain, source[start..i])
       start = i + 1
       i += 2
     } else if byte == '`' {
-      run := backtick_run(source, i)
-      close := code_close(source, i + run, run)
-      if close == source.len {
+      for ri < idx.runs.len && idx.runs[ri].pos + idx.runs[ri].len <= i {
+        ri += 1
+      }
+      r_item := idx.runs[ri]
+      run := if i == r_item.pos { r_item.len } else { r_item.len - 1 }
+      close := if i == r_item.pos { r_item.close } else { r_item.esc_close }
+      if close >= hi {
         i += run
         continue
       }
@@ -197,7 +324,7 @@ fn inline(r: *Render, o: *Out, source: str, plain: bool) in region {
       i = close + run
       start = i
     } else if byte == '[' {
-      link := parse_link(source, i)
+      link := parse_link_indexed(idx, i, hi)
       if !link.found {
         i += 1
         continue
@@ -208,32 +335,38 @@ fn inline(r: *Render, o: *Out, source: str, plain: bool) in region {
         write_resolved_link(r, o, link.destination)
         raw(o, "\">")
       }
-      inline(r, o, link.label, plain)
+      if idx.has_escaped_backtick && label_has_crossing_escaped_backtick(idx, i + 1, link.label_end) {
+        inline(r, o, source[i + 1..link.label_end], plain)
+      } else {
+        inline_range(idx, r, o, i + 1, link.label_end, plain)
+      }
       if !plain { raw(o, "</a>") }
       i = link.end
       start = i
-    } else if byte == '*' && i + 2 < source.len && source[i + 1] == '*' && !is_space(source[i + 2]) {
-      close := strong_close(source, i + 2)
-      if close == source.len {
+    } else if byte == '*' && i + 2 < hi && source[i + 1] == '*' && !is_space(source[i + 2]) {
+      s_start := i + 2
+      close := if source[s_start] == '`' { idx.strong_dp[s_start] } else { idx.strong_dp[s_start + 1] }
+      if close + 1 >= hi {
         i += 2
         continue
       }
       piece(o, plain, source[start..i])
       if !plain { raw(o, "<strong>") }
-      inline(r, o, source[i + 2..close], plain)
+      inline_range(idx, r, o, s_start, close, plain)
       if !plain { raw(o, "</strong>") }
       i = close + 2
       start = i
-    } else if byte == '*' && i + 1 < source.len && !is_space(source[i + 1]) && source[i + 1] != '*' &&
-      (i == 0 || !(bytes.ascii_is_alpha(source[i - 1]) || bytes.ascii_is_digit(source[i - 1]))) {
-      close := emphasis_close(source, i + 1)
-      if close == source.len {
+    } else if byte == '*' && i + 1 < hi && !is_space(source[i + 1]) && source[i + 1] != '*' &&
+      (i == lo || !(bytes.ascii_is_alpha(source[i - 1]) || bytes.ascii_is_digit(source[i - 1]))) {
+      e_start := i + 1
+      close := if source[e_start] == '`' { idx.em_dp[e_start] } else { idx.em_dp[e_start + 1] }
+      if close >= hi {
         i += 1
         continue
       }
       piece(o, plain, source[start..i])
       if !plain { raw(o, "<em>") }
-      inline(r, o, source[i + 1..close], plain)
+      inline_range(idx, r, o, e_start, close, plain)
       if !plain { raw(o, "</em>") }
       i = close + 1
       start = i
@@ -241,7 +374,58 @@ fn inline(r: *Render, o: *Out, source: str, plain: bool) in region {
       i += 1
     }
   }
-  piece(o, plain, source[start..])
+  piece(o, plain, source[start..hi])
+}
+
+// Writes text as inline Markdown into o: HTML, or with plain only the words.
+fn inline(r: *Render, o: *Out, source: str, plain: bool) in region out {
+  if source.len == 0 { return }
+  has_backtick := false
+  has_bracket := false
+  has_star := false
+  has_double_star := false
+  has_escape := false
+  for i in 0..source.len {
+    b := source[i]
+    if b == '`' {
+      has_backtick = true
+    } else if b == '[' {
+      has_bracket = true
+    } else if b == '*' {
+      has_star = true
+      if i + 1 < source.len && source[i + 1] == '*' {
+        has_double_star = true
+      }
+    } else if b == '\\' {
+      has_escape = true
+    }
+  }
+  if !has_backtick && !has_bracket && !has_star {
+    if !has_escape {
+      piece(o, plain, source)
+      return
+    }
+    start: usize = 0
+    i: usize = 0
+    for i < source.len {
+      if source[i] == '\\' && i + 1 < source.len && is_punctuation(source[i + 1]) {
+        piece(o, plain, source[start..i])
+        start = i + 1
+        i += 2
+      } else {
+        i += 1
+      }
+    }
+    piece(o, plain, source[start..])
+    return
+  }
+  region idx_mem {
+    idx: InlineIndex
+    build_inline_index(&idx, source, has_backtick, has_bracket, has_star, has_double_star)
+    in out {
+      inline_range(&idx, r, o, 0, source.len, plain)
+    }
+  }
 }
 
 // The words of inline Markdown, in the active region.

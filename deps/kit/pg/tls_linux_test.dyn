@@ -1,9 +1,12 @@
 #target(kernel: linux)
 
+use "heap/path"
 use "heap/strings"
+use "std/fs"
 use "std/process"
 use "std/testing"
 use "std/time"
+use kittls "../tls"
 
 fn test_linux_shared_tls_context_cached() {
   v1 := get_shared_ctx(true) catch {
@@ -36,6 +39,99 @@ fn test_linux_shared_tls_context_cached() {
   testing.expect(kitpg_is_ip_literal("127.0.0.1"), "IPv4 literal detected")
   testing.expect(kitpg_is_ip_literal("::1"), "IPv6 literal detected")
   testing.expect(!kitpg_is_ip_literal("db.example.com"), "DNS hostname is not an IP literal")
+}
+
+fn test_linux_custom_ca_context_cached_and_invalidated() {
+  region {
+    tmp := testing.temporary_directory("kit-pg-ca") catch {
+      testing.expect(false, "temporary_directory should succeed")
+      return
+    }
+    defer {
+      testing.remove_temporary_in(&tmp) catch {}
+    }
+
+    ca1_path := path.join(tmp.path, "ca1.pem")
+    ca2_path := path.join(tmp.path, "ca2.pem")
+    key_path := path.join(tmp.path, "key.pem")
+    cap := process.capture_text(
+      "/bin/sh",
+      [
+        "/bin/sh",
+        "-c",
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout \"$1\" -out \"$2\" -days 1 -subj \"/CN=kit-pg-ca1\" >/dev/null 2>&1 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout \"$1\" -out \"$3\" -days 1 -subj \"/CN=kit-pg-ca2\" >/dev/null 2>&1",
+        "kit-pg-ca-gen",
+        key_path,
+        ca1_path,
+        ca2_path,
+      ],
+      .{},
+      .{ timeout: 30 * time.Second, output_limit: 8192, error_limit: 8192 },
+    ) catch {
+      testing.expect(false, "spawning openssl for test CA should succeed")
+      return
+    }
+    testing.expect(cap.exit.finished && cap.exit.code == 0, "openssl generated test CAs")
+
+    c1 := get_custom_ca_ctx(ca1_path) catch {
+      testing.expect(false, "first get_custom_ca_ctx(ca1) should succeed")
+      return
+    }
+    c2 := get_custom_ca_ctx(ca1_path) catch {
+      kittls.config_release(&c1)
+      testing.expect(false, "second get_custom_ca_ctx(ca1) should succeed")
+      return
+    }
+    testing.expect(c1 != nil && c1 == c2, "custom CA SSL_CTX is cached and reused by path")
+
+    other := get_custom_ca_ctx(ca2_path) catch {
+      kittls.config_release(&c1)
+      kittls.config_release(&c2)
+      testing.expect(false, "get_custom_ca_ctx(ca2) should succeed")
+      return
+    }
+    testing.expect(other != nil && other != c1, "distinct CA paths have distinct SSL_CTX")
+    kittls.config_release(&other)
+
+    // Rotate ca1.pem atomically to a new file (new inode + different size) and verify reload.
+    ca2_pem := fs.read_text(ca2_path) catch {
+      kittls.config_release(&c1)
+      kittls.config_release(&c2)
+      testing.expect(false, "read ca2.pem")
+      return
+    }
+    rotated := strings.format("{}\n", ca2_pem)
+    staging := path.join(tmp.path, "ca1.pem.new")
+    fs.write_atomic_text(ca1_path, staging, rotated) catch {
+      kittls.config_release(&c1)
+      kittls.config_release(&c2)
+      testing.expect(false, "atomic replace ca1.pem")
+      return
+    }
+
+    c3 := get_custom_ca_ctx(ca1_path) catch {
+      kittls.config_release(&c1)
+      kittls.config_release(&c2)
+      testing.expect(false, "get_custom_ca_ctx(ca1) after rotation should succeed")
+      return
+    }
+    testing.expect(c3 != nil && c3 != c1, "rotated CA bundle invalidates stale cache entry")
+
+    c4 := get_custom_ca_ctx(ca1_path) catch {
+      kittls.config_release(&c1)
+      kittls.config_release(&c2)
+      kittls.config_release(&c3)
+      testing.expect(false, "second get_custom_ca_ctx(ca1) after rotation should succeed")
+      return
+    }
+    testing.expect(c4 == c3, "reloaded CA SSL_CTX is cached on subsequent dials")
+
+    // Releasing old caller refs after cache eviction must stay safe (refcount > 0 until release).
+    kittls.config_release(&c1)
+    kittls.config_release(&c2)
+    kittls.config_release(&c3)
+    kittls.config_release(&c4)
+  }
 }
 
 fn test_linux_pg_binary_does_not_eagerly_link_openssl() {

@@ -6,21 +6,58 @@
 
   const THEMES = { dark: true, light: true, warm: true };
   const SUITE_ORDER = ["dial", "door", "desk", "deck"];
+  const ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  const ESC_RE = /[&<>"']/g;
+  let timeFmt = null;
+  let dateTimeFmt = null;
+
+  function escChar(c) {
+    return ESC_MAP[c];
+  }
 
   function esc(s) {
-    return String(s ?? "").replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
+    return String(s ?? "").replace(ESC_RE, escChar);
+  }
+
+  function getTimeFmt() {
+    if (!timeFmt && typeof Intl !== "undefined" && Intl.DateTimeFormat) {
+      timeFmt = new Intl.DateTimeFormat(undefined, {
+        hour: "numeric",
+        minute: "numeric",
+        second: "numeric",
+      });
+    }
+    return timeFmt;
+  }
+
+  function getDateTimeFmt() {
+    if (!dateTimeFmt && typeof Intl !== "undefined" && Intl.DateTimeFormat) {
+      dateTimeFmt = new Intl.DateTimeFormat(undefined, {
+        year: "numeric",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        second: "numeric",
+      });
+    }
+    return dateTimeFmt;
   }
 
   function fmtTime(ts) {
     if (!ts) return "—";
-    try { return new Date(ts * 1000).toLocaleTimeString(); } catch (_) { return String(ts); }
+    try {
+      const fmt = getTimeFmt();
+      return fmt ? fmt.format(ts * 1000) : new Date(ts * 1000).toLocaleTimeString();
+    } catch (_) { return String(ts); }
   }
 
   function fmtDateTime(ts) {
     if (!ts) return "—";
-    try { return new Date(ts * 1000).toLocaleString(); } catch (_) { return String(ts); }
+    try {
+      const fmt = getDateTimeFmt();
+      return fmt ? fmt.format(ts * 1000) : new Date(ts * 1000).toLocaleString();
+    } catch (_) { return String(ts); }
   }
 
   function fmtAge(ts) {

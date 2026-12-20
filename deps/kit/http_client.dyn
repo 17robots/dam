@@ -44,6 +44,18 @@ pub fn http_client_release(client: *HttpClient) {
   #clear(&client.roots_mem)
 }
 
+fn is_https_url(url: str) bool {
+  return url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://")
+}
+
+fn ensure_client_https_roots(client: *HttpClient, url: str) {
+  if !client.pool.tls_insecure_skip_verify && client.pool.tls_anchors.len == 0 && is_https_url(url) {
+    in client.roots_mem {
+      _ = http.pool_load_system_roots(&client.pool) catch {}
+    }
+  }
+}
+
 /// Performs an HTTP/HTTPS request using `client`'s persistent connection pool.
 pub fn http_client_do(
   client: *HttpClient,
@@ -52,13 +64,7 @@ pub fn http_client_do(
   headers: []const http.Header,
   body: []const u8,
 ) HttpResp!io.IoErr in region {
-  if !client.pool.tls_insecure_skip_verify && client.pool.tls_anchors.len == 0 &&
-    url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
-    in client.roots_mem {
-      _ = http.pool_load_system_roots(&client.pool) catch {}
-    }
-  }
-  return try http_do_pooled(&client.pool, method, url, headers, body)
+  return try http_do_pooled(nil, client, method, url, headers, body)
 }
 
 /// Performs a single-hop HTTP/HTTPS request using `client`'s persistent connection pool
@@ -70,12 +76,7 @@ pub fn http_client_do_no_redirect(
   headers: []const http.Header,
   body: []const u8,
 ) HttpResp!io.IoErr in region {
-  if !client.pool.tls_insecure_skip_verify && client.pool.tls_anchors.len == 0 &&
-    url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
-    in client.roots_mem {
-      _ = http.pool_load_system_roots(&client.pool) catch {}
-    }
-  }
+  ensure_client_https_roots(client, url)
   resp := try http.client_fetch(&client.pool, url, method, headers, body, 0)
   return wrap_http_resp(resp)
 }
@@ -90,7 +91,7 @@ pub fn http_do_with_pool(
   headers: []const http.Header,
   body: []const u8,
 ) HttpResp!io.IoErr in region {
-  return try http_do_pooled(pool, method, url, headers, body)
+  return try http_do_pooled(pool, nil, method, url, headers, body)
 }
 
 /// Performs an HTTP/HTTPS request with redirect protection (max 5 hops, drops
@@ -103,14 +104,10 @@ pub fn http_do(
   tls_verify: bool,
   timeout_secs: i64,
 ) HttpResp!io.IoErr in region {
-  t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
-  pool := http.ClientPool{
-    tls_insecure_skip_verify: !tls_verify,
-    timeout_ns: t_ns,
-  }
-  defer http.pool_close(&pool)
+  client := http_client_make(tls_verify, timeout_secs)
+  defer http_client_release(&client)
 
-  return try http_do_pooled(&pool, method, url, headers, body)
+  return try http_client_do(&client, method, url, headers, body)
 }
 
 fn is_redirect_status(status: u16) bool {
@@ -141,81 +138,60 @@ fn inspect_redirect(from: str, to: str) RedirectPolicy {
 }
 
 fn http_do_pooled(
-  pool: *http.ClientPool,
+  ext_pool: *http.ClientPool,
+  client: *HttpClient,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
 ) HttpResp!io.IoErr in region out {
-  // Fast path: hop 0 allocates directly into `out` — zero scratch regions and zero `#clone`
-  // copy on the common non-redirect path.
-  first := try http.client_fetch(pool, url, method, headers, body, 0)
-  if !is_redirect_status(first.status) { return wrap_http_resp(first) }
-  first_loc := http.client_header(&first, "Location") catch ""
-  if first_loc.len == 0 { return wrap_http_resp(first) }
-
-  req_buf: [2048]u8
-  region req_mem(req_buf[..]) {
+  pool := if client != nil { &client.pool } else { ext_pool }
+  region req_mem {
     cur_url: str = url
     cur_method: str = method
     cur_body: []const u8 = body
     cur_hdrs: []const http.Header = headers
 
-    next := resolve_location(cur_url, first_loc)
-    policy := inspect_redirect(cur_url, next)
-    if policy.downgrade { return wrap_http_resp(first) }
-    if !policy.same_origin {
-      cur_hdrs = without_authorization(cur_hdrs)
-    }
-    if first.status == 303 || ((first.status == 301 || first.status == 302) && cur_method == "POST") {
-      cur_method = "GET"
-      cur_body = []
-    }
-    cur_url = next
-
-    hop: u32 = 1
+    hop: u32 = 0
     for {
-      region hop_mem {
-        resp := try http.client_fetch(pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
-        if !is_redirect_status(resp.status) || hop >= 5 {
-          in out { return copy_http_resp(&resp) }
-        }
-        loc := http.client_header(&resp, "Location") catch ""
-        if loc.len == 0 {
-          in out { return copy_http_resp(&resp) }
-        }
-        next_url: str = ""
-        in req_mem {
-          next_url = resolve_location(cur_url, loc)
-        }
-        hop_policy := inspect_redirect(cur_url, next_url)
-        if hop_policy.downgrade {
-          in out { return copy_http_resp(&resp) }
-        }
-        if !hop_policy.same_origin {
-          in req_mem {
-            cur_hdrs = without_authorization(cur_hdrs)
-          }
-        }
-        if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
-          cur_method = "GET"
-          cur_body = []
-        }
-        cur_url = next_url
-        hop += 1
+      if client != nil {
+        ensure_client_https_roots(client, cur_url)
       }
+      hop_mem: region
+      resp: http.ClientResponse
+      in hop_mem {
+        resp = try http.client_fetch(pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
+      }
+      if !is_redirect_status(resp.status) || hop >= 5 {
+        #adopt(&out, &hop_mem)
+        return wrap_http_resp(resp)
+      }
+      loc := http.client_header(&resp, "Location") catch ""
+      if loc.len == 0 {
+        #adopt(&out, &hop_mem)
+        return wrap_http_resp(resp)
+      }
+      next_url: str = ""
+      in req_mem {
+        next_url = resolve_location(cur_url, loc)
+      }
+      hop_policy := inspect_redirect(cur_url, next_url)
+      if hop_policy.downgrade {
+        #adopt(&out, &hop_mem)
+        return wrap_http_resp(resp)
+      }
+      if !hop_policy.same_origin {
+        in req_mem {
+          cur_hdrs = without_authorization(cur_hdrs)
+        }
+      }
+      if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
+        cur_method = "GET"
+        cur_body = []
+      }
+      cur_url = next_url
+      hop += 1
     }
-  }
-}
-
-fn copy_http_resp(resp: *const http.ClientResponse) HttpResp in region {
-  raw := #clone(resp.raw)
-  head_len := if resp.raw.len >= resp.body.len { resp.raw.len - resp.body.len } else { resp.raw.len }
-  return .{
-    status: resp.status,
-    raw: raw,
-    body: raw[head_len..],
-    ok: resp.status >= 200 && resp.status < 300,
   }
 }
 

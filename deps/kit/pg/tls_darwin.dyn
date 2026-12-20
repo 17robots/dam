@@ -1,15 +1,133 @@
 #target(kernel: darwin)
 // macOS PostgreSQL STARTTLS upgrade via pure-Dyn std/db/postgres + std/net/tls13.
 
+use "core/bytes"
 use "core/io"
+use "core/slice"
 use pgdb "std/db/postgres"
 use "std/fs"
 use "std/net"
 use "std/net/tls13"
+use "std/sync"
 use "std/time"
 
 pub struct TlsSession {
   sess: *tls13.Session,
+}
+
+const CustomCaCacheCap: usize = 8
+const CustomCaPathCap: usize = 1024
+
+nocopy struct CustomCaRootsEntry {
+  used: bool,
+  path: [CustomCaPathCap]u8,
+  path_len: usize,
+  meta: fs.Metadata,
+  mem: region,
+  roots: []const []const u8,
+  last_used: u64,
+}
+
+// Process-wide LRU cache of decoded DER trust anchors for custom CA bundles
+// (PGSSLROOTCERT / ~/.postgresql/root.crt), keyed by path and validated against
+// fs.Metadata so edits or rotations reload automatically while repeated dials
+// avoid re-reading and PEM-decoding the bundle on disk.
+custom_ca_lock: sync.Mutex = .{}
+custom_ca_entries: [CustomCaCacheCap]CustomCaRootsEntry
+custom_ca_tick: u64 = 0
+
+fn clone_roots(src: []const []const u8) []const []const u8 in region {
+  dst := #alloc([][]const u8, src.len)
+  for i in 0..src.len {
+    buf := #alloc([]u8, src[i].len)
+    _ = slice.copy(buf, src[i])
+    dst[i] = buf
+  }
+  return dst
+}
+
+fn load_custom_ca_roots(ca: str) []const []const u8!io.IoErr in region out {
+  meta := fs.metadata(ca) catch { fail .PermissionDenied }
+  ca_bytes := #cast([]const u8, ca)
+
+  if ca.len <= CustomCaPathCap {
+    sync.lock(&custom_ca_lock)
+    for *e in custom_ca_entries[..] {
+      if e.used && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) && fs.unchanged(e.meta, meta) {
+        custom_ca_tick += 1
+        e.last_used = custom_ca_tick
+        in out {
+          copied := clone_roots(e.roots)
+          sync.unlock(&custom_ca_lock)
+          return copied
+        }
+      }
+    }
+    sync.unlock(&custom_ca_lock)
+  }
+
+  // Perform file I/O and PEM decoding outside the mutex.
+  region scratch {
+    ca_pem := fs.read_all(ca, 2 * 1024 * 1024) catch {
+      fail .PermissionDenied
+    }
+    decoded := tls13.load_pem_roots(ca_pem) catch {
+      fail .PermissionDenied
+    }
+    if decoded.len == 0 { fail .PermissionDenied }
+
+    meta_after := fs.metadata(ca) catch fs.Metadata{}
+    if ca.len <= CustomCaPathCap && fs.unchanged(meta, meta_after) {
+      sync.lock(&custom_ca_lock)
+      slot_idx: usize = 0
+      found := false
+      for *e, idx in custom_ca_entries[..] {
+        if e.used && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) {
+          slot_idx = idx
+          found = true
+          break
+        }
+      }
+      if !found {
+        for *e, idx in custom_ca_entries[..] {
+          if !e.used {
+            slot_idx = idx
+            found = true
+            break
+          }
+        }
+      }
+      if !found {
+        oldest := custom_ca_entries[0].last_used
+        slot_idx = 0
+        for *e, idx in custom_ca_entries[..] {
+          if e.last_used < oldest {
+            oldest = e.last_used
+            slot_idx = idx
+          }
+        }
+      }
+      slot := &custom_ca_entries[slot_idx]
+      slot.used = false
+      empty_roots: []const []const u8
+      slot.roots = empty_roots
+      #clear(&slot.mem)
+      in slot.mem {
+        slot.roots = clone_roots(decoded)
+      }
+      _ = slice.copy(slot.path[..ca.len], ca_bytes)
+      slot.path_len = ca.len
+      slot.meta = meta
+      custom_ca_tick += 1
+      slot.last_used = custom_ca_tick
+      slot.used = true
+      sync.unlock(&custom_ca_lock)
+    }
+
+    in out {
+      return clone_roots(decoded)
+    }
+  }
 }
 
 /// Sends PostgreSQL SSLRequest and upgrades `conn` to TLS 1.3.
@@ -21,10 +139,7 @@ pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: 
     hostname := sni_host
     if verify != .None {
       if ca.len > 0 && ca != "system" {
-        ca_pem := fs.read_all(ca, 2 * 1024 * 1024) catch {
-          fail .PermissionDenied
-        }
-        roots = tls13.load_pem_roots(ca_pem) catch []
+        roots = try load_custom_ca_roots(ca)
       } else {
         roots = tls13.load_system_roots() catch []
       }

@@ -230,7 +230,24 @@ fn commit_apply_task(
   return ""
 }
 
-fn plan_marks_replace(plan: *const StackPlan, addr: str) bool {
+fn build_plan_item_map(plan: *const StackPlan) map[str]*const ResourcePlanItem in region {
+  out: map[str]*const ResourcePlanItem
+  if plan == nil || plan.items.len == 0 { return #take(&out) }
+  #reserve(&out, plan.items.len)
+  for i in 0..plan.items.len {
+    if plan.items[i].kind != .Move {
+      out[plan.items[i].address] = &plan.items[i]
+    }
+  }
+  return #take(&out)
+}
+
+fn plan_marks_replace(plan: *const StackPlan, plan_map: *const map[str]*const ResourcePlanItem, addr: str) bool {
+  if plan_map != nil {
+    no_it: *const ResourcePlanItem = nil
+    it := plan_map.*[addr] catch no_it
+    return it != nil && it.replace
+  }
   for it in plan.items {
     if it.kind != .Move && it.address == addr { return it.replace }
   }
@@ -251,11 +268,24 @@ fn check_unplanned_replace(
   old_props: *const dcf.Value,
   opts: *const EngineOptions,
 ) str in region {
+  return check_unplanned_replace_indexed(plan, nil, stack_name, spec, addr, rkeys, old_props, opts)
+}
+
+fn check_unplanned_replace_indexed(
+  plan: *const StackPlan,
+  plan_map: *const map[str]*const ResourcePlanItem,
+  stack_name: str,
+  spec: *const ResourceSpec,
+  addr: str,
+  rkeys: []const str,
+  old_props: *const dcf.Value,
+  opts: *const EngineOptions,
+) str in region {
   note := replacement_note(rkeys)
   if spec.lifecycle.prevent_destroy {
     return strings.format("refusing to replace '{}': lifecycle.prevent_destroy is true ({})", addr, note)
   }
-  if plan_marks_replace(plan, addr) { return "" }
+  if plan_marks_replace(plan, plan_map, addr) { return "" }
   if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
     rep := evaluate_change_policy(stack_name, [.{ address: addr, kind: spec.kind, action: "replace", props: old_props }], opts.change_policy)
     if !rep.ok {
@@ -265,7 +295,15 @@ fn check_unplanned_replace(
   return ""
 }
 
-fn plan_marks_action(plan: *const StackPlan, addr: str, action: str) bool {
+fn plan_marks_action(plan: *const StackPlan, plan_map: *const map[str]*const ResourcePlanItem, addr: str, action: str) bool {
+  if plan_map != nil {
+    no_it: *const ResourcePlanItem = nil
+    it := plan_map.*[addr] catch no_it
+    if it == nil { return false }
+    act := plan_action_name(it.kind)
+    if it.replace { act = "replace" }
+    return act == action
+  }
   for it in plan.items {
     if it.kind == .Move || it.address != addr { continue }
     act := plan_action_name(it.kind)
@@ -286,7 +324,20 @@ fn check_unplanned_action(
   old_props: *const dcf.Value,
   opts: *const EngineOptions,
 ) str in region {
-  if plan_marks_action(plan, addr, action) { return "" }
+  return check_unplanned_action_indexed(plan, nil, stack_name, spec, addr, action, old_props, opts)
+}
+
+fn check_unplanned_action_indexed(
+  plan: *const StackPlan,
+  plan_map: *const map[str]*const ResourcePlanItem,
+  stack_name: str,
+  spec: *const ResourceSpec,
+  addr: str,
+  action: str,
+  old_props: *const dcf.Value,
+  opts: *const EngineOptions,
+) str in region {
+  if plan_marks_action(plan, plan_map, addr, action) { return "" }
   if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
     rep := evaluate_change_policy(stack_name, [.{ address: addr, kind: spec.kind, action: action, props: old_props }], opts.change_policy)
     if !rep.ok {
@@ -563,7 +614,9 @@ pub fn apply_stack_opts(
   if lock_err.len > 0 { return .{ ok: false, error: lock_err } }
   defer release_lock(store)
 
-  bundle := plan_stack_bundle(store, stack_in, cli_vars, vars_file, opts, true)
+  sc: SecretCache
+  defer secret_cache_clear(&sc)
+  bundle := plan_stack_bundle(store, stack_in, cli_vars, vars_file, opts, true, &sc)
   plan := bundle.plan
   if !plan.ok { return .{ ok: false, error: plan.error } }
   if opts.check_expected {
@@ -657,7 +710,8 @@ pub fn apply_stack_opts(
 
   // 0b. Evaluate read-only `data` sources & expand `when`/`count`/`for_each` (reused from plan when available).
   if !bundle.has_prep {
-    ds_res := evaluate_data_sources(stack_in, inputs, store)
+    ds_opts := DataReadOptions{ secrets_cache: &sc }
+    ds_res := evaluate_data_sources_opts(stack_in, inputs, store, &ds_opts)
     if !ds_res.ok { return .{ plan: plan, ok: false, error: ds_res.error } }
     ds_entries = ds_res.entries
     exp_res := expand_stack_dynamic(stack_in, inputs, ds_entries, store)
@@ -672,6 +726,8 @@ pub fn apply_stack_opts(
   defer #clear(&spec_map)
   deps_map := build_deps_map(&graph)
   defer #clear(&deps_map)
+  plan_item_map := build_plan_item_map(&plan)
+  defer #clear(&plan_item_map)
   plan_reads: map[str]*const PlanReadCache
   #reserve(&plan_reads, bundle.reads.len)
   for i in 0..bundle.reads.len {
@@ -696,7 +752,7 @@ pub fn apply_stack_opts(
   }
   in_map: map[str]*const InputValue
   defer #clear(&in_map)
-  eval_idx := EvalIndex{ outputs_idx: &live_idx }
+  eval_idx := EvalIndex{ outputs_idx: &live_idx, secrets_cache: &sc }
   if inputs.len >= 16 {
     #reserve(&in_map, inputs.len)
     for i in 0..inputs.len { in_map[inputs[i].name] = &inputs[i] }
@@ -747,7 +803,7 @@ pub fn apply_stack_opts(
       }
       // Preconditions, now that what they wait on is applied (conditions.dyn).
       if spec.conditions != nil {
-        cenv := CondEnv{ inputs: inputs, live: live_outs[..], store: store }
+        cenv := CondEnv{ inputs: inputs, live: live_outs[..], store: store, secrets_cache: &sc }
         pre := eval_conditions(spec.conditions, "precondition", strings.format("resource '{}'", addr), "", &cenv)
         if pre.failures.len > 0 {
           return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: join_lines(pre.failures) }
@@ -873,7 +929,7 @@ pub fn apply_stack_opts(
               if !r_exists {
                 region scratch {
                   old_full := parse_stored_dcf(prev_full_props_cached(&int_secrets, prev))
-                  ue := check_unplanned_action(&plan, stack_in.name, spec, addr, "drift_repair", old_full, opts)
+                  ue := check_unplanned_action_indexed(&plan, &plan_item_map, stack_in.name, spec, addr, "drift_repair", old_full, opts)
                   if ue.len > 0 {
                     in keep { wave_err = #clone(ue) }
                   }
@@ -891,7 +947,7 @@ pub fn apply_stack_opts(
                     rkeys = with_read_replace_keys(rkeys, r_rkeys, ignore)
                   }
                   if rkeys.len > 0 {
-                    re := check_unplanned_replace(&plan, stack_in.name, spec, addr, rkeys, old_full, opts)
+                    re := check_unplanned_replace_indexed(&plan, &plan_item_map, stack_in.name, spec, addr, rkeys, old_full, opts)
                     if re.len > 0 {
                       in keep { rep_err = #clone(re) }
                     } else {
@@ -899,7 +955,7 @@ pub fn apply_stack_opts(
                     }
                   } else {
                     unplanned_act := if drift_hit { "drift_repair" } else { "update" }
-                    ue := check_unplanned_action(&plan, stack_in.name, spec, addr, unplanned_act, old_full, opts)
+                    ue := check_unplanned_action_indexed(&plan, &plan_item_map, stack_in.name, spec, addr, unplanned_act, old_full, opts)
                     if ue.len > 0 {
                       in keep { rep_err = #clone(ue) }
                     }
@@ -1118,7 +1174,7 @@ pub fn apply_stack_opts(
 
   // 3. Evaluate & persist this stack's outputs (other stacks sharing the file keep theirs),
   // once their preconditions hold.
-  out_env := CondEnv{ inputs: inputs, live: live_outs[..], store: store }
+  out_env := CondEnv{ inputs: inputs, live: live_outs[..], store: store, secrets_cache: &sc }
   ofails := output_precondition_failures(stack, &out_env)
   if ofails.len > 0 {
     return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: join_lines(ofails) }

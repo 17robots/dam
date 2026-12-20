@@ -596,10 +596,61 @@ pub fn find_dot(text: str) usize {
   return text.len
 }
 
+const SecretCacheFound: u8 = 1
+const SecretCacheNotFound: u8 = 2
+const SecretCacheStoreErr: u8 = 3
+
+struct SecretCacheEntry {
+  kind: u8,
+  value: str,
+}
+
+// Per-evaluation / per-run cache of resolved `${secret.*}` lookups so repeated
+// references across resources or expressions do not re-decrypt SOPS files,
+// re-query SQLite, or re-fetch from Dial KV.
+pub nocopy struct SecretCache {
+  mem: region,
+  entries: map[str]SecretCacheEntry,
+  hits: usize,
+  misses: usize,
+}
+
+fn secret_cache_clear(c: *SecretCache) {
+  if c == nil { return }
+  empty_entries: map[str]SecretCacheEntry
+  c.entries = #take(&empty_entries)
+  #clear(&c.mem)
+  c.hits = 0
+  c.misses = 0
+}
+
+fn secret_cache_put(c: *SecretCache, name: str, kind: u8, value: str) {
+  if c == nil { return }
+  in c.mem {
+    ck := #clone(name)
+    cv: str = if value.len > 0 { #clone(value) } else { "" }
+    c.entries[ck] = .{ kind: kind, value: cv }
+  }
+}
+
+fn secret_cache_get(c: *SecretCache, name: str, out_val: *str) u8 in region keep {
+  if c == nil { return 0 }
+  in c.mem {
+    empty := SecretCacheEntry{}
+    hit := c.entries[name] catch empty
+    if hit.kind == 0 { return 0 }
+    if hit.kind == SecretCacheFound && hit.value.len > 0 {
+      in keep { out_val.* = #clone(hit.value) }
+    }
+    return hit.kind
+  }
+}
+
 struct EvalIndex {
   inputs_map: *const map[str]*const InputValue,
   outputs_map: *const map[str]*const ResourceOutputsEntry,
   outputs_idx: *const map[str]usize,
+  secrets_cache: *SecretCache,
 }
 
 fn lookup_input(inputs: []const InputValue, name: str) *const InputValue {
@@ -725,7 +776,9 @@ pub fn eval_value_mode(
   defer #clear(&in_map)
   out_map: map[str]*const ResourceOutputsEntry
   defer #clear(&out_map)
-  idx := EvalIndex{}
+  sc: SecretCache
+  defer secret_cache_clear(&sc)
+  idx := EvalIndex{ secrets_cache: &sc }
   if inputs.len >= 16 {
     #reserve(&in_map, inputs.len)
     for i in 0..inputs.len { in_map[inputs[i].name] = &inputs[i] }
@@ -1084,6 +1137,30 @@ fn eval_single_token_d(
     if mask_sensitive {
       return .{ value: make_string_val("<sensitive>"), has_sensitive: true, owned: true, ok: true }
     }
+    sc: *SecretCache = if idx != nil { idx.secrets_cache } else { nil }
+    if sc != nil {
+      cached_val: str = ""
+      hit_kind := secret_cache_get(sc, name, &cached_val)
+      if hit_kind == SecretCacheFound {
+        sc.hits += 1
+        return .{ value: make_string_val(cached_val), has_sensitive: true, owned: true, ok: true }
+      }
+      if hit_kind == SecretCacheStoreErr {
+        sc.hits += 1
+        return .{ ok: false, error: strings.format("failed to read secret '{}' from state store", name) }
+      }
+      if hit_kind == SecretCacheNotFound {
+        sc.hits += 1
+        if secrets == SecretsOrUnknown {
+          return .{ value: make_string_val(strings.format("{}secret.{}>", UnknownMarker, name)), has_unknown: true, has_sensitive: true, owned: true, ok: true }
+        }
+        return .{
+          ok: false,
+          error: strings.format("secret '{}' not found (set via `dam secret set/import`, `--secrets-file`, or `DIAL_ADDR`+`DIAL_TOKEN`)", name),
+        }
+      }
+      sc.misses += 1
+    }
     if store != nil && store.open {
       found_store := true
       store_err := false
@@ -1093,13 +1170,16 @@ fn eval_single_token_d(
         break ""
       }
       if store_err {
+        secret_cache_put(sc, name, SecretCacheStoreErr, "")
         return .{ ok: false, error: strings.format("failed to read secret '{}' from state store", name) }
       }
       if found_store {
+        secret_cache_put(sc, name, SecretCacheFound, plain)
         return .{ value: make_string_val(plain), has_sensitive: true, owned: true, ok: true }
       }
     }
     fallback := dial_resolve_secret_fallback(name) catch {
+      secret_cache_put(sc, name, SecretCacheNotFound, "")
       if secrets == SecretsOrUnknown {
         return .{ value: make_string_val(strings.format("{}secret.{}>", UnknownMarker, name)), has_unknown: true, has_sensitive: true, owned: true, ok: true }
       }
@@ -1108,6 +1188,7 @@ fn eval_single_token_d(
         error: strings.format("secret '{}' not found (set via `dam secret set/import`, `--secrets-file`, or `DIAL_ADDR`+`DIAL_TOKEN`)", name),
       }
     }
+    secret_cache_put(sc, name, SecretCacheFound, fallback)
     return .{ value: make_string_val(fallback), has_sensitive: true, owned: true, ok: true }
   }
 

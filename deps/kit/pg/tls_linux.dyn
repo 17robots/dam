@@ -3,9 +3,11 @@
 // Supports TLS 1.2 + TLS 1.3 and all ECDHE groups (X25519, prime256v1, secp384r1)
 // without eagerly linking libssl or libcrypto.
 
+use "core/bytes"
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
+use "std/fs"
 use "std/net"
 use "std/sync"
 use kittls "../tls"
@@ -44,6 +46,131 @@ fn get_shared_ctx(verify: bool) kittls.Context!io.IoErr {
     kittls.ssl_ctx_set_verify(ctx, kittls.SslVerifyNone, nil)
   }
   atomic.store_usize(slot, #cast(usize, ctx), atomic.Release)
+  return ctx
+}
+
+const CustomCaCacheCap: usize = 8
+const CustomCaPathCap: usize = 1024
+
+struct CustomCaEntry {
+  used: bool,
+  path: [CustomCaPathCap]u8,
+  path_len: usize,
+  meta: fs.Metadata,
+  ctx: kittls.Context,
+  last_used: u64,
+}
+
+// Process-wide LRU cache of OpenSSL contexts for custom CA bundles (PGSSLROOTCERT /
+// ~/.postgresql/root.crt), keyed by path and validated against fs.Metadata so edits or
+// rotations reload automatically while repeated dials reuse the parsed trust store.
+custom_ca_lock: sync.Mutex = .{}
+custom_ca_entries: [CustomCaCacheCap]CustomCaEntry
+custom_ca_tick: u64 = 0
+
+fn build_custom_ca_ctx(ca: str) kittls.Context!io.IoErr {
+  if !kittls.available() { fail .Unsupported }
+  method := kittls.tls_client_method()
+  if method == nil { fail .System(0) }
+  ctx := kittls.ssl_ctx_new(method)
+  if ctx == nil { fail .System(0) }
+  region scratch {
+    if kittls.ssl_ctx_load_verify_locations(ctx, kitpg_c_z(ca), nil) != 1 {
+      kittls.config_release(&ctx)
+      fail .PermissionDenied
+    }
+  }
+  kittls.ssl_ctx_set_verify(ctx, kittls.SslVerifyPeer, nil)
+  return ctx
+}
+
+// Returns a caller-owned reference (release with `kittls.config_release`) to a cached
+// `SSL_CTX` loaded from `ca`.
+fn get_custom_ca_ctx(ca: str) kittls.Context!io.IoErr {
+  if !kittls.available() { fail .Unsupported }
+  meta := fs.metadata(ca) catch { fail .PermissionDenied }
+  ca_bytes := #cast([]const u8, ca)
+
+  if ca.len <= CustomCaPathCap {
+    sync.lock(&custom_ca_lock)
+    cached: kittls.Context = nil
+    for *e in custom_ca_entries[..] {
+      if e.used && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) && fs.unchanged(e.meta, meta) {
+        if kittls.ssl_ctx_up_ref(e.ctx) == 1 {
+          custom_ca_tick += 1
+          e.last_used = custom_ca_tick
+          cached = e.ctx
+        }
+        break
+      }
+    }
+    sync.unlock(&custom_ca_lock)
+    if cached != nil { return cached }
+  }
+
+  ctx := try build_custom_ca_ctx(ca)
+  meta_after := fs.metadata(ca) catch fs.Metadata{}
+  if ca.len <= CustomCaPathCap && fs.unchanged(meta, meta_after) {
+    sync.lock(&custom_ca_lock)
+    // Check if another thread installed a fresh matching entry while we were loading.
+    for *e in custom_ca_entries[..] {
+      if e.used && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) && fs.unchanged(e.meta, meta) {
+        if kittls.ssl_ctx_up_ref(e.ctx) == 1 {
+          custom_ca_tick += 1
+          e.last_used = custom_ca_tick
+          winner := e.ctx
+          sync.unlock(&custom_ca_lock)
+          kittls.config_release(&ctx)
+          return winner
+        }
+        break
+      }
+    }
+
+    slot_idx: usize = 0
+    found := false
+    for *e, idx in custom_ca_entries[..] {
+      if e.used && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) {
+        slot_idx = idx
+        found = true
+        break
+      }
+    }
+    if !found {
+      for *e, idx in custom_ca_entries[..] {
+        if !e.used {
+          slot_idx = idx
+          found = true
+          break
+        }
+      }
+    }
+    if !found {
+      oldest := custom_ca_entries[0].last_used
+      slot_idx = 0
+      for *e, idx in custom_ca_entries[..] {
+        if e.last_used < oldest {
+          oldest = e.last_used
+          slot_idx = idx
+        }
+      }
+    }
+
+    old_ctx: kittls.Context = nil
+    if kittls.ssl_ctx_up_ref(ctx) == 1 {
+      slot := &custom_ca_entries[slot_idx]
+      if slot.used { old_ctx = slot.ctx }
+      _ = slice.copy(slot.path[..ca.len], ca_bytes)
+      slot.path_len = ca.len
+      slot.meta = meta
+      slot.ctx = ctx
+      custom_ca_tick += 1
+      slot.last_used = custom_ca_tick
+      slot.used = true
+    }
+    sync.unlock(&custom_ca_lock)
+    if old_ctx != nil { kittls.ssl_ctx_free(old_ctx) }
+  }
   return ctx
 }
 
@@ -88,18 +215,8 @@ pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: 
     ctx: kittls.Context = nil
     owns_ctx := false
     if verify != .None && ca.len > 0 && ca != "system" {
-      // Custom CA file: create a fresh SSL_CTX without loading system roots.
-      if !kittls.available() { fail .Unsupported }
-      method := kittls.tls_client_method()
-      if method == nil { fail .System(0) }
-      ctx = kittls.ssl_ctx_new(method)
-      if ctx == nil { fail .System(0) }
+      ctx = try get_custom_ca_ctx(ca)
       owns_ctx = true
-      if kittls.ssl_ctx_load_verify_locations(ctx, kitpg_c_z(ca), nil) != 1 {
-        kittls.config_release(&ctx)
-        fail .PermissionDenied
-      }
-      kittls.ssl_ctx_set_verify(ctx, kittls.SslVerifyPeer, nil)
     } else {
       ctx = try get_shared_ctx(verify != .None)
     }

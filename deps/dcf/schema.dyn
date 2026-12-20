@@ -23,6 +23,7 @@ const RuleIndexThreshold: usize = 16
 struct RuleIndex {
   slots: []*Rule,
   used: usize,
+  seed: u64,
 }
 
 struct RuleMeta {
@@ -178,9 +179,9 @@ fn rule_set_source_meta(r: *Rule, meta: *RuleMeta, path: str) in region {
   }
 }
 
-fn rule_index_insert_raw(slots: []*Rule, r: *Rule) {
+fn rule_index_insert_raw(slots: []*Rule, seed: u64, r: *Rule) {
   mask := slots.len - 1
-  pos := #cast(usize, hash.fnv1a64(r.name)) & mask
+  pos := #cast(usize, hash.wyhash(seed, r.name)) & mask
   for {
     cur := slots[pos]
     if cur == nil {
@@ -197,7 +198,7 @@ fn rule_index_insert_raw(slots: []*Rule, r: *Rule) {
 
 fn rule_index_lookup(idx: *const RuleIndex, key: str) *Rule {
   mask := idx.slots.len - 1
-  pos := #cast(usize, hash.fnv1a64(key)) & mask
+  pos := #cast(usize, hash.wyhash(idx.seed, key)) & mask
   for {
     cur := idx.slots[pos]
     if cur == nil { return nil }
@@ -211,7 +212,7 @@ fn rule_index_grow(idx: *RuleIndex, new_cap: usize) in region {
   for i in 0..idx.slots.len {
     entry := idx.slots[i]
     if entry != nil {
-      rule_index_insert_raw(new_slots, entry)
+      rule_index_insert_raw(new_slots, idx.seed, entry)
     }
   }
   idx.slots = new_slots
@@ -243,16 +244,17 @@ fn rule_list_append(list: *RuleFieldList, r: *Rule) in region {
     if (list.index.used + 1) * 2 > list.index.slots.len {
       rule_index_grow(list.index, list.index.slots.len * 2)
     }
-    rule_index_insert_raw(list.index.slots, r)
+    rule_index_insert_raw(list.index.slots, list.index.seed, r)
     list.index.used += 1
   } else if list.count >= RuleIndexThreshold {
     cap: usize = 32
     for cap < list.count * 2 { cap *= 2 }
     idx := #alloc(RuleIndex)
     idx.slots = #alloc([]*Rule, cap)
+    idx.seed = index_seed(#cast(usize, idx))
     cur := list.first
     for cur != nil {
-      rule_index_insert_raw(idx.slots, cur)
+      rule_index_insert_raw(idx.slots, idx.seed, cur)
       idx.used += 1
       cur = cur.next
     }
@@ -271,7 +273,7 @@ fn rule_list_replace(list: *RuleFieldList, existing: *Rule, replacement: *Rule) 
   }
   if list.last == existing { list.last = replacement }
   if list.index != nil {
-    rule_index_insert_raw(list.index.slots, replacement)
+    rule_index_insert_raw(list.index.slots, list.index.seed, replacement)
   }
 }
 
@@ -303,9 +305,12 @@ pub struct SchemaLoadResult {
 }
 
 // Callback used by schema_with_loader to resolve and read `use <path>` imports.
+// When `resolve` is set, DCF resolves the canonical path and checks the import
+// cache / cycle stack BEFORE calling `load`, avoiding redundant disk reads.
 pub struct SchemaLoader {
   load: fn(rawptr, str, str) SchemaLoadResult in region,
   user: rawptr,
+  resolve: fn(rawptr, str, str) str in region,
 }
 
 const MaxImports: usize = 256
@@ -972,6 +977,27 @@ fn load_imported_schema(state: *Parser, checker: *Checker, use_line: usize, use_
     try complain(checker, use_line, use_column, "too many schema imports")
   }
   imp.total_imports += 1
+  if imp.loader.resolve != nil {
+    pre := imp.loader.resolve(imp.loader.user, current_path, import_path)
+    if pre.len > 0 {
+      for i in 0..imp.depth {
+        if imp.stack[i] == pre {
+          try complain(checker, use_line, use_column, strings.format("circular schema import \"{}\"", import_path))
+        }
+      }
+      cached_pre := imp.schema_cache
+      for cached_pre != nil {
+        if cached_pre.resolved_path == pre {
+          if state.depth + rule_resolved_depth(&cached_pre.schema.root) > MaxDepth {
+            try complain(checker, use_line, use_column, "nesting is too deep")
+          }
+          resolved_out.* = cached_pre.resolved_path
+          return cached_pre.schema
+        }
+        cached_pre = cached_pre.next
+      }
+    }
+  }
   res := imp.loader.load(imp.loader.user, current_path, import_path)
   if !res.ok {
     msg := if res.error_message.len > 0 {
@@ -1096,9 +1122,10 @@ fn parse_use_splice(state: *Parser, checker: *Checker, closing: u8, flist: *Rule
     rcopy := clone_rule_node(imported.root.rest)
     rule_set_flag(rcopy, RuleFlagFromUse, true)
     rule_set_flag(rcopy, RuleFlagOverridable, is_extend)
-    if rest_out.* == nil || rule_overridable(rest_out.*) {
-      rest_out.* = rcopy
+    if rest_out.* != nil && !rule_overridable(rest_out.*) {
+      try failure_at(state, use_line, use_column, "imported open table rule \"...\" conflicts with an existing rule")
     }
+    rest_out.* = rcopy
   }
 }
 
@@ -2162,7 +2189,32 @@ fn validate(checker: *Checker, rule: *Rule) !Err in region {
 
 // ------------------------------------------------------------ checking data
 
-// Sign and magnitude order for integers; magnitude for durations/sizes; binary64 otherwise.
+fn cmp_u64_pos_f64(mag: u64, y: f64) i32 {
+  // 2^64 is exact in IEEE-754 binary64.
+  if y >= 18446744073709551616.0 { return -1 }
+  if y < 1.0 { return if mag == 0 { -1 } else { 1 } }
+  iy := #cast(u64, y)
+  if mag < iy { return -1 }
+  if mag > iy { return 1 }
+  frac := y - #cast(f64, iy)
+  if frac > 0.0 { return -1 }
+  return 0
+}
+
+fn cmp_int_f64(negative: bool, mag: u64, y: f64) i32 {
+  if y < 0.0 {
+    if !negative { return 1 }
+    return -cmp_u64_pos_f64(mag, -y)
+  }
+  if y == 0.0 {
+    if mag == 0 { return 0 }
+    return if negative { -1 } else { 1 }
+  }
+  if negative { return -1 }
+  return cmp_u64_pos_f64(mag, y)
+}
+
+// Sign and magnitude order for integers; magnitude for durations/sizes; exact int-vs-f64; binary64 otherwise.
 fn compare(left: *const Value, right: *const Value) i32 {
   if left.kind == Kind.Integer && right.kind == Kind.Integer {
     if left.negative != right.negative {
@@ -2177,6 +2229,12 @@ fn compare(left: *const Value, right: *const Value) i32 {
     if left.magnitude < right.magnitude { return -1 }
     if left.magnitude > right.magnitude { return 1 }
     return 0
+  }
+  if left.kind == Kind.Integer && right.kind == Kind.Float {
+    return cmp_int_f64(left.negative, left.magnitude, right.float)
+  }
+  if left.kind == Kind.Float && right.kind == Kind.Integer {
+    return -cmp_int_f64(right.negative, right.magnitude, left.float)
   }
   a := float64(left)
   b := float64(right)
@@ -2442,11 +2500,7 @@ fn check_value(checker: *Checker, value: *const Value, rule: *const Rule) !Err i
       }
       matched := find_union_variant_for_kind(rule, value.kind)
       if matched == nil {
-        if has_tag {
-          try mismatch(checker, value, rule)
-        } else {
-          try mismatch_union(checker, value, rule)
-        }
+        try mismatch_union(checker, value, rule)
         return
       }
       try check_value(checker, value, matched)

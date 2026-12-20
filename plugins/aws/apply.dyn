@@ -5,6 +5,14 @@ use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
+use curlcfg "../curlcfg"
+
+fn tag_key_present(keys: []const str, k: str) bool {
+  for x in keys {
+    if x == k { return true }
+  }
+  return false
+}
 
 fn ec2_apply_tags(
   creds: *const AwsCreds,
@@ -12,27 +20,77 @@ fn ec2_apply_tags(
   res_id: str,
   name: str,
   props: *const json.Value,
+  applied: *const json.Value,
+  is_update: bool,
 ) AwsHttpResp in region {
+  desired_keys: [..]str
   fb: strings.Builder
   strings.push_format(&fb, "Action=CreateTags&ResourceId.1={}&Version=2016-11-15", url_encode(res_id))
   idx: usize = 1
   if name.len > 0 {
     strings.push_format(&fb, "&Tag.{}.Key=Name&Tag.{}.Value={}", idx, idx, url_encode(name))
+    #push(&desired_keys, "Name")
     idx += 1
   }
   tags := json.object_get(props, "tags")
   if tags != nil && json.is_object(tags) {
     it := tags.first
     for it != nil {
-      if it.key.len > 0 && json.is_string(it) {
-        strings.push_format(&fb, "&Tag.{}.Key={}&Tag.{}.Value={}", idx, url_encode(it.key), idx, url_encode(it.text))
-        idx += 1
+      if it.key.len > 0 && !(name.len > 0 && it.key == "Name") {
+        val := aws_scalar(it)
+        if it.kind == .String || it.kind == .Number || it.kind == .Bool {
+          strings.push_format(&fb, "&Tag.{}.Key={}&Tag.{}.Value={}", idx, url_encode(it.key), idx, url_encode(val))
+          #push(&desired_keys, it.key)
+          idx += 1
+        }
       }
       it = it.next
     }
   }
-  if idx == 1 { return .{ ok: true, status: 200, body: "" } }
-  return aws_signed_request(creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.text(&fb))
+  if idx > 1 {
+    cr := aws_signed_request(creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.text(&fb))
+    if !cr.ok { return cr }
+  }
+  if is_update {
+    removed: [..]str
+    if applied != nil && json.is_object(applied) {
+      prev_name := json.get<str>(applied, "name") catch ""
+      if prev_name.len > 0 && !tag_key_present(desired_keys[..], "Name") {
+        #push(&removed, "Name")
+      }
+      prev_tags := json.object_get(applied, "tags")
+      if prev_tags != nil && json.is_object(prev_tags) {
+        pit := prev_tags.first
+        for pit != nil {
+          if pit.key.len > 0 && !tag_key_present(desired_keys[..], pit.key) && !tag_key_present(removed[..], pit.key) {
+            #push(&removed, pit.key)
+          }
+          pit = pit.next
+        }
+      }
+    } else if aws_has(props, "tags") {
+      dform := strings.format("Action=DescribeTags&Filter.1.Name=resource-id&Filter.1.Value.1={}&Version=2016-11-15", url_encode(res_id))
+      dr := aws_signed_request(creds, "ec2", "POST", url, "application/x-www-form-urlencoded", dform)
+      if dr.ok {
+        for item in xml_items(xml_section(dr.body, "tagSet")) {
+          k := xml_text(item, "key")
+          if k.len > 0 && !strings.starts_with(k, "aws:") && !tag_key_present(desired_keys[..], k) && !tag_key_present(removed[..], k) {
+            #push(&removed, k)
+          }
+        }
+      }
+    }
+    if removed.len > 0 {
+      dfb: strings.Builder
+      strings.push_format(&dfb, "Action=DeleteTags&ResourceId.1={}&Version=2016-11-15", url_encode(res_id))
+      for i in 0..removed.len {
+        strings.push_format(&dfb, "&Tag.{}.Key={}", i + 1, url_encode(removed[i]))
+      }
+      delr := aws_signed_request(creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.text(&dfb))
+      if !delr.ok { return delr }
+    }
+  }
+  return .{ ok: true, status: 200, body: "" }
 }
 
 fn handle_create(res: *http.Response, req: *const http.Request, app: *AwsApp) !io.IoErr {
@@ -55,8 +113,14 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
   kind := json.get<str>(parsed, "kind") catch ""
   prev_id := json.get<str>(parsed, "provider_id") catch ""
   props := json.object_get(parsed, "props")
-  creds := resolve_creds(props)
-  ep := json.get<str>(props, "endpoint") catch ""
+  applied := json.object_get(parsed, "applied_props")
+  ep: str = ""
+  creds := AwsCreds{}
+  cerr := resolve_creds_and_ep(props, &ep, &creds)
+  if cerr.len > 0 {
+    try send_json(res, 400, json_err(cerr))
+    return
+  }
 
   if kind == "aws.s3_bucket" {
     bucket := json.get<str>(props, "bucket") catch ""
@@ -64,11 +128,24 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
       try send_json(res, 400, json_err("aws.s3_bucket requires props.bucket"))
       return
     }
-    url := strings.format("https://{}.s3.{}.amazonaws.com/", bucket, creds.region)
-    if ep.len > 0 { url = strings.format("{}/{}", ep, bucket) }
-    r := aws_signed_request(&creds, "s3", "PUT", url, "", "")
+    uerr: str = ""
+    url := s3_bucket_url(&creds, ep, bucket, &uerr)
+    if uerr.len > 0 {
+      try send_json(res, 400, json_err(uerr))
+      return
+    }
+    body: str = ""
+    ct: str = ""
+    if creds.region != "us-east-1" {
+      ct = "application/xml"
+      body = strings.format(
+        "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>{}</LocationConstraint></CreateBucketConfiguration>",
+        xml_escape(creds.region),
+      )
+    }
+    r := aws_signed_request(&creds, "s3", "PUT", url, ct, body)
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("S3 PUT bucket failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("S3 PUT bucket failed: {}", aws_failure_detail(&r))))
       return
     }
     try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"region\":{},\"arn\":{}}}}}", json.write_string(bucket), json.write_string(bucket), json.write_string(creds.region), json.write_string(strings.format("arn:aws:s3:::{}", bucket))))
@@ -87,9 +164,9 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
       return
     }
     if is_update && prev_id.len > 0 {
-      tr := ec2_apply_tags(&creds, url, prev_id, name, props)
+      tr := ec2_apply_tags(&creds, url, prev_id, name, props, applied, true)
       if !tr.ok {
-        try send_json(res, 500, json_err(strings.format("EC2 CreateTags failed (HTTP {}): {}", tr.status, trim_ascii(tr.body))))
+        try send_json(res, 500, json_err(strings.format("EC2 CreateTags/DeleteTags failed: {}", aws_failure_detail(&tr))))
         return
       }
       // Security groups and metadata options change in place; each is only
@@ -178,11 +255,14 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     }
     r := ec2_call(&creds, url, launch.form)
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("EC2 RunInstances failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("EC2 RunInstances failed: {}", aws_failure_detail(&r))))
       return
     }
     iid := extract_xml_tag(r.body, "<instanceId>", "</instanceId>")
-    if iid.len == 0 { iid = strings.format("i-{}", name) }
+    if iid.len == 0 {
+      try send_json(res, 502, json_err("EC2 RunInstances response missing <instanceId>"))
+      return
+    }
     addrs := ec2_addrs(r.body)
     try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},{},\"instance_type\":{}}}}}", json.write_string(iid), json.write_string(iid), json.write_string(name), ec2_addr_outputs(&addrs), json.write_string(itype)))
     return
@@ -194,6 +274,12 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     cls := json.get<str>(props, "instance_class") catch "db.t4g.micro"
     user := json.get<str>(props, "master_username") catch "desk"
     pass := json.get<str>(props, "master_password") catch ""
+    storage := trim_ascii(aws_prop(props, "allocated_storage"))
+    if storage.len == 0 { storage = "20" }
+    if !aws_digits(storage) || aws_number(storage) < 1 {
+      try send_json(res, 400, json_err(strings.format("aws.rds_instance: allocated_storage '{}' must be a positive integer", storage)))
+      return
+    }
     if ident.len == 0 || pass.len == 0 {
       try send_json(res, 400, json_err("aws.rds_instance requires props.identifier and props.master_password"))
       return
@@ -201,20 +287,20 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     url: str = strings.format("https://rds.{}.amazonaws.com/", creds.region)
     if ep.len > 0 { url = ep }
     form := strings.format(
-      "Action=CreateDBInstance&DBInstanceIdentifier={}&DBInstanceClass={}&Engine={}&AllocatedStorage=20&MasterUsername={}&MasterUserPassword={}&Version=2014-10-31",
+      "Action=CreateDBInstance&DBInstanceIdentifier={}&DBInstanceClass={}&Engine={}&AllocatedStorage={}&MasterUsername={}&MasterUserPassword={}&Version=2014-10-31",
       url_encode(ident),
       url_encode(cls),
       url_encode(engine),
+      storage,
       url_encode(user),
       url_encode(pass),
     )
     r := aws_signed_request(&creds, "rds", "POST", url, "application/x-www-form-urlencoded", form)
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("RDS CreateDBInstance failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("RDS CreateDBInstance failed: {}", aws_failure_detail(&r))))
       return
     }
     addr := extract_xml_tag(r.body, "<Address>", "</Address>")
-    if addr.len == 0 { addr = strings.format("{}.{}.rds.amazonaws.com", ident, creds.region) }
     try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"endpoint\":{},\"engine\":{}}}}}", json.write_string(ident), json.write_string(ident), json.write_string(addr), json.write_string(engine)))
     return
   }
@@ -224,25 +310,33 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     rname := json.get<str>(props, "name") catch ""
     rtype := json.get<str>(props, "type") catch "A"
     val := json.get<str>(props, "value") catch ""
+    ttl := trim_ascii(aws_prop(props, "ttl"))
+    if ttl.len == 0 { ttl = "300" }
+    if !aws_digits(ttl) || aws_number(ttl) < 1 {
+      try send_json(res, 400, json_err(strings.format("aws.route53_record: ttl '{}' must be a positive integer", ttl)))
+      return
+    }
     if zone.len == 0 || rname.len == 0 || val.len == 0 {
       try send_json(res, 400, json_err("aws.route53_record requires zone_id, name, value"))
       return
     }
-    url := strings.format("https://route53.amazonaws.com/2013-04-01/hostedzone/{}/rrset/", zone)
-    if ep.len > 0 { url = strings.format("{}/2013-04-01/hostedzone/{}/rrset/", ep, zone) }
+    ezone := curlcfg.url_encode_component(zone)
+    url := strings.format("https://route53.amazonaws.com/2013-04-01/hostedzone/{}/rrset/", ezone)
+    if ep.len > 0 { url = strings.format("{}/2013-04-01/hostedzone/{}/rrset/", ep, ezone) }
     xml := strings.format(
-      "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>UPSERT</Action><ResourceRecordSet><Name>{}</Name><Type>{}</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>{}</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>",
-      rname,
-      rtype,
-      val,
+      "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>UPSERT</Action><ResourceRecordSet><Name>{}</Name><Type>{}</Type><TTL>{}</TTL><ResourceRecords><ResourceRecord><Value>{}</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>",
+      xml_escape(rname),
+      xml_escape(rtype),
+      ttl,
+      xml_escape(val),
     )
     r := aws_signed_request(&creds, "route53", "POST", url, "application/xml", xml)
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("Route53 UPSERT failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("Route53 UPSERT failed: {}", aws_failure_detail(&r))))
       return
     }
     pid := strings.format("{}:{}:{}", zone, rname, rtype)
-    try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"value\":{}}}}}", json.write_string(pid), json.write_string(pid), json.write_string(rname), json.write_string(val)))
+    try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"value\":{},\"ttl\":{}}}}}", json.write_string(pid), json.write_string(pid), json.write_string(rname), json.write_string(val), json.write_string(ttl)))
     return
   }
 
@@ -262,15 +356,18 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     if v6 { form = strings.format("{}&AmazonProvidedIpv6CidrBlock=true", form) }
     r := ec2_call(&creds, url, form)
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("EC2 CreateVpc failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("EC2 CreateVpc failed: {}", aws_failure_detail(&r))))
       return
     }
     vid := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
-    if vid.len == 0 { vid = "vpc-dam" }
+    if vid.len == 0 {
+      try send_json(res, 502, json_err("EC2 CreateVpc response missing <vpcId>"))
+      return
+    }
     // Name, tags and DNS settings; a failure removes the new VPC again, so a
     // retry does not leave a half-configured one behind.
     e: str = ""
-    tr := ec2_apply_tags(&creds, url, vid, name, props)
+    tr := ec2_apply_tags(&creds, url, vid, name, props, nil, false)
     if !tr.ok { e = strings.format("EC2 CreateTags failed: {}", aws_failure_detail(&tr)) }
     if e.len == 0 && aws_has(props, "enable_dns_support") {
       e = ec2_must(&creds, url, "EC2 ModifyVpcAttribute (EnableDnsSupport)", strings.format("Action=ModifyVpcAttribute&VpcId={}&EnableDnsSupport.Value={}&Version=2016-11-15", url_encode(vid), dns_sup))
@@ -316,13 +413,16 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     if v6cidr.len > 0 { strings.push_format(&fb, "&Ipv6CidrBlock={}", url_encode(v6cidr)) }
     r := ec2_call(&creds, url, strings.text(&fb))
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("EC2 CreateSubnet failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("EC2 CreateSubnet failed: {}", aws_failure_detail(&r))))
       return
     }
     sid := extract_xml_tag(r.body, "<subnetId>", "</subnetId>")
-    if sid.len == 0 { sid = "subnet-dam" }
+    if sid.len == 0 {
+      try send_json(res, 502, json_err("EC2 CreateSubnet response missing <subnetId>"))
+      return
+    }
     e: str = ""
-    tr := ec2_apply_tags(&creds, url, sid, name, props)
+    tr := ec2_apply_tags(&creds, url, sid, name, props, nil, false)
     if !tr.ok { e = strings.format("EC2 CreateTags failed: {}", aws_failure_detail(&tr)) }
     if e.len == 0 && map_public {
       e = ec2_must(&creds, url, "EC2 ModifySubnetAttribute (MapPublicIpOnLaunch)", strings.format("Action=ModifySubnetAttribute&SubnetId={}&MapPublicIpOnLaunch.Value=true&Version=2016-11-15", url_encode(sid)))
@@ -358,8 +458,8 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
       egress := sg_rules_prop(props, "egress", prev_id)
       e := sg_sync(&creds, url, prev_id, &ingress, &egress)
       if e.len == 0 {
-        tr := ec2_apply_tags(&creds, url, prev_id, gname, props)
-        if !tr.ok { e = strings.format("EC2 CreateTags failed: {}", aws_failure_detail(&tr)) }
+        tr := ec2_apply_tags(&creds, url, prev_id, gname, props, applied, true)
+        if !tr.ok { e = strings.format("EC2 CreateTags/DeleteTags failed: {}", aws_failure_detail(&tr)) }
       }
       if e.len > 0 {
         try send_json(res, 500, json_err(strings.format("updating security group {}: {}", prev_id, e)))
@@ -373,17 +473,20 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     if vpc_id.len > 0 { strings.push_format(&fb, "&VpcId={}", url_encode(vpc_id)) }
     r := ec2_call(&creds, url, strings.text(&fb))
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("EC2 CreateSecurityGroup failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("EC2 CreateSecurityGroup failed: {}", aws_failure_detail(&r))))
       return
     }
     gid := extract_xml_tag(r.body, "<groupId>", "</groupId>")
-    if gid.len == 0 { gid = "sg-dam" }
+    if gid.len == 0 {
+      try send_json(res, 502, json_err("EC2 CreateSecurityGroup response missing <groupId>"))
+      return
+    }
     // A declared egress list replaces the allow-all rule AWS adds to a new group.
     ingress := sg_rules_prop(props, "ingress", gid)
     egress := sg_rules_prop(props, "egress", gid)
     e := sg_sync(&creds, url, gid, &ingress, &egress)
     if e.len == 0 {
-      tr := ec2_apply_tags(&creds, url, gid, gname, props)
+      tr := ec2_apply_tags(&creds, url, gid, gname, props, nil, false)
       if !tr.ok { e = strings.format("EC2 CreateTags failed: {}", aws_failure_detail(&tr)) }
     }
     if e.len > 0 {
@@ -430,8 +533,8 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     egress := sg_default_decl(props, "egress", gid)
     e := sg_sync(&creds, url, gid, &ingress, &egress)
     if e.len == 0 {
-      tr := ec2_apply_tags(&creds, url, gid, json.get<str>(props, "name") catch "", props)
-      if !tr.ok { e = strings.format("EC2 CreateTags failed: {}", aws_failure_detail(&tr)) }
+      tr := ec2_apply_tags(&creds, url, gid, json.get<str>(props, "name") catch "", props, applied, is_update)
+      if !tr.ok { e = strings.format("EC2 CreateTags/DeleteTags failed: {}", aws_failure_detail(&tr)) }
     }
     if e.len > 0 {
       try send_json(res, 500, json_err(strings.format("default security group {}: {}", gid, e)))
@@ -444,6 +547,8 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
   if kind == "aws.iam_role" {
     rname := json.get<str>(props, "name") catch ""
     policy := json.get<str>(props, "assume_role_policy") catch "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+    rpath := json.get<str>(props, "path") catch ""
+    rdesc := json.get<str>(props, "description") catch ""
     if rname.len == 0 {
       try send_json(res, 400, json_err("aws.iam_role requires props.name"))
       return
@@ -454,43 +559,72 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
       uform := strings.format("Action=UpdateAssumeRolePolicy&RoleName={}&PolicyDocument={}&Version=2010-05-08", url_encode(rname), url_encode(policy))
       ur := aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", uform)
       if !ur.ok {
-        try send_json(res, 500, json_err(strings.format("IAM UpdateAssumeRolePolicy failed (HTTP {}): {}", ur.status, trim_ascii(ur.body))))
+        try send_json(res, 500, json_err(strings.format("IAM UpdateAssumeRolePolicy failed: {}", aws_failure_detail(&ur))))
         return
       }
-      arn := strings.format("arn:aws:iam::000000000000:role/{}", rname)
+      if aws_has(props, "description") {
+        dform := strings.format("Action=UpdateRoleDescription&RoleName={}&Description={}&Version=2010-05-08", url_encode(rname), url_encode(rdesc))
+        dr := aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", dform)
+        if !dr.ok {
+          try send_json(res, 500, json_err(strings.format("IAM UpdateRoleDescription failed: {}", aws_failure_detail(&dr))))
+          return
+        }
+      }
+      gr := aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", strings.format("Action=GetRole&RoleName={}&Version=2010-05-08", url_encode(rname)))
+      arn := if gr.ok { extract_xml_tag(gr.body, "<Arn>", "</Arn>") } else { "" }
       try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"arn\":{}}}}}", json.write_string(rname), json.write_string(rname), json.write_string(rname), json.write_string(arn)))
       return
     }
-    form := strings.format("Action=CreateRole&RoleName={}&AssumeRolePolicyDocument={}&Version=2010-05-08", url_encode(rname), url_encode(policy))
-    r := aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
+    fb: strings.Builder
+    strings.push_format(&fb, "Action=CreateRole&RoleName={}&AssumeRolePolicyDocument={}&Version=2010-05-08", url_encode(rname), url_encode(policy))
+    if rpath.len > 0 { strings.push_format(&fb, "&Path={}", url_encode(rpath)) }
+    if rdesc.len > 0 { strings.push_format(&fb, "&Description={}", url_encode(rdesc)) }
+    r := aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", strings.text(&fb))
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("IAM CreateRole failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("IAM CreateRole failed: {}", aws_failure_detail(&r))))
       return
     }
     arn := extract_xml_tag(r.body, "<Arn>", "</Arn>")
-    if arn.len == 0 { arn = strings.format("arn:aws:iam::000000000000:role/{}", rname) }
     try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"arn\":{}}}}}", json.write_string(rname), json.write_string(rname), json.write_string(rname), json.write_string(arn)))
     return
   }
 
   if kind == "aws.internet_gateway" {
     vpc_id := json.get<str>(props, "vpc_id") catch ""
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    name := json.get<str>(props, "name") catch ""
+    url := ec2_endpoint(&creds, ep)
     r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", "Action=CreateInternetGateway&Version=2016-11-15")
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("EC2 CreateInternetGateway failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("EC2 CreateInternetGateway failed: {}", aws_failure_detail(&r))))
       return
     }
     igw := extract_xml_tag(r.body, "<internetGatewayId>", "</internetGatewayId>")
-    if igw.len == 0 { igw = "igw-dam" }
+    if igw.len == 0 {
+      try send_json(res, 502, json_err("EC2 CreateInternetGateway response missing <internetGatewayId>"))
+      return
+    }
+    attached := false
+    e: str = ""
     if vpc_id.len > 0 {
       aform := strings.format("Action=AttachInternetGateway&InternetGatewayId={}&VpcId={}&Version=2016-11-15", url_encode(igw), url_encode(vpc_id))
       ar := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", aform)
       if !ar.ok {
-        try send_json(res, 500, json_err(strings.format("EC2 AttachInternetGateway failed (HTTP {}): {}", ar.status, trim_ascii(ar.body))))
-        return
+        e = strings.format("EC2 AttachInternetGateway failed: {}", aws_failure_detail(&ar))
+      } else {
+        attached = true
       }
+    }
+    if e.len == 0 {
+      tr := ec2_apply_tags(&creds, url, igw, name, props, nil, false)
+      if !tr.ok { e = strings.format("EC2 CreateTags failed: {}", aws_failure_detail(&tr)) }
+    }
+    if e.len > 0 {
+      if attached {
+        _ = ec2_call(&creds, url, strings.format("Action=DetachInternetGateway&InternetGatewayId={}&VpcId={}&Version=2016-11-15", url_encode(igw), url_encode(vpc_id)))
+      }
+      _ = ec2_call(&creds, url, strings.format("Action=DeleteInternetGateway&InternetGatewayId={}&Version=2016-11-15", url_encode(igw)))
+      try send_json(res, 500, json_err(strings.format("configuring internet gateway {} failed (removed it again): {}", igw, e)))
+      return
     }
     try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"igw_id\":{},\"vpc_id\":{}}}}}", json.write_string(igw), json.write_string(igw), json.write_string(igw), json.write_string(vpc_id)))
     return
@@ -505,34 +639,61 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     dest_cidr := json.get<str>(props, "destination_cidr") catch "0.0.0.0/0"
     gw_id := json.get<str>(props, "gateway_id") catch ""
     subnet_id := json.get<str>(props, "subnet_id") catch ""
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    name := json.get<str>(props, "name") catch ""
+    url := ec2_endpoint(&creds, ep)
     rtb: str = prev_id
+    created := false
     if !is_update || rtb.len == 0 {
       form := strings.format("Action=CreateRouteTable&VpcId={}&Version=2016-11-15", url_encode(vpc_id))
       r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
       if !r.ok {
-        try send_json(res, 500, json_err(strings.format("EC2 CreateRouteTable failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+        try send_json(res, 500, json_err(strings.format("EC2 CreateRouteTable failed: {}", aws_failure_detail(&r))))
         return
       }
       rtb = extract_xml_tag(r.body, "<routeTableId>", "</routeTableId>")
-      if rtb.len == 0 { rtb = "rtb-dam" }
+      if rtb.len == 0 {
+        try send_json(res, 502, json_err("EC2 CreateRouteTable response missing <routeTableId>"))
+        return
+      }
+      created = true
     }
+    e: str = ""
     if gw_id.len > 0 {
       gw_param := if strings.starts_with(gw_id, "nat-") { "NatGatewayId" } else { "GatewayId" }
-      act := if is_update && prev_id.len > 0 { "ReplaceRoute" } else { "CreateRoute" }
+      act := if !created { "ReplaceRoute" } else { "CreateRoute" }
       rform := strings.format("Action={}&RouteTableId={}&DestinationCidrBlock={}&{}={}&Version=2016-11-15", act, url_encode(rtb), url_encode(dest_cidr), gw_param, url_encode(gw_id))
       rr := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", rform)
       if !rr.ok && act == "ReplaceRoute" {
         cform := strings.format("Action=CreateRoute&RouteTableId={}&DestinationCidrBlock={}&{}={}&Version=2016-11-15", url_encode(rtb), url_encode(dest_cidr), gw_param, url_encode(gw_id))
-        _ = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", cform)
+        rr = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", cform)
       }
+      if !rr.ok { e = strings.format("EC2 {} failed: {}", act, aws_failure_detail(&rr)) }
     }
     assoc_id: str = ""
-    if subnet_id.len > 0 {
+    if e.len == 0 && subnet_id.len > 0 && created {
       sform := strings.format("Action=AssociateRouteTable&RouteTableId={}&SubnetId={}&Version=2016-11-15", url_encode(rtb), url_encode(subnet_id))
       sr := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", sform)
-      if sr.ok { assoc_id = extract_xml_tag(sr.body, "<associationId>", "</associationId>") }
+      if !sr.ok {
+        e = strings.format("EC2 AssociateRouteTable failed: {}", aws_failure_detail(&sr))
+      } else {
+        assoc_id = extract_xml_tag(sr.body, "<associationId>", "</associationId>")
+      }
+    }
+    if e.len == 0 {
+      tr := ec2_apply_tags(&creds, url, rtb, name, props, applied, !created)
+      if !tr.ok { e = strings.format("EC2 CreateTags/DeleteTags failed: {}", aws_failure_detail(&tr)) }
+    }
+    if e.len > 0 {
+      if created {
+        if assoc_id.len > 0 {
+          _ = ec2_call(&creds, url, strings.format("Action=DisassociateRouteTable&AssociationId={}&Version=2016-11-15", url_encode(assoc_id)))
+        }
+        _ = ec2_call(&creds, url, strings.format("Action=DeleteRouteTable&RouteTableId={}&Version=2016-11-15", url_encode(rtb)))
+        try send_json(res, 500, json_err(strings.format("configuring route table {} failed (removed it again): {}", rtb, e)))
+      } else {
+        try send_json(res, 500, json_err(strings.format("updating route table {} failed: {}", rtb, e)))
+      }
+      return
     }
     try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"route_table_id\":{},\"vpc_id\":{},\"association_id\":{}}}}}", json.write_string(rtb), json.write_string(rtb), json.write_string(rtb), json.write_string(vpc_id), json.write_string(assoc_id)))
     return
@@ -551,7 +712,7 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     form := strings.format("Action=PutRolePolicy&RoleName={}&PolicyName={}&PolicyDocument={}&Version=2010-05-08", url_encode(rname), url_encode(pname), url_encode(policy))
     r := aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("IAM PutRolePolicy failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("IAM PutRolePolicy failed: {}", aws_failure_detail(&r))))
       return
     }
     id := strings.format("{}:{}", rname, pname)
@@ -564,11 +725,22 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     alloc_id := json.get<str>(props, "allocation_id") catch ""
     conn_type := json.get<str>(props, "connectivity_type") catch "public"
     name := json.get<str>(props, "name") catch ""
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(&creds, ep)
     if is_update && prev_id.len > 0 {
-      _ = ec2_apply_tags(&creds, url, prev_id, name, props)
-      try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"nat_gateway_id\":{},\"subnet_id\":{},\"allocation_id\":{},\"public_ip\":\"\"}}}}", json.write_string(prev_id), json.write_string(prev_id), json.write_string(prev_id), json.write_string(subnet_id), json.write_string(alloc_id)))
+      tr := ec2_apply_tags(&creds, url, prev_id, name, props, applied, true)
+      if !tr.ok {
+        try send_json(res, 500, json_err(strings.format("EC2 CreateTags/DeleteTags on NAT gateway {} failed: {}", prev_id, aws_failure_detail(&tr))))
+        return
+      }
+      dr := ec2_call(&creds, url, strings.format("Action=DescribeNatGateways&NatGatewayId.1={}&Version=2016-11-15", url_encode(prev_id)))
+      live_alloc := alloc_id
+      pub_ip: str = ""
+      if dr.ok {
+        a := extract_xml_tag(dr.body, "<allocationId>", "</allocationId>")
+        if a.len > 0 { live_alloc = a }
+        pub_ip = extract_xml_tag(dr.body, "<publicIp>", "</publicIp>")
+      }
+      try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"nat_gateway_id\":{},\"subnet_id\":{},\"allocation_id\":{},\"public_ip\":{}}}}}", json.write_string(prev_id), json.write_string(prev_id), json.write_string(prev_id), json.write_string(subnet_id), json.write_string(live_alloc), json.write_string(pub_ip)))
       return
     }
     if subnet_id.len == 0 {
@@ -576,12 +748,20 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
       return
     }
     pub_ip: str = ""
+    allocated_here := false
     if alloc_id.len == 0 && conn_type == "public" {
       ar := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", "Action=AllocateAddress&Domain=vpc&Version=2016-11-15")
-      if ar.ok {
-        alloc_id = extract_xml_tag(ar.body, "<allocationId>", "</allocationId>")
-        pub_ip = extract_xml_tag(ar.body, "<publicIp>", "</publicIp>")
+      if !ar.ok {
+        try send_json(res, 500, json_err(strings.format("EC2 AllocateAddress failed: {}", aws_failure_detail(&ar))))
+        return
       }
+      alloc_id = extract_xml_tag(ar.body, "<allocationId>", "</allocationId>")
+      if alloc_id.len == 0 {
+        try send_json(res, 502, json_err("EC2 AllocateAddress response missing <allocationId>"))
+        return
+      }
+      pub_ip = extract_xml_tag(ar.body, "<publicIp>", "</publicIp>")
+      allocated_here = true
     }
     fb: strings.Builder
     strings.push_format(&fb, "Action=CreateNatGateway&SubnetId={}&ConnectivityType={}&Version=2016-11-15", url_encode(subnet_id), url_encode(conn_type))
@@ -590,13 +770,26 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     }
     r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", strings.text(&fb))
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("EC2 CreateNatGateway failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      if allocated_here {
+        _ = ec2_call(&creds, url, strings.format("Action=ReleaseAddress&AllocationId={}&Version=2016-11-15", url_encode(alloc_id)))
+      }
+      try send_json(res, 500, json_err(strings.format("EC2 CreateNatGateway failed: {}", aws_failure_detail(&r))))
       return
     }
     ngw := extract_xml_tag(r.body, "<natGatewayId>", "</natGatewayId>")
-    if ngw.len == 0 { ngw = "nat-dam" }
+    if ngw.len == 0 {
+      if allocated_here {
+        _ = ec2_call(&creds, url, strings.format("Action=ReleaseAddress&AllocationId={}&Version=2016-11-15", url_encode(alloc_id)))
+      }
+      try send_json(res, 502, json_err("EC2 CreateNatGateway response missing <natGatewayId>"))
+      return
+    }
     if pub_ip.len == 0 { pub_ip = extract_xml_tag(r.body, "<publicIp>", "</publicIp>") }
-    _ = ec2_apply_tags(&creds, url, ngw, name, props)
+    tr := ec2_apply_tags(&creds, url, ngw, name, props, nil, false)
+    if !tr.ok {
+      try send_json(res, 500, json_err(strings.format("EC2 CreateTags on NAT gateway {} failed: {}", ngw, aws_failure_detail(&tr))))
+      return
+    }
     try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"nat_gateway_id\":{},\"subnet_id\":{},\"allocation_id\":{},\"public_ip\":{}}}}}", json.write_string(ngw), json.write_string(ngw), json.write_string(ngw), json.write_string(subnet_id), json.write_string(alloc_id), json.write_string(pub_ip)))
     return
   }
@@ -604,30 +797,53 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
   if kind == "aws.ecr_repository" {
     rname := json.get<str>(props, "name") catch ""
     mut := json.get<str>(props, "image_tag_mutability") catch "MUTABLE"
-    scan := json.get<bool>(props, "scan_on_push") catch false
+    bad_scan := false
+    scan := aws_bool(props, "scan_on_push", false, &bad_scan)
+    if bad_scan {
+      try send_json(res, 400, json_err("aws.ecr_repository: scan_on_push must be true or false"))
+      return
+    }
     if rname.len == 0 {
       try send_json(res, 400, json_err("aws.ecr_repository requires props.name"))
       return
     }
+    scan_s := if scan { "true" } else { "false" }
     url: str = strings.format("https://api.ecr.{}.amazonaws.com/", creds.region)
     if ep.len > 0 { url = ep }
     if is_update && prev_id.len > 0 && prev_id == rname {
       ubody := strings.format("{{\"repositoryName\":{},\"imageTagMutability\":{}}}", json.write_string(rname), json.write_string(mut))
       ur := aws_signed_request_target(&creds, "ecr", "POST", url, "application/x-amz-json-1.1", "AmazonEC2ContainerRegistry_V20150921.PutImageTagMutability", ubody)
       if !ur.ok {
-        try send_json(res, 500, json_err(strings.format("ECR PutImageTagMutability failed (HTTP {}): {}", ur.status, trim_ascii(ur.body))))
+        try send_json(res, 500, json_err(strings.format("ECR PutImageTagMutability failed: {}", aws_failure_detail(&ur))))
         return
       }
-      uri := strings.format("000000000000.dkr.ecr.{}.amazonaws.com/{}", creds.region, rname)
-      arn := strings.format("arn:aws:ecr:{}:000000000000:repository/{}", creds.region, rname)
+      sbody := strings.format("{{\"repositoryName\":{},\"imageScanningConfiguration\":{{\"scanOnPush\":{}}}}}", json.write_string(rname), scan_s)
+      sr := aws_signed_request_target(&creds, "ecr", "POST", url, "application/x-amz-json-1.1", "AmazonEC2ContainerRegistry_V20150921.PutImageScanningConfiguration", sbody)
+      if !sr.ok {
+        try send_json(res, 500, json_err(strings.format("ECR PutImageScanningConfiguration failed: {}", aws_failure_detail(&sr))))
+        return
+      }
+      dbody := strings.format("{{\"repositoryNames\":[{}]}}", json.write_string(rname))
+      dr := aws_signed_request_target(&creds, "ecr", "POST", url, "application/x-amz-json-1.1", "AmazonEC2ContainerRegistry_V20150921.DescribeRepositories", dbody)
+      uri := ""
+      arn := ""
+      if dr.ok {
+        parsed_ecr := json.parse_borrowed(dr.body) catch nil
+        if parsed_ecr != nil {
+          repos := json.object_get(parsed_ecr, "repositories")
+          if repos != nil && json.is_array(repos) && repos.first != nil {
+            uri = json.get<str>(repos.first, "repositoryUri") catch ""
+            arn = json.get<str>(repos.first, "repositoryArn") catch ""
+          }
+        }
+      }
       try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"repository_uri\":{},\"arn\":{}}}}}", json.write_string(rname), json.write_string(rname), json.write_string(rname), json.write_string(uri), json.write_string(arn)))
       return
     }
-    scan_s := if scan { "true" } else { "false" }
     cbody := strings.format("{{\"repositoryName\":{},\"imageTagMutability\":{},\"imageScanningConfiguration\":{{\"scanOnPush\":{}}}}}", json.write_string(rname), json.write_string(mut), scan_s)
     r := aws_signed_request_target(&creds, "ecr", "POST", url, "application/x-amz-json-1.1", "AmazonEC2ContainerRegistry_V20150921.CreateRepository", cbody)
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("ECR CreateRepository failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("ECR CreateRepository failed: {}", aws_failure_detail(&r))))
       return
     }
     uri := ""
@@ -640,8 +856,6 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
         arn = json.get<str>(repo, "repositoryArn") catch ""
       }
     }
-    if uri.len == 0 { uri = strings.format("000000000000.dkr.ecr.{}.amazonaws.com/{}", creds.region, rname) }
-    if arn.len == 0 { arn = strings.format("arn:aws:ecr:{}:000000000000:repository/{}", creds.region, rname) }
     try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"repository_uri\":{},\"arn\":{}}}}}", json.write_string(rname), json.write_string(rname), json.write_string(rname), json.write_string(uri), json.write_string(arn)))
     return
   }
@@ -656,66 +870,46 @@ fn apply_aws(res: *http.Response, req: *const http.Request, _app: *AwsApp, is_up
     }
     url: str = strings.format("https://elasticloadbalancing.{}.amazonaws.com/", creds.region)
     if ep.len > 0 { url = ep }
+    sgs := aws_list(props, "security_groups")
     if is_update && prev_id.len > 0 {
-      sgs := json.object_get(props, "security_groups")
-      if sgs != nil && json.is_array(sgs) && sgs.first != nil {
+      if sgs.len > 0 {
         sfb: strings.Builder
         strings.push_format(&sfb, "Action=SetSecurityGroups&LoadBalancerArn={}&Version=2015-12-01", url_encode(prev_id))
-        sidx: usize = 1
-        it := sgs.first
-        for it != nil {
-          if json.is_string(it) && it.text.len > 0 {
-            strings.push_format(&sfb, "&SecurityGroups.member.{}={}", sidx, url_encode(it.text))
-            sidx += 1
-          }
-          it = it.next
+        for i in 0..sgs.len {
+          strings.push_format(&sfb, "&SecurityGroups.member.{}={}", i + 1, url_encode(sgs[i]))
         }
-        if sidx > 1 {
-          _ = aws_signed_request(&creds, "elasticloadbalancing", "POST", url, "application/x-www-form-urlencoded", strings.text(&sfb))
+        sr := aws_signed_request(&creds, "elasticloadbalancing", "POST", url, "application/x-www-form-urlencoded", strings.text(&sfb))
+        if !sr.ok {
+          try send_json(res, 500, json_err(strings.format("ELBv2 SetSecurityGroups failed: {}", aws_failure_detail(&sr))))
+          return
         }
       }
       dform := strings.format("Action=DescribeLoadBalancers&LoadBalancerArns.member.1={}&Version=2015-12-01", url_encode(prev_id))
       dr := aws_signed_request(&creds, "elasticloadbalancing", "POST", url, "application/x-www-form-urlencoded", dform)
       dns := if dr.ok { extract_xml_tag(dr.body, "<DNSName>", "</DNSName>") } else { "" }
-      if dns.len == 0 { dns = strings.format("{}-000000.{}.elb.amazonaws.com", lname, creds.region) }
       try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"arn\":{},\"dns_name\":{},\"name\":{},\"scheme\":{}}}}}", json.write_string(prev_id), json.write_string(prev_id), json.write_string(prev_id), json.write_string(dns), json.write_string(lname), json.write_string(scheme)))
       return
     }
     fb: strings.Builder
     strings.push_format(&fb, "Action=CreateLoadBalancer&Name={}&Scheme={}&Type={}&Version=2015-12-01", url_encode(lname), url_encode(scheme), url_encode(ltype))
-    subs := json.object_get(props, "subnets")
-    if subs != nil && json.is_array(subs) {
-      idx: usize = 1
-      it := subs.first
-      for it != nil {
-        if json.is_string(it) && it.text.len > 0 {
-          strings.push_format(&fb, "&Subnets.member.{}={}", idx, url_encode(it.text))
-          idx += 1
-        }
-        it = it.next
-      }
+    subs := aws_list(props, "subnets")
+    for i in 0..subs.len {
+      strings.push_format(&fb, "&Subnets.member.{}={}", i + 1, url_encode(subs[i]))
     }
-    sgs := json.object_get(props, "security_groups")
-    if sgs != nil && json.is_array(sgs) {
-      idx: usize = 1
-      it := sgs.first
-      for it != nil {
-        if json.is_string(it) && it.text.len > 0 {
-          strings.push_format(&fb, "&SecurityGroups.member.{}={}", idx, url_encode(it.text))
-          idx += 1
-        }
-        it = it.next
-      }
+    for i in 0..sgs.len {
+      strings.push_format(&fb, "&SecurityGroups.member.{}={}", i + 1, url_encode(sgs[i]))
     }
     r := aws_signed_request(&creds, "elasticloadbalancing", "POST", url, "application/x-www-form-urlencoded", strings.text(&fb))
     if !r.ok {
-      try send_json(res, 500, json_err(strings.format("ELBv2 CreateLoadBalancer failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+      try send_json(res, 500, json_err(strings.format("ELBv2 CreateLoadBalancer failed: {}", aws_failure_detail(&r))))
       return
     }
     arn := extract_xml_tag(r.body, "<LoadBalancerArn>", "</LoadBalancerArn>")
-    if arn.len == 0 { arn = strings.format("arn:aws:elasticloadbalancing:{}:000000000000:loadbalancer/app/{}/0000000000000000", creds.region, lname) }
+    if arn.len == 0 {
+      try send_json(res, 502, json_err("ELBv2 CreateLoadBalancer response missing <LoadBalancerArn>"))
+      return
+    }
     dns := extract_xml_tag(r.body, "<DNSName>", "</DNSName>")
-    if dns.len == 0 { dns = strings.format("{}-000000.{}.elb.amazonaws.com", lname, creds.region) }
     try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"arn\":{},\"dns_name\":{},\"name\":{},\"scheme\":{}}}}}", json.write_string(arn), json.write_string(arn), json.write_string(arn), json.write_string(dns), json.write_string(lname), json.write_string(scheme)))
     return
   }

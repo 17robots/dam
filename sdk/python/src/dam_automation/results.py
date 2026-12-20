@@ -305,9 +305,13 @@ class PlanResult(Result):
     unchanged: int = 0
     has_changes: bool = False
     refreshed: bool = False
+    destroy_plan: bool = False
     plan_file: str = ""
     resources: List[PlannedResource] = field(default_factory=list)
     warnings: List[Any] = field(default_factory=list)
+    snapshot: bool = False
+    snapshot_serial: int = 0
+    snapshot_digest: str = ""
 
     _converters: ClassVar[Dict[str, Callable[[Any], Any]]] = {
         "resources": _objs(PlannedResource.from_dict),
@@ -386,8 +390,13 @@ class PolicyCheckResult(Result):
     """The policy report. ``ok`` is False (exit code 3) when a rule denied."""
 
     stack: str = ""
+    checked_resources: int = 0
+    checked_rules: int = 0
     denies: int = 0
     warns: int = 0
+    plan_checked: bool = False
+    checked_changes: int = 0
+    change_rules_skipped: int = 0
     violations: List[Dict[str, Any]] = field(default_factory=list)
 
     _converters: ClassVar[Dict[str, Callable[[Any], Any]]] = {
@@ -400,11 +409,13 @@ class CostResult(Result):
     """The cost report. ``ok`` is False (exit code 1) when a gate failed."""
 
     currency: str = ""
+    limit_source: str = ""
     phase: str = ""
     stacks: List[Any] = field(default_factory=list)
     total: Dict[str, Any] = field(default_factory=dict)
     clouds: List[Dict[str, Any]] = field(default_factory=list)
     resources: List[Dict[str, Any]] = field(default_factory=list)
+    problems: List[str] = field(default_factory=list)
 
     _converters: ClassVar[Dict[str, Callable[[Any], Any]]] = {
         "clouds": lambda v: [dict(x) for x in _list(v) if isinstance(x, dict)],

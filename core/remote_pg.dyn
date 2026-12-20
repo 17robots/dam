@@ -1,6 +1,7 @@
 // Team-ready Remote PostgreSQL State Backend (with exclusive advisory locking)
 // and `dam import` (adopt existing live cloud/Podman/local resources into state).
 
+use "core/io"
 use "core/parse"
 use "heap/encoding/base64"
 use "heap/strings"
@@ -200,6 +201,10 @@ pub struct PgRemoteConn {
   enabled: bool,
   connected: bool,
   locked: bool,
+  encrypt: bool,
+  enc_key: [32]u8,
+  legacy_enc_key: [32]u8,
+  has_legacy_key: bool,
   stack_key: str,
   conn: net.Connection,
   client: pgdb.Client,
@@ -216,12 +221,89 @@ fn parse_dam_pg_url(url: str) kitpg.ParsedUrl in region {
   return kitpg.parse_url(url)
 }
 
+// Strict loopback check: only "localhost" (ASCII case-insensitive), "::1" / "[::1]",
+// or a valid 4-octet IPv4 address in 127.0.0.0/8 (each octet 0..255). Rejects DNS
+// names like "127.db.example.com" that merely start with "127.".
+pub fn pg_is_strict_loopback(host: str) bool {
+  h := host
+  if h.len >= 2 && h[0] == '[' && h[h.len - 1] == ']' {
+    h = h[1..h.len - 1]
+  }
+  if h.len == 0 { return false }
+  if h == "::1" { return true }
+  if h.len == 9 {
+    want := "localhost"
+    same := true
+    for i in 0..9 {
+      c := h[i]
+      if c >= 'A' && c <= 'Z' { c = c + 32 }
+      if c != want[i] { same = false }
+    }
+    if same { return true }
+  }
+  // Parse strict 4-octet IPv4: 127.<0-255>.<0-255>.<0-255>
+  octets: [4]i32
+  oct_idx: usize = 0
+  pos: usize = 0
+  for pos < h.len {
+    if oct_idx >= 4 { return false }
+    digits: usize = 0
+    val: i32 = 0
+    for pos < h.len && h[pos] != '.' {
+      c := h[pos]
+      if c < '0' || c > '9' { return false }
+      val = val * 10 + #cast(i32, c - '0')
+      digits += 1
+      if digits > 3 || val > 255 { return false }
+      pos += 1
+    }
+    if digits == 0 { return false }
+    octets[oct_idx] = val
+    oct_idx += 1
+    if pos < h.len {
+      if h[pos] != '.' || oct_idx == 4 { return false }
+      pos += 1
+      if pos == h.len { return false }
+    }
+  }
+  return oct_idx == 4 && octets[0] == 127
+}
+
 fn pg_wants_tls(sslmode: str) bool {
   return kitpg.wants_tls(sslmode)
 }
 
 fn pg_effective_sslmode(url_mode: str, env_mode: str, out: *str) str {
   return kitpg.effective_sslmode(url_mode, env_mode, out)
+}
+
+// Effective sslmode for a target host: upgrades default/prefer to "require" for
+// any non-loopback host so remote PostgreSQL connections never silently downgrade
+// to plaintext.
+pub fn pg_effective_sslmode_for_host(url_mode: str, env_mode: str, host: str, out: *str) str {
+  why := pg_effective_sslmode(url_mode, env_mode, out)
+  if why.len > 0 { return why }
+  if out.* == "prefer" && !pg_is_strict_loopback(host) {
+    out.* = "require"
+  }
+  return ""
+}
+
+fn pg_sanitize_error(msg: str) str in region {
+  t := kit.trim_ascii(msg)
+  if t.len == 0 { return "" }
+  out := strings.Builder{}
+  limit := t.len
+  if limit > 300 { limit = 300 }
+  for i in 0..limit {
+    c := t[i]
+    if c == '\r' || c == '\n' || c == '\t' {
+      strings.push_byte(&out, ' ')
+    } else if c >= 32 && c < 127 {
+      strings.push_byte(&out, c)
+    }
+  }
+  return kit.trim_ascii(strings.text(&out))
 }
 
 fn pg_root_cert(env_root: str, default_path: str, default_exists: bool) str {
@@ -263,7 +345,7 @@ pub fn remote_pg_pull(
     errln("error: invalid --pg-url: {}; want postgres://[user[:password]@]host[:port][/database][?sslmode=MODE], with reserved characters percent-encoded", parsed.why)
     return false
   }
-  mode_why := pg_effective_sslmode(parsed.sslmode, kit.env_or("PGSSLMODE", ""), &parsed.sslmode)
+  mode_why := pg_effective_sslmode_for_host(parsed.sslmode, kit.env_or("PGSSLMODE", ""), parsed.host, &parsed.sslmode)
   if mode_why.len > 0 {
     errln("error: {}", mode_why)
     return false
@@ -289,6 +371,11 @@ pub fn remote_pg_pull(
       }
     }
   }
+  env_state_key := kit.trim_ascii(kit.env_or("DAM_STATE_KEY", ""))
+  if env_state_key.len > 0 {
+    out_conn.encrypt = true
+    out_conn.enc_key = s3_derive_key_from_text(env_state_key, &out_conn.legacy_enc_key, &out_conn.has_legacy_key)
+  }
   conn: net.Connection
   if !pg_dial(&parsed, &conn) { return false }
   out_conn.enabled = true
@@ -299,8 +386,8 @@ pub fn remote_pg_pull(
   if use_tls {
     sess := kitpg.tls_connect(&out_conn.conn, parsed.sni_host, verify, root_cert) catch err {
       net.connection_close(&out_conn.conn)
-      if parsed.sslmode == "prefer" {
-        // As libpq: TLS if it works, else a new plaintext connection.
+      if parsed.sslmode == "prefer" && pg_is_strict_loopback(parsed.host) {
+        // Loopback-only plaintext fallback for sslmode=prefer.
         if !pg_dial(&parsed, &out_conn.conn) { return false }
         break nil
       }
@@ -321,21 +408,33 @@ pub fn remote_pg_pull(
   } else {
     out_conn.client = pgdb.client(net.connection_reader(&out_conn.conn), net.connection_writer(&out_conn.conn))
   }
-  pgdb.startup(&out_conn.client, parsed.user, parsed.database, parsed.password) catch {
+  pgdb.startup(&out_conn.client, parsed.user, parsed.database, parsed.password) catch err {
     if out_conn.tls_sess != nil {
       kitpg.tls_close(out_conn.tls_sess)
       out_conn.tls_sess = nil
     }
     net.connection_close(&out_conn.conn)
-    errln("error: PostgreSQL authentication failed")
+    if err == .PermissionDenied {
+      errln("error: PostgreSQL authentication failed for user '{}' on database '{}' at {}:{} (check credentials, pg_hba.conf, or database name)", parsed.user, parsed.database, parsed.host, parsed.port)
+    } else if err == .Unsupported {
+      errln("error: PostgreSQL startup failed at {}:{}: server requested an unsupported authentication method", parsed.host, parsed.port)
+    } else {
+      errln("error: PostgreSQL startup failed at {}:{}: connection or protocol error", parsed.host, parsed.port)
+    }
     return false
   }
   out_conn.connected = true
 
-  _ = pgdb.query(
+  ctres := pgdb.query(
     &out_conn.client,
     "CREATE TABLE IF NOT EXISTS dam_remote_state (stack_key TEXT PRIMARY KEY, db_b64 TEXT NOT NULL, updated_at BIGINT NOT NULL)",
   ) catch {
+    errln("error: failed to ensure dam_remote_state table in PostgreSQL (connection error)")
+    remote_pg_close(out_conn)
+    return false
+  }
+  if ctres.has_error {
+    errln("error: failed to ensure dam_remote_state table in PostgreSQL: {}", pg_sanitize_error(ctres.error_message))
     remote_pg_close(out_conn)
     return false
   }
@@ -351,34 +450,73 @@ pub fn remote_pg_pull(
   // (lease_track_pg below): the two must never share the socket at once.
   pg_set_timeout(out_conn, 60)
   qres := pgdb.query_params(&out_conn.client, "SELECT db_b64 FROM dam_remote_state WHERE stack_key = $1", [stack_key]) catch {
-    errln("error: failed to read remote state from PostgreSQL")
+    errln("error: failed to read remote state from PostgreSQL (connection error)")
     remote_pg_close(out_conn)
     return false
   }
   // A failed query is not "no state yet": carrying on would plan everything as new.
   if qres.has_error {
-    errln("error: failed to read remote state from PostgreSQL")
+    errln("error: failed to read remote state from PostgreSQL: {}", pg_sanitize_error(qres.error_message))
     remote_pg_close(out_conn)
     return false
   }
-  if qres.rows.len > 0 && qres.rows[0].fields.len > 0 {
+  if qres.rows.len > 0 && qres.rows[0].fields.len > 0 && kit.trim_ascii(qres.rows[0].fields[0].value).len > 0 {
     b64 := qres.rows[0].fields[0].value
-    if b64.len > 0 {
-      raw_db := base64.decode_str(b64) catch {
+    trimmed_b64 := kit.trim_ascii(b64)
+    aad := strings.format("pg:{}", stack_key)
+    empty_raw: []u8
+    raw_db: []u8
+    if out_conn.encrypt {
+      dec_ok := true
+      dec_err: io.IoErr = .InvalidInput
+      raw_db = s3_decrypt_state_payload_ex(&out_conn.enc_key, aad, b64, true) catch err {
+        dec_ok = false
+        dec_err = err
+        break empty_raw
+      }
+      if !dec_ok && dec_err == .PermissionDenied && out_conn.has_legacy_key && strings.starts_with(trimmed_b64, "dam-s3-v1:") {
+        dec_ok = true
+        raw_db = s3_decrypt_state_payload_ex(&out_conn.legacy_enc_key, aad, b64, true) catch err {
+          dec_ok = false
+          dec_err = err
+          break empty_raw
+        }
+      }
+      if !dec_ok {
+        if !strings.starts_with(trimmed_b64, "dam-s3-v1:") {
+          errln("error: PostgreSQL remote state for '{}' is not encrypted while DAM_STATE_KEY is set; refusing plaintext downgrade", stack_key)
+        } else {
+          errln("error: failed to decrypt PostgreSQL remote state for '{}' (wrong DAM_STATE_KEY or tampered payload)", stack_key)
+        }
         remote_pg_close(out_conn)
         return false
       }
-      pdir := parent_dir_of(local_db_path)
-      if pdir.len > 0 && pdir != "." && pdir != ":memory:" {
-        fs.make_directory_all(pdir) catch {}
-      }
-      fs.write_all(local_db_path, raw_db) catch {
+    } else {
+      if strings.starts_with(trimmed_b64, "dam-s3-v1:") {
+        errln("error: PostgreSQL remote state for '{}' is encrypted (dam-s3-v1 envelope); set DAM_STATE_KEY to decrypt it", stack_key)
         remote_pg_close(out_conn)
         return false
       }
-      // The PostgreSQL lock is what excludes now; a lock row in the copy
-      // (pushed by an older release) would only block this run.
-      if write_lock { clear_state_lock_file(local_db_path) }
+      raw_db = base64.decode_str(trimmed_b64) catch {
+        errln("error: failed to decode PostgreSQL remote state payload for '{}'", stack_key)
+        remote_pg_close(out_conn)
+        return false
+      }
+    }
+    write_sqlite_file_atomic(local_db_path, raw_db) catch {
+      errln("error: failed to write pulled PostgreSQL state to '{}'", local_db_path)
+      remote_pg_close(out_conn)
+      return false
+    }
+    // The PostgreSQL lock is what excludes now; a lock row in the copy
+    // (pushed by an older release) would only block this run.
+    if write_lock { clear_state_lock_file(local_db_path) }
+  } else {
+    // No remote state row yet: remove any stale local copy and WAL/SHM sidecars
+    // so an unrelated local DB is never adopted as remote state.
+    remove_sqlite_sidecars(local_db_path)
+    if fs.exists(local_db_path) {
+      fs.remove(local_db_path) catch {}
     }
   }
   if write_lock && !lease_track_pg(out_conn, local_db_path, out_conn.fence) {
@@ -408,6 +546,16 @@ pub fn remote_pg_push(rconn: *PgRemoteConn, local_db_path: str) bool in region {
   }
   defer fs.remove(tmp) catch {}
   pg_io_begin()
+  if rconn.locked && lock_lost() {
+    pg_io_end()
+    errln("error: this run lost the PostgreSQL state lock ({}), so the state was not pushed; this run's state is in {}", lock_lost_reason(), local_db_path)
+    return false
+  }
+  if !rconn.connected {
+    pg_io_end()
+    errln("error: failed to push remote state to PostgreSQL: the session has ended; this run's state is in {}", local_db_path)
+    return false
+  }
   ok := pg_push_file_locked(rconn, tmp)
   pg_io_end()
   return ok
@@ -418,16 +566,25 @@ pub fn remote_pg_push(rconn: *PgRemoteConn, local_db_path: str) bool in region {
 // cannot be resumed after it.
 pub fn pg_push_file_locked(rconn: *PgRemoteConn, local_db_path: str) bool in region {
   if !rconn.enabled || !rconn.connected { return !rconn.enabled }
-  raw := fs.read_all(local_db_path, 32 * (1024 * 1024)) catch {
-    errln("error: failed to read local state '{}' for remote push", local_db_path)
+  raw := fs.read_all(local_db_path, 256 * (1024 * 1024)) catch {
+    errln("error: failed to read local state '{}' for remote push (exceeds 256 MiB limit or unreadable)", local_db_path)
     return false
   }
-  b64 := base64.encode_str(raw)
+  payload: str = ""
+  if rconn.encrypt {
+    aad := strings.format("pg:{}", rconn.stack_key)
+    payload = s3_encrypt_state_payload(&rconn.enc_key, aad, raw) catch {
+      errln("error: failed to encrypt local state '{}' for PostgreSQL push", local_db_path)
+      return false
+    }
+  } else {
+    payload = base64.encode_str(raw)
+  }
   pg_set_timeout(rconn, 60)
   res := pgdb.query_params(
     &rconn.client,
     "INSERT INTO dam_remote_state (stack_key, db_b64, updated_at) VALUES ($1, $2, $3::bigint) ON CONFLICT (stack_key) DO UPDATE SET db_b64 = EXCLUDED.db_b64, updated_at = EXCLUDED.updated_at",
-    [rconn.stack_key, b64, strings.format("{}", now_unix_secs())],
+    [rconn.stack_key, payload, strings.format("{}", now_unix_secs())],
   ) catch {
     pg_drop(rconn)
     errln("error: failed to push remote state to PostgreSQL (the session has ended)")
@@ -435,7 +592,7 @@ pub fn pg_push_file_locked(rconn: *PgRemoteConn, local_db_path: str) bool in reg
   }
   if res.has_error {
     if pg_session_ended(res.error_message) { pg_drop(rconn) }
-    errln("error: failed to push remote state to PostgreSQL")
+    errln("error: failed to push remote state to PostgreSQL: {}", pg_sanitize_error(res.error_message))
     return false
   }
   return true
@@ -547,9 +704,9 @@ fn pg_write_owner(rconn: *PgRemoteConn, stack_key: str, o: *const LockOwner, lea
   return !res.has_error
 }
 
-// The backend PID of the session holding advisory lock lock_id (0 if none).
+// The backend PID of the session holding advisory lock lock_id in the current database (0 if none).
 fn pg_lock_holder_backend(rconn: *PgRemoteConn, lock_id: i64) i64 in region {
-  sql := strings.format("SELECT pid::text FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = {} LIMIT 1", lock_id)
+  sql := strings.format("SELECT pid::text FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND ((classid::bigint << 32) | objid::bigint) = {} LIMIT 1", lock_id)
   res := pgdb.query(&rconn.client, sql) catch { return 0 }
   if res.has_error || res.rows.len == 0 || res.rows[0].fields.len == 0 { return 0 }
   return parse.value<i64>(res.rows[0].fields[0].value) catch 0
@@ -558,20 +715,46 @@ fn pg_lock_holder_backend(rconn: *PgRemoteConn, lock_id: i64) i64 in region {
 // Ends session `backend` only if the owner row is still exactly as judged (its
 // token and lease) and names that session: the row is locked (FOR UPDATE)
 // first, so a renewal racing this either lands before (and nothing is ended)
-// or waits until the session is gone. True when it was ended.
-fn pg_end_stale_session(rconn: *PgRemoteConn, stack_key: str, cur: *const LockOwner, backend: i64) bool in region {
-  if !pg_exec(rconn, "BEGIN") { return false }
+// or waits until the session is gone.
+// Returns: 1 terminated, 0 lock row changed (renewed), -1 permission/SQL error (err_out set).
+fn pg_end_stale_session(rconn: *PgRemoteConn, stack_key: str, cur: *const LockOwner, backend: i64, err_out: *str) i32 in region {
+  err_out.* = ""
+  if !pg_exec(rconn, "BEGIN") {
+    err_out.* = "could not start transaction to terminate stale session"
+    return -1
+  }
   params: [4]str = [stack_key, cur.token, strings.format("{}", cur.lease_until), strings.format("{}", backend)]
   res := pgdb.query_params(&rconn.client, "SELECT backend_pid FROM dam_state_locks WHERE stack_key = $1 AND token = $2 AND lease_until = $3::bigint AND backend_pid = $4::bigint FOR UPDATE", params[..]) catch {
     _ = pg_exec(rconn, "ROLLBACK")
-    return false
+    err_out.* = "query error while checking lock row"
+    return -1
   }
-  ended := false
-  if !res.has_error && res.rows.len > 0 {
-    ended = pg_exec(rconn, strings.format("SELECT pg_terminate_backend({})", backend))
+  if res.has_error {
+    err_out.* = pg_sanitize_error(res.error_message)
+    _ = pg_exec(rconn, "ROLLBACK")
+    return -1
+  }
+  if res.rows.len == 0 {
+    _ = pg_exec(rconn, "COMMIT")
+    return 0
+  }
+  rc: i32 = -1
+  tres := pgdb.query(&rconn.client, strings.format("SELECT pg_terminate_backend({})::text", backend)) catch {
+    err_out.* = "connection error while calling pg_terminate_backend"
+    _ = pg_exec(rconn, "ROLLBACK")
+    return -1
+  }
+  if tres.has_error {
+    err_out.* = pg_sanitize_error(tres.error_message)
+    rc = -1
+  } else if tres.rows.len > 0 && tres.rows[0].fields.len > 0 && (tres.rows[0].fields[0].value == "t" || tres.rows[0].fields[0].value == "true") {
+    rc = 1
+  } else {
+    err_out.* = "pg_terminate_backend returned false (insufficient privileges or session already gone)"
+    rc = -1
   }
   _ = pg_exec(rconn, "COMMIT")
-  return ended
+  return rc
 }
 
 fn pg_lock_wait_hint(j: *const LockJudgement) str {
@@ -611,9 +794,21 @@ fn pg_take_lock(rconn: *PgRemoteConn, stack_key: str) bool in region {
       errln("error: remote PostgreSQL state is locked by another dam run (it is just starting)")
       return false
     }
-    if backend > 0 && !pg_end_stale_session(rconn, stack_key, &cur, backend) {
-      errln("error: remote PostgreSQL state is locked by another dam run: {} (it renewed its lease just now)", describe_lock_owner(&cur))
-      return false
+    if backend > 0 {
+      term_err: str = ""
+      tr := pg_end_stale_session(rconn, stack_key, &cur, backend, &term_err)
+      if tr == 0 {
+        errln("error: remote PostgreSQL state is locked by another dam run: {} (it renewed its lease just now)", describe_lock_owner(&cur))
+        return false
+      }
+      if tr < 0 {
+        if term_err.len > 0 {
+          errln("error: remote PostgreSQL state is locked by {} ({}), and its session (backend {}) could not be terminated: {} (grant pg_signal_backend or use the same PostgreSQL role, or terminate it as a superuser)", describe_lock_owner(&cur), j.why, backend, term_err)
+        } else {
+          errln("error: remote PostgreSQL state is locked by {} ({}), and its session (backend {}) could not be terminated (grant pg_signal_backend or use the same PostgreSQL role, or terminate it as a superuser)", describe_lock_owner(&cur), j.why, backend)
+        }
+        return false
+      }
     }
     for i in 0..20 {
       _ = i

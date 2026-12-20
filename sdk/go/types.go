@@ -113,6 +113,7 @@ type PlanResult struct {
 	Unchanged      int               `json:"unchanged"`
 	HasChanges     bool              `json:"has_changes"`
 	Refreshed      bool              `json:"refreshed"`
+	DestroyPlan    bool              `json:"destroy_plan"`
 	PlanFile       string            `json:"plan_file"`
 	Resources      []PlannedResource `json:"resources"`
 	Warnings       []string          `json:"warnings"`
@@ -367,7 +368,21 @@ type Event struct {
 	Op            string   `json:"op,omitempty"`
 	ProviderID    string   `json:"provider_id,omitempty"`
 	// summary: plan, drift, apply, applied, refresh, destroy or interrupted.
-	Phase string `json:"phase,omitempty"`
+	Phase      string `json:"phase,omitempty"`
+	RunID      int64  `json:"run_id,omitempty"`
+	Created    int    `json:"created,omitempty"`
+	Updated    int    `json:"updated,omitempty"`
+	Destroyed  int    `json:"destroyed,omitempty"`
+	Checked    int    `json:"checked,omitempty"`
+	Drifted    int    `json:"drifted,omitempty"`
+	Missing    int    `json:"missing,omitempty"`
+	Create     int    `json:"create,omitempty"`
+	Update     int    `json:"update,omitempty"`
+	Move       int    `json:"move,omitempty"`
+	Drift      int    `json:"drift,omitempty"`
+	Destroy    int    `json:"destroy,omitempty"`
+	Unchanged  int    `json:"unchanged,omitempty"`
+	HasChanges bool   `json:"has_changes,omitempty"`
 
 	// resource_op_end, run_end, test_result
 	OK         bool   `json:"ok,omitempty"`

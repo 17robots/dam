@@ -16,6 +16,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Tuple,
     Type,
     TypeVar,
     Union,
@@ -53,20 +54,26 @@ T = TypeVar("T")
 DEFAULT_GRACE_PERIOD = 10.0
 
 Paths = Union[str, "os.PathLike[str]", Sequence[Union[str, "os.PathLike[str]"]], None]
-Ceiling = Union[int, float, str, Mapping[str, Union[int, float]], None]
+Ceiling = Union[int, float, str, Sequence[Union[int, float, str]], Mapping[str, Union[int, float]], None]
 
 
-def _paths(v: Paths) -> List[str]:
+def _reject_flag(name: str, val: str) -> str:
+    if val.startswith("-"):
+        raise ValueError("invalid %s %r: must not start with '-'" % (name, val))
+    return val
+
+
+def _paths(v: Paths, *, name: str = "path") -> List[str]:
     if v is None:
         return []
     if isinstance(v, (str, os.PathLike)):
-        return [os.fspath(v)]
-    return [os.fspath(x) for x in v]
+        return [_reject_flag(name, os.fspath(v))]
+    return [_reject_flag(name, os.fspath(x)) for x in v]
 
 
-def _repeat(flag: str, values: Paths) -> List[str]:
+def _repeat(flag: str, values: Paths, *, name: str = "value") -> List[str]:
     out: List[str] = []
-    for v in _paths(values):
+    for v in _paths(values, name=name):
         out += [flag, v]
     return out
 
@@ -127,6 +134,7 @@ def _call(
     grace_period: float,
     extra_args: Optional[Sequence[str]],
     reports: Sequence[str] = (),
+    stdin_data: Optional[bytes] = None,
 ) -> R:
     argv = [_process.find_dam(dam_bin)] + args + list(extra_args or [])
     argv += ["--output", "json", "--events", "jsonl"]
@@ -139,6 +147,8 @@ def _call(
         timeout=timeout,
         cancel=cancel,
         grace_period=grace_period,
+        stdin_data=stdin_data,
+        command=command,
     )
     return _finish(cls, command, out, reports)
 
@@ -220,7 +230,7 @@ class Stack:
     def _stack(self) -> str:
         if not self.file:
             raise ValueError("this command needs a stack file: Stack(file=...)")
-        return self.file
+        return _reject_flag("file", self.file)
 
     def _env(self) -> Dict[str, str]:
         env = dict(os.environ)
@@ -230,14 +240,14 @@ class Stack:
         return env
 
     def _state(self) -> List[str]:
-        return ["--state", self.state] if self.state else []
+        return ["--state", _reject_flag("state", self.state)] if self.state else []
 
-    def _vars(self, extra: Optional[Mapping[str, Any]]) -> List[str]:
+    def _vars(self, extra: Optional[Mapping[str, Any]]) -> Tuple[List[str], Optional[bytes]]:
         merged = dict(self.vars)
         merged.update(extra or {})
         if not merged:
-            return []
-        return ["--vars-json", json.dumps(merged, allow_nan=False)]
+            return [], None
+        return ["--vars-json", "-"], json.dumps(merged, allow_nan=False).encode("utf-8")
 
     def _run(
         self,
@@ -251,12 +261,13 @@ class Stack:
         grace_period: Optional[float],
         extra_args: Optional[Sequence[str]],
         reports: Sequence[str] = (),
+        stdin_data: Optional[bytes] = None,
     ) -> R:
         return _call(
             cls, command, args, dam_bin=self.dam_bin, cwd=self.dir, env=self._env(),
             on_event=on_event, on_stderr=on_stderr, timeout=timeout, cancel=cancel,
             grace_period=self.grace_period if grace_period is None else grace_period,
-            extra_args=extra_args, reports=reports,
+            extra_args=extra_args, reports=reports, stdin_data=stdin_data,
         )
 
     # -- commands ---------------------------------------------------------------
@@ -282,13 +293,15 @@ class Stack:
         ``apply(plan_file=...)``."""
         args = ["plan", self._stack(), "--detailed-exitcode"]
         if out is not None:
-            args += ["--out", os.fspath(out)]
-        args += _repeat("--target", targets) + _repeat("--replace", replace)
+            args += ["--out", _reject_flag("out", os.fspath(out))]
+        args += _repeat("--target", targets, name="targets")
+        args += _repeat("--replace", replace, name="replace")
         if not refresh:
             args.append("--refresh=false")
-        args += _repeat("--policy", policy) + self._state() + self._vars(vars)
+        var_args, stdin_data = self._vars(vars)
+        args += _repeat("--policy", policy, name="policy") + self._state() + var_args
         return self._run(PlanResult, "plan", args, on_event, on_stderr, timeout, cancel,
-                         grace_period, extra_args)
+                         grace_period, extra_args, stdin_data=stdin_data)
 
     def apply(
         self,
@@ -308,20 +321,23 @@ class Stack:
         """``dam apply STACK``, or ``dam apply PLAN_FILE`` for a saved plan (which
         records its inputs, targets and replacements: the Stack's ``vars`` are not
         passed then, and ``vars``, ``targets`` or ``replace`` are refused)."""
+        stdin_data: Optional[bytes] = None
         if plan_file is not None:
             if vars or targets or replace:
                 raise ValueError(
                     "a saved plan records its inputs, targets and replacements; "
                     "plan again to change them"
                 )
-            args = ["apply", os.fspath(plan_file)]
+            args = ["apply", _reject_flag("plan_file", os.fspath(plan_file))]
         else:
             args = ["apply", self._stack()]
-            args += _repeat("--target", targets) + _repeat("--replace", replace)
-            args += self._vars(vars)
-        args += _repeat("--policy", policy) + self._state()
+            args += _repeat("--target", targets, name="targets")
+            args += _repeat("--replace", replace, name="replace")
+            var_args, stdin_data = self._vars(vars)
+            args += var_args
+        args += _repeat("--policy", policy, name="policy") + self._state()
         return self._run(ApplyResult, "apply", args, on_event, on_stderr, timeout, cancel,
-                         grace_period, extra_args)
+                         grace_period, extra_args, stdin_data=stdin_data)
 
     def destroy(
         self,
@@ -337,10 +353,11 @@ class Stack:
         extra_args: Optional[Sequence[str]] = None,
     ) -> DestroyResult:
         """``dam destroy``: everything in the state, or ``targets``."""
-        args = ["destroy", self._stack()] + _repeat("--target", targets)
-        args += _repeat("--policy", policy) + self._state() + self._vars(vars)
+        args = ["destroy", self._stack()] + _repeat("--target", targets, name="targets")
+        var_args, stdin_data = self._vars(vars)
+        args += _repeat("--policy", policy, name="policy") + self._state() + var_args
         return self._run(DestroyResult, "destroy", args, on_event, on_stderr, timeout,
-                         cancel, grace_period, extra_args)
+                         cancel, grace_period, extra_args, stdin_data=stdin_data)
 
     def refresh(
         self,
@@ -354,9 +371,10 @@ class Stack:
         extra_args: Optional[Sequence[str]] = None,
     ) -> RefreshResult:
         """``dam refresh``: read the real resources back into the state."""
-        args = ["refresh", self._stack()] + self._state() + self._vars(vars)
+        var_args, stdin_data = self._vars(vars)
+        args = ["refresh", self._stack()] + self._state() + var_args
         return self._run(RefreshResult, "refresh", args, on_event, on_stderr, timeout,
-                         cancel, grace_period, extra_args)
+                         cancel, grace_period, extra_args, stdin_data=stdin_data)
 
     def output(
         self,
@@ -372,7 +390,7 @@ class Stack:
         """``dam output``: the whole result (``outputs`` and ``items``)."""
         args = ["output"]
         if stack_name:
-            args += ["--stack", stack_name]
+            args += ["--stack", _reject_flag("stack_name", stack_name)]
         args += self._state()
         return self._run(OutputResult, "output", args, on_event, on_stderr, timeout,
                          cancel, grace_period, extra_args)
@@ -423,9 +441,10 @@ class Stack:
     ) -> DriftResult:
         """``dam drift``. Drift is not a failure: ``ok`` is True and ``drifted``
         tells."""
-        args = ["drift", self._stack()] + self._state() + self._vars(vars)
+        var_args, stdin_data = self._vars(vars)
+        args = ["drift", self._stack()] + self._state() + var_args
         return self._run(DriftResult, "drift", args, on_event, on_stderr, timeout, cancel,
-                         grace_period, extra_args)
+                         grace_period, extra_args, stdin_data=stdin_data)
 
     def policy_check(
         self,
@@ -442,13 +461,19 @@ class Stack:
     ) -> PolicyCheckResult:
         """``dam policy check``. A denial is returned, not raised: ``ok`` False,
         ``exit_code`` 3, ``denies`` > 0."""
-        args = ["policy", "check", self._stack()] + _repeat("--policy", policy)
+        policies = _paths(policy, name="policy")
+        if not policies or any(not p for p in policies):
+            raise ValueError("policy_check needs at least one policy file")
+        args = ["policy", "check", self._stack()]
+        for p in policies:
+            args += ["--policy", p]
         if plan_file is not None:
-            args += ["--plan", os.fspath(plan_file)]
-        args += self._state() + self._vars(vars)
+            args += ["--plan", _reject_flag("plan_file", os.fspath(plan_file))]
+        var_args, stdin_data = self._vars(vars)
+        args += self._state() + var_args
         return self._run(PolicyCheckResult, "policy check", args, on_event, on_stderr,
                          timeout, cancel, grace_period, extra_args,
-                         reports=("denies", "violations"))
+                         reports=("denies", "violations"), stdin_data=stdin_data)
 
     def cost(
         self,
@@ -457,6 +482,8 @@ class Stack:
         ceiling: Ceiling = None,
         approved: Optional[Union[str, "os.PathLike[str]"]] = None,
         phase: Optional[str] = None,
+        max_ceiling: Optional[Union[int, float, str]] = None,
+        plan_file: Optional[Union[str, "os.PathLike[str]"]] = None,
         vars: Optional[Mapping[str, Any]] = None,
         on_event: Optional[EventCallback] = None,
         on_stderr: Optional[StderrCallback] = None,
@@ -465,21 +492,36 @@ class Stack:
         grace_period: Optional[float] = None,
         extra_args: Optional[Sequence[str]] = None,
     ) -> CostResult:
-        """``dam cost``. ``ceiling`` is a number (all clouds), ``"cloud=N"``, or a
-        mapping cloud -> N. A failed gate is returned, not raised: ``ok`` False."""
-        args = ["cost", self._stack(), "--prices", os.fspath(prices)]
+        """``dam cost``. ``ceiling`` is a number (all clouds), ``"cloud=N"``, a
+        sequence of those, or a mapping cloud -> N. A failed gate is returned,
+        not raised: ``ok`` False."""
+        prices_path = os.fspath(prices)
+        if not prices_path:
+            raise ValueError("cost needs a prices file")
+        args = ["cost", self._stack(), "--prices", _reject_flag("prices", prices_path)]
         if isinstance(ceiling, Mapping):
             for cloud, n in ceiling.items():
+                _reject_flag("ceiling", str(cloud))
+                _reject_flag("ceiling", str(n))
                 args += ["--ceiling", "%s=%s" % (cloud, n)]
+        elif isinstance(ceiling, (str, int, float)):
+            args += ["--ceiling", _reject_flag("ceiling", str(ceiling))]
         elif ceiling is not None:
-            args += ["--ceiling", str(ceiling)]
+            for item in ceiling:
+                args += ["--ceiling", _reject_flag("ceiling", str(item))]
         if approved is not None:
-            args += ["--approved", os.fspath(approved)]
+            args += ["--approved", _reject_flag("approved", os.fspath(approved))]
         if phase:
-            args += ["--phase", phase]
-        args += self._state() + self._vars(vars)
+            args += ["--phase", _reject_flag("phase", phase)]
+        if max_ceiling is not None:
+            args += ["--max-ceiling", _reject_flag("max_ceiling", str(max_ceiling))]
+        if plan_file is not None:
+            args += ["--plan", _reject_flag("plan_file", os.fspath(plan_file))]
+        var_args, stdin_data = self._vars(vars)
+        args += self._state() + var_args
         return self._run(CostResult, "cost", args, on_event, on_stderr, timeout, cancel,
-                         grace_period, extra_args, reports=("currency", "clouds"))
+                         grace_period, extra_args, reports=("currency", "clouds"),
+                         stdin_data=stdin_data)
 
     def test(
         self,
@@ -496,9 +538,9 @@ class Stack:
     ) -> TestResult:
         """``dam test [PATH...]`` in the stack's directory. Failed tests are returned,
         not raised: ``ok`` False, ``failed`` > 0."""
-        args = ["test"] + _paths(paths)
+        args = ["test"] + _paths(paths, name="paths")
         if filter:
-            args += ["--filter", filter]
+            args += ["--filter", _reject_flag("filter", filter)]
         if allow_real:
             args.append("--allow-real")
         return self._run(TestResult, "test", args, on_event, on_stderr, timeout, cancel,

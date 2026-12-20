@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -104,24 +105,44 @@ func ExtraVars(vars map[string]any) Option {
 func Bin(path string) Option { return func(c *callConfig) { c.bin = path } }
 
 func newConfig(opts []Option) callConfig {
-	c := callConfig{grace: DefaultGracePeriod}
+	return newConfigWithGrace(0, opts)
+}
+
+func newConfigWithGrace(baseGrace time.Duration, opts []Option) callConfig {
+	g := DefaultGracePeriod
+	if baseGrace > 0 {
+		g = baseGrace
+	}
+	c := callConfig{grace: g}
 	for _, o := range opts {
 		o(&c)
 	}
 	return c
 }
 
-// resolveBin: explicit, else $DAM_BIN, else "dam" on PATH.
+// resolveBin: explicit, else $DAM_BIN, else "dam" on PATH. A relative path
+// containing a path separator is made absolute against the caller's working
+// directory before cmd.Dir is set.
 func resolveBin(explicit ...string) string {
+	var bin string
 	for _, b := range explicit {
 		if b != "" {
-			return b
+			bin = b
+			break
 		}
 	}
-	if b := os.Getenv("DAM_BIN"); b != "" {
-		return b
+	if bin == "" {
+		bin = os.Getenv("DAM_BIN")
 	}
-	return "dam"
+	if bin == "" {
+		return "dam"
+	}
+	if filepath.Base(bin) != bin && !filepath.IsAbs(bin) {
+		if abs, err := filepath.Abs(bin); err == nil {
+			return abs
+		}
+	}
+	return bin
 }
 
 type invocation struct {
@@ -130,6 +151,7 @@ type invocation struct {
 	env     []string // nil: the parent's
 	command string   // "plan", "state list", ...
 	args    []string // after the binary, without --output/--events
+	stdin   []byte   // optional stdin payload (e.g. --vars-json -)
 }
 
 // testHookStarted, when set (tests), sees each dam process once it started.
@@ -156,6 +178,9 @@ func run(ctx context.Context, inv invocation, c callConfig) (*Result, error) {
 	cmd := exec.CommandContext(ctx, inv.bin, args...)
 	cmd.Dir = inv.dir
 	cmd.Env = withInterruptGrace(inv.env, c.grace)
+	if len(inv.stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(inv.stdin)
+	}
 	var cancelled atomic.Bool
 	cmd.Cancel = func() error {
 		cancelled.Store(true)

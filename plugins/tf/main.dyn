@@ -37,9 +37,11 @@ use "std/process"
 use "std/sync"
 use "std/thread/posix"
 use "std/time"
+use curlcfg "../curlcfg"
 
 const KiB: usize = 1024
 const MiB: usize = 1024 * 1024
+const WorkdirLockStripes: usize = 64
 
 struct TfApp {
   tf_bin: str,
@@ -50,6 +52,9 @@ struct TfApp {
   timeout_secs: i64,
   // `tofu init` writes the shared plugin cache: one at a time.
   init_lock: *sync.Mutex,
+  // Striped per-workdir locks serializing concurrent requests to the same workdir.
+  // Lock order: always acquire workdir_lock before init_lock.
+  workdir_locks: []sync.Mutex,
 }
 
 const TfProviderSchema: str = "// Terraform / OpenTofu Bridge Provider Schema for dam.\n\ntype TfResource = {\n  /// Any Terraform/OpenTofu resource type prefixed with `tf.` (e.g. tf.random_pet, tf.datadog_monitor).\n  kind: string min 4\n  /// Terraform Registry provider source (e.g. \"hashicorp/random\", \"DataDog/datadog\").\n  provider_source?: string min 1\n  /// Optional Terraform provider version constraint (e.g. \"~> 3.6\").\n  provider_version?: string min 1\n  /// Optional provider configuration block (forwarded to `provider.<name>`).\n  provider_config?: map { any }\n  /// Resource attributes forwarded directly to the Terraform resource.\n  ...: any\n}\n"
@@ -110,6 +115,153 @@ fn extract_tf_provider_name(tf_type: str) str {
 
 fn is_meta_prop(key: str) bool {
   return key == "provider_source" || key == "provider_version" || key == "provider_config" || key == "tf_dir"
+}
+
+fn is_forbidden_tf_meta_key(key: str) bool {
+  return key == "provisioner" || key == "connection" || key == "lifecycle" || key == "count" || key == "for_each" || key == "depends_on" || key == "provider"
+}
+
+fn has_control_or_ws(s: str) bool {
+  for c in s {
+    if c <= 0x20 || c == 0x7f { return true }
+  }
+  return false
+}
+
+fn has_control(s: str) bool {
+  for c in s {
+    if c < 0x20 || c == 0x7f { return true }
+  }
+  return false
+}
+
+fn valid_provider_seg(seg: str) bool {
+  if seg.len == 0 || seg.len > 64 { return false }
+  c0 := seg[0]
+  if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')) { return false }
+  for c in seg {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn valid_registry_host(host: str) bool {
+  if host.len < 3 || host.len > 253 { return false }
+  c0 := host[0]
+  if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')) { return false }
+  last := host[host.len - 1]
+  if last == '.' || last == '-' { return false }
+  if strings.contains(host, "..") { return false }
+  has_dot := false
+  for c in host {
+    if c == '.' {
+      has_dot = true
+    } else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+      return false
+    }
+  }
+  return has_dot
+}
+
+// Validates Terraform Registry provider_source: `[hostname/]namespace/type`.
+// Rejects whitespace/control chars, leading `-`, `..`, and shell/URL tricks.
+pub fn valid_provider_source(src: str) bool in region {
+  if src.len == 0 || src.len > 300 || src[0] == '-' || src[0] == '/' || src[src.len - 1] == '/' { return false }
+  if has_control_or_ws(src) || strings.contains(src, "..") || strings.contains(src, "://") { return false }
+  parts := strings.split(src, "/")
+  if parts.len == 2 {
+    return valid_provider_seg(parts[0]) && valid_provider_seg(parts[1])
+  }
+  if parts.len == 3 {
+    return valid_registry_host(parts[0]) && valid_provider_seg(parts[1]) && valid_provider_seg(parts[2])
+  }
+  return false
+}
+
+pub fn validate_tf_props(props: *const json.Value) str in region {
+  if !json.is_object(props) { return "" }
+  it := props.first
+  for it != nil {
+    if is_forbidden_tf_meta_key(it.key) {
+      return strings.format("Terraform meta-argument '{}' is not permitted in props", it.key)
+    }
+    it = it.next
+  }
+  prov_src := json.get<str>(props, "provider_source") catch ""
+  if prov_src.len > 0 && !valid_provider_source(prov_src) {
+    return strings.format("invalid props.provider_source '{}': must match [registry.host/]namespace/type", prov_src)
+  }
+  prov_ver := json.get<str>(props, "provider_version") catch ""
+  if prov_ver.len > 0 && (prov_ver.len > 128 || has_control(prov_ver)) {
+    return "invalid props.provider_version: must be a single-line version constraint without control characters"
+  }
+  return ""
+}
+
+fn workdir_mutex(app: *const TfApp, workdir: str) *sync.Mutex {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], #cast([]const u8, workdir))
+  return &app.workdir_locks[digest[0] % WorkdirLockStripes]
+}
+
+fn lock_workdir(app: *const TfApp, workdir: str) *sync.Mutex {
+  mu := workdir_mutex(app, workdir)
+  sync.lock(mu)
+  return mu
+}
+
+fn ensure_private_dir_0700(path: str) bool {
+  if path.len == 0 { return false }
+  slash := path.len
+  for i in 0..path.len {
+    if path[i] == '/' { slash = i }
+  }
+  if slash > 0 && slash < path.len {
+    fs.make_directory_all(path[..slash]) catch {}
+  }
+  fs.make_directory_exclusive(path, 448) catch err {
+    if err != io.IoErr.AlreadyExists { return false }
+  }
+  md := fs.link_metadata(path) catch { return false }
+  return fs.is_directory(md) && !fs.is_symbolic_link(md)
+}
+
+fn write_private_file(path: str, content: str) bool {
+  attempt: usize = 0
+  for attempt < 16 {
+    attempt += 1
+    region scratch {
+      now := time.realtime_now()
+      tmp := strings.format("{}.tmp.{}-{}-{}", path, process.process_id(), now.nanoseconds, attempt)
+      wf := fs.create_private(tmp) catch err {
+        if err == io.IoErr.AlreadyExists { continue }
+        return false
+      }
+      ok := true
+      io.write_str(fs.writer(&wf), content) catch { ok = false }
+      fs.close(&wf)
+      if !ok {
+        fs.remove(tmp) catch {}
+        return false
+      }
+      fs.rename(tmp, path) catch {
+        fs.remove(tmp) catch {}
+        return false
+      }
+      return true
+    }
+  }
+  return false
+}
+
+fn scrub_workdir(workdir: str, drop_state: bool) in region {
+  fs.remove(strings.format("{}/main.tf.json", workdir)) catch {}
+  fs.remove(strings.format("{}/terraform.tfstate.backup", workdir)) catch {}
+  fs.remove(strings.format("{}/.dam-read.tfplan", workdir)) catch {}
+  if drop_state {
+    fs.remove(state_path_of(workdir)) catch {}
+  }
 }
 
 fn env_entry_name(entry: str) str {
@@ -181,7 +333,7 @@ fn tf_environment(work_root: str) []str in region {
   collect_own_environ(&list)
   if !env_has(list[..], "TF_PLUGIN_CACHE_DIR") {
     cache := strings.format("{}/plugin-cache", work_root)
-    fs.make_directory_all(cache) catch {}
+    _ = ensure_private_dir_0700(cache)
     #push(&list, strings.format("TF_PLUGIN_CACHE_DIR={}", cache))
   }
   if !env_has(list[..], "TF_IN_AUTOMATION") { #push(&list, "TF_IN_AUTOMATION=1") }
@@ -329,7 +481,7 @@ fn build_tf_main_json(tf_type: str, is_data: bool, props: *const json.Value, bas
   first := true
   it: *const json.Value = if json.is_object(props) { props.first } else { nil }
   for it != nil {
-    if it.key.len > 0 && !is_meta_prop(it.key) {
+    if it.key.len > 0 && !is_meta_prop(it.key) && !is_forbidden_tf_meta_key(it.key) {
       if !first { strings.push(&b, ",") }
       first = false
       strings.push(&b, json.write_string(it.key))
@@ -384,36 +536,48 @@ fn ensure_init(app: *const TfApp, workdir: str, tf_type: str, props: *const json
   stamp_path := strings.format("{}/.dam-init", workdir)
   want := tf_requirements(tf_type, props)
   dot := strings.format("{}/.terraform", workdir)
-  has_dot := fs.exists(dot)
-  if has_dot {
+  lock_hcl := strings.format("{}/.terraform.lock.hcl", workdir)
+  if fs.exists(dot) {
     have := fs.read_text(stamp_path) catch ""
-    if have == want && fs.exists(strings.format("{}/.terraform.lock.hcl", workdir)) { return "" }
+    if have == want && fs.exists(lock_hcl) { return "" }
   }
   lock_init(app.init_lock)
   defer sync.unlock(app.init_lock)
+  // Re-check inside init_lock so concurrent workers never race on .terraform creation.
+  has_dot := fs.exists(dot)
+  if has_dot {
+    have := fs.read_text(stamp_path) catch ""
+    if have == want && fs.exists(lock_hcl) { return "" }
+  }
   r := if has_dot {
     run_tf(app, workdir, ["init", "-input=false", "-no-color", "-upgrade"])
   } else {
     run_tf(app, workdir, ["init", "-input=false", "-no-color"])
   }
   if !r.ok { return r.error }
-  fs.write_text(stamp_path, want) catch {}
+  _ = write_private_file(stamp_path, want)
   return ""
 }
 
 // Writes the work directory: main.tf.json for props and, when given, the object's
-// state. "" or the error.
+// state (both 0600 inside a 0700 directory). "" or the error.
 fn prepare(app: *const TfApp, workdir: str, r: *const TfReq, is_data: bool, props: *const json.Value, private: str) str in region {
+  verr := validate_tf_props(props)
+  if verr.len > 0 { return verr }
   tf_type := r.tf_type
   base := if r.base_dir.len > 0 && r.base_dir[0] == '/' { r.base_dir } else { "" }
-  fs.make_directory_all(workdir) catch { return strings.format("cannot create the work directory '{}'", workdir) }
+  if !ensure_private_dir_0700(workdir) {
+    return strings.format("cannot create private work directory '{}'", workdir)
+  }
   main_path := strings.format("{}/main.tf.json", workdir)
-  fs.write_text(main_path, build_tf_main_json(tf_type, is_data, props, base)) catch {
+  if !write_private_file(main_path, build_tf_main_json(tf_type, is_data, props, base)) {
     return strings.format("cannot write '{}'", main_path)
   }
   if private.len > 0 {
     state_path := strings.format("{}/terraform.tfstate", workdir)
-    fs.write_text(state_path, private) catch { return strings.format("cannot write '{}'", state_path) }
+    if !write_private_file(state_path, private) {
+      return strings.format("cannot write '{}'", state_path)
+    }
   }
   return ensure_init(app, workdir, tf_type, props)
 }
@@ -513,14 +677,24 @@ fn parse_req(body: []const u8, out: *TfReq) str in region {
   }
   id := json.get<str>(parsed, "provider_id") catch ""
   if id.len == 0 { id = json.get<str>(parsed, "id") catch "" }
+  if strings.starts_with(id, "tf:") && !is_bridge_id(id) {
+    return strings.format("invalid bridge provider_id '{}'", id)
+  }
+  props := json.object_get(parsed, "props")
   applied := json.object_get(parsed, "applied_props")
   if !json.is_object(applied) { applied = nil }
+  perr := validate_tf_props(props)
+  if perr.len > 0 { return perr }
+  if applied != nil {
+    aerr := validate_tf_props(applied)
+    if aerr.len > 0 { return aerr }
+  }
   out.* = .{
     address: address,
     tf_type: k,
     is_data: strings.starts_with(address, "data."),
     id: id,
-    props: json.object_get(parsed, "props"),
+    props: props,
     applied: applied,
     private: json.get<str>(parsed, "private") catch "",
     base_dir: json.get<str>(parsed, "base_dir") catch "",
@@ -529,10 +703,16 @@ fn parse_req(body: []const u8, out: *TfReq) str in region {
 }
 
 // The bridge's own provider ids: "tf:<work directory name>".
-fn is_bridge_id(id: str) bool {
+// Enforces strict [A-Za-z0-9_-]+ and rejects "." and "plugin-cache".
+pub fn is_bridge_id(id: str) bool {
   if !strings.starts_with(id, "tf:") { return false }
   rest := id[3..]
-  return rest.len > 0 && !strings.contains(rest, "..") && !strings.contains(rest, "/") && !strings.contains(rest, "\\")
+  if rest.len == 0 || rest.len > 200 || rest == "plugin-cache" { return false }
+  for c in rest {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
 }
 
 fn workdir_of_id(app: *const TfApp, id: str) str in region {
@@ -544,28 +724,36 @@ fn legacy_workdir(app: *const TfApp, tf_type: str, address: str) str in region {
   return strings.format("{}/{}-{}", app.work_root, tf_type, hex_of(strings.format("{}:{}", tf_type, address), 8))
 }
 
-// A new directory for a new object: never one an object (of this or another
-// workspace, or the old object of a create_before_destroy replacement) still uses.
-fn new_workdir(app: *const TfApp, tf_type: str, address: str) str in region {
-  seed := strings.format("{}:{}:{}:{}", tf_type, address, time.monotonic_ns(), process.process_id())
+// Atomically allocates and creates a new 0700 directory for a new object so concurrent
+// workers can never collide on the same directory.
+fn new_workdir_prefixed(app: *const TfApp, tag: str, tf_type: str, address: str) str in region {
+  _ = ensure_private_dir_0700(app.work_root)
+  seed := strings.format("{}:{}:{}:{}:{}", tag, tf_type, address, time.monotonic_ns(), process.process_id())
   prefix := hex_of(strings.format("{}:{}", tf_type, address), 6)
   for n in 0..1000 {
-    found := false
+    created := false
     region scratch {
-      base := strings.format("{}-{}-{}", tf_type, prefix, hex_of(strings.format("{}:{}", seed, n), 4))
+      base := strings.format("{}{}-{}-{}", tag, tf_type, prefix, hex_of(strings.format("{}:{}", seed, n), 4))
       dir := strings.format("{}/{}", app.work_root, base)
-      if !fs.exists(dir) { found = true }
+      fs.make_directory_exclusive(dir, 448) catch { continue }
+      created = true
     }
-    if found {
-      base := strings.format("{}-{}-{}", tf_type, prefix, hex_of(strings.format("{}:{}", seed, n), 4))
+    if created {
+      base := strings.format("{}{}-{}-{}", tag, tf_type, prefix, hex_of(strings.format("{}:{}", seed, n), 4))
       return strings.format("{}/{}", app.work_root, base)
     }
   }
-  return strings.format("{}/{}-{}", app.work_root, tf_type, hex_of(seed, 12))
+  fallback := strings.format("{}/{}{}-{}", app.work_root, tag, tf_type, hex_of(seed, 12))
+  _ = ensure_private_dir_0700(fallback)
+  return fallback
 }
 
-fn data_workdir(app: *const TfApp, tf_type: str, address: str) str in region {
-  return strings.format("{}/data-{}-{}", app.work_root, tf_type, hex_of(strings.format("{}:{}", tf_type, address), 8))
+fn new_workdir(app: *const TfApp, tf_type: str, address: str) str in region {
+  return new_workdir_prefixed(app, "", tf_type, address)
+}
+
+fn new_data_workdir(app: *const TfApp, tf_type: str, address: str) str in region {
+  return new_workdir_prefixed(app, "data-", tf_type, address)
 }
 
 fn id_of_workdir(app: *const TfApp, workdir: str) str in region {
@@ -646,10 +834,10 @@ fn json_str_list(items: []const str) str in region {
   return strings.format("[{}]", strings.join(parts[..], ","))
 }
 
-fn handle_health(res: *http.Response, _req: *const http.Request, app: *TfApp) !io.IoErr {
+fn handle_health(res: *http.Response, req: *const http.Request, app: *TfApp) !io.IoErr {
   region {
     body := strings.format("{{\"status\":\"ok\",\"provider\":\"tf\",\"binary\":{}}}", json.write_string(app.tf_bin))
-    try send_json(res, 200, body)
+    try curlcfg.respond_health(res, req, body)
   }
 }
 
@@ -711,6 +899,8 @@ fn handle_create(res: *http.Response, req: *const http.Request, app: *TfApp) !io
       return
     }
     workdir := new_workdir(app, r.tf_type, r.address)
+    mu := lock_workdir(app, workdir)
+    defer sync.unlock(mu)
     out: str = ""
     err := apply_object(app, workdir, &r, "", &out)
     if err.len > 0 {
@@ -727,6 +917,7 @@ fn handle_create(res: *http.Response, req: *const http.Request, app: *TfApp) !io
       try send_json(res, 500, json_err(err))
       return
     }
+    scrub_workdir(workdir, true)
     try send_json(res, 200, out)
   }
 }
@@ -752,8 +943,11 @@ fn handle_update(res: *http.Response, req: *const http.Request, app: *TfApp) !io
       return
     }
     workdir := object_workdir(app, &r)
+    mu := lock_workdir(app, workdir)
+    defer sync.unlock(mu)
     out: str = ""
     err := apply_object(app, workdir, &r, r.private, &out)
+    scrub_workdir(workdir, r.private.len > 0 || err.len == 0)
     if err.len > 0 {
       try send_json(res, 500, json_err(err))
       return
@@ -771,6 +965,8 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *TfApp) !io
       return
     }
     workdir := object_workdir(app, &r)
+    mu := lock_workdir(app, workdir)
+    defer sync.unlock(mu)
     if r.private.len == 0 && !fs.exists(state_path_of(workdir)) {
       // Nothing the bridge knows of: already gone.
       try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
@@ -802,11 +998,13 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *TfApp) !io
     }
     perr := prepare(app, workdir, &r, false, props, r.private)
     if perr.len > 0 {
+      scrub_workdir(workdir, r.private.len > 0)
       try send_json(res, 500, json_err(perr))
       return
     }
     dr := run_tf(app, workdir, ["destroy", "-auto-approve", "-input=false", "-no-color"])
     if !dr.ok {
+      scrub_workdir(workdir, r.private.len > 0)
       try send_json(res, 500, json_err(dr.error))
       return
     }
@@ -815,15 +1013,12 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *TfApp) !io
   }
 }
 
-// A data source: read in its own directory, whose state is dropped afterwards.
+// A data source: read in a unique ephemeral per-request directory, removed afterwards.
 fn read_data(app: *const TfApp, r: *const TfReq, out: *str) str in region {
   if !json.is_object(r.props) { return "missing 'props' object" }
-  workdir := data_workdir(app, r.tf_type, r.address)
-  err := read_data_in(app, workdir, r, out)
-  // The values may be sensitive: dam keeps them, the directory does not.
-  fs.remove(state_path_of(workdir)) catch {}
-  fs.remove(strings.format("{}/terraform.tfstate.backup", workdir)) catch {}
-  return err
+  workdir := new_data_workdir(app, r.tf_type, r.address)
+  defer fs.remove_tree_in(workdir) catch {}
+  return read_data_in(app, workdir, r, out)
 }
 
 fn read_data_in(app: *const TfApp, workdir: str, r: *const TfReq, out: *str) str in region {
@@ -838,13 +1033,18 @@ fn read_data_in(app: *const TfApp, workdir: str, r: *const TfReq, out: *str) str
 // directory, with nothing changed.
 fn import_object(app: *const TfApp, r: *const TfReq, out: *str) str in region {
   if !json.is_object(r.props) { return "missing 'props' object" }
+  if r.id.len == 0 || r.id[0] == '-' || has_control(r.id) {
+    return "invalid import id: must be non-empty, without control characters, and not starting with '-'"
+  }
   workdir := new_workdir(app, r.tf_type, r.address)
+  mu := lock_workdir(app, workdir)
+  defer sync.unlock(mu)
   perr := prepare(app, workdir, r, false, r.props, "")
   if perr.len > 0 {
     fs.remove_tree_in(workdir) catch {}
     return perr
   }
-  ir := run_tf(app, workdir, ["import", "-input=false", "-no-color", tf_address(r.tf_type, false), r.id])
+  ir := run_tf(app, workdir, ["import", "-input=false", "-no-color", "--", tf_address(r.tf_type, false), r.id])
   if !ir.ok {
     fs.remove_tree_in(workdir) catch {}
     if strings.contains(ir.error, "non-existent remote object") || strings.contains(ir.error, "Cannot import non-existent") {
@@ -853,7 +1053,9 @@ fn import_object(app: *const TfApp, r: *const TfReq, out: *str) str in region {
     }
     return ir.error
   }
-  return object_response(app, workdir, r, out)
+  err := object_response(app, workdir, r, out)
+  scrub_workdir(workdir, err.len == 0)
+  return err
 }
 
 // Whether the sensitivity `marks` (a tofu `after_sensitive` value) cover the state
@@ -885,46 +1087,94 @@ fn marks_cover(marks: *const json.Value, path: *const json.Value) bool {
   return json.is_bool(cur) && cur.boolean
 }
 
+// Structurally re-serializes `v`, replacing `target_inst.sensitive_attributes` with only the
+// marks covered by `after_sensitive`. Immune to tfstate pretty-printing / whitespace.
+fn render_json_dropping_marks(
+  v: *const json.Value,
+  target_inst: *const json.Value,
+  after_sensitive: *const json.Value,
+  b: *strings.Builder,
+  dropped: *bool,
+) in region {
+  if v == nil || json.is_null(v) || json.is_missing(v) {
+    strings.push(b, "null")
+  } else if json.is_bool(v) {
+    if v.boolean { strings.push(b, "true") } else { strings.push(b, "false") }
+  } else if json.is_number(v) {
+    strings.push(b, v.text)
+  } else if json.is_string(v) {
+    strings.push(b, json.write_string(v.text))
+  } else if json.is_array(v) {
+    strings.push(b, "[")
+    it := v.first
+    first := true
+    for it != nil {
+      if !first { strings.push(b, ",") }
+      first = false
+      render_json_dropping_marks(it, target_inst, after_sensitive, b, dropped)
+      it = it.next
+    }
+    strings.push(b, "]")
+  } else {
+    strings.push(b, "{")
+    it := v.first
+    first := true
+    for it != nil {
+      if !first { strings.push(b, ",") }
+      first = false
+      strings.push(b, json.write_string(it.key))
+      strings.push(b, ":")
+      if v == target_inst && it.key == "sensitive_attributes" && json.is_array(it) {
+        strings.push(b, "[")
+        mf := true
+        mit := it.first
+        for mit != nil {
+          if marks_cover(after_sensitive, mit) {
+            if !mf { strings.push(b, ",") }
+            mf = false
+            strings.push(b, json.encode(mit))
+          } else {
+            dropped.* = true
+          }
+          mit = mit.next
+        }
+        strings.push(b, "]")
+      } else {
+        render_json_dropping_marks(it, target_inst, after_sensitive, b, dropped)
+      }
+      it = it.next
+    }
+    strings.push(b, "}")
+  }
+}
+
 // An adopted object's state (`private`) without the sensitivity marks its new
 // configuration does not give (`after_sensitive` of its plan): a mark that came from
 // a sensitive variable or data source in the tofu configuration would otherwise plan
 // an update of nothing but the mark. "" when nothing changes.
-fn drop_config_marks(private: str, after_sensitive: *const json.Value) str in region {
+pub fn drop_config_marks(private: str, after_sensitive: *const json.Value) str in region {
   st := json.parse_borrowed(private) catch { return "" }
   inst := json.at(json.object_get(json.at(json.object_get(st, "resources"), 0), "instances"), 0)
   marks := json.object_get(inst, "sensitive_attributes")
   if !json.is_array(marks) || marks.first == nil { return "" }
-  old := strings.format("\"sensitive_attributes\":{}", json.encode(marks))
-  if !strings.contains(private, old) { return "" }
   b: strings.Builder
-  strings.push(&b, "\"sensitive_attributes\":[")
-  first := true
   dropped := false
-  it := marks.first
-  for it != nil {
-    if marks_cover(after_sensitive, it) {
-      if !first { strings.push(&b, ",") }
-      first = false
-      strings.push(&b, json.encode(it))
-    } else {
-      dropped = true
-    }
-    it = it.next
-  }
-  strings.push(&b, "]")
+  render_json_dropping_marks(st, inst, after_sensitive, &b, &dropped)
   if !dropped { return "" }
-  at := strings.find(private, old) catch { return "" }
-  return strings.format("{}{}{}", private[..at], strings.text(&b), private[at + old.len..])
+  return strings.text(&b)
 }
 
 // An object adopted from a tofu state (`dam state import-tfstate`): read as any
 // object, with the marks its configuration no longer gives dropped from its state,
 // which the response carries as `private`.
 fn adopt_object(app: *const TfApp, r: *TfReq, out: *str) str in region {
-  err := read_object_in(app, r, out, true)
-  if err.len > 0 { return err }
   workdir := object_workdir(app, r)
-  private := read_private(workdir)
+  mu := lock_workdir(app, workdir)
+  defer sync.unlock(mu)
+  private: str = ""
+  err := read_object_in(app, workdir, r, out, true, &private)
+  scrub_workdir(workdir, true)
+  if err.len > 0 { return err }
   if private.len == 0 || strings.starts_with(out.*, "{\"exists\":false") { return "" }
   // read_object_in ends its JSON with "}": add the state.
   body := out.*
@@ -934,11 +1184,16 @@ fn adopt_object(app: *const TfApp, r: *TfReq, out: *str) str in region {
 
 // An object in state: plans the desired props against it (refreshing it first).
 fn read_object(app: *const TfApp, r: *const TfReq, out: *str) str in region {
-  return read_object_in(app, r, out, false)
+  workdir := object_workdir(app, r)
+  mu := lock_workdir(app, workdir)
+  defer sync.unlock(mu)
+  unused_priv: str = ""
+  err := read_object_in(app, workdir, r, out, false, &unused_priv)
+  scrub_workdir(workdir, r.private.len > 0)
+  return err
 }
 
-fn read_object_in(app: *const TfApp, r: *const TfReq, out: *str, adopt: bool) str in region {
-  workdir := object_workdir(app, r)
+fn read_object_in(app: *const TfApp, workdir: str, r: *const TfReq, out: *str, adopt: bool, adopted_priv: *str) str in region {
   if r.private.len == 0 && !fs.exists(state_path_of(workdir)) {
     out.* = "{\"exists\":false,\"outputs\":{}}"
     return ""
@@ -992,7 +1247,7 @@ fn read_object_in(app: *const TfApp, r: *const TfReq, out: *str, adopt: bool) st
       if fixed.len > 0 {
         again := r.*
         again.private = fixed
-        return read_object_in(app, &again, out, false)
+        return read_object_in(app, workdir, &again, out, false, adopted_priv)
       }
     }
   }
@@ -1020,6 +1275,7 @@ fn read_object_in(app: *const TfApp, r: *const TfReq, out: *str, adopt: bool) st
       if rkeys.len == 0 { push_unique(&rkeys, "*") }
     }
   }
+  adopted_priv.* = read_private(workdir)
   outs := split_outputs(obj)
   pid := r.id
   if !is_bridge_id(pid) { pid = id_of_workdir(app, workdir) }
@@ -1052,7 +1308,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *TfApp) !io.I
     err: str = ""
     if r.is_data {
       err = read_data(app, &r, &out)
-    } else if r.id.len > 0 && !is_bridge_id(r.id) && r.private.len == 0 {
+    } else if r.id.len > 0 && !is_bridge_id(r.id) && r.private.len == 0 && !fs.exists(state_path_of(legacy_workdir(app, r.tf_type, r.address))) {
       err = import_object(app, &r, &out)
     } else if r.id.len == 0 && r.private.len > 0 {
       // An object adopted from a tofu state (`dam state import-tfstate`): its state
@@ -1074,10 +1330,10 @@ fn dispatch(res: *http.Response, req: *const http.Request, table: *http.Router<T
   try http.dispatch(table, res, req)
 }
 
-// Requests over the 1 MiB body limit (plus head room) get a JSON error dam
+// Requests over the 8 MiB body limit (plus head room) get a JSON error dam
 // can show, instead of a bare 413.
 fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
-  try http.respond_str(res, "{\"error\":\"request too large: provider requests are limited to 1 MiB\"}", .{ status: 413, content_type: "application/json" })
+  try http.respond_str(res, "{\"error\":\"request too large: provider requests are limited to 8 MiB\"}", .{ status: 413, content_type: "application/json" })
 }
 
 fn main() i32 {
@@ -1109,13 +1365,17 @@ fn main() i32 {
       cwd := process.current_directory() catch ""
       if cwd.len > 0 { work_root = strings.format("{}/{}", cwd, work_root) }
     }
-    fs.make_directory_all(work_root) catch {}
+    _ = ensure_private_dir_0700(work_root)
     timeout: i64 = 3600
     ts := trim_ascii(process.environment("DAM_TF_TIMEOUT") catch "")
     if ts.len > 0 { timeout = parse.value<i64>(ts) catch 3600 }
     if timeout <= 0 { timeout = 3600 }
     lock := #alloc(sync.Mutex)
     lock.* = sync.mutex()
+    wlocks := #alloc([]sync.Mutex, WorkdirLockStripes)
+    for k in 0..WorkdirLockStripes {
+      wlocks[k] = sync.mutex()
+    }
 
     app := TfApp{
       tf_bin: find_tf_binary(),
@@ -1123,22 +1383,25 @@ fn main() i32 {
       env: tf_environment(work_root),
       timeout_secs: timeout,
       init_lock: lock,
+      workdir_locks: wlocks,
     }
     spawner := posix.spawner()
     router := http.router(tf_routes[..], &app)
+    mws: [1]fn(*http.Response, *const http.Request, *TfApp, *http.Chain<TfApp, io.IoErr>) !io.IoErr = [curlcfg.plugin_auth_middleware]
+    router.middlewares = mws[..]
     router.fallback = handle_fallback
 
     config := evented.default_config()
     config.spawner = &spawner
     config.connections_per_worker = 16
     config.send_size = 16 * KiB
-    config.overflow_send_size = 2 * MiB
+    config.overflow_send_size = 16 * MiB
     config.overflow_send_count = 4
-    // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
+    // Request bodies up to 8 MiB (large tfstates / templates): the 16 KiB
     // receive buffer hands bigger ones to an upload block.
-    config.upload_size = 1 * MiB + 64 * KiB
-    config.upload_count = 2
-    config.request_arena_size = 16 * MiB
+    config.upload_size = 8 * MiB + 64 * KiB
+    config.upload_count = 4
+    config.request_arena_size = 32 * MiB
     config.on_too_large = handle_too_large
 
     workers: [8]evented.Worker

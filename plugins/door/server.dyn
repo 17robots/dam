@@ -20,7 +20,15 @@ fn door_server_tls(props: *const json.Value) bool in region {
   return svc.prop_str(props, "tls_cert", "").len > 0 || svc.prop_str(props, "tls_key", "").len > 0
 }
 
-/// "" when door.server's TLS and connector props are consistent, else the error.
+fn url_host(h: str) str in region {
+  if h.len == 0 { return h }
+  if h[0] != '[' && strings.contains(h, ":") {
+    return strings.format("[{}]", h)
+  }
+  return h
+}
+
+/// "" when door.server's props are valid and consistent, else the error.
 pub fn check_door_server_props(props: *const json.Value) str in region {
   cert := svc.prop_str(props, "tls_cert", "")
   key := svc.prop_str(props, "tls_key", "")
@@ -30,9 +38,45 @@ pub fn check_door_server_props(props: *const json.Value) str in region {
   if svc.has_control(cert) || svc.has_control(key) {
     return "door.server: props.tls_cert and props.tls_key must be paths without newlines or control characters"
   }
+  port := svc.prop_str(props, "port", "")
+  if port.len > 0 && !svc.valid_port(port) {
+    return "door.server: props.port must be a port number (1-65535)"
+  }
+  tport := svc.prop_str(props, "tunnel_port", "")
+  if tport.len > 0 && !svc.valid_port(tport) {
+    return "door.server: props.tunnel_port must be a port number (1-65535)"
+  }
   cport := svc.prop_str(props, "connector_port", "")
   if cport.len > 0 && cport != "0" && !svc.valid_port(cport) {
     return "door.server: props.connector_port must be a port number (1-65535), or 0 to turn connectors off"
+  }
+  bind := svc.prop_str(props, "bind", "")
+  if bind.len > 0 && !svc.valid_host(bind) {
+    return "door.server: props.bind must be a valid bind address without spaces or control characters"
+  }
+  state_p := svc.prop_str(props, "state", "")
+  if state_p.len > 0 && (svc.has_control(state_p) || state_p[0] == '-') {
+    return "door.server: props.state must be a file path without control characters, not starting with '-'"
+  }
+  cfg_p := svc.prop_str(props, "config", "")
+  if cfg_p.len > 0 && (svc.has_control(cfg_p) || cfg_p[0] == '-') {
+    return "door.server: props.config must be a file path without control characters, not starting with '-'"
+  }
+  return ""
+}
+
+/// Validates door.server props plus existence of an explicit local `config` file.
+pub fn check_door_server_props_in(base_dir: str, props: *const json.Value) str in region {
+  e := check_door_server_props(props)
+  if e.len > 0 { return e }
+  cfg_p := svc.prop_str(props, "config", "")
+  if cfg_p.len > 0 {
+    host := svc.prop_str(props, "host", "")
+    local_cfg := svc.resolve_rel(base_dir, cfg_p)
+    // In local mode, or for any relative path in remote mode, the config file must exist locally.
+    if (host.len == 0 || !strings.starts_with(cfg_p, "/")) && !fs.exists(local_cfg) {
+      return strings.format("door.server: props.config file '{}' does not exist", local_cfg)
+    }
   }
   return ""
 }
@@ -146,7 +190,7 @@ fn build_door_server_spec(base_dir: str, props: *const json.Value) svc.ServiceSp
   hurl: str = ""
   if is_local {
     scheme := if tls_cert.len > 0 { "https" } else { "http" }
-    hurl = strings.format("{}://{}:{}/v1/health", scheme, probe_host, port)
+    hurl = strings.format("{}://{}:{}/v1/health", scheme, url_host(probe_host), port)
   }
 
   empty_envs: []const str
@@ -175,6 +219,8 @@ fn build_door_server_spec(base_dir: str, props: *const json.Value) svc.ServiceSp
     health_path: "/v1/health",
     accept_503: false,
     base_dir: base_dir,
+    host_key: svc.prop_str(props, "host_key", ""),
+    known_hosts: svc.prop_str(props, "known_hosts", ""),
   }
 }
 
@@ -198,36 +244,51 @@ pub fn pin_from_log(log: str) str {
 }
 
 // The pin the running server printed at start: its local log, or (over SSH) the journal of
-// the unit's current run, waiting up to ~5 s for the line. "" when TLS is off or unknown.
-fn door_server_pin(base_dir: str, props: *const json.Value, spec: *const svc.ServiceSpec) str in region out {
+// the unit's current run. When `poll` is true (apply), waits up to ~5s for the startup line;
+// when false (/read), performs a single non-polling read so /read never stalls for 5 seconds.
+fn door_server_pin(base_dir: str, props: *const json.Value, spec: *const svc.ServiceSpec, poll: bool) str in region out {
   if !door_server_tls(props) { return "" }
   if spec.host.len == 0 {
-    for _ in 0..20 {
+    iters: usize = if poll { 20 } else { 1 }
+    for idx in 0..iters {
       region {
-        log := fs.read_text(svc.local_log_path(base_dir, spec.unit_name)) catch ""
+        log := fs.read_text_bounded(svc.local_log_path(base_dir, spec.unit_name), 256 * 1024) catch ""
         p := pin_from_log(log)
         if p.len > 0 {
           in out { return #clone(p) }
         }
       }
-      time.sleep(250 * time.Millisecond)
+      if idx + 1 < iters { time.sleep(250 * time.Millisecond) }
     }
     return ""
   }
   q_unit := svc.sh_quote(spec.unit_name)
-  cmd := strings.format(
-    "I=$(systemctl show -p InvocationID --value -- {} 2>/dev/null || true)\nfor _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ -n \"$I\" ]; then L=$(journalctl _SYSTEMD_INVOCATION_ID=\"$I\" -o cat --no-pager 2>/dev/null | grep -F 'DOOR_PIN): ' | tail -n 1); if [ -n \"$L\" ]; then printf '%s\\n' \"$L\"; exit 0; fi; fi; sleep 0.25; done\nexit 0\n",
-    q_unit,
-  )
+  cmd: str = ""
+  if poll {
+    cmd = strings.format(
+      "I=$(systemctl show -p InvocationID --value -- {} 2>/dev/null || true)\nfor _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ -n \"$I\" ]; then L=$(journalctl _SYSTEMD_INVOCATION_ID=\"$I\" -o cat --no-pager 2>/dev/null | grep -F 'DOOR_PIN): ' | tail -n 1); if [ -n \"$L\" ]; then printf '%s\\n' \"$L\"; exit 0; fi; fi; sleep 0.25; done\nexit 0\n",
+      q_unit,
+    )
+  } else {
+    cmd = strings.format(
+      "I=$(systemctl show -p InvocationID --value -- {} 2>/dev/null || true)\nif [ -n \"$I\" ]; then journalctl _SYSTEMD_INVOCATION_ID=\"$I\" -o cat --no-pager 2>/dev/null | grep -F 'DOOR_PIN): ' | tail -n 1; fi\nexit 0\n",
+      q_unit,
+    )
+  }
   ssh_bin: str = process.find_executable("ssh") catch ""
   if ssh_bin.len == 0 { ssh_bin = "/usr/bin/ssh" }
-  cap := svc.ssh_capture(ssh_bin, spec.host, spec.user, spec.ssh_port, spec.key, true, cmd, true) catch { return "" }
+  cap := svc.ssh_capture_opts(ssh_bin, spec.host, spec.user, spec.ssh_port, spec.key, true, cmd, true, .{ host_key: spec.host_key, known_hosts: spec.known_hosts }) catch { return "" }
   return pin_from_log(cap.output)
 }
 
 // door.server's outputs (without braces): addresses, ports, TLS and the certificate pin.
 fn door_server_outputs(base_dir: str, props: *const json.Value, spec: *const svc.ServiceSpec, mode: str) str in region {
+  return door_server_outputs_ex(base_dir, props, spec, mode, true)
+}
+
+fn door_server_outputs_ex(base_dir: str, props: *const json.Value, spec: *const svc.ServiceSpec, mode: str, poll_pin: bool) str in region {
   ah := door_server_addr_host(props)
+  uh := url_host(ah)
   port := svc.prop_str(props, "port", "9200")
   tport := svc.prop_str(props, "tunnel_port", "9202")
   cport := svc.prop_str(props, "connector_port", "9203")
@@ -238,8 +299,8 @@ fn door_server_outputs(base_dir: str, props: *const json.Value, spec: *const svc
     scheme = "https"
     tls_s = "true"
   }
-  addr := strings.format("{}://{}:{}", scheme, ah, port)
-  connector_addr: str = if cport != "0" { strings.format("{}:{}", ah, cport) } else { "" }
+  addr := strings.format("{}://{}:{}", scheme, uh, port)
+  connector_addr: str = if cport != "0" { strings.format("{}:{}", uh, cport) } else { "" }
   return strings.format(
     "\"addr\":{},\"ui_url\":{},\"tunnel_port\":{},\"host\":{},\"port\":{},\"connector_port\":{},\"connector_addr\":{},\"tls\":{},\"tls_pin\":{},\"mode\":{},\"unit\":{}",
     json.write_string(addr),
@@ -250,7 +311,7 @@ fn door_server_outputs(base_dir: str, props: *const json.Value, spec: *const svc
     json.write_string(cport),
     json.write_string(connector_addr),
     tls_s,
-    json.write_string(door_server_pin(base_dir, props, spec)),
+    json.write_string(door_server_pin(base_dir, props, spec, poll_pin)),
     json.write_string(mode),
     json.write_string(spec.unit_name),
   )

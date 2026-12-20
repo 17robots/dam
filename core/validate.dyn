@@ -379,8 +379,18 @@ fn distance_between(a: f64, b: f64, w: f64, wrapped: *bool) f64 {
   if d < 0.0 { d = 0.0 - d }
   wrapped.* = false
   if w > 0.0 {
-    turns := #cast(f64, #cast(i64, d / w))
-    d = d - turns * w
+    q := d / w
+    if q != q {
+      return d
+    } else if q >= 0.0 && q < 9.0e18 {
+      turns := #cast(f64, #cast(i64, q))
+      d = d - turns * w
+      if d < 0.0 { d = 0.0 }
+      if d >= w { d = d - w }
+    } else {
+      // Beyond i64 range, floating-point division loses sub-unit remainder precision.
+      d = 0.0
+    }
     if w - d < d {
       d = w - d
       wrapped.* = true
@@ -390,8 +400,10 @@ fn distance_between(a: f64, b: f64, w: f64, wrapped: *bool) f64 {
 }
 
 fn format_amount(x: f64) str in region {
-  whole := #cast(i64, x)
-  if #cast(f64, whole) == x { return strings.format("{}", whole) }
+  if x == x && x >= -9.0e18 && x <= 9.0e18 {
+    whole := #cast(i64, x)
+    if #cast(f64, whole) == x { return strings.format("{}", whole) }
+  }
   return strings.format("{}", x)
 }
 
@@ -609,11 +621,13 @@ fn check_condition(cond: *const dcf.Value, nested: bool) str in region keep {
               }
             }
             "cidr" => {
-              t := val_str(c, "")
-              if t != "any" && t != "ipv4" && t != "ipv6" { err_msg = "`cidr` takes any, ipv4 or ipv6" }
+              if lit {
+                t := val_str(c, "")
+                if t != "any" && t != "ipv4" && t != "ipv6" { err_msg = "`cidr` takes any, ipv4 or ipv6" }
+              }
             }
             "cidr_network" => {
-              if dcf.kind(c) != .Bool { err_msg = "`cidr_network` takes true or false" }
+              if lit && dcf.kind(c) != .Bool { err_msg = "`cidr_network` takes true or false" }
             }
             _ => {
               if is_length_predicate(key) {
@@ -762,10 +776,12 @@ fn scalar_holds(key: str, op: *const dcf.Value, v: *const dcf.Value) bool in reg
     fam := value_to_interp_text(op)
     if fam == "ipv4" { return !c.v6 }
     if fam == "ipv6" { return c.v6 }
-    return true
+    if fam == "any" { return true }
+    return false
   }
   if key == "cidr_network" {
-    want := dcf.kind(op) == .Bool && op.boolean
+    want := false
+    if !cond_bool(op, &want) { return false }
     return cidr_is_network(&c) == want
   }
   if key == "prefix_min" || key == "prefix_max" {
@@ -805,15 +821,59 @@ fn length_of(v: *const dcf.Value) u64 in region {
   return value_to_interp_text(v).len
 }
 
+fn cond_has_non_length(cond: *const dcf.Value) bool {
+  c := cond.first
+  for c != nil {
+    if !is_length_predicate(c.key) { return true }
+    c = c.next
+  }
+  return false
+}
+
+// Evaluates every predicate inside a `not { ... }` block against element `elem`
+// of collection `whole` (using `whole` for length predicates and `elem` for
+// value predicates).
+fn not_elem_matches(not_cond: *const dcf.Value, elem: *const dcf.Value, whole: *const dcf.Value) bool in region {
+  c := not_cond.first
+  for c != nil {
+    key := c.key
+    if is_length_predicate(key) {
+      lim: f64 = 0.0
+      if !number_of(c, &lim) { return false }
+      n: f64 = 0.0
+      region scratch {
+        n = #cast(f64, length_of(whole))
+      }
+      if key == "min_length" && n < lim { return false }
+      if key == "max_length" && n > lim { return false }
+    } else {
+      if !scalar_holds(key, c, elem) { return false }
+    }
+    c = c.next
+  }
+  return true
+}
+
 // Whether `value` meets every predicate of the evaluated condition `cond`.
-// On a list (or map) input, value predicates apply to every element (or
-// value) and the length predicates to the list itself.
+// On a list (or map) input, value predicates (including `not { ... }` with
+// value predicates) apply to every element (or value) and the length
+// predicates to the list itself.
 fn condition_holds(cond: *const dcf.Value, value: *const dcf.Value) bool in region {
+  is_coll := dcf.kind(value) == .List || dcf.kind(value) == .Table
   c := cond.first
   for c != nil {
     key := c.key
     if key == "not" {
-      if condition_holds(c, value) { return false }
+      if is_coll && cond_has_non_length(c) {
+        // Per-element negation: ∀ x ∈ value: !P(x).
+        it := value.first
+        for it != nil {
+          if not_elem_matches(c, it, value) { return false }
+          it = it.next
+        }
+      } else {
+        if condition_holds(c, value) { return false }
+      }
     } else if is_length_predicate(key) {
       lim: f64 = 0.0
       if !number_of(c, &lim) { return false }
@@ -823,11 +883,21 @@ fn condition_holds(cond: *const dcf.Value, value: *const dcf.Value) bool in regi
       }
       if key == "min_length" && n < lim { return false }
       if key == "max_length" && n > lim { return false }
-    } else if dcf.kind(value) == .List || dcf.kind(value) == .Table {
-      it := value.first
-      for it != nil {
-        if !scalar_holds(key, c, it) { return false }
-        it = it.next
+    } else if is_coll {
+      if key == "regex" {
+        prog := regex.Program{}
+        if !compile_full(value_to_interp_text(c), &prog) { return false }
+        it := value.first
+        for it != nil {
+          if !regex.matches(prog, value_to_interp_text(it)) { return false }
+          it = it.next
+        }
+      } else {
+        it := value.first
+        for it != nil {
+          if !scalar_holds(key, c, it) { return false }
+          it = it.next
+        }
       }
     } else {
       if !scalar_holds(key, c, value) { return false }
@@ -841,13 +911,15 @@ fn condition_holds(cond: *const dcf.Value, value: *const dcf.Value) bool in regi
 // `value`, naming both sides and the distance found: "input 'a' and input
 // 'b' are 20 minutes apart across midnight; needs at least 30". "" when
 // it held (another predicate failed) or the value is not a scalar. The
-// distance is left out when either input is sensitive.
+// distance is left out when either input or any operand (`min`/`max`/`wrap`/`from`)
+// is sensitive.
 fn distance_detail(
   decl: *const InputSpec,
   raw: *const dcf.Value,
   cond: *const dcf.Value,
   value: *const dcf.Value,
   inputs: []const InputValue,
+  cond_sensitive: bool,
 ) str in region {
   op := dcf.get(cond, "distance")
   if dcf.is_missing(op) || dcf.kind(value) == .List || dcf.kind(value) == .Table { return "" }
@@ -855,7 +927,7 @@ fn distance_detail(
   at: usize = 0
   if distance_holds(op, value, &why, &at) || why.len == 0 { return "" }
   other := "the `from` value"
-  sensitive := decl.sensitive
+  sensitive := decl.sensitive || cond_sensitive
   rf := dcf.get(dcf.get(raw, "distance"), "from")
   if dcf.kind(rf) == .List {
     // The `from` value that failed, as written.
@@ -872,8 +944,11 @@ fn distance_detail(
     if strings.starts_with(t, "${input.") && find_close_brace(t, 2) == t.len - 1 {
       name := trim_ascii(t[8..t.len - 1])
       other = strings.format("input '{}'", name)
+      root_name := name
+      dot := find_dot(name)
+      if dot < name.len { root_name = name[..dot] }
       for inp in inputs {
-        if inp.name == name && inp.sensitive { sensitive = true }
+        if (inp.name == name || inp.name == root_name) && inp.sensitive { sensitive = true }
       }
     }
   } else if rf != nil && (dcf.kind(rf) == .String || is_number(rf)) {
@@ -906,7 +981,7 @@ pub fn validate_inputs(decls: []const InputSpec, inputs: []const InputValue) str
         if strings.text(&b).len > 0 { strings.push(&b, "\n") }
         if ev.ok {
           strings.push_format(&b, "input '{}': {}", decl.name, v.message)
-          detail := distance_detail(&decl, v.condition, ev.value, val, inputs)
+          detail := distance_detail(&decl, v.condition, ev.value, val, inputs, ev.has_sensitive)
           if detail.len > 0 { strings.push_format(&b, " ({})", detail) }
         } else {
           strings.push_format(&b, "input '{}': {} (validation could not be evaluated: {})", decl.name, v.message, ev.error)

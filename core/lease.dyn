@@ -58,7 +58,15 @@ nocopy struct LeaseState {
   locals: [16]LeaseLocal,
   // The run's S3 connection while tracked (its lock and state ETags, its
   // fence): g_s3_mu guards the lock fields, g_push_mu the state's, g_lease the registry.
+  // Mutable per-renewal / per-wave strings live in fixed-size buffers below so
+  // ls.mem never grows unboundedly over long runs.
   s3: S3StateConn,
+  s3_etag_buf: [512]u8,
+  s3_etag_len: usize,
+  s3_state_etag_buf: [512]u8,
+  s3_state_etag_len: usize,
+  s3_state_pending_buf: [1024]u8,
+  s3_state_pending_len: usize,
   s3_db: str,
   s3_active: bool,
   pg_db: str,
@@ -75,6 +83,11 @@ struct LostReason {
   len: usize,
 }
 
+struct ActiveFence {
+  have: bool,
+  fence: LockFence,
+}
+
 g_lease_enabled: atomic.AtomicU32
 g_lease_secs: atomic.AtomicU64
 g_commit_mu: sync.Mutex
@@ -86,9 +99,8 @@ g_lease_pg: sync.Locked<LeasePg>
 g_lock_lost: atomic.AtomicU32
 g_lost_claim: atomic.AtomicU32
 g_lost_reason: sync.Locked<LostReason>
-// The earliest fence of the tracked locks (0: none), kept by fence_recompute.
-g_fence_mono: atomic.AtomicU64
-g_fence_wall: atomic.AtomicU64
+// The earliest fence of the tracked locks, guarded atomically as a pair by g_fence.
+g_fence: sync.Locked<ActiveFence>
 // When the PostgreSQL session was last confirmed (monotonic ns), and whether
 // one is tracked (pg_active, for readers outside the locks).
 g_pg_checked: atomic.AtomicU64
@@ -110,15 +122,20 @@ pub fn lease_enable() bool {
 
 // Lazily starts the heartbeat thread for `kind` (0: local, 1: S3, 2: PG) only
 // when a lock of that kind is actually tracked. Callers hold g_lease.
-fn ensure_heartbeat_locked(ls: *LeaseState, kind: usize) {
-  if kind >= 3 || ls.started[kind] { return }
+// Returns false if spawning the heartbeat failed (caller must fail closed).
+fn ensure_heartbeat_locked(ls: *LeaseState, kind: usize) bool {
+  if kind >= 3 || ls.started[kind] { return true }
   in ls.mem {
     hb := #alloc(Heartbeat)
     hb.kind = #cast(i32, kind)
     no_t: *posix.Thread = nil
     th := posix.spawn<Heartbeat>(lease_heartbeat, hb, .{ stack_size: 512 * 1024 }) catch no_t
-    if th != nil { ls.started[kind] = true }
+    if th != nil {
+      ls.started[kind] = true
+      return true
+    }
   }
+  return false
 }
 
 // One heartbeat thread: kind 0 renews the local state files' locks, 1 the S3
@@ -136,10 +153,11 @@ pub fn lease_enabled() bool {
 pub fn lock_lost() bool {
   if atomic.load_u32(&g_lock_lost, atomic.SeqCst) != 0 { return true }
   if !lease_enabled() { return false }
-  m := atomic.load_u64(&g_fence_mono, atomic.SeqCst)
-  w := atomic.load_u64(&g_fence_wall, atomic.SeqCst)
-  if m == 0 && w == 0 { return false }
-  f := LockFence{ mono_ns: #cast(i64, m), wall: #cast(i64, w) }
+  af := sync.acquire(&g_fence)
+  have := af.have
+  f := af.fence
+  sync.release(&g_fence)
+  if !have { return false }
   if !lock_fence_passed(&f, time.monotonic_ns(), now_unix_secs()) { return false }
   note_lock_lost("this run could not renew its state lock in time (it was stopped, or the backend did not answer), so another run may have taken it over")
   return true
@@ -172,7 +190,7 @@ pub fn note_lock_lost(why: str) {
   errln("error: {}; stopping: no new resource operation starts and the state is not pushed", why)
 }
 
-// The earliest fence of the tracked locks into g_fence_*. Callers hold g_lease.
+// The earliest fence of the tracked locks into g_fence. Callers hold g_lease.
 fn fence_recompute(ls: *const LeaseState) {
   best := LockFence{}
   have := false
@@ -181,13 +199,10 @@ fn fence_recompute(ls: *const LeaseState) {
   }
   if ls.s3_active { fence_min(&best, &have, ls.s3.fence) }
   if ls.pg_active { fence_min(&best, &have, ls.pg_fence) }
-  if !have {
-    atomic.store_u64(&g_fence_mono, 0, atomic.SeqCst)
-    atomic.store_u64(&g_fence_wall, 0, atomic.SeqCst)
-    return
-  }
-  atomic.store_u64(&g_fence_mono, #cast(u64, best.mono_ns), atomic.SeqCst)
-  atomic.store_u64(&g_fence_wall, #cast(u64, best.wall), atomic.SeqCst)
+  af := sync.acquire(&g_fence)
+  af.have = have
+  af.fence = best
+  sync.release(&g_fence)
 }
 
 fn fence_min(best: *LockFence, have: *bool, f: LockFence) {
@@ -215,24 +230,31 @@ pub fn state_write_end() {
   if lease_enabled() { sync.unlock(&g_commit_mu) }
 }
 
-fn lease_set_local(ls: *LeaseState, db_path: str, token: str, fence: LockFence) {
+fn lease_set_local(ls: *LeaseState, db_path: str, token: str, fence: LockFence) bool {
   in ls.mem {
     for i in 0..ls.locals.len {
       if !ls.locals[i].active {
         ls.locals[i] = .{ db_path: #clone(db_path), token: #clone(token), active: true, fence: fence }
-        break
+        return true
       }
     }
   }
+  return false
 }
 
 pub fn lease_track_local(db_path: str, token: str, fence: LockFence) {
   if !lease_enabled() || db_path == ":memory:" { return }
   ls := sync.acquire(&g_lease)
-  lease_set_local(ls, db_path, token, fence)
-  ensure_heartbeat_locked(ls, 0)
+  stored := lease_set_local(ls, db_path, token, fence)
+  hb_ok := true
+  if stored { hb_ok = ensure_heartbeat_locked(ls, 0) }
   fence_recompute(ls)
   sync.release(&g_lease)
+  if !stored {
+    note_lock_lost("too many simultaneous local state locks (>16); cannot track lease renewal safely")
+  } else if !hb_ok {
+    note_lock_lost("failed to start the local state lock heartbeat thread; cannot safely hold lock")
+  }
 }
 
 pub fn lease_untrack_local(token: str) {
@@ -247,13 +269,22 @@ pub fn lease_untrack_local(token: str) {
   sync.release(&g_lease)
 }
 
-fn lease_store_s3(ls: *LeaseState, conn: *const S3StateConn, db_path: str) {
+fn store_fixed_str(dst: []u8, len_out: *usize, src: str) bool {
+  if src.len > dst.len { return false }
+  if src.len > 0 { _ = slice.copy(dst[..src.len], src) }
+  len_out.* = src.len
+  return true
+}
+
+fn lease_store_s3(ls: *LeaseState, conn: *const S3StateConn, db_path: str) bool {
   in ls.mem {
     ls.s3 = .{
       enabled: conn.enabled,
       locked: conn.locked,
       encrypt: conn.encrypt,
       enc_key: conn.enc_key,
+      legacy_enc_key: conn.legacy_enc_key,
+      has_legacy_key: conn.has_legacy_key,
       bucket: #clone(conn.bucket),
       key: #clone(conn.key),
       lock_key: #clone(conn.lock_key),
@@ -261,20 +292,25 @@ fn lease_store_s3(ls: *LeaseState, conn: *const S3StateConn, db_path: str) {
       endpoint: #clone(conn.endpoint),
       access_key: #clone(conn.access_key),
       secret_key: #clone(conn.secret_key),
+      session_token: #clone(conn.session_token),
       token: #clone(conn.token),
-      etag: #clone(conn.etag),
+      etag: "",
       owner_json: "",
       fence: conn.fence,
-      state_etag: #clone(conn.state_etag),
+      state_etag: "",
       state_missing: conn.state_missing,
-      state_pending: #clone(conn.state_pending),
+      state_pending: "",
       timeout_secs: conn.timeout_secs,
       deadline_ns: conn.deadline_ns,
       no_cond: conn.no_cond,
     }
     ls.s3_db = #clone(db_path)
   }
-  ls.s3_active = true
+  ok1 := store_fixed_str(ls.s3_etag_buf[..], &ls.s3_etag_len, conn.etag)
+  ok2 := store_fixed_str(ls.s3_state_etag_buf[..], &ls.s3_state_etag_len, conn.state_etag)
+  ok3 := store_fixed_str(ls.s3_state_pending_buf[..], &ls.s3_state_pending_len, conn.state_pending)
+  ls.s3_active = ok1 && ok2 && ok3
+  return ls.s3_active
 }
 
 pub fn lease_track_s3(conn: *const S3StateConn, db_path: str) {
@@ -282,12 +318,18 @@ pub fn lease_track_s3(conn: *const S3StateConn, db_path: str) {
   sync.lock(&g_push_mu)
   sync.lock(&g_s3_mu)
   ls := sync.acquire(&g_lease)
-  lease_store_s3(ls, conn, db_path)
-  ensure_heartbeat_locked(ls, 1)
+  stored := lease_store_s3(ls, conn, db_path)
+  hb_ok := true
+  if stored { hb_ok = ensure_heartbeat_locked(ls, 1) }
   fence_recompute(ls)
   sync.release(&g_lease)
   sync.unlock(&g_s3_mu)
   sync.unlock(&g_push_mu)
+  if !stored {
+    note_lock_lost("S3 state lock metadata exceeded internal buffer; cannot safely track lock")
+  } else if !hb_ok {
+    note_lock_lost("failed to start the S3 state lock heartbeat thread; cannot safely hold lock")
+  }
 }
 
 // Copies `src` into `dst` without allocating (returns copied length, or dst.len + 1 if truncated).
@@ -310,15 +352,22 @@ fn copy_str_into(buf: []u8, pos: *usize, s: str, ok: *bool) str {
   return #cast(str, buf[start..start + s.len])
 }
 
-// Snapshots an S3StateConn into a caller-provided stack buffer without allocating.
-fn s3_copy_into_buf(buf: []u8, src: *const S3StateConn, out: *S3StateConn) bool {
+// Snapshots a tracked S3StateConn (including its fixed-buffer ETags) into a
+// caller-provided stack buffer without allocating.
+fn s3_copy_into_buf(buf: []u8, ls: *const LeaseState, out: *S3StateConn) bool {
+  src := &ls.s3
   pos: usize = 0
   ok := true
+  etag_s := #cast(str, ls.s3_etag_buf[..ls.s3_etag_len])
+  setag_s := #cast(str, ls.s3_state_etag_buf[..ls.s3_state_etag_len])
+  spend_s := #cast(str, ls.s3_state_pending_buf[..ls.s3_state_pending_len])
   out.* = .{
     enabled: src.enabled,
     locked: src.locked,
     encrypt: src.encrypt,
     enc_key: src.enc_key,
+    legacy_enc_key: src.legacy_enc_key,
+    has_legacy_key: src.has_legacy_key,
     bucket: copy_str_into(buf, &pos, src.bucket, &ok),
     key: copy_str_into(buf, &pos, src.key, &ok),
     lock_key: copy_str_into(buf, &pos, src.lock_key, &ok),
@@ -326,13 +375,14 @@ fn s3_copy_into_buf(buf: []u8, src: *const S3StateConn, out: *S3StateConn) bool 
     endpoint: copy_str_into(buf, &pos, src.endpoint, &ok),
     access_key: copy_str_into(buf, &pos, src.access_key, &ok),
     secret_key: copy_str_into(buf, &pos, src.secret_key, &ok),
+    session_token: copy_str_into(buf, &pos, src.session_token, &ok),
     token: copy_str_into(buf, &pos, src.token, &ok),
-    etag: copy_str_into(buf, &pos, src.etag, &ok),
+    etag: copy_str_into(buf, &pos, etag_s, &ok),
     owner_json: "",
     fence: src.fence,
-    state_etag: copy_str_into(buf, &pos, src.state_etag, &ok),
+    state_etag: copy_str_into(buf, &pos, setag_s, &ok),
     state_missing: src.state_missing,
-    state_pending: copy_str_into(buf, &pos, src.state_pending, &ok),
+    state_pending: copy_str_into(buf, &pos, spend_s, &ok),
     timeout_secs: src.timeout_secs,
     deadline_ns: src.deadline_ns,
     no_cond: src.no_cond,
@@ -359,9 +409,9 @@ pub fn lease_untrack_s3(conn: *S3StateConn) in region {
   ls := sync.acquire(&g_lease)
   if ls.s3_active {
     was_active = true
-    etag_n = copy_into_buf(etag_buf[..], ls.s3.etag)
-    setag_n = copy_into_buf(setag_buf[..], ls.s3.state_etag)
-    spend_n = copy_into_buf(spend_buf[..], ls.s3.state_pending)
+    etag_n = copy_into_buf(etag_buf[..], #cast(str, ls.s3_etag_buf[..ls.s3_etag_len]))
+    setag_n = copy_into_buf(setag_buf[..], #cast(str, ls.s3_state_etag_buf[..ls.s3_state_etag_len]))
+    spend_n = copy_into_buf(spend_buf[..], #cast(str, ls.s3_state_pending_buf[..ls.s3_state_pending_len]))
     state_missing = ls.s3.state_missing
     fence = ls.s3.fence
     ls.s3_active = false
@@ -371,10 +421,14 @@ pub fn lease_untrack_s3(conn: *S3StateConn) in region {
   sync.unlock(&g_s3_mu)
   sync.unlock(&g_push_mu)
   if was_active {
-    if etag_n <= etag_buf.len { conn.etag = #clone(#cast(str, etag_buf[..etag_n])) }
-    if setag_n <= setag_buf.len { conn.state_etag = #clone(#cast(str, setag_buf[..setag_n])) }
+    if etag_n > etag_buf.len || setag_n > setag_buf.len || spend_n > spend_buf.len {
+      note_lock_lost("S3 state lock metadata exceeded internal buffer; cannot safely untrack lock")
+      return
+    }
+    conn.etag = #clone(#cast(str, etag_buf[..etag_n]))
+    conn.state_etag = #clone(#cast(str, setag_buf[..setag_n]))
     conn.state_missing = state_missing
-    if spend_n <= spend_buf.len { conn.state_pending = #clone(#cast(str, spend_buf[..spend_n])) }
+    conn.state_pending = #clone(#cast(str, spend_buf[..spend_n]))
     conn.fence = fence
   }
 }
@@ -406,15 +460,20 @@ pub fn lease_track_pg(conn: *PgRemoteConn, db_path: str, fence: LockFence) bool 
   sync.release(&g_lease_pg)
   ls := sync.acquire(&g_lease)
   lease_store_pg(ls, db_path, r != 0 && r != -2)
+  hb_ok := true
   if ls.pg_active {
     atomic.store_u32(&g_pg_on, 1, atomic.SeqCst)
-    ensure_heartbeat_locked(ls, 2)
+    hb_ok = ensure_heartbeat_locked(ls, 2)
   }
   ls.pg_fence = f
   fence_recompute(ls)
   sync.release(&g_lease)
   sync.unlock(&g_pg_io)
   atomic.store_u64(&g_pg_checked, #cast(u64, time.monotonic_ns()), atomic.SeqCst)
+  if !hb_ok {
+    note_lock_lost("failed to start the PostgreSQL state lock heartbeat thread; cannot safely hold lock")
+    return false
+  }
   if r == 0 || r == -2 {
     pg_renewed(r, f)
     return false
@@ -532,7 +591,11 @@ fn lease_renew_locals() {
         tn = copy_into_buf(tok_buf[..], ls.locals[i].token)
       }
       sync.release(&g_lease)
-      if !active || pn > path_buf.len || tn > tok_buf.len { continue }
+      if !active { continue }
+      if pn > path_buf.len || tn > tok_buf.len {
+        note_lock_lost("local state lock metadata exceeded internal buffer; cannot safely renew lock")
+        return
+      }
       db_path := #cast(str, path_buf[..pn])
       tok := #cast(str, tok_buf[..tn])
       fence := fence_from_now(lease)
@@ -566,39 +629,45 @@ fn lease_renew_s3() in region {
   sync.unlock(&g_s3_mu)
 }
 
-fn lease_update_s3_etag(ls: *LeaseState, etag: str, fence: LockFence) {
-  in ls.mem {
-    ls.s3.etag = #clone(etag)
-  }
+fn lease_update_s3_etag(ls: *LeaseState, etag: str, fence: LockFence) bool {
+  if !store_fixed_str(ls.s3_etag_buf[..], &ls.s3_etag_len, etag) { return false }
   ls.s3.fence = fence
+  return true
 }
 
-fn lease_update_s3_state(ls: *LeaseState, state_etag: str, state_missing: bool, state_pending: str) {
-  in ls.mem {
-    ls.s3.state_etag = #clone(state_etag)
-    ls.s3.state_pending = #clone(state_pending)
-  }
+fn lease_update_s3_state(ls: *LeaseState, state_etag: str, state_missing: bool, state_pending: str) bool {
+  ok1 := store_fixed_str(ls.s3_state_etag_buf[..], &ls.s3_state_etag_len, state_etag)
+  ok2 := store_fixed_str(ls.s3_state_pending_buf[..], &ls.s3_state_pending_len, state_pending)
+  if !ok1 || !ok2 { return false }
   ls.s3.state_missing = state_missing
+  return true
 }
 
 // Renews the tracked S3 lock (callers hold g_s3_mu); timeout_secs > 0 bounds
 // each request. 1 renewed, 0 lost (noted), -1 no answer.
 fn s3_renew_tracked(timeout_secs: i64) i32 in region {
-  sbuf: [8192]u8
+  sbuf: [16384]u8
   c := S3StateConn{}
   ls := sync.acquire(&g_lease)
-  copied := s3_copy_into_buf(sbuf[..], &ls.s3, &c)
+  copied := s3_copy_into_buf(sbuf[..], ls, &c)
   sync.release(&g_lease)
-  if !copied { return -1 }
+  if !copied {
+    note_lock_lost("S3 state lock metadata exceeded internal buffer; cannot safely renew lock")
+    return 0
+  }
   c.timeout_secs = timeout_secs
   lease := lease_secs_val()
   fence := LockFence{}
   r := s3_renew_lock(&c, lease, &fence)
   if r == 1 {
     ls2 := sync.acquire(&g_lease)
-    lease_update_s3_etag(ls2, c.etag, fence)
+    updated := lease_update_s3_etag(ls2, c.etag, fence)
     fence_recompute(ls2)
     sync.release(&g_lease)
+    if !updated {
+      note_lock_lost("S3 lock ETag exceeded internal buffer; cannot safely track lock")
+      return 0
+    }
   } else if r == 0 {
     note_lock_lost(strings.format("the S3 state lock s3://{}/{} was taken over by another run", c.bucket, c.lock_key))
   }
@@ -632,16 +701,20 @@ pub fn lease_wave_check() {
   region {
     sync.lock(&g_push_mu)
     defer sync.unlock(&g_push_mu)
-    sbuf: [8192]u8
+    sbuf: [16384]u8
     c := S3StateConn{}
     sync.lock(&g_s3_mu)
     ls := sync.acquire(&g_lease)
     active := ls.s3_active
     copied := false
-    if active { copied = s3_copy_into_buf(sbuf[..], &ls.s3, &c) }
+    if active { copied = s3_copy_into_buf(sbuf[..], ls, &c) }
     sync.release(&g_lease)
     sync.unlock(&g_s3_mu)
-    if !active || !copied { return }
+    if !active { return }
+    if !copied {
+      note_lock_lost("S3 state lock metadata exceeded internal buffer; cannot verify remote state ETag")
+      return
+    }
     c.timeout_secs = lock_request_timeout_secs(lease_secs_val())
     // Transient errors are retried, backing off, until the fence this check
     // began under: a wave never starts without the ETag confirmed.
@@ -666,9 +739,12 @@ pub fn lease_wave_check() {
     if r == 1 {
       sync.lock(&g_s3_mu)
       ls2 := sync.acquire(&g_lease)
-      lease_update_s3_state(ls2, c.state_etag, c.state_missing, c.state_pending)
+      updated := lease_update_s3_state(ls2, c.state_etag, c.state_missing, c.state_pending)
       sync.release(&g_lease)
       sync.unlock(&g_s3_mu)
+      if !updated {
+        note_lock_lost("S3 state ETag exceeded internal buffer; cannot safely track remote state")
+      }
     } else if r == 0 {
       note_lock_lost(strings.format("the remote state s3://{}/{} was changed by something other than this run while it held the lock (`dam state push`, a tool other than dam, or a write of a run whose lock lapsed that landed late), so this run starts nothing from the copy it had", c.bucket, c.key))
     } else if !lock_lost() {
@@ -729,22 +805,29 @@ fn lease_push_s3(path: str, budget_secs: i64) i32 in region {
     if t < 1 { t = 1 }
   }
   r := s3_renew_tracked(t)
-  sbuf: [8192]u8
+  sbuf: [16384]u8
   c := S3StateConn{}
   ls2 := sync.acquire(&g_lease)
-  copied := s3_copy_into_buf(sbuf[..], &ls2.s3, &c)
+  copied := s3_copy_into_buf(sbuf[..], ls2, &c)
   sync.release(&g_lease)
   sync.unlock(&g_s3_mu)
   if r == 0 || lock_lost() { return 0 }
-  if !copied { return -1 }
+  if !copied {
+    note_lock_lost("S3 state lock metadata exceeded internal buffer; cannot safely push state")
+    return 0
+  }
   c.timeout_secs = budget_secs
   u := s3_upload_state(&c, path)
   // The state fields are written under g_push_mu, g_s3_mu, and g_lease.
   sync.lock(&g_s3_mu)
   ls3 := sync.acquire(&g_lease)
-  lease_update_s3_state(ls3, c.state_etag, c.state_missing, c.state_pending)
+  updated := lease_update_s3_state(ls3, c.state_etag, c.state_missing, c.state_pending)
   sync.release(&g_lease)
   sync.unlock(&g_s3_mu)
+  if !updated {
+    note_lock_lost("S3 state ETag exceeded internal buffer after push; cannot safely track remote state")
+    return 0
+  }
   return u
 }
 
@@ -862,27 +945,33 @@ pub fn lease_release_all_for_exit(deadline_ns: i64) in region {
       }
       fs.remove(tmp) catch {}
     }
-    if lock_within(&g_s3_mu, secs_left(deadline_ns)) {
-      sbuf: [8192]u8
-      c := S3StateConn{}
-      ls2 := sync.acquire(&g_lease)
-      active := ls2.s3_active
-      copied := false
-      if active { copied = s3_copy_into_buf(sbuf[..], &ls2.s3, &c) }
-      sync.release(&g_lease)
-      if active {
-        if copied {
-          t := secs_left(deadline_ns) / 2
-          if t < 1 { t = 1 }
-          c.timeout_secs = t
-          _ = s3_release_own_lock(&c)
-        }
-        ls3 := sync.acquire(&g_lease)
-        ls3.s3_active = false
-        fence_recompute(ls3)
+    // Acquire g_push_mu BEFORE g_s3_mu (respecting lock order). If g_push_mu
+    // times out, the main thread is mid-upload: do NOT delete the S3 lock so
+    // another run cannot race the in-flight upload (let the lease expire).
+    if lock_within(&g_push_mu, secs_left(deadline_ns)) {
+      if lock_within(&g_s3_mu, secs_left(deadline_ns)) {
+        sbuf: [16384]u8
+        c := S3StateConn{}
+        ls2 := sync.acquire(&g_lease)
+        active := ls2.s3_active
+        copied := false
+        if active { copied = s3_copy_into_buf(sbuf[..], ls2, &c) }
         sync.release(&g_lease)
+        if active {
+          if copied {
+            t := secs_left(deadline_ns) / 2
+            if t < 1 { t = 1 }
+            c.timeout_secs = t
+            _ = s3_release_own_lock(&c)
+          }
+          ls3 := sync.acquire(&g_lease)
+          ls3.s3_active = false
+          fence_recompute(ls3)
+          sync.release(&g_lease)
+        }
+        sync.unlock(&g_s3_mu)
       }
-      sync.unlock(&g_s3_mu)
+      sync.unlock(&g_push_mu)
     }
   }
   if pg_on {

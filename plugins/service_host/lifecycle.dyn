@@ -1,12 +1,15 @@
 // apply_service, read_service_since and delete_service: start, check and stop a service, locally
 // (PID and log files under <base_dir>/.dam/services) or over SSH as a systemd unit.
 
+use "core/io"
+use "core/parse"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
+use "std/os/unix"
 use "std/time"
 
 fn local_svc_dir(base_dir: str) str in region {
@@ -46,11 +49,19 @@ fn probe_http_health(url: str, accept_503: bool) bool {
 // must hold only digits (at most 9) and a PID above 1, so `-1`, `0` or `1` (which `kill -0`
 // would accept for every process, the process group or init) never count as alive.
 fn local_pid_alive(pid_file: str) bool in region {
-  if !fs.exists(pid_file) { return false }
-  cmd := strings.format("{}dam_pid_alive {}", RemoteHelpersSh, sh_quote(pid_file))
-  no_env: []const str
-  cap := run_local_sh(cmd, false, no_env) catch { return false }
-  return cap.exit.finished && cap.exit.code == 0
+  raw := fs.read_text_bounded(pid_file, 64) catch { return false }
+  s := trim_ascii(raw)
+  if s.len == 0 || s.len > 9 { return false }
+  for c in s {
+    if c < '0' || c > '9' { return false }
+  }
+  pid := parse.value<i64>(s) catch { return false }
+  if pid <= 1 { return false }
+  alive := true
+  unix.send_signal(#cast(isize, pid), 0) catch err {
+    alive = err == io.IoErr.PermissionDenied
+  }
+  return alive
 }
 
 // provider_id format: "<mode>|<unit>|<cfg_hash>|<version>|<secrets>" (secrets: "env" or "");
@@ -154,17 +165,27 @@ pub fn apply_service(spec: *const ServiceSpec) ServiceApplyResult in region {
       bin_path = tb.path
       run_ver = tb.version
     }
+    probed_ver: str = ""
+    if (spec.gated_args.len > 0 || spec.secret_args.len > 0) && (spec.bin_override.len > 0 || run_ver.len == 0) {
+      probed_ver = local_tool_version(bin_path)
+    }
     if spec.gated_args.len > 0 {
       // The release that runs: the pinned or resolved one, else what the binary reports
       // ("installed", a `bin` override, or a "latest" that fell back to an older binary).
       gver := run_ver
-      if spec.bin_override.len > 0 || gver.len == 0 { gver = local_tool_version(bin_path) }
+      if spec.bin_override.len > 0 || gver.len == 0 { gver = probed_ver }
       gerr := gate_error(spec, gver)
       if gerr.len > 0 {
         return .{ ok: false, error: strings.format("local service '{}': {}", unit, gerr), mode: "local" }
       }
     }
     via_env := secrets_via_env(spec.tool_bin_name, spec.tool_version, run_ver, spec.bin_override)
+    if !via_env && spec.secret_args.len > 0 && probed_ver.len > 0 {
+      since := env_secrets_since(spec.tool_bin_name)
+      if since.len > 0 && compare_versions(probed_ver, since) >= 0 {
+        via_env = true
+      }
+    }
     placed := place_secret_args(spec.tool_bin_name, via_env, args_with_gated(spec), spec.envs, spec.secret_args)
 
     sdir := local_svc_dir(spec.base_dir)
@@ -275,11 +296,15 @@ pub fn apply_service(spec: *const ServiceSpec) ServiceApplyResult in region {
     up_dir := dir_of(spec.upload_remote_path)
     ub64 := base64.encode_str(spec.upload_content)
     q_up := sh_quote(spec.upload_remote_path)
-    if up_dir.len > 0 {
-      upload_sn = strings.format("mkdir -p -- {}\nprintf '%s' '{}' | base64 -d > {}\n", sh_quote(up_dir), ub64, q_up)
-    } else {
-      upload_sn = strings.format("printf '%s' '{}' | base64 -d > {}\n", ub64, q_up)
-    }
+    dir_expr := if up_dir.len > 0 { sh_quote(up_dir) } else { "'.'" }
+    mk := if up_dir.len > 0 { strings.format("mkdir -p -- {}\n", dir_expr) } else { "" }
+    upload_sn = strings.format(
+      "{}(umask 077; T=$(mktemp {}/.dam-cfg.XXXXXX); trap 'rm -f -- \"$T\"' EXIT; printf '%s' '{}' | base64 -d > \"$T\"; chmod 600 -- \"$T\"; mv -f -- \"$T\" {}; trap - EXIT)\n",
+      mk,
+      dir_expr,
+      ub64,
+      q_up,
+    )
   }
 
   // Secrets go to /etc/dam/env/<unit>.env (0600, root) with all envs — never into the
@@ -316,7 +341,7 @@ pub fn apply_service(spec: *const ServiceSpec) ServiceApplyResult in region {
   ufile := sh_quote(strings.format("/etc/systemd/system/{}.service", unit))
 
   remote_cmd := strings.format(
-    "set -e\n{}{}{}{}dam_dirs\n{}if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '%s' '{}' | base64 -d > {}.tmp && chmod 644 {}.tmp && mv -f {}.tmp {} && systemctl daemon-reload && systemctl enable -- {} && systemctl restart -- {}; else dam_kill_pidfile {}; ( if [ -f {} ]; then set -a; . {}; set +a; fi; exec setsid {} ) >{} 2>&1 </dev/null & echo $! > {}; fi\n",
+    "set -e\n{}{}{}{}dam_dirs\n{}if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '%s' '{}' | base64 -d > {}.tmp.$$ && chmod 644 {}.tmp.$$ && mv -f {}.tmp.$$ {} && systemctl daemon-reload && systemctl enable -- {} && systemctl restart -- {}; else dam_kill_pidfile {}; ( if [ -f {} ]; then set -a; . {}; set +a; fi; if command -v setsid >/dev/null 2>&1; then exec setsid {}; else exec nohup {}; fi ) >{} 2>&1 </dev/null & echo $! > {}; sleep 0.3; dam_pid_alive {} || {{ cat {} >&2 2>/dev/null || true; exit 1; }}; fi\n",
     RemoteHelpersSh,
     install_sn,
     strings.text(&mkdir_sn),
@@ -333,11 +358,14 @@ pub fn apply_service(spec: *const ServiceSpec) ServiceApplyResult in region {
     envf,
     envf,
     plan.shell_line,
+    plan.shell_line,
     logf,
     pidf,
+    pidf,
+    logf,
   )
 
-  cap := run_ssh(spec.host, spec.user, spec.ssh_port, spec.key, remote_cmd) catch {
+  cap := run_ssh_spec(spec, remote_cmd) catch {
     return .{ ok: false, error: strings.format("failed to provision remote service '{}' on {}", unit, spec.host), mode: "ssh" }
   }
   if !cap.exit.finished || cap.exit.code != 0 {
@@ -388,18 +416,28 @@ fn read_service_against(spec: *const ServiceSpec, drift_spec: *const ServiceSpec
     return .{ exists: true, drifted: service_drifted(drift_spec, prev_pid), mode: "local" }
   }
 
-  if check_remote_spec(spec).len > 0 { return .{ exists: false, drifted: true, mode: "ssh" } }
+  spec_err := check_remote_spec(spec)
+  if spec_err.len > 0 { return .{ exists: false, drifted: true, mode: "ssh", error: spec_err, status: 400 } }
   chk := strings.format(
-    "{}dam_paths\nif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl is-active --quiet -- {}; else dam_pid_alive \"$RD\"/{}; fi\n",
+    "{}dam_paths\nif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl is-active --quiet -- {} || exit 44; else dam_pid_alive \"$RD\"/{} || exit 44; fi\n",
     RemoteHelpersSh,
     sh_quote(unit),
     sh_quote(strings.format("{}.pid", unit)),
   )
-  cap := run_ssh(spec.host, spec.user, spec.ssh_port, spec.key, chk) catch {
+  cap := run_ssh_spec(spec, chk) catch {
+    return .{ exists: false, drifted: true, mode: "ssh", error: strings.format("failed to run ssh to read remote service '{}' on {}", unit, spec.host), status: 502 }
+  }
+  if cap.timed_out || !cap.exit.finished {
+    return .{ exists: false, drifted: true, mode: "ssh", error: strings.format("ssh timed out reading remote service '{}' on {}", unit, spec.host), status: 502 }
+  }
+  if cap.exit.code == 44 {
     return .{ exists: false, drifted: true, mode: "ssh" }
   }
-  if !cap.exit.finished || cap.exit.code != 0 {
-    return .{ exists: false, drifted: true, mode: "ssh" }
+  if cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = trim_ascii(cap.output) }
+    if err.len == 0 { err = strings.format("ssh exited with code {}", cap.exit.code) }
+    return .{ exists: false, drifted: true, mode: "ssh", error: strings.format("reading remote service '{}' on {} failed: {}", unit, spec.host, err), status: 502 }
   }
   return .{ exists: true, drifted: service_drifted(drift_spec, prev_pid), mode: "ssh" }
 }
@@ -454,7 +492,7 @@ pub fn delete_service(spec: *const ServiceSpec) ServiceDeleteResult in region {
   )
   // Every step of the stop script tolerates a unit, PID file or env file that isn't there,
   // so a non-zero exit means ssh or sudo failed and the service may still run.
-  cap := run_ssh(spec.host, spec.user, spec.ssh_port, spec.key, stop_cmd) catch {
+  cap := run_ssh_spec(spec, stop_cmd) catch {
     return .{ ok: false, status: 502, error: strings.format("failed to run ssh to stop remote service '{}' on {}", unit, spec.host) }
   }
   if !cap.exit.finished || cap.exit.code != 0 {

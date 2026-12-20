@@ -32,6 +32,7 @@ struct ApiStackResult {
   key: str,
   exit_code: i32,
   payload: str,
+  extra: []str,
   changes: bool,
 }
 
@@ -288,17 +289,25 @@ pub fn api_stack_begin() {
   st.payload = ""
   st.payload_set = false
   st.changes = false
+  st.extra = .{}
   sync.release(&g_api)
 }
 
 fn api_push_stack(st: *ApiState, key: str, exit_code: i32) {
   in st.mem {
     p: str = if st.payload_set { st.payload } else { "{}" }
-    #push(&st.stacks, .{ key: #clone(key), exit_code: exit_code, payload: p, changes: st.changes })
+    ex: [..]str
+    if st.extra.len > 0 {
+      #reserve(&ex, st.extra.len)
+      for i in 0..st.extra.len { #push(&ex, #clone(st.extra[i])) }
+    }
+    #push(&st.stacks, .{ key: #clone(key), exit_code: exit_code, payload: p, extra: ex[..], changes: st.changes })
   }
+  st.in_stack = false
   st.payload = ""
   st.payload_set = false
   st.changes = false
+  st.extra = .{}
 }
 
 pub fn api_stack_end(key: str, exit_code: i32) {
@@ -384,22 +393,14 @@ fn api_write_event_parts_locked(st: *ApiState, prefix: str, tail: str) {
 }
 
 // Emits one event; `fields` is `,"key":value...` (or ""). Safe from any thread:
-// the line is built in `arena` (the caller's).
+// the line is built in the caller's region while holding `g_api` so `time` and
+// `elapsed_ms` are strictly monotonic with `seq`.
 pub fn api_emit(kind: str, fields: str) in region {
   if atomic.load_u32(&g_api_events, atomic.SeqCst) == 0 { return }
-  dt := time.date_time(time.realtime_now(), 0)
-  tail := strings.format(",\"time\":\"{}\",\"elapsed_ms\":{},\"type\":\"{}\"{}}}\n",
-    time.format_iso8601(&dt),
-    api_now_ms(),
-    kind,
-    fields,
-  )
   st := sync.acquire(&g_api)
-  if st.events {
-    st.seq += 1
-    pbuf: [96]u8
-    prefix := api_format_event_prefix(&pbuf, st.seq)
-    api_write_event_parts_locked(st, prefix, tail)
+  if st.events && !st.finished {
+    line := api_event_line(st, kind, fields)
+    api_write_event_locked(st, line)
   }
   sync.release(&g_api)
 }
@@ -590,7 +591,8 @@ pub fn api_claim_finish(owner: u32) bool {
 pub fn api_finish(exit_code: i32) in region {
   if atomic.exchange_u32(&g_api_finished, 1, atomic.SeqCst) != 0 { return }
   if atomic.load_u32(&g_api_on, atomic.SeqCst) == 0 { return }
-  cmd_buf: [128]u8
+  result_line: str = ""
+  do_json := false
   st := sync.acquire(&g_api)
   ok := api_ok(exit_code, st.changes, st.payload_set)
   if st.stacks.len > 0 {
@@ -598,27 +600,24 @@ pub fn api_finish(exit_code: i32) in region {
     ok = exit_code == 0 || (exit_code == 2 && st.changes)
   }
   duration := time.since(st.started) / time.Millisecond
-  has_events := st.events
-  cmd_n := api_copy_cmd(cmd_buf[..], st.command)
-  sync.release(&g_api)
-  cmd := #cast(str, cmd_buf[..cmd_n])
-  if has_events {
-    api_emit("run_end", strings.format(",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(cmd), ok, exit_code, duration))
+  if st.events {
+    fields := strings.format(",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(st.command), ok, exit_code, duration)
+    api_write_event_locked(st, api_event_line(st, "run_end", fields))
   }
-  st2 := sync.acquire(&g_api)
-  // Mark finished under the lock so no other thread can mutate g_api while
-  // the final result line is formatted and printed outside the lock.
-  st2.finished = true
-  do_json := st2.json
-  st2.events = false
+  st.finished = true
+  st.events = false
   atomic.store_u32(&g_api_events, 0, atomic.SeqCst)
-  if st2.has_events_file {
-    fs.close(&st2.events_file)
-    st2.has_events_file = false
+  if st.has_events_file {
+    fs.close(&st.events_file)
+    st.has_events_file = false
+  }
+  do_json = st.json
+  if do_json {
+    result_line = api_result_line(st, exit_code, ok, duration)
   }
   sync.release(&g_api)
   if do_json {
-    console.println("{}", api_result_line(st2, exit_code, ok, duration))
+    console.println("{}", result_line)
   }
 }
 
@@ -632,7 +631,9 @@ fn api_result_line(st: *const ApiState, exit_code: i32, ok: bool, duration: i64)
     strings.push(&b, ",\"stacks\":[")
     for i in 0..st.stacks.len {
       if i > 0 { strings.push(&b, ",") }
-      strings.push_format(&b, "{{\"key\":{},\"ok\":{},\"exit_code\":{}{}}}", json.write_string(st.stacks[i].key), api_ok(st.stacks[i].exit_code, st.stacks[i].changes, true), st.stacks[i].exit_code, api_payload_fields(st.stacks[i].payload))
+      strings.push_format(&b, "{{\"key\":{},\"ok\":{},\"exit_code\":{}{}", json.write_string(st.stacks[i].key), api_ok(st.stacks[i].exit_code, st.stacks[i].changes, true), st.stacks[i].exit_code, api_payload_fields(st.stacks[i].payload))
+      for se in st.stacks[i].extra { strings.push(&b, se) }
+      strings.push(&b, "}")
     }
     strings.push(&b, "]")
   }
@@ -651,8 +652,8 @@ fn api_result_line(st: *const ApiState, exit_code: i32, ok: bool, duration: i64)
 // set when it is not one.
 pub fn vars_from_json(text: str, err: *str) *const dcf.Value in region {
   err.* = ""
-  v := json.parse_borrowed(text) catch {
-    err.* = "--vars-json is not valid JSON"
+  v := json.parse_borrowed(text) catch e {
+    err.* = strings.format("--vars-json is not valid JSON ({})", e)
     return nil
   }
   if !json.is_object(v) {

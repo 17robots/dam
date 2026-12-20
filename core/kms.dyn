@@ -11,6 +11,7 @@ use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
+use "std/process"
 use "std/time"
 use kit "../deps/kit"
 
@@ -18,51 +19,122 @@ fn kms_env(name: str) str in region {
   return kit.trim_ascii(kit.env_or(name, ""))
 }
 
+fn kms_has_ctrl(s: str) bool {
+  for c in s {
+    if c == '\r' || c == '\n' || c == 0 { return true }
+  }
+  return false
+}
+
+fn kms_valid_path_segment(s: str, allow_slash: bool) bool {
+  if s.len == 0 { return false }
+  for c in s {
+    if c == '\r' || c == '\n' || c == 0 || c == '?' || c == '#' || c == '\\' { return false }
+    if !allow_slash && c == '/' { return false }
+  }
+  // Reject ".." path traversal segments
+  pos: usize = 0
+  for pos < s.len {
+    end := pos
+    for end < s.len && s[end] != '/' { end += 1 }
+    seg := s[pos..end]
+    if seg == "." || seg == ".." { return false }
+    pos = end + 1
+  }
+  return true
+}
+
+fn kms_sanitize_snippet(body: []const u8) str in region {
+  out := strings.Builder{}
+  limit := body.len
+  if limit > 200 { limit = 200 }
+  for i in 0..limit {
+    c := body[i]
+    if c == '\r' || c == '\n' || c == '\t' {
+      strings.push_byte(&out, ' ')
+    } else if c >= 32 && c < 127 {
+      strings.push_byte(&out, c)
+    }
+  }
+  return kit.trim_ascii(strings.text(&out))
+}
+
 fn kms_http_post(url: str, headers: []const str, body: str) str!io.IoErr in region {
+  if kms_has_ctrl(url) { fail .InvalidInput }
   hdrs: [..]http.Header
   for h in headers {
+    if kms_has_ctrl(h) { fail .InvalidInput }
     cut := strings.cut(h, ":")
     if cut.found && cut.before.len > 0 {
+      n := strings.trim(cut.before)
+      v := strings.trim(cut.after)
+      if kms_has_ctrl(n) || kms_has_ctrl(v) { fail .InvalidInput }
       #push(&hdrs, .{
-        name: strings.trim(cut.before),
-        value: strings.trim(cut.after),
+        name: n,
+        value: v,
       })
     }
   }
   resp := try native_http_do("POST", url, hdrs[..], body, true, 25)
-  if !resp.ok { fail .PermissionDenied }
+  if !resp.ok {
+    snippet := kms_sanitize_snippet(resp.body)
+    if snippet.len > 0 {
+      errln("error: KMS HTTP POST failed (HTTP {}): {}", resp.status, snippet)
+    } else {
+      errln("error: KMS HTTP POST failed (HTTP {})", resp.status)
+    }
+    fail .PermissionDenied
+  }
   return #cast(str, resp.body)
 }
 
 // Parses `vault://host[:port]/v1/<mount>/keys/<key_name>` (or `vault+http://...`, `vault+https://...`)
 // into (base_url, mount_path, key_name).
-struct VaultKmsSpec {
+pub struct VaultKmsSpec {
   base_url: str,
   mount: str,
   key_name: str,
   ok: bool,
 }
 
-fn parse_vault_kms_uri(uri: str) VaultKmsSpec in region {
+fn kms_strip_host_port(host: str) str {
+  if strings.starts_with(host, "[") {
+    close := strings.find_byte(host, ']') catch host.len
+    if close < host.len { return host[..close + 1] }
+    return host
+  }
+  colon := strings.find_byte(host, ':') catch host.len
+  return host[..colon]
+}
+
+pub fn parse_vault_kms_uri(uri: str) VaultKmsSpec in region {
   scheme: str = "https"
+  explicit_scheme := false
   rest: str = ""
   if strings.starts_with(uri, "vault+http://") {
     scheme = "http"
+    explicit_scheme = true
     rest = uri[13..]
   } else if strings.starts_with(uri, "vault+https://") {
     scheme = "https"
+    explicit_scheme = true
     rest = uri[14..]
   } else if strings.starts_with(uri, "vault://") {
     rest = uri[8..]
-    if strings.starts_with(rest, "127.0.0.1") || strings.starts_with(rest, "localhost") || strings.starts_with(rest, "[::1]") {
-      scheme = "http"
-    }
   } else {
     return .{ ok: false }
   }
+  if kms_has_ctrl(rest) { return .{ ok: false } }
   slash := strings.find_byte(rest, '/') catch { return .{ ok: false } }
   if slash == 0 { return .{ ok: false } }
   host := rest[..slash]
+  if strings.contains(host, "?") || strings.contains(host, "#") || strings.contains(host, "@") { return .{ ok: false } }
+  if !explicit_scheme {
+    host_only := kms_strip_host_port(host)
+    if host_only == "localhost" || host_only == "127.0.0.1" || host_only == "[::1]" {
+      scheme = "http"
+    }
+  }
   path := rest[slash..]
   // Strip trailing slashes
   for path.len > 1 && path[path.len - 1] == '/' { path = path[..path.len - 1] }
@@ -73,7 +145,7 @@ fn parse_vault_kms_uri(uri: str) VaultKmsSpec in region {
   if mslash == 0 { return .{ ok: false } }
   mount := after_v1[..mslash]
   krest := strings.strip_prefix(after_v1[mslash + 1..], "keys/")
-  if krest.len == 0 { return .{ ok: false } }
+  if !kms_valid_path_segment(mount, false) || !kms_valid_path_segment(krest, false) { return .{ ok: false } }
   return .{
     base_url: strings.format("{}://{}", scheme, host),
     mount: mount,
@@ -104,13 +176,26 @@ fn aws_kms_signed_post(target_op: str, body: str) str!io.IoErr in region {
   payload_hash := kit.sha256_hex(body)
 
   ct := "application/x-amz-json-1.1"
-  canon_headers := strings.format("content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-target:{}\n",
-    ct,
-    host,
-    amz_date,
-    target_op,
-  )
-  signed_headers := "content-type;host;x-amz-date;x-amz-target"
+  canon_headers: str = ""
+  signed_headers: str = ""
+  if session_tok.len > 0 {
+    canon_headers = strings.format("content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-security-token:{}\nx-amz-target:{}\n",
+      ct,
+      host,
+      amz_date,
+      session_tok,
+      target_op,
+    )
+    signed_headers = "content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
+  } else {
+    canon_headers = strings.format("content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-target:{}\n",
+      ct,
+      host,
+      amz_date,
+      target_op,
+    )
+    signed_headers = "content-type;host;x-amz-date;x-amz-target"
+  }
   canon_req := strings.format("POST\n{}\n\n{}\n{}\n{}", path, canon_headers, signed_headers, payload_hash)
   scope := strings.format("{}/{}/kms/aws4_request", date_stamp, region)
   sts := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, kit.sha256_hex(canon_req))
@@ -187,8 +272,8 @@ pub fn kms_wrap_key(kms_uri: str, plaintext_key: *const [32]u8) str!io.IoErr in 
 
   if strings.starts_with(kms_uri, "gcp-kms://") {
     res_name := kms_uri[10..]
-    if res_name.len == 0 { fail .InvalidInput }
     for res_name.len > 0 && res_name[0] == '/' { res_name = res_name[1..] }
+    if !kms_valid_path_segment(res_name, true) { fail .InvalidInput }
     ep := kms_env("GCP_KMS_ENDPOINT")
     if ep.len == 0 { ep = "https://cloudkms.googleapis.com" }
     for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
@@ -230,14 +315,16 @@ pub fn kms_unwrap_key(kms_uri: str, ciphertext: str) [32]u8!io.IoErr in region {
     if !json.is_object(data) { fail .InvalidInput }
     pt_b64 = json.get<str>(data, "plaintext") catch ""
   } else if strings.starts_with(kms_uri, "aws-kms://") {
-    body := strings.format("{{\"CiphertextBlob\":{}}}", json.write_string(ciphertext))
+    key_id := kms_uri[10..]
+    if key_id.len == 0 { fail .InvalidInput }
+    body := strings.format("{{\"KeyId\":{},\"CiphertextBlob\":{}}}", json.write_string(key_id), json.write_string(ciphertext))
     resp := try aws_kms_signed_post("TrentService.Decrypt", body)
     parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
     pt_b64 = json.get<str>(parsed, "Plaintext") catch ""
   } else if strings.starts_with(kms_uri, "gcp-kms://") {
     res_name := kms_uri[10..]
-    if res_name.len == 0 { fail .InvalidInput }
     for res_name.len > 0 && res_name[0] == '/' { res_name = res_name[1..] }
+    if !kms_valid_path_segment(res_name, true) { fail .InvalidInput }
     ep := kms_env("GCP_KMS_ENDPOINT")
     if ep.len == 0 { ep = "https://cloudkms.googleapis.com" }
     for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
@@ -263,16 +350,20 @@ pub fn kms_unwrap_key(kms_uri: str, ciphertext: str) [32]u8!io.IoErr in region {
   return key
 }
 
+fn kms_read_and_unwrap(kms_path: str, kms_uri: str) [32]u8!io.IoErr in region {
+  raw := try fs.read_all(kms_path, 65536)
+  doc := json.parse_borrowed_bytes(raw) catch { fail .InvalidInput }
+  ct := json.get<str>(doc, "ciphertext") catch ""
+  if ct.len == 0 { fail .InvalidInput }
+  return try kms_unwrap_key(kms_uri, ct)
+}
+
 // Loads or creates `<state_dir>/master.key.kms` wrapped with `kms_uri` (plaintext key never written to disk).
 pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in region {
   try fs.make_directory_all(state_dir)
   kms_path := strings.format("{}/master.key.kms", state_dir)
   if fs.exists(kms_path) {
-    raw := try fs.read_all(kms_path, 65536)
-    doc := json.parse_borrowed_bytes(raw) catch { fail .InvalidInput }
-    ct := json.get<str>(doc, "ciphertext") catch ""
-    if ct.len == 0 { fail .InvalidInput }
-    return try kms_unwrap_key(kms_uri, ct)
+    return try kms_read_and_unwrap(kms_path, kms_uri)
   }
   key := try generate_key()
   ct := try kms_wrap_key(kms_uri, &key)
@@ -280,9 +371,23 @@ pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in re
     json.write_string(kms_uri),
     json.write_string(ct),
   )
-  f := try fs.create_private(kms_path)
-  defer fs.close(&f)
-  try io.write_str(fs.writer(&f), envelope)
+  tmp_path := strings.format("{}.tmp-{}-{}", kms_path, process.process_id(), time.monotonic_ns())
+  f := try fs.create_private(tmp_path)
+  w_ok := true
+  io.write_str(fs.writer(&f), envelope) catch { w_ok = false }
+  if w_ok { fs.sync(&f) catch {} }
+  fs.close(&f)
+  if !w_ok {
+    _ = fs.remove(tmp_path) catch {}
+    fail .InvalidInput
+  }
+  fs.rename_exclusive(tmp_path, kms_path) catch err {
+    _ = fs.remove(tmp_path) catch {}
+    if err == .AlreadyExists {
+      return try kms_read_and_unwrap(kms_path, kms_uri)
+    }
+    fail err
+  }
   return key
 }
 
@@ -319,15 +424,21 @@ pub fn kms_rewrap_master_key(state_dir: str, old_kms_uri: str, new_kms_uri: str)
     json.write_string(new_kms_uri),
     json.write_string(new_ct),
   )
-  tmp_path := strings.format("{}.tmp", kms_path)
-  fs.remove(tmp_path) catch {}
+  tmp_path := strings.format("{}.tmp-{}-{}", kms_path, process.process_id(), time.monotonic_ns())
   f := try fs.create_private(tmp_path)
   io.write_str(fs.writer(&f), envelope) catch {
     fs.close(&f)
     fs.remove(tmp_path) catch {}
     fail .InvalidInput
   }
+  fs.sync(&f) catch {}
   fs.close(&f)
-  try fs.rename(tmp_path, kms_path)
+  fs.rename(tmp_path, kms_path) catch err {
+    fs.remove(tmp_path) catch {}
+    fail err
+  }
+  if fs.exists(plain_path) {
+    errln("warning: plaintext master key '{}' still exists on disk; remove it securely after verifying KMS unwrap works", plain_path)
+  }
   return kms_path
 }

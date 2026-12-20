@@ -151,14 +151,85 @@ fn sg_push_source(out: *[..]SgRule, base: *const SgRule, kind: str, value: str) 
   #push(out, .{ proto: base.proto, from: base.from, to: base.to, kind: kind, value: value })
 }
 
+fn sg_valid_ipv4_cidr(c: str) bool {
+  slash := strings.find_byte(c, '/') catch { return false }
+  addr := c[..slash]
+  prefix := c[slash + 1..]
+  if !aws_digits(prefix) || aws_number(prefix) > 32 { return false }
+  octets: usize = 0
+  start: usize = 0
+  for i in 0..addr.len + 1 {
+    if i == addr.len || addr[i] == '.' {
+      part := addr[start..i]
+      if !aws_digits(part) || part.len > 3 || aws_number(part) > 255 { return false }
+      octets += 1
+      start = i + 1
+    }
+  }
+  return octets == 4
+}
+
+fn sg_valid_ipv6_cidr(c: str) bool {
+  slash := strings.find_byte(c, '/') catch { return false }
+  addr := c[..slash]
+  prefix := c[slash + 1..]
+  if !aws_digits(prefix) || aws_number(prefix) > 128 { return false }
+  if addr.len < 2 || (strings.find_byte(addr, ':') catch addr.len) == addr.len { return false }
+  // Check characters, at most one "::", and valid hex/IPv4-tail groups.
+  double_colons: usize = 0
+  groups: usize = 0
+  group_len: usize = 0
+  i: usize = 0
+  for i < addr.len {
+    ch := addr[i]
+    if ch == ':' {
+      if i + 1 < addr.len && addr[i + 1] == ':' {
+        if i + 2 < addr.len && addr[i + 2] == ':' { return false }
+        double_colons += 1
+        if double_colons > 1 { return false }
+        if group_len > 0 { groups += 1 }
+        group_len = 0
+        i += 2
+        continue
+      }
+      if group_len == 0 { return false }
+      groups += 1
+      group_len = 0
+      i += 1
+      continue
+    }
+    is_hex := (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+    if !is_hex { return false }
+    group_len += 1
+    if group_len > 4 { return false }
+    i += 1
+  }
+  if group_len > 0 { groups += 1 }
+  if double_colons == 0 { return groups == 8 }
+  return groups <= 7
+}
+
+fn sg_valid_icmp_val(s: str) bool {
+  if s == "-1" { return true }
+  return aws_digits(s) && aws_number(s) <= 255
+}
+
 fn sg_push_cidrs(out: *[..]SgRule, base: *const SgRule, values: []const str, err: *str, what: str) in region {
   for c in values {
-    if (strings.find_byte(c, '/') catch c.len) == c.len {
-      err.* = strings.format("{}: '{}' is not a CIDR block (address/prefix)", what, c)
-      return
+    is_v6 := (strings.find_byte(c, ':') catch c.len) < c.len
+    if is_v6 {
+      if !sg_valid_ipv6_cidr(c) {
+        err.* = strings.format("{}: '{}' is not a valid IPv6 CIDR block (address/0-128)", what, c)
+        return
+      }
+      sg_push_source(out, base, "cidr6", c)
+    } else {
+      if !sg_valid_ipv4_cidr(c) {
+        err.* = strings.format("{}: '{}' is not a valid IPv4 CIDR block (a.b.c.d/0-32)", what, c)
+        return
+      }
+      sg_push_source(out, base, "cidr", c)
     }
-    kind := if (strings.find_byte(c, ':') catch c.len) < c.len { "cidr6" } else { "cidr" }
-    sg_push_source(out, base, kind, c)
   }
 }
 
@@ -215,8 +286,18 @@ pub fn sg_rules_from_props(v: *const json.Value, which: str, self_id: str) SgRul
     } else if sg_is_icmp(proto) {
       from = "-1"
       to = "-1"
-      if fp.len > 0 { from = fp }
-      if tp.len > 0 { to = tp }
+      if fp.len > 0 {
+        if !sg_valid_icmp_val(fp) {
+          return .{ rules: out[..], err: strings.format("{}: {} from_port (type) '{}' must be -1 or 0-255", what, proto, fp) }
+        }
+        from = fp
+      }
+      if tp.len > 0 {
+        if !sg_valid_icmp_val(tp) {
+          return .{ rules: out[..], err: strings.format("{}: {} to_port (code) '{}' must be -1 or 0-255", what, proto, tp) }
+        }
+        to = tp
+      }
       if port.len > 0 {
         return .{ rules: out[..], err: strings.format("{}: {} takes from_port (type) and to_port (code), not `port`", what, proto) }
       }
@@ -664,6 +745,38 @@ pub fn ec2_launch_form(props: *const json.Value, name: str, ami: str, itype: str
   }
   if user_data.len > 0 { strings.push_format(&fb, "&UserData={}", url_encode(user_data)) }
   return .{ form: strings.text(&fb), err: "" }
+}
+
+pub fn ec2_latest_ami(body: str, id_out: *str, name_out: *str) bool in region {
+  items := xml_items(xml_section(body, "imagesSet"))
+  if items.len == 0 {
+    aid := xml_text(body, "imageId")
+    if aid.len == 0 { return false }
+    id_out.* = aid
+    name_out.* = xml_text(body, "name")
+    return true
+  }
+  best_id: str = ""
+  best_name: str = ""
+  best_date: str = ""
+  for item in items {
+    head := item
+    cut := strings.find(item, "<blockDeviceMapping") catch item.len
+    head = item[..cut]
+    aid := xml_text(head, "imageId")
+    if aid.len == 0 { continue }
+    adate := xml_text(head, "creationDate")
+    aname := xml_text(head, "name")
+    if best_id.len == 0 || strings.compare(adate, best_date) > 0 {
+      best_id = aid
+      best_name = aname
+      best_date = adate
+    }
+  }
+  if best_id.len == 0 { return false }
+  id_out.* = best_id
+  name_out.* = best_name
+  return true
 }
 
 // The addresses of a RunInstances / DescribeInstances instance item.

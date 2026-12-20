@@ -1,0 +1,197 @@
+// Shared HTTP security helpers for dam provider plugins:
+//   - Loopback Host header validation (defeats DNS rebinding)
+//   - Per-launch DAM_PLUGIN_TOKEN bearer authentication (constant-time)
+//   - Content-Type: application/json enforcement on mutating requests (defeats CSRF)
+//   - Challenge-response /health?nonce=... proof (defeats ephemeral port hijacking)
+//   - Safe endpoint URL validation and percent-encoding for cloud plugins
+
+use "core/crypto/sha256"
+use "core/io"
+use "heap/strings"
+use "std/net/http"
+use "std/process"
+
+const AuthHexChars: str = "0123456789abcdef"
+
+fn hex_encode_lower(raw: []const u8) str in region {
+  out := #alloc([]u8, raw.len * 2)
+  for i in 0..raw.len {
+    b := raw[i]
+    out[i * 2] = AuthHexChars[b >> 4]
+    out[i * 2 + 1] = AuthHexChars[b & 0x0f]
+  }
+  return #cast(str, out)
+}
+
+pub fn constant_time_eq(a: str, b: str) bool {
+  if a.len != b.len { return false }
+  diff: u8 = 0
+  for i in 0..a.len {
+    diff = diff | (a[i] ^ b[i])
+  }
+  return diff == 0
+}
+
+// Extracts bare host from a Host header (stripping optional :port).
+fn strip_host_port(host: str) str {
+  h := strings.trim(host)
+  if h.len == 0 { return "" }
+  if h[0] == '[' {
+    rb := strings.find_byte(h, ']') catch { return "" }
+    return h[..rb + 1]
+  }
+  colon := strings.find_byte(h, ':') catch h.len
+  return h[..colon]
+}
+
+// True when a Host header targets loopback (127.0.0.1, localhost, or [::1]).
+pub fn is_loopback_host_header(host: str) bool {
+  bare := strip_host_port(host)
+  if bare.len == 0 { return false }
+  if bare == "127.0.0.1" || bare == "[::1]" || bare == "::1" { return true }
+  return strings.equal_ascii_fold(bare, "localhost")
+}
+
+// Checks Host header, DAM_PLUGIN_TOKEN bearer auth, and JSON Content-Type.
+// Returns true if the request is allowed; returns false after sending a 4xx JSON reply.
+pub fn check_plugin_request(res: *http.Response, req: *const http.Request) bool!io.IoErr {
+  host := http.request_header(req, "Host") catch ""
+  if host.len > 0 && !is_loopback_host_header(host) {
+    try http.respond_str(res, "{\"error\":\"forbidden host\"}", .{
+      status: 403,
+      content_type: "application/json",
+    })
+    return false
+  }
+  region {
+    tok := process.environment_or("DAM_PLUGIN_TOKEN", "")
+    if tok.len == 0 { return true }
+    auth := http.request_header(req, "Authorization") catch ""
+    if auth.len < 7 || !strings.equal_ascii_fold(auth[..7], "Bearer ") || !constant_time_eq(auth[7..], tok) {
+      try http.respond_str(res, "{\"error\":\"unauthorized\"}", .{
+        status: 401,
+        content_type: "application/json",
+      })
+      return false
+    }
+    if req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE" {
+      ct := strings.trim(http.request_header(req, "Content-Type") catch "")
+      if ct.len < 16 || !strings.equal_ascii_fold(ct[..16], "application/json") {
+        try http.respond_str(res, "{\"error\":\"Content-Type must be application/json\"}", .{
+          status: 415,
+          content_type: "application/json",
+        })
+        return false
+      }
+    }
+  }
+  return true
+}
+
+// Generic http.Router middleware enforcing check_plugin_request on every route.
+pub fn plugin_auth_middleware<T>(res: *http.Response, req: *const http.Request, state: *T, chain: *http.Chain<T, io.IoErr>) !io.IoErr {
+  ok := try check_plugin_request(res, req)
+  if !ok { return }
+  try http.next(chain, res, req, state)
+}
+
+fn extract_query_param(query: str, key: str) str {
+  if query.len == 0 || key.len == 0 { return "" }
+  start: usize = 0
+  for start < query.len {
+    amp := start
+    for amp < query.len && query[amp] != '&' { amp += 1 }
+    pair := query[start..amp]
+    eq := strings.find_byte(pair, '=') catch pair.len
+    if eq < pair.len && pair[..eq] == key {
+      return pair[eq + 1..]
+    }
+    start = amp + 1
+  }
+  return ""
+}
+
+fn valid_nonce(s: str) bool {
+  if s.len == 0 || s.len > 128 { return false }
+  for i in 0..s.len {
+    c := s[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+    if !ok { return false }
+  }
+  return true
+}
+
+// Responds to GET /health with `base_json` (a JSON object ending with '}').
+// When DAM_PLUGIN_TOKEN is set and `?nonce=<v>` is present, injects
+// `"proof":"<sha256(token + ':' + nonce)>"` so dam can verify it is talking
+// to the plugin it launched (and not a port-squatting local attacker).
+pub fn respond_health(res: *http.Response, req: *const http.Request, base_json: str) !io.IoErr {
+  region {
+    tok := process.environment_or("DAM_PLUGIN_TOKEN", "")
+    nonce := extract_query_param(req.query, "nonce")
+    if tok.len > 0 && valid_nonce(nonce) && base_json.len >= 2 && base_json[base_json.len - 1] == '}' {
+      msg := strings.format("{}:{}", tok, nonce)
+      digest: [32]u8
+      _ = sha256.sum(digest[..], #cast([]const u8, msg))
+      proof := hex_encode_lower(digest[..])
+      sep := if base_json.len > 2 { "," } else { "" }
+      body := strings.format("{}{}\"proof\":\"{}\"}}", base_json[..base_json.len - 1], sep, proof)
+      try http.respond_str(res, body, .{ status: 200, content_type: "application/json" })
+      return
+    }
+    try http.respond_str(res, base_json, .{ status: 200, content_type: "application/json" })
+  }
+}
+
+// Validates a user-supplied API endpoint override against SSRF / plaintext leaks.
+// Allows https:// (except cloud metadata hosts) and loopback http:// (for local mocks).
+// Returns "" when valid, else an error message.
+pub fn validate_endpoint_url(raw: str) str {
+  u := strings.trim(raw)
+  if u.len == 0 { return "" }
+  for i in 0..u.len {
+    c := u[i]
+    if c <= 0x20 || c == 0x7f { return "endpoint URL must not contain whitespace or control characters" }
+  }
+  parsed := http.parse_url(u) catch { return "endpoint must be a valid http:// or https:// URL" }
+  if parsed.host.len == 0 { return "endpoint URL is missing a host" }
+  // Reject cloud instance metadata hosts unconditionally.
+  if parsed.host == "169.254.169.254" || parsed.host == "169.254.170.2" ||
+     strings.equal_ascii_fold(parsed.host, "metadata.google.internal") ||
+     strings.equal_ascii_fold(parsed.host, "metadata") {
+    return "endpoint URL must not target a cloud metadata host"
+  }
+  if parsed.secure { return "" }
+  // Plaintext http:// is permitted only for loopback hosts (local mocks / LocalStack).
+  if parsed.host == "127.0.0.1" || parsed.host == "::1" || parsed.host == "[::1]" ||
+     strings.equal_ascii_fold(parsed.host, "localhost") {
+    return ""
+  }
+  return "non-loopback endpoint URL must use https://"
+}
+
+// Strips trailing '/' characters from a base URL to avoid double-slash routing issues.
+pub fn trim_trailing_slash(s: str) str {
+  end := s.len
+  for end > 0 && s[end - 1] == '/' { end -= 1 }
+  return s[..end]
+}
+
+// Percent-encodes a single URL path segment or query parameter (RFC 3986 unreserved).
+pub fn url_encode_component(s: str) str in region {
+  b: strings.Builder
+  upper: str = "0123456789ABCDEF"
+  for i in 0..s.len {
+    c := s[i]
+    unreserved := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '-' || c == '_' || c == '.' || c == '~'
+    if unreserved {
+      strings.push_byte(&b, c)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, upper[c >> 4])
+      strings.push_byte(&b, upper[c & 0x0f])
+    }
+  }
+  return strings.text(&b)
+}

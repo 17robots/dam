@@ -8,6 +8,7 @@ use "heap/encoding/base64"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
+use "std/process"
 use "std/sync"
 use "std/time"
 use kit "../deps/kit"
@@ -64,15 +65,52 @@ fn s3_inherit_env() []str in region {
   return env[..]
 }
 
+fn s3_uri_encode_path(path: str) str in region {
+  hex := "0123456789ABCDEF"
+  out := strings.Builder{}
+  for c in path {
+    keep := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/'
+    if keep {
+      strings.push_byte(&out, c)
+    } else {
+      strings.push_byte(&out, '%')
+      strings.push_byte(&out, hex[c >> 4])
+      strings.push_byte(&out, hex[c & 15])
+    }
+  }
+  return strings.text(&out)
+}
+
+fn s3_xml_escape(s: str) str in region {
+  out := strings.Builder{}
+  for c in s {
+    if c == '&' {
+      strings.push(&out, "&amp;")
+    } else if c == '<' {
+      strings.push(&out, "&lt;")
+    } else if c == '>' {
+      strings.push(&out, "&gt;")
+    } else if c == '"' {
+      strings.push(&out, "&quot;")
+    } else if c == '\'' {
+      strings.push(&out, "&apos;")
+    } else {
+      strings.push_byte(&out, c)
+    }
+  }
+  return strings.text(&out)
+}
+
 fn s3_object_url(c: *const S3StateConn, key: str) str in region {
   clean_key := key
   for clean_key.len > 0 && clean_key[0] == '/' { clean_key = clean_key[1..] }
+  enc_key := s3_uri_encode_path(clean_key)
   if c.endpoint.len > 0 {
     ep := c.endpoint
     for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
-    return strings.format("{}/{}/{}", ep, c.bucket, clean_key)
+    return strings.format("{}/{}/{}", ep, s3_uri_encode(c.bucket), enc_key)
   }
-  return strings.format("https://{}.s3.{}.amazonaws.com/{}", c.bucket, c.region, clean_key)
+  return strings.format("https://{}.s3.{}.amazonaws.com/{}", c.bucket, c.region, enc_key)
 }
 
 fn s3_host_of(url: str) str {
@@ -205,6 +243,10 @@ fn s3_request(c: *const S3StateConn, method: str, key: str, query: str, body: st
     canon_headers = strings.format("host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, payload_hash, amz_date)
     signed_headers = "host;x-amz-content-sha256;x-amz-date"
   }
+  if c.session_token.len > 0 {
+    canon_headers = strings.format("{}x-amz-security-token:{}\n", canon_headers, c.session_token)
+    signed_headers = strings.format("{};x-amz-security-token", signed_headers)
+  }
   canon_req := strings.format("{}\n{}\n{}\n{}\n{}\n{}", method, path, query, canon_headers, signed_headers, payload_hash)
   scope := strings.format("{}/{}/s3/aws4_request", date_stamp, c.region)
   sts := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, kit.sha256_hex(canon_req))
@@ -232,6 +274,9 @@ fn s3_request(c: *const S3StateConn, method: str, key: str, query: str, body: st
   }
   #push(&hdrs, .{ name: "X-Amz-Date", value: amz_date })
   #push(&hdrs, .{ name: "X-Amz-Content-Sha256", value: payload_hash })
+  if c.session_token.len > 0 {
+    #push(&hdrs, .{ name: "X-Amz-Security-Token", value: c.session_token })
+  }
 
   timeout := c.timeout_secs
   if timeout <= 0 { timeout = 60 }
@@ -285,7 +330,10 @@ pub fn s3_push_state_guarded(conn: *S3StateConn, path: str, lease_secs: i64) i32
 // 0 the lock or the state is no longer this run's (lock_lost says why), -1
 // not pushed.
 pub fn s3_upload_state(conn: *S3StateConn, path: str) i32 in region keep {
-  raw := fs.read_all(path, 32 * (1024 * 1024)) catch { return -1 }
+  raw := fs.read_all(path, 256 * (1024 * 1024)) catch {
+    errln("error: cannot read local state snapshot {} for S3 upload (exceeds 256 MiB limit or unreadable)", path)
+    return -1
+  }
   payload: str = ""
   if conn.encrypt {
     aad := strings.format("s3://{}/{}", conn.bucket, conn.key)
@@ -571,7 +619,7 @@ fn s3_write_multipart(conn: *S3StateConn, payload: str, part: usize) S3Write in 
   xml := strings.Builder{}
   strings.push(&xml, "<CompleteMultipartUpload>")
   for i in 0..etags.len {
-    strings.push_format(&xml, "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", i + 1, etags[i])
+    strings.push_format(&xml, "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", i + 1, s3_xml_escape(etags[i]))
   }
   strings.push(&xml, "</CompleteMultipartUpload>")
   d = s3_write_deadline(conn)
@@ -617,7 +665,7 @@ fn s3_multipart_if_match_check(conn: *const S3StateConn, key: str, why: *str) i3
     why.* = strings.format("uploading a part of {} failed: {}", key, s3_error_text(pr))
     return 2
   }
-  xml := strings.format("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>", pr.etag)
+  xml := strings.format("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>", s3_xml_escape(pr.etag))
   c := s3_request(&ac, "POST", key, strings.format("uploadId={}", upload), xml, .{ name: "if-match", value: "\"dam-stale-probe\"" })
   if c.status == 412 {
     s3_abort_multipart(conn, key, upload)
@@ -662,7 +710,7 @@ fn s3_multipart_trusted(conn: *const S3StateConn, size: usize) bool in region {
   }
   sync.release(&g_mp_cache)
   if mp_hit { return mp_trusted }
-  probe := strings.format("{}.probe", conn.lock_key)
+  probe := strings.format("{}.probe-{}-{}", conn.lock_key, process.process_id(), time.monotonic_ns())
   pc := conn.*
   pc.deadline_ns = 0
   pc.timeout_secs = lock_request_timeout_secs(lock_lease_secs())
@@ -776,6 +824,10 @@ pub fn s3_state_unchanged(conn: *S3StateConn) i32 in region {
   if h.status == 404 {
     if conn.state_missing { return 1 }
     return 0
+  }
+  if h.status == 403 && conn.state_missing {
+    // Without s3:ListBucket, S3 returns 403 on HEAD for a missing object.
+    return 1
   }
   if h.status != 200 { return -1 }
   if h.etag.len == 0 && conn.state_etag.len == 0 && !conn.state_missing { return 1 }

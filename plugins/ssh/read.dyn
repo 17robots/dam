@@ -4,6 +4,7 @@ use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
+use "std/process"
 use svc "../service_host"
 
 fn read_missing(pid: str) str in region {
@@ -12,6 +13,16 @@ fn read_missing(pid: str) str in region {
 
 fn read_untracked(pid: str) str in region {
   return strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid))
+}
+
+fn ssh_failure_msg(kind: str, host: str, cap: *const process.CapturedText) str in region {
+  if cap.timed_out || !cap.exit.finished {
+    return strings.format("{} on {}: ssh command timed out", kind, host)
+  }
+  err := trim_ascii(cap.errors)
+  if err.len == 0 { err = trim_ascii(cap.output) }
+  if err.len == 0 { err = strings.format("ssh exited with code {}", cap.exit.code) }
+  return strings.format("{} on {} failed: {}", kind, host, err)
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
@@ -35,8 +46,10 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
     port := json_str_or_int(props, "port", "")
     key := json_str_or_int(props, "key", "")
     root := wants_root(kind, json_str_or_int(props, "sudo", ""))
+    sopts := ssh_opts_from_props(props, false)
     if host.len > 0 {
       conn_err := check_conn(host, user, port, key)
+      if conn_err.len == 0 { conn_err = check_ssh_opts(&sopts) }
       if conn_err.len > 0 {
         try send_invalid(res, kind, conn_err)
         return
@@ -49,11 +62,15 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
         try send_json(res, 200, read_untracked(pid))
         return
       }
-      cap := run_ssh_user_cmd(app.ssh_bin, host, user, port, key, root, read_cmd) catch {
-        try send_json(res, 200, read_missing(pid))
+      cap := run_ssh_user_cmd_opts(app.ssh_bin, host, user, port, key, root, read_cmd, sopts) catch {
+        try send_json(res, 502, json_err(strings.format("ssh.exec on {}: failed to execute ssh", host)))
         return
       }
-      if cap.exit.finished && cap.exit.code == 0 {
+      if cap.timed_out || !cap.exit.finished || cap.exit.code == 255 || (cap.exit.code == 1 && strings.contains(cap.errors, "sudo:")) {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
+        return
+      }
+      if cap.exit.code == 0 {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"stdout\":{}}}}}", json.write_string(pid), json.write_string(trim_ascii(cap.output))))
         return
       }
@@ -72,17 +89,35 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
         try send_invalid(res, kind, fp.error)
         return
       }
-      want := sha256_hex(resolve_file_content(base_dir, baseline))
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, file_hash_script(&fp)) catch {
+      fc := resolve_file_content(base_dir, baseline)
+      if fc.error.len > 0 {
+        try send_json(res, 400, json_err(fc.error))
+        return
+      }
+      want := sha256_hex(fc.content)
+      want_mode := normalize_octal_mode(json_str_or_int(baseline, "mode", "0644"))
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, file_read_script(&fp), sopts) catch {
+        try send_json(res, 502, json_err(strings.format("ssh.file on {}: failed to execute ssh", host)))
+        return
+      }
+      if cap.timed_out || !cap.exit.finished {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
+        return
+      }
+      if cap.exit.code == 44 {
         try send_json(res, 200, read_missing(pid))
         return
       }
-      if !cap.exit.finished || cap.exit.code != 0 {
-        try send_json(res, 200, read_missing(pid))
+      if cap.exit.code != 0 {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
         return
       }
-      got := trim_ascii(cap.output)
-      dstr := if got != want { "true" } else { "false" }
+      raw_out := trim_ascii(cap.output)
+      nl := find_byte(raw_out, '\n')
+      got := trim_ascii(raw_out[..nl])
+      got_mode := if nl < raw_out.len { normalize_octal_mode(raw_out[nl + 1..]) } else { "" }
+      drifted := got != want || (got_mode.len > 0 && want_mode.len > 0 && got_mode != want_mode)
+      dstr := if drifted { "true" } else { "false" }
       try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"path\":{},\"sha256\":{}}}}}", dstr, json.write_string(pid), json.write_string(path), json.write_string(got)))
       return
     }
@@ -102,12 +137,20 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
         aup := plan_systemd_unit(applied, pid)
         if aup.error.len == 0 && aup.name == up.name { want = unit_want_hashes(aup.unit_src, aup.env_src) }
       }
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, unit_hash_script(up.name)) catch {
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, unit_hash_script(up.name), sopts) catch {
+        try send_json(res, 502, json_err(strings.format("ssh.systemd_unit on {}: failed to execute ssh", host)))
+        return
+      }
+      if cap.timed_out || !cap.exit.finished {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
+        return
+      }
+      if cap.exit.code == 44 {
         try send_json(res, 200, read_missing(pid))
         return
       }
-      if !cap.exit.finished || cap.exit.code != 0 {
-        try send_json(res, 200, read_missing(pid))
+      if cap.exit.code != 0 {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
         return
       }
       got := trim_ascii(cap.output)
@@ -132,13 +175,21 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
         anp := plan_nftables(applied, "eth0.10", "eth0.20")
         if anp.error.len == 0 { want = sha256_hex(anp.src) }
       }
-      check := "F=/etc/nftables.d/homelab-edge.nft\n[ -f \"$F\" ] || exit 1\nsha256sum < \"$F\" | awk '{print $1}'\n"
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, check) catch {
+      check := "F=/etc/nftables.d/homelab-edge.nft\n[ -f \"$F\" ] || exit 44\nnft list table inet homelab_edge >/dev/null 2>&1 || exit 44\nsha256sum < \"$F\" | awk '{print $1}'\n"
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, check, sopts) catch {
+        try send_json(res, 502, json_err(strings.format("ssh.nftables_edge on {}: failed to execute ssh", host)))
+        return
+      }
+      if cap.timed_out || !cap.exit.finished {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
+        return
+      }
+      if cap.exit.code == 44 {
         try send_json(res, 200, read_missing(pid))
         return
       }
-      if !cap.exit.finished || cap.exit.code != 0 {
-        try send_json(res, 200, read_missing(pid))
+      if cap.exit.code != 0 {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
         return
       }
       got := trim_ascii(cap.output)
@@ -153,7 +204,7 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
         return
       }
       np := plan_nfs_export(
-        json_str_or_int(props, "name", pid),
+        json_str_or_int(props, "name", "share"),
         json_str_or_int(props, "path", ""),
         json_str_or_int(props, "allowed_cidr", "10.20.0.0/24"),
         json_str_or_int(props, "options", DefaultNfsOptions),
@@ -165,19 +216,27 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
       want := sha256_hex(np.src)
       if applied != nil {
         anp := plan_nfs_export(
-          json_str_or_int(applied, "name", pid),
+          json_str_or_int(applied, "name", "share"),
           json_str_or_int(applied, "path", ""),
           json_str_or_int(applied, "allowed_cidr", "10.20.0.0/24"),
           json_str_or_int(applied, "options", DefaultNfsOptions),
         )
         if anp.error.len == 0 && anp.name == np.name { want = sha256_hex(anp.src) }
       }
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, nfs_hash_script(np.name)) catch {
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, nfs_hash_script(np.name), sopts) catch {
+        try send_json(res, 502, json_err(strings.format("ssh.nfs_export on {}: failed to execute ssh", host)))
+        return
+      }
+      if cap.timed_out || !cap.exit.finished {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
+        return
+      }
+      if cap.exit.code == 44 {
         try send_json(res, 200, read_missing(pid))
         return
       }
-      if !cap.exit.finished || cap.exit.code != 0 {
-        try send_json(res, 200, read_missing(pid))
+      if cap.exit.code != 0 {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
         return
       }
       got := trim_ascii(cap.output)
@@ -197,19 +256,31 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *SshApp) !io.
         try send_invalid(res, kind, svc.invalid("props.name", OneLineRule))
         return
       }
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, agent_check_script(unit)) catch {
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, agent_read_script(unit), sopts) catch {
+        try send_json(res, 502, json_err(strings.format("ssh.desk_agent on {}: failed to execute ssh", host)))
+        return
+      }
+      if cap.timed_out || !cap.exit.finished {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
+        return
+      }
+      if cap.exit.code == 44 {
         try send_json(res, 200, read_missing(pid))
         return
       }
-      if cap.exit.finished && cap.exit.code == 0 {
-        // A unit from dam <= 0.19.x (token inline), or a token still passed as --token where
-        // desk_version now reads DESK_TOKEN (or the reverse), is drift once; the update
-        // rewrites the unit and environment file.
-        dstr := if agent_drifted(cap.output, agent_secrets_via_env(baseline)) { "true" } else { "false" }
-        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"name\":{},\"host\":{},\"running\":true}}}}", dstr, json.write_string(pid), json.write_string(name), json.write_string(host)))
+      if cap.exit.code != 0 {
+        try send_json(res, 502, json_err(ssh_failure_msg(kind, host, &cap)))
         return
       }
-      try send_json(res, 200, read_missing(pid))
+      want_unit_sha := ""
+      want_env_sha := ""
+      ap := plan_desk_agent(baseline, host)
+      if ap.error.len == 0 && ap.unit == unit {
+        want_unit_sha = sha256_hex(ap.unit_src)
+        want_env_sha = sha256_hex(ap.env_src)
+      }
+      dstr := if agent_read_drifted(cap.output, agent_secrets_via_env(baseline), want_unit_sha, want_env_sha) { "true" } else { "false" }
+      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"name\":{},\"host\":{},\"running\":true}}}}", dstr, json.write_string(pid), json.write_string(name), json.write_string(host)))
       return
     }
 

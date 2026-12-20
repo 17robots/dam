@@ -1,0 +1,361 @@
+// Regression tests for core loader, include, expression, expansion, validation,
+// cloud-config, project, stackref, HCL/convert, tfstate, tf-schema, and API audit fixes.
+
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+fn test_audit_expand_expression_injection_and_limits() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+
+    db_path := tmp_path("/tmp/dam-loader-audit-inj/state.db")
+    fs.remove_tree_in(tmp_path("/tmp/dam-loader-audit-inj")) catch {}
+    store := open_sqlite_store(db_path) catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+    put_secret(&store, "prod_key", "TOP_SECRET_VALUE") catch { testing.expect(false, "put_secret") }
+    put_secret(&store, "empty_secret", "") catch { testing.expect(false, "put empty secret") }
+
+    // 1. for_each value containing ${secret.prod_key} must NOT evaluate the secret!
+    src := "name = inj\ninputs {\n  items { type = map, default { a = \"${secret.prod_key}\" } }\n}\nresources {\n  r {\n    kind = cloud.vm\n    for_each = \"${input.items}\"\n    interp = \"val=${each.value}\"\n    whole = \"${each.value}\"\n  }\n}\n"
+    loaded := parse_stack_source(src, "inj.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    in_res := resolve_inputs(&loaded.stack, [], nil)
+    testing.expect(in_res.ok, in_res.error)
+    no_live: []ResourceOutputsEntry
+    exp := expand_stack_dynamic(&loaded.stack, in_res.inputs, no_live, &store)
+    testing.expect(exp.ok, exp.error)
+    ev := eval_value(exp.stack.resources[0].props, in_res.inputs, no_live, &store, false, false)
+    testing.expect(ev.ok, ev.error)
+    testing.expect(dcf.get(ev.value, "interp").text == "val=${secret.prod_key}", dcf.get(ev.value, "interp").text)
+    testing.expect(dcf.get(ev.value, "whole").text == "${secret.prod_key}", dcf.get(ev.value, "whole").text)
+
+    // 2. Nested ${input.env} breakout injection inside ${ref.conn[${input.env}].host} must be rejected.
+    src2 := "name = inj2\ninputs {\n  env = a\n}\nresources {\n  conn {\n    kind = cloud.conn\n    for_each = [a]\n  }\n  app {\n    kind = cloud.vm\n    host = \"${ref.conn[${input.env}].host}\"\n  }\n}\n"
+    l2 := parse_stack_source(src2, "inj2.dcf")
+    testing.expect(l2.ok, l2.error)
+    in2 := resolve_inputs(&l2.stack, [.{ key: "env", value: "a].host} ${secret.prod_key} ${ref.conn[a" }], nil)
+    testing.expect(in2.ok, in2.error)
+    exp2 := expand_stack_dynamic(&l2.stack, in2.inputs, no_live, &store)
+    testing.expect(!exp2.ok && strings.contains(exp2.error, "cannot contain"), exp2.error)
+
+    // 3. count exceeding MaxExpandInstances is rejected.
+    src3 := "name = big\nresources {\n  r {\n    kind = cloud.vm\n    count = 99999\n  }\n}\n"
+    l3 := parse_stack_source(src3, "big.dcf")
+    testing.expect(l3.ok, l3.error)
+    in3 := resolve_inputs(&l3.stack, [], nil)
+    exp3 := expand_stack_dynamic(&l3.stack, in3.inputs, no_live, &store)
+    testing.expect(!exp3.ok && strings.contains(exp3.error, "exceeds maximum"), exp3.error)
+
+    // 4. Duplicate, empty, and ]-containing for_each keys are rejected at expansion time.
+    for bad_fe in ["[\"a\", \"a\"]", "[\"\"]", "[\"a]b\"]"] {
+      region scratch {
+        s := "name = fe\ninputs {\n  keys { type = list }\n}\nresources {\n  r {\n    kind = cloud.vm\n    for_each = \"${input.keys}\"\n  }\n}\n"
+        lf := parse_stack_source(s, "fe.dcf")
+        testing.expect(lf.ok, lf.error)
+        inf := resolve_inputs(&lf.stack, [.{ key: "keys", value: bad_fe }], nil)
+        testing.expect(inf.ok, inf.error)
+        ef := expand_stack_dynamic(&lf.stack, inf.inputs, no_live, &store)
+        testing.expect(!ef.ok, strings.format("expected error for for_each {}", bad_fe))
+      }
+    }
+
+    // 5. ${count.index} is substituted on count resources.
+    src5 := "name = ci\nresources {\n  r {\n    kind = cloud.vm\n    count = 2\n    name = \"node-${count.index}\"\n    triggers { idx = \"${count.index}\" }\n  }\n}\n"
+    l5 := parse_stack_source(src5, "ci.dcf")
+    testing.expect(l5.ok, l5.error)
+    in5 := resolve_inputs(&l5.stack, [], nil)
+    exp5 := expand_stack_dynamic(&l5.stack, in5.inputs, no_live, &store)
+    testing.expect(exp5.ok && exp5.stack.resources.len == 2, exp5.error)
+    testing.expect(dcf.get(exp5.stack.resources[1].props, "name").text == "node-1", dcf.get(exp5.stack.resources[1].props, "name").text)
+    testing.expect(exp5.stack.resources[1].triggers[0].value == "1", exp5.stack.resources[1].triggers[0].value)
+
+    // 6. Legitimate empty-string secret "" resolves as "" (not NotFound), and internal secrets are blocked.
+    ev_empty := eval_value(make_string_val("${secret.empty_secret}"), [], no_live, &store, false, false)
+    testing.expect(ev_empty.ok && ev_empty.value.text == "" && ev_empty.has_sensitive, ev_empty.error)
+    ev_int := eval_value(make_string_val("${secret.dam-internal:props:web}"), [], no_live, &store, false, false)
+    testing.expect(!ev_int.ok && strings.contains(ev_int.error, "reserved"), ev_int.error)
+  }
+}
+
+fn test_audit_include_confinement_and_locals() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+
+    root := tmp_path("/tmp/dam-loader-audit-inc")
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(strings.format("{}/.git", root)) catch {}
+    fs.make_directory_all(strings.format("{}/stacks/app", root)) catch {}
+    fs.make_directory_all(strings.format("{}/.dam/modules/abc123/sub", root)) catch {}
+    fs.write_text(strings.format("{}/top_secret.dcf", root), "secret_val = leaked\n") catch {}
+    fs.write_text(strings.format("{}/stacks/app/a.txt", root), "hello") catch {}
+    fs.write_text(strings.format("{}/stacks/app/t.tpl", root), "hi ${input.who}") catch {}
+
+    // 1. DCF `use` outside project root and absolute paths are blocked.
+    abs_stack := strings.format("{}/stacks/app/abs.dcf", root)
+    fs.write_text(abs_stack, "name = s\nlocals { use /etc/passwd }\n") catch {}
+    l_abs := load_stack_file(abs_stack)
+    testing.expect(!l_abs.ok && strings.contains(l_abs.error, "must be relative"), l_abs.error)
+
+    esc_stack := strings.format("{}/stacks/app/esc.dcf", root)
+    fs.write_text(esc_stack, "name = s\nlocals { use ../../../../etc/passwd }\n") catch {}
+    l_esc := load_stack_file(esc_stack)
+    testing.expect(!l_esc.ok && strings.contains(l_esc.error, "outside the allowed root"), l_esc.error)
+
+    // 2. DCF `use` inside `.dam/modules/<hash>/` cannot escape the module cache dir.
+    mod_file := strings.format("{}/.dam/modules/abc123/sub/mod.dcf", root)
+    fs.write_text(mod_file, "name = m\nlocals { use ../../../../top_secret.dcf }\n") catch {}
+    l_mod := load_stack_file(mod_file)
+    testing.expect(!l_mod.ok && strings.contains(l_mod.error, "outside the allowed root"), l_mod.error)
+
+    // 3. Symlinked `use` is blocked.
+    fs.symbolic_link(strings.format("{}/top_secret.dcf", root), strings.format("{}/stacks/app/link.dcf", root)) catch {}
+    sym_stack := strings.format("{}/stacks/app/sym.dcf", root)
+    fs.write_text(sym_stack, "name = s\nlocals { use ./link.dcf }\n") catch {}
+    l_sym := load_stack_file(sym_stack)
+    testing.expect(!l_sym.ok && strings.contains(l_sym.error, "symbolic link"), l_sym.error)
+
+    // 4. Whole-value scalar `${locals.*}` preserves type, and whitespace in tokens works.
+    ws_stack := strings.format("{}/stacks/app/ws.dcf", root)
+    fs.write_text(ws_stack, "name = ws\ninputs { who = world }\nlocals {\n  port = 8080\n  enabled = true\n}\nresources {\n  r {\n    kind = cloud.vm\n    p = \"${ locals.port }\"\n    en = \"${ locals.enabled }\"\n    f1 = \"${ file('a.txt') }\"\n    f2 = \"${file ('a.txt')}\"\n    t1 = \"${ template('t.tpl') }\"\n  }\n}\n") catch {}
+    l_ws := load_stack_file(ws_stack)
+    testing.expect(l_ws.ok, l_ws.error)
+    props := l_ws.stack.resources[0].props
+    testing.expect(dcf.kind(dcf.get(props, "p")) == .Integer && dcf.get(props, "p").magnitude == 8080, "integer local preserved")
+    testing.expect(dcf.kind(dcf.get(props, "en")) == .Bool && dcf.get(props, "en").boolean, "bool local preserved")
+    testing.expect(dcf.get(props, "f1").text == "hello", dcf.get(props, "f1").text)
+    testing.expect(dcf.get(props, "f2").text == "hello", dcf.get(props, "f2").text)
+    testing.expect(dcf.get(props, "t1").text == "hi ${input.who}", dcf.get(props, "t1").text)
+
+    // 5. Billion Laughs exponential `${locals.*}` expansion is capped.
+    b := strings.Builder{}
+    strings.push(&b, "name = bl\nlocals {\n  l0 = \"")
+    for _ in 0..4096 { strings.push(&b, "AAAA") }
+    strings.push(&b, "\"\n")
+    for lvl in 1..7 {
+      strings.push_format(&b, "  l{} = \"", lvl)
+      for _ in 0..10 { strings.push_format(&b, "${{locals.l{}}}", lvl - 1) }
+      strings.push(&b, "\"\n")
+    }
+    strings.push(&b, "}\nresources { r { kind = cloud.vm, x = \"${locals.l6}\" } }\n")
+    l_bl := parse_stack_source(strings.text(&b), "bl.dcf")
+    testing.expect(!l_bl.ok && strings.contains(l_bl.error, "maximum total size"), l_bl.error)
+  }
+}
+
+fn test_audit_expr_quotes_splat_and_modules() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+
+    // 1. Quote-aware find_close_brace: `${ref.cfg.json ?? '{}'}` and `${input.on ? '{a}' : '{}'}`.
+    src := "name = q\ninputs {\n  on = true\n}\nresources {\n  cfg {\n    kind = cloud.vm\n    when = false\n  }\n  app {\n    kind = cloud.vm\n    j = \"${ref.cfg.json ?? '{}'}\"\n    c = \"${input.on ? '{a}' : '{}'}\"\n  }\n}\n"
+    l := parse_stack_source(src, "q.dcf")
+    testing.expect(l.ok, l.error)
+    in_res := resolve_inputs(&l.stack, [], nil)
+    no_live: []ResourceOutputsEntry
+    exp := expand_stack_dynamic(&l.stack, in_res.inputs, no_live, nil)
+    testing.expect(exp.ok, exp.error)
+    ev := eval_value(exp.stack.resources[0].props, in_res.inputs, no_live, nil, false, false)
+    testing.expect(ev.ok, ev.error)
+    testing.expect(dcf.get(ev.value, "j").text == "{}", dcf.get(ev.value, "j").text)
+    testing.expect(dcf.get(ev.value, "c").text == "{a}", dcf.get(ev.value, "c").text)
+
+    // 2. eval_splat_ref: numeric sort ("2" before "10"), ephemeral_outputs, and partial unknown.
+    o10 := make_table_val()
+    table_add(o10, "id", make_string_val("id-10"))
+    o2 := make_table_val()
+    table_add(o2, "id", make_string_val("id-2"))
+    eph10 := make_table_val()
+    table_add(eph10, "tok", make_string_val("sec-10"))
+    eph2 := make_table_val()
+    table_add(eph2, "tok", make_string_val("sec-2"))
+    live: [2]ResourceOutputsEntry = [
+      .{ address: "n[10]", outputs: o10, ephemeral_outputs: eph10 },
+      .{ address: "n[2]", outputs: o2, ephemeral_outputs: eph2 },
+    ]
+    sp := eval_value(make_string_val("${ref.n[*].id}"), [], live[..], nil, true, false)
+    testing.expect(sp.ok && dcf.kind(sp.value) == .List && sp.value.first.text == "id-2" && sp.value.first.next.text == "id-10", "numeric splat sort")
+    sp_eph := eval_value(make_string_val("${ref.n[*].tok}"), [], live[..], nil, true, true)
+    testing.expect(sp_eph.ok && sp_eph.has_sensitive && dcf.kind(sp_eph.value) == .List && sp_eph.value.first.text == "<ephemeral>", "ephemeral splat masked")
+    // Partial unknown: one instance missing outputs -> unknown, not partial list!
+    live_partial: [2]ResourceOutputsEntry = [
+      .{ address: "n[0]", outputs: o2 },
+      .{ address: "n[1]", outputs: nil },
+    ]
+    sp_unk := eval_value(make_string_val("${ref.n[*].id}"), [], live_partial[..], nil, true, false)
+    testing.expect(sp_unk.ok && sp_unk.has_unknown, "partial unknown splat stays unknown")
+
+    // 3. Module cycle detection + nested balanced braces in rewrite_module_str + triggers rewrite.
+    dir := tmp_path("/tmp/dam-loader-audit-mod")
+    fs.remove_tree_in(dir) catch {}
+    fs.make_directory_all(dir) catch {}
+    fs.write_text(strings.format("{}/a.dcf", dir), "name = a\nmodules { b { source = ./b.dcf } }\n") catch {}
+    fs.write_text(strings.format("{}/b.dcf", dir), "name = b\nmodules { a { source = ./a.dcf } }\n") catch {}
+    l_cyc := load_stack_file(strings.format("{}/a.dcf", dir))
+    testing.expect(!l_cyc.ok && strings.contains(l_cyc.error, "cycle"), l_cyc.error)
+
+    rew := rewrite_module_str("${ref.conn[${each.key}].token}:${ref.conn[${input.env}].token}", "m", [.{ key: "env", value: "prod" }])
+    testing.expect(rew == "${ref.m/conn[${each.key}].token}:${ref.m/conn[prod].token}", rew)
+
+    // 4. build_resource_props deduplicates keys set in both props {} and flat props.
+    dup_src := "name = d\nresources {\n  r {\n    kind = cloud.vm\n    props { a = 1 }\n    a = 2\n    b = 3\n  }\n}\n"
+    l_dup := parse_stack_source(dup_src, "d.dcf")
+    testing.expect(l_dup.ok, l_dup.error)
+    testing.expect(l_dup.stack.resources[0].props.count == 2, "deduplicated resource props")
+  }
+}
+
+fn test_audit_sensitive_diagnostics_and_validate() {
+  region {
+    // 1. cond_not_bool_error must NEVER leak sensitive lists/tables.
+    lst := make_list_val()
+    list_add(lst, make_string_val("SUPER_SECRET"))
+    msg := cond_not_bool_error("input.x ? 'a' : 'b'", "input.x", lst, true)
+    testing.expect(!strings.contains(msg, "SUPER_SECRET") && strings.contains(msg, "<sensitive>"), msg)
+
+    // 2. `not { in = ["admin"] }` on list checks per-element (fails on ["user", "admin"]).
+    src := "name = v\ninputs {\n  roles {\n    type = list\n    validation {\n      condition { not { in = [admin] } }\n      message = \"admin forbidden\"\n    }\n  }\n  sched {\n    type = map\n    sensitive = true\n    default { start = \"03:00\" }\n  }\n  min_gap {\n    type = int\n    sensitive = true\n    default = 60\n  }\n  job_at {\n    type = string\n    default = \"03:10\"\n    validation {\n      condition { distance { from = \"${input.sched.start}\", min = \"${input.min_gap}\", wrap = day } }\n      message = \"too close\"\n    }\n  }\n}\n"
+    l := parse_stack_source(src, "v.dcf")
+    testing.expect(l.ok, l.error)
+    bad := resolve_inputs(&l.stack, [.{ key: "roles", value: "[user, admin]" }], nil)
+    testing.expect(!bad.ok && strings.contains(bad.error, "admin forbidden"), bad.error)
+    // Sensitive dotted `from` and sensitive `min` must NOT leak "10 minutes" or "60"!
+    testing.expect(!strings.contains(bad.error, "10 minutes") && !strings.contains(bad.error, "60"), bad.error)
+    testing.expect(strings.contains(bad.error, "not shown for a sensitive input"), bad.error)
+
+    // Dynamic `${input.*}` in `cidr` and `cidr_network` validation operands.
+    cprob: dcf.Problem
+    vtree := dcf.parse_tree("condition { cidr = \"${input.fam}\", cidr_network = \"${input.net_only}\" }\nmessage = \"bad cidr\"\n", &cprob) catch nil
+    _ = cprob
+    cvals: []InputValidation
+    cerr := decode_input_validations("net", vtree, &cvals)
+    testing.expect(cerr.len == 0 && cvals.len == 1, cerr)
+    decls_c: [1]InputSpec = [.{ name: "net", type_name: "string", validations: cvals }]
+    ins_c: [3]InputValue = [
+      .{ name: "fam", value: make_string_val("ipv4"), as_text: "ipv4" },
+      .{ name: "net_only", value: make_string_val("true"), as_text: "true" },
+      .{ name: "net", value: make_string_val("10.0.0.0/24"), as_text: "10.0.0.0/24" },
+    ]
+    testing.expect(validate_inputs(decls_c[..], ins_c[..]).len == 0, "dynamic cidr/cidr_network passes")
+    ins_c[2] = .{ name: "net", value: make_string_val("10.0.0.1/24"), as_text: "10.0.0.1/24" }
+    testing.expect(strings.contains(validate_inputs(decls_c[..], ins_c[..]), "bad cidr"), "dynamic cidr_network rejects host bits")
+
+    // 3. project_redacted_vars recursively redacts nested sensitive keys.
+    p_stacks: [1]ProjectStackSpec = [.{ key: "app" }]
+    p := ProjectSpec{ name: "p", stacks: p_stacks[..] }
+    st_inputs: [1]InputSpec = [.{ name: "db", type_name: "map" }]
+    st := StackSpec{ name: "app", inputs: st_inputs[..] }
+    prob: dcf.Problem
+    vars := dcf.parse_tree("db {\n  host = \"db.local\"\n  password = \"s3cret-db-pw\"\n}\n", &prob) catch nil
+    _ = prob
+    red := project_redacted_vars(&p, vars, [st], "vars.dcf")
+    testing.expect(strings.contains(red, "db.local") && !strings.contains(red, "s3cret-db-pw") && strings.contains(red, "<redacted>"), red)
+  }
+}
+
+fn test_audit_cloud_config_conditions_stackref_project_state() {
+  region {
+    // 1. Empty map key in cloud-config YAML emission.
+    outer := make_table_val()
+    inner := make_table_val()
+    table_add(inner, "a", make_string_val("1"))
+    table_add(outer, "", inner)
+    err: str = ""
+    yml := render_cloud_config(outer, &err)
+    testing.expect(err.len == 0 && strings.contains(yml, "'':\n  a: '1'\n"), yml)
+
+    // 2. wire_props compresses literal user text containing "<sensitive>".
+    ev_tbl := make_table_val()
+    table_add(ev_tbl, "user_data", make_string_val("#cloud-config\nmsg: literal <sensitive> text\n"))
+    w := wire_props(ev_tbl, ["user_data"], true)
+    testing.expect(dcf.get(w, "user_data").text != "#cloud-config\nmsg: literal <sensitive> text\n", "user text mentioning <sensitive> still compresses")
+
+    // 3. conditions.dyn self_ref_at skips $${ and quotes; UTF-8 truncation is valid.
+    testing.expect(subst_self("$${self.id} ${'self.id'} ${self.id}", "ref.a.") == "$${self.id} ${'self.id'} ${ref.a.id}", "self_ref_at")
+    testing.expect(truncate_utf8("ééé", 3) == "é", "utf8 truncation stays on char boundary")
+
+    // 4. stackref.dyn supports hyphenated outputs and rejects trailing `!`.
+    sr_ok := parse_stack_source("name = s\nresources { r { kind = cloud.vm, v = \"${stack.net.vpc-id}\" } }\n", "s.dcf")
+    testing.expect(sr_ok.ok && stack_ref_names(&sr_ok.stack).len == 1 && stack_ref_names(&sr_ok.stack)[0] == "stack.net.vpc-id", sr_ok.error)
+    sr_bad := parse_stack_source("name = s\nresources { r { kind = cloud.vm, v = \"${stack.net.vpc!}\" } }\n", "s.dcf")
+    testing.expect(!sr_bad.ok && strings.contains(sr_bad.error, "invalid stack reference"), sr_bad.error)
+
+    // 5. project_state.dyn honors $${ escape and whitespace in ${ stack.key }.
+    perr: str = ""
+    ps := project_state_subst("$${stack.key}/${ stack.key }.db", "proj", "net", "net-s", &perr)
+    testing.expect(perr.len == 0 && ps == "$${stack.key}/net.db", ps)
+    testing.expect(ps_per_stack("lab/${ stack.key }.db"), "whitespace per_stack")
+  }
+}
+
+fn test_audit_hcl_convert_tfstate_tfschema_api() {
+  region {
+    // 1. HCL deep unary `!!!!...` fails cleanly, `--5` does not collapse to "--5",
+    //    non-flush <<EOT ignores indented EOT, CRLF <<-EOT dedents, surrogates rejected.
+    b := strings.Builder{}
+    strings.push(&b, "a = ")
+    for _ in 0..300 { strings.push(&b, "!") }
+    strings.push(&b, "true\n")
+    testing.expect(!hcl_parse(strings.text(&b)).ok, "deep unary rejected")
+
+    r_neg := hcl_parse("a = --5\n")
+    testing.expect(r_neg.ok && r_neg.body.attrs[0].expr.kind == .Unary && r_neg.body.attrs[0].expr.a.text == "-5", "--5 stays unary")
+
+    r_hd := hcl_parse("a = <<EOT\n  EOT\nEOT\n")
+    testing.expect(r_hd.ok && r_hd.body.attrs[0].expr.text == "  EOT\n", "non-flush heredoc ignores indented marker")
+
+    r_crlf := hcl_parse("a = <<-EOT\r\n  line1\r\n\r\n  line2\r\n  EOT\r\n")
+    testing.expect(r_crlf.ok && r_crlf.body.attrs[0].expr.text == "line1\n\nline2\n", "CRLF flush heredoc dedents")
+
+    r_dir := hcl_parse("a = \"%{ if x == \"}\" }yes%{ endif }\"\n")
+    testing.expect(r_dir.ok && r_dir.body.attrs[0].expr.has_directive, "quote-aware %{ directive")
+
+    testing.expect(!hcl_parse("a = \"\\uD800\"\n").ok, "surrogate rejected")
+    testing.expect(!hcl_parse("a = \"\\U00110000\"\n").ok, ">0x10FFFF rejected")
+
+    // 2. Convert: sanitize module out_file, avoid clobbering stack.dcf, regex alternation, validation subject.
+    cv := convert_tf([.{ path: "main.tf", text: "module \"../../evil\" {\n  source = \"./m\"\n}\nmodule \"stack\" {\n  source = \"./s\"\n}\nvariable \"x\" {\n  validation {\n    condition = can(regex(\"foo|bar\", var.x))\n    error_message = \"bad\"\n  }\n  validation {\n    condition = can(regex(\"^ok$\", var.other))\n    error_message = \"wrong subject\"\n  }\n}\nvariable \"other\" { default = \"ok\" }\nlocals { a = \"hi\" }\noutput \"o\" { value = tostring(var.x) }\noutput \"c\" { value = var.x ? local.a : \"b\" }\n" }], "t")
+    testing.expect(cv.ok, cv.error)
+    testing.expect(cv.modules.len == 2, "two modules")
+    testing.expect(!strings.contains(cv.modules[0].out_file, "/") && !strings.contains(cv.modules[0].out_file, ".."), cv.modules[0].out_file)
+    testing.expect(cv.modules[1].out_file != "stack.dcf", cv.modules[1].out_file)
+    testing.expect(strings.contains(cv.text, ".*(foo|bar).*"), cv.text)
+    testing.expect(cv.unsupported >= 3, "wrong subject + tostring + local in conditional are unsupported")
+
+    // 3. tfstate: deposed vs live prefers live, dry_run skips data sources.
+    tf_st := "{\"version\":4,\"resources\":[{\"mode\":\"managed\",\"type\":\"random_pet\",\"name\":\"p\",\"provider\":\"p\",\"instances\":[{\"deposed\":\"abc123\",\"attributes\":{\"id\":\"old\"}},{\"status\":\"tainted\",\"attributes\":{\"id\":\"live\"}}]}]}"
+    parsed_tf := parse_tfstate(tf_st)
+    testing.expect(parsed_tf.ok && parsed_tf.entries.len == 2 && parsed_tf.entries[0].deposed == "abc123" && parsed_tf.entries[1].status == "tainted", "parsed deposed & tainted")
+
+    // 4. tf_schema: rejects bad rtype, strips \r descriptions, deduplicates PascalCase names.
+    sch_json := "{\"provider_schemas\":{\"p\":{\"resource_schemas\":{\"bad\\\"\\ninject\":{\"block\":{}},\"foo_bar\":{\"block\":{\"attributes\":{\"x\":{\"type\":\"string\",\"optional\":true,\"description\":\"ok\\rinject\"}}}},\"foo-bar\":{\"block\":{\"attributes\":{\"y\":{\"type\":\"string\",\"optional\":true}}}}}}}}"
+    compiled := compile_tf_provider_schema_json(sch_json, "p")
+    testing.expect(compiled.ok && compiled.resource_count == 2, compiled.error)
+    testing.expect(!strings.contains(compiled.dcf_schema, "inject"), compiled.dcf_schema)
+    testing.expect(strings.contains(compiled.dcf_schema, "type TfFooBar =") && strings.contains(compiled.dcf_schema, "type TfFooBar_2 ="), compiled.dcf_schema)
+
+    // 5. api.dyn: per-stack extra fields don't leak to top level; vars_from_json includes error details.
+    st_api := ApiState{ command: "project plan", json: true, on: true, ready: true }
+    api_push_extra(&st_api, "policy", "{\"passed\":true}")
+    api_push_stack(&st_api, "s1", 0)
+    api_push_extra(&st_api, "policy", "{\"passed\":false}")
+    api_push_stack(&st_api, "s2", 1)
+    line := api_result_line(&st_api, 1, false, 10)
+    testing.expect(strings.count_occurrences(line, "\"policy\":") == 2, line)
+    testing.expect(strings.contains(line, "\"stacks\":[{\"key\":\"s1\"") && strings.contains(line, "\"policy\":{\"passed\":true}"), line)
+    // Top-level before "stacks" must not have "policy".
+    stacks_at := strings.find(line, "\"stacks\":") catch line.len
+    testing.expect(!strings.contains(line[..stacks_at], "\"policy\":"), line)
+
+    jerr: str = ""
+    _ = vars_from_json("{bad", &jerr)
+    testing.expect(strings.contains(jerr, "not valid JSON ("), jerr)
+  }
+}

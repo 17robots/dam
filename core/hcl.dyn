@@ -349,6 +349,12 @@ fn hcl_parse_binary(p: *HclParser, nl: bool, min: usize) *HclExpr in region {
 }
 
 fn hcl_parse_unary(p: *HclParser, nl: bool) *HclExpr in region {
+  p.depth += 1
+  defer p.depth -= 1
+  if p.depth > HclMaxDepth {
+    hcl_fail(p, "expression nested too deep")
+    return hcl_new(p, .Literal, p.line, p.pos)
+  }
   c := hcl_peek(p, 0)
   if (c == '!' && hcl_peek(p, 1) != '=') || c == '-' {
     start := p.pos
@@ -356,7 +362,7 @@ fn hcl_parse_unary(p: *HclParser, nl: bool) *HclExpr in region {
     hcl_adv(p)
     hcl_skip(p, nl)
     inner := hcl_parse_unary(p, nl)
-    if c == '-' && inner.kind == .Literal && inner.lit == .Num {
+    if c == '-' && inner.kind == .Literal && inner.lit == .Num && (inner.text.len == 0 || inner.text[0] != '-') {
       inner.text = strings.format("-{}", inner.text)
       return hcl_end(p, inner, start)
     }
@@ -759,16 +765,24 @@ fn hcl_template_parts(p: *HclParser, quoted: bool, line: usize, start: usize) *H
       } else if e == 'u' || e == 'U' {
         n: usize = if e == 'U' { 8 } else { 4 }
         cp: u32 = 0
+        ok_u := true
         for _ in 0..n {
           h := hcl_hex(hcl_peek(p, 0))
           if h < 0 {
             hcl_fail(p, "a malformed \\u escape")
+            ok_u = false
             break
           }
           cp = cp * 16 + #cast(u32, h)
           hcl_adv(p)
         }
-        hcl_push_utf8(&lit, cp)
+        if ok_u {
+          if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+            hcl_fail(p, "invalid Unicode codepoint in \\u/\\U escape")
+          } else {
+            hcl_push_utf8(&lit, cp)
+          }
+        }
       } else {
         hcl_fail(p, "an unknown escape sequence in a string")
       }
@@ -800,8 +814,38 @@ fn hcl_template_parts(p: *HclParser, quoted: bool, line: usize, start: usize) *H
       hcl_skip(p, true)
       if is_dir {
         // %{ if ... } / %{ for ... } / %{ endif }: kept as source, never converted.
+        // Scan quote- and brace-aware so strings like "}" or nested "{ ... }" don't end the directive early.
         directive = true
-        for p.pos < p.src.len && p.src[p.pos] != '}' { hcl_adv(p) }
+        bdepth: usize = 0
+        in_str := false
+        for p.pos < p.src.len {
+          dc := p.src[p.pos]
+          if in_str {
+            if dc == '\\' && p.pos + 1 < p.src.len {
+              hcl_adv(p)
+              hcl_adv(p)
+              continue
+            }
+            if dc == '"' { in_str = false }
+            hcl_adv(p)
+            continue
+          }
+          if dc == '"' {
+            in_str = true
+            hcl_adv(p)
+            continue
+          }
+          if dc == '{' {
+            bdepth += 1
+            hcl_adv(p)
+            continue
+          }
+          if dc == '}' {
+            if bdepth == 0 { break }
+            bdepth -= 1
+          }
+          hcl_adv(p)
+        }
         if p.pos >= p.src.len {
           hcl_fail(p, "an unterminated %{ directive")
           break
@@ -885,12 +929,14 @@ fn hcl_parse_heredoc(p: *HclParser) *HclExpr in region {
     ls := p.pos
     for p.pos < p.src.len && p.src[p.pos] != '\n' { p.pos += 1 }
     ln := p.src[ls..p.pos]
-    t := ln
+    if ln.len > 0 && ln[ln.len - 1] == '\r' { ln = ln[..ln.len - 1] }
     a: usize = 0
-    for a < t.len && (t[a] == ' ' || t[a] == '\t') { a += 1 }
-    bnd := t.len
-    for bnd > a && (t[bnd - 1] == ' ' || t[bnd - 1] == '\t' || t[bnd - 1] == '\r') { bnd -= 1 }
-    if t[a..bnd] == marker {
+    if flush {
+      for a < ln.len && (ln[a] == ' ' || ln[a] == '\t') { a += 1 }
+    }
+    bnd := ln.len
+    for bnd > a && (ln[bnd - 1] == ' ' || ln[bnd - 1] == '\t') { bnd -= 1 }
+    if ln[a..bnd] == marker {
       found = true
       break
     }

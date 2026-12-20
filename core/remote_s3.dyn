@@ -4,6 +4,7 @@
 // transfer live in `remote_s3_ops.dyn`.
 
 use aead "core/crypto/chacha20poly1305"
+use "core/crypto/hmac"
 use "core/crypto/sha256"
 use "core/io"
 use "heap/encoding/base64"
@@ -19,6 +20,8 @@ pub struct S3StateConn {
   locked: bool,
   encrypt: bool,
   enc_key: [32]u8,
+  legacy_enc_key: [32]u8,
+  has_legacy_key: bool,
   bucket: str,
   key: str,
   lock_key: str,
@@ -26,6 +29,7 @@ pub struct S3StateConn {
   endpoint: str,
   access_key: str,
   secret_key: str,
+  session_token: str,
   // The lock this run holds: its token (lockowner.dyn), and the lock object's
   // ETag, which a renewal names in If-Match.
   token: str,
@@ -57,32 +61,108 @@ pub fn s3_conditional_off() bool in region {
   return v == "off" || v == "0" || v == "false"
 }
 
-// Resolves the 32-byte client-side AEAD key for S3 remote state encryption: `DAM_STATE_KEY`
-// (64-char hex key or passphrase hashed with SHA-256), else `stack_key` (the resolved
-// `encryption_key` secret of the stack's state block), else the local `.dam/master.key`.
-fn s3_resolve_enc_key_from(local_db_path: str, stack_key: str) [32]u8!io.IoErr in region {
+const S3Pbkdf2Iters: usize = 100000
+const S3Pbkdf2Salt: str = "dam-state-kdf-v1"
+
+// PBKDF2-HMAC-SHA256 (1 block = 32 bytes) for deriving strong AEAD keys from passphrases.
+pub fn s3_pbkdf2_sha256(password: str, salt: str, iterations: usize) [32]u8 in region {
+  salt_blk := #alloc([]u8, salt.len + 4)
+  for i in 0..salt.len { salt_blk[i] = salt[i] }
+  salt_blk[salt.len] = 0
+  salt_blk[salt.len + 1] = 0
+  salt_blk[salt.len + 2] = 0
+  salt_blk[salt.len + 3] = 1
+  u: [32]u8
+  t: [32]u8
+  _ = hmac.sha256(u[..], password, salt_blk)
+  for i in 0..32 { t[i] = u[i] }
+  iters := iterations
+  if iters == 0 { iters = 1 }
+  for _ in 1..iters {
+    next: [32]u8
+    _ = hmac.sha256(next[..], password, u[..])
+    for j in 0..32 {
+      u[j] = next[j]
+      t[j] = t[j] ^ next[j]
+    }
+  }
+  return t
+}
+
+// Resolves a 32-byte client-side AEAD key from raw secret text (64-char hex key,
+// or passphrase strengthened via PBKDF2-HMAC-SHA256). When a passphrase is used,
+// also fills legacy_out (single SHA-256) and sets has_legacy = true so existing
+// dam-s3-v1 states encrypted by older releases decrypt seamlessly.
+pub fn s3_derive_key_from_text(raw: str, legacy_out: *[32]u8, has_legacy: *bool) [32]u8 in region {
   empty_e: []u8
+  has_legacy.* = false
+  trimmed := kit.trim_ascii(raw)
+  if trimmed.len == 64 {
+    dec_ok := true
+    dec := kit.hex_decode(trimmed) catch {
+      dec_ok = false
+      break empty_e
+    }
+    if dec_ok && dec.len == 32 {
+      out: [32]u8
+      for i in 0..32 { out[i] = dec[i] }
+      return out
+    }
+  }
+  _ = sha256.sum(legacy_out.*[..], trimmed)
+  has_legacy.* = true
+  return s3_pbkdf2_sha256(trimmed, S3Pbkdf2Salt, S3Pbkdf2Iters)
+}
+
+// Resolves the 32-byte client-side AEAD key for S3 remote state encryption: `DAM_STATE_KEY`
+// (64-char hex key or passphrase strengthened via PBKDF2-HMAC-SHA256), else `stack_key` (the
+// resolved `encryption_key` secret of the stack's state block), else the local `.dam/master.key`.
+fn s3_resolve_enc_key_from_ex(local_db_path: str, stack_key: str, legacy_out: *[32]u8, has_legacy: *bool) [32]u8!io.IoErr in region {
+  has_legacy.* = false
   env_k: str = kit.env_or("DAM_STATE_KEY", "")
   if env_k.len == 0 && stack_key.len > 0 { env_k = stack_key }
   if env_k.len > 0 {
-    trimmed := kit.trim_ascii(env_k)
-    if trimmed.len == 64 {
-      dec_ok := true
-      dec := kit.hex_decode(trimmed) catch {
-        dec_ok = false
-        break empty_e
-      }
-      if dec_ok && dec.len == 32 {
-        out: [32]u8
-        for i in 0..32 { out[i] = dec[i] }
-        return out
-      }
-    }
-    derived: [32]u8
-    _ = sha256.sum(derived[..], trimmed)
-    return derived
+    return s3_derive_key_from_text(env_k, legacy_out, has_legacy)
   }
   return try ensure_master_key(parent_dir_of(local_db_path))
+}
+
+fn s3_resolve_enc_key_from(local_db_path: str, stack_key: str) [32]u8!io.IoErr in region {
+  legacy: [32]u8
+  has_legacy := false
+  return try s3_resolve_enc_key_from_ex(local_db_path, stack_key, &legacy, &has_legacy)
+}
+
+// Removes SQLite WAL/SHM/journal sidecar files so pulling or deleting a remote DB
+// never replays stale frames from a prior local state copy.
+pub fn remove_sqlite_sidecars(db_path: str) in region {
+  if db_path.len == 0 || db_path == ":memory:" { return }
+  _ = fs.remove(strings.format("{}-wal", db_path)) catch {}
+  _ = fs.remove(strings.format("{}-shm", db_path)) catch {}
+  _ = fs.remove(strings.format("{}-journal", db_path)) catch {}
+}
+
+// Atomically writes a pulled SQLite state file with private 0600 permissions and
+// cleans up any stale -wal/-shm/-journal sidecars first.
+pub fn write_sqlite_file_atomic(db_path: str, raw_db: []const u8) !io.IoErr in region {
+  pdir := parent_dir_of(db_path)
+  if pdir.len > 0 && pdir != "." && pdir != ":memory:" {
+    fs.make_directory_all(pdir) catch {}
+  }
+  tmp := strings.format("{}.pull-{}-{}.tmp", db_path, process.process_id(), time.monotonic_ns())
+  f := try fs.create_private(tmp)
+  w_ok := true
+  io.write(fs.writer(&f), raw_db) catch { w_ok = false }
+  fs.close(&f)
+  if !w_ok {
+    _ = fs.remove(tmp) catch {}
+    fail .InvalidInput
+  }
+  remove_sqlite_sidecars(db_path)
+  fs.rename(tmp, db_path) catch err {
+    _ = fs.remove(tmp) catch {}
+    fail err
+  }
 }
 
 pub fn s3_encrypt_state_payload(key: *const [32]u8, aad: str, raw: []const u8) str!io.IoErr in region {
@@ -105,10 +185,11 @@ fn s3_find_colon(s: str) usize {
   return s.len
 }
 
-pub fn s3_decrypt_state_payload(key: *const [32]u8, aad: str, body: str) []u8!io.IoErr in region {
+pub fn s3_decrypt_state_payload_ex(key: *const [32]u8, aad: str, body: str, require_encrypted: bool) []u8!io.IoErr in region {
   trimmed := kit.trim_ascii(body)
   prefix := "dam-s3-v1:"
   if !strings.starts_with(trimmed, prefix) {
+    if require_encrypted { fail .PermissionDenied }
     // State pushed with encryption off is the SQLite file in base64.
     return base64.decode_str(trimmed) catch { fail .InvalidInput }
   }
@@ -130,6 +211,10 @@ pub fn s3_decrypt_state_payload(key: *const [32]u8, aad: str, body: str) []u8!io
   plain := #alloc([]u8, cipher.len)
   aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
   return plain
+}
+
+pub fn s3_decrypt_state_payload(key: *const [32]u8, aad: str, body: str) []u8!io.IoErr in region {
+  return try s3_decrypt_state_payload_ex(key, aad, body, false)
 }
 
 // The S3 backend settings that `--backend-config KEY=VALUE` and
@@ -222,6 +307,24 @@ pub fn s3_resolve_credentials(cfg: *const StateS3Config, ak: *str, sk: *str, why
   return false
 }
 
+// Resolves optional STS session token matching the credential source used by s3_resolve_credentials.
+pub fn s3_resolve_session_token(cfg: *const StateS3Config) str in region {
+  e_ak := kit.env_or("DAM_STATE_S3_ACCESS_KEY_ID", "")
+  e_sk := kit.env_or("DAM_STATE_S3_SECRET_ACCESS_KEY", "")
+  if e_ak.len > 0 && e_sk.len > 0 {
+    return kit.trim_ascii(kit.env_or("DAM_STATE_S3_SESSION_TOKEN", ""))
+  }
+  if cfg.access_key_secret.len > 0 {
+    return kit.trim_ascii(kit.env_or("DAM_STATE_S3_SESSION_TOKEN", ""))
+  }
+  g_ak := kit.env_or("AWS_ACCESS_KEY_ID", "")
+  g_sk := kit.env_or("AWS_SECRET_ACCESS_KEY", "")
+  if g_ak.len > 0 && g_sk.len > 0 {
+    return kit.trim_ascii(kit.env_or("AWS_SESSION_TOKEN", ""))
+  }
+  return ""
+}
+
 // The holder named in a lock object dam wrote (`{"holder":"...","ts":...}`), or its trimmed text.
 fn s3_lock_holder(body: str) str {
   b := kit.trim_ascii(body)
@@ -249,6 +352,10 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
   eff_key := cfg.key
   if eff_key.len == 0 { eff_key = "dam/state.db" }
   if workspace.len > 0 && workspace != "default" {
+    if !is_valid_workspace_name(workspace) {
+      why.* = strings.format("invalid workspace name '{}'", workspace)
+      fail .InvalidInput
+    }
     eff_key = strings.format("workspaces/{}/{}", workspace, eff_key)
   }
   reg := cfg.region
@@ -262,8 +369,10 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
   }
   use_enc := cfg.encrypt || env_state_key.len > 0 || stack_state_key.len > 0
   enc_k: [32]u8
+  legacy_k: [32]u8
+  has_legacy := false
   if use_enc {
-    enc_k = try s3_resolve_enc_key_from(local_db_path, stack_state_key)
+    enc_k = try s3_resolve_enc_key_from_ex(local_db_path, stack_state_key, &legacy_k, &has_legacy)
   }
 
   conn := S3StateConn{
@@ -271,6 +380,8 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
     locked: false,
     encrypt: use_enc,
     enc_key: enc_k,
+    legacy_enc_key: legacy_k,
+    has_legacy_key: has_legacy,
     bucket: cfg.bucket,
     key: eff_key,
     lock_key: strings.format("{}.lock", eff_key),
@@ -278,6 +389,7 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
     endpoint: cfg.endpoint,
     access_key: ak,
     secret_key: sk,
+    session_token: s3_resolve_session_token(cfg),
     no_cond: s3_conditional_off(),
   }
 
@@ -309,16 +421,33 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
   conn.state_missing = got.status == 404
   if got.status == 200 && kit.trim_ascii(got.body).len > 0 {
     aad := strings.format("s3://{}/{}", conn.bucket, conn.key)
-    raw_db := s3_decrypt_state_payload(&conn.enc_key, aad, got.body) catch {
+    trimmed_body := kit.trim_ascii(got.body)
+    dec_err: io.IoErr = .InvalidInput
+    dec_ok := true
+    empty_raw: []u8
+    raw_db := s3_decrypt_state_payload_ex(&conn.enc_key, aad, got.body, conn.encrypt) catch err {
+      dec_err = err
+      dec_ok = false
+      break empty_raw
+    }
+    if !dec_ok && dec_err == .PermissionDenied && conn.has_legacy_key && strings.starts_with(trimmed_body, "dam-s3-v1:") {
+      dec_ok = true
+      raw_db = s3_decrypt_state_payload_ex(&conn.legacy_enc_key, aad, got.body, conn.encrypt) catch err {
+        dec_err = err
+        dec_ok = false
+        break empty_raw
+      }
+    }
+    if !dec_ok {
       _ = s3_release_own_lock(&conn)
-      fail .InvalidInput
+      if conn.encrypt && !strings.starts_with(trimmed_body, "dam-s3-v1:") {
+        why.* = strings.format("S3 remote state s3://{}/{} is not encrypted (missing dam-s3-v1 envelope) while encryption is enabled; refusing plaintext downgrade", conn.bucket, conn.key)
+        fail .PermissionDenied
+      }
+      fail dec_err
     }
     if raw_db.len > 0 {
-      pdir := parent_dir_of(local_db_path)
-      if pdir.len > 0 && pdir != "." && pdir != ":memory:" {
-        fs.make_directory_all(pdir) catch {}
-      }
-      fs.write_all(local_db_path, raw_db) catch {
+      write_sqlite_file_atomic(local_db_path, raw_db) catch {
         _ = s3_release_own_lock(&conn)
         fail .InvalidInput
       }
@@ -326,8 +455,11 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
       // an older release) would only block this run.
       clear_state_lock_file(local_db_path)
     }
-  } else if got.status == 404 && fs.exists(local_db_path) {
-    fs.remove(local_db_path) catch {}
+  } else if got.status == 404 {
+    remove_sqlite_sidecars(local_db_path)
+    if fs.exists(local_db_path) {
+      fs.remove(local_db_path) catch {}
+    }
   }
   lease_track_s3(&conn, local_db_path)
   return conn
@@ -508,6 +640,12 @@ fn s3_take_lock(conn: *S3StateConn) str in region keep {
         acquired = true
         break
       }
+      if chk.status == 200 {
+        in keep {
+          err_out = strings.format("S3 remote state is locked by an empty (0-byte) lock object {} whose owner cannot be verified; run `dam state force-unlock` once no dam run is active", lock_uri)
+        }
+        break
+      }
       if chk.status != 200 && chk.status != 404 && chk.status != 403 {
         in keep {
           err_out = strings.format("cannot check the S3 state lock {}: HTTP {}", lock_uri, chk.status)
@@ -561,7 +699,7 @@ fn s3_confirm_lock(conn: *const S3StateConn, token: str, etag: *str) bool in reg
 // the probe could not be written (403: no s3:PutObject there), 2 it does not
 // (why says so).
 fn s3_prove_if_match(conn: *const S3StateConn, why: *str) i32 in region {
-  probe := strings.format("{}.probe", conn.lock_key)
+  probe := strings.format("{}.probe-{}-{}", conn.lock_key, process.process_id(), time.monotonic_ns())
   p1 := s3_signed_request(conn, "PUT", probe, "dam if-match probe")
   if !p1.ok {
     why.* = strings.format("the endpoint did not take the probe object {} that checks If-Match support (HTTP {}; needs s3:PutObject and s3:DeleteObject there)", probe, p1.status)
@@ -702,6 +840,7 @@ pub fn s3_force_unlock(cfg: *const StateS3Config, workspace: str) !io.IoErr in r
   eff_key := cfg.key
   if eff_key.len == 0 { eff_key = "dam/state.db" }
   if workspace.len > 0 && workspace != "default" {
+    if !is_valid_workspace_name(workspace) { fail .InvalidInput }
     eff_key = strings.format("workspaces/{}/{}", workspace, eff_key)
   }
   reg := cfg.region
@@ -717,6 +856,7 @@ pub fn s3_force_unlock(cfg: *const StateS3Config, workspace: str) !io.IoErr in r
     endpoint: cfg.endpoint,
     access_key: ak,
     secret_key: sk,
+    session_token: s3_resolve_session_token(cfg),
   }
   del := s3_signed_request(&conn, "DELETE", conn.lock_key, "")
   if !del.ok && del.status != 404 { fail .InvalidInput }
@@ -756,6 +896,9 @@ pub fn s3_lock_test(cfg: *const StateS3Config, workspace: str) S3LockTest in reg
   eff_key := cfg.key
   if eff_key.len == 0 { eff_key = "dam/state.db" }
   if workspace.len > 0 && workspace != "default" {
+    if !is_valid_workspace_name(workspace) {
+      return .{ error: strings.format("invalid workspace name '{}'", workspace), cleaned: true }
+    }
     eff_key = strings.format("workspaces/{}/{}", workspace, eff_key)
   }
   reg := cfg.region
@@ -768,6 +911,7 @@ pub fn s3_lock_test(cfg: *const StateS3Config, workspace: str) S3LockTest in reg
     endpoint: cfg.endpoint,
     access_key: ak,
     secret_key: sk,
+    session_token: s3_resolve_session_token(cfg),
   }
   test_key := strings.format("{}.locktest-{}-{}", eff_key, process.process_id(), kit.now_unix_secs())
   obj := strings.format("s3://{}/{}", conn.bucket, test_key)
@@ -894,27 +1038,51 @@ pub fn s3_lock_test(cfg: *const StateS3Config, workspace: str) S3LockTest in reg
 
 // --- Workspace management (`.dam/workspace`) ---
 
+// Validates workspace names against `^[A-Za-z0-9][A-Za-z0-9._-]*$` (rejecting
+// `.`, `..`, `/`, `\`, spaces, and control characters).
+pub fn is_valid_workspace_name(name: str) bool {
+  if name.len == 0 || name.len > 128 { return false }
+  c0 := name[0]
+  first_ok := (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')
+  if !first_ok { return false }
+  for i in 1..name.len {
+    c := name[i]
+    ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
 pub fn current_workspace() str in region keep {
   region scratch {
-    env_ws := kit.env_or("DAM_WORKSPACE", "")
+    env_ws := kit.trim_ascii(kit.env_or("DAM_WORKSPACE", ""))
     if env_ws.len > 0 {
-      in keep { return #clone(kit.trim_ascii(env_ws)) }
+      if !is_valid_workspace_name(env_ws) {
+        errln("warning: ignoring invalid DAM_WORKSPACE '{}' (using default)", env_ws)
+        return "default"
+      }
+      in keep { return #clone(env_ws) }
     }
     raw := fs.read_text(".dam/workspace") catch ""
     ws := strings.trim(raw)
     if ws.len == 0 { return "default" }
+    if !is_valid_workspace_name(ws) {
+      errln("warning: ignoring invalid workspace '{}' in .dam/workspace (using default)", ws)
+      return "default"
+    }
     in keep { return #clone(ws) }
   }
 }
 
 pub fn set_current_workspace(name: str) !io.IoErr in region {
-  if name.len == 0 { fail .InvalidInput }
+  if !is_valid_workspace_name(name) { fail .InvalidInput }
   try fs.make_directory_all(".dam")
   try fs.write_text(".dam/workspace", strings.format("{}\n", name))
 }
 
 pub fn workspace_state_path(base_path: str, workspace: str) str in region {
   if workspace.len == 0 || workspace == "default" || base_path == ":memory:" { return base_path }
+  if !is_valid_workspace_name(workspace) { return base_path }
   if strings.contains(base_path, "s3-cache") {
     return strings.format(".dam/s3-cache-{}.db", workspace)
   }

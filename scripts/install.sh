@@ -36,9 +36,12 @@ KIT_RELEASE_KEYS=(
   "RWRKdZ5kBBYIE4uzvPmLWJJbB97SPP7NxGiTYpUy3BJaouSl7H5vx/ix" # key 13081604649E754A
 )
 
-# kit_version_ge A B: whether dotted version A >= B.
+# kit_version_ge A B: whether dotted numeric version A >= B (strips leading v/V).
 kit_version_ge() {
-  awk -v a="$1" -v b="$2" 'BEGIN {
+  local a="${1#[vV]}" b="${2#[vV]}"
+  printf '%s\n' "$a" | grep -Eq '^[0-9]+(\.[0-9]+)*$' || return 1
+  printf '%s\n' "$b" | grep -Eq '^[0-9]+(\.[0-9]+)*$' || return 1
+  awk -v a="$a" -v b="$b" 'BEGIN {
     n = split(a, x, "."); m = split(b, y, "."); k = (n > m) ? n : m
     for (i = 1; i <= k; i++) { p = x[i] + 0; q = y[i] + 0; if (p > q) exit 0; if (p < q) exit 1 }
     exit 0 }'
@@ -130,18 +133,18 @@ kit_verify_signature() {
 kit_verify_release() {
   local dir="$1" base="$2" repo="$3" tag="$4" min="$5" asset="$6"
   local release="$repo@$tag" rc=0 want got
-  if ! curl -fsSL "$base/SHA256SUMS.txt" -o "$dir/SHA256SUMS.txt"; then
+  if ! curl -fsSL --proto '=https' --tlsv1.2 "$base/SHA256SUMS.txt" -o "$dir/SHA256SUMS.txt"; then
     echo "download failed: $base/SHA256SUMS.txt" >&2
     return 1
   fi
   if [ "${ROBOTS17_INSECURE_SKIP_SIGNATURE:-}" = 1 ]; then
     echo "WARNING: ROBOTS17_INSECURE_SKIP_SIGNATURE=1 is set: NOT checking the signature of $release" >&2
-  elif curl -fsSL "$base/SHA256SUMS.txt.minisig" -o "$dir/SHA256SUMS.txt.minisig" 2>/dev/null; then
+  elif curl -fsSL --proto '=https' --tlsv1.2 "$base/SHA256SUMS.txt.minisig" -o "$dir/SHA256SUMS.txt.minisig" 2>/dev/null; then
     kit_verify_signature "$dir" "$dir/SHA256SUMS.txt" "$dir/SHA256SUMS.txt.minisig" "$release" || rc=$?
     case "$rc" in
       0) echo "SHA256SUMS.txt: good signature by release key $KIT_SIGNED_BY" ;;
       2)
-        if kit_version_ge "${tag#v}" "$min"; then
+        if kit_version_ge "${tag#[vV]}" "$min"; then
           echo "refusing $release: its SHA256SUMS.txt is signed, but neither minisign nor OpenSSL 3 is" >&2
           echo "installed to check the signature (LibreSSL, as macOS ships, cannot). Install minisign" >&2
           echo "(brew install minisign, apt install minisign) and run this again, or set" >&2
@@ -156,7 +159,7 @@ kit_verify_release() {
         return 1
         ;;
     esac
-  elif kit_version_ge "${tag#v}" "$min"; then
+  elif kit_version_ge "${tag#[vV]}" "$min"; then
     echo "refusing $release: it has no SHA256SUMS.txt.minisig, and releases from $min on are signed" >&2
     echo "(ROBOTS17_INSECURE_SKIP_SIGNATURE=1 overrides this, at your own risk)" >&2
     return 1
@@ -187,26 +190,35 @@ main() {
   OS="$(uname -s)"
   ARCH="$(uname -m)"
   case "$OS-$ARCH" in
-    Linux-x86_64)  LABEL="linux-x86_64" ;;
-    Darwin-arm64)  LABEL="macos-aarch64" ;;
+    Linux-x86_64)                LABEL="linux-x86_64" ;;
+    Linux-aarch64 | Linux-arm64) LABEL="linux-aarch64" ;;
+    Darwin-arm64)                LABEL="macos-aarch64" ;;
     *) echo "Unsupported platform: $OS-$ARCH" >&2; exit 1 ;;
   esac
 
+  EFFECTIVE_MIN_SIGNED="$MIN_SIGNED"
   if [ "$VERSION" = "latest" ]; then
-    TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+    RAW_TAG="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+    VER="${RAW_TAG#[vV]}"
+    # Never allow a spoofed/downgraded "latest" response to bypass Ed25519 signature verification.
+    EFFECTIVE_MIN_SIGNED="0.0.0"
   else
-    TAG="v${VERSION#v}"
+    VER="${VERSION#[vV]}"
   fi
-  VER="${TAG#v}"
   [ -n "$VER" ] || { echo "could not find the latest dam release" >&2; exit 1; }
+  if ! printf '%s\n' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "invalid release version: '$VER' (expected X.Y.Z)" >&2
+    exit 1
+  fi
+  TAG="v$VER"
   BASE="https://github.com/$REPO/releases/download/$TAG"
   ASSET="dam-$VER-$LABEL.tar.gz"
 
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
   echo "Downloading dam $TAG ($LABEL)..."
-  curl -fsSL "$BASE/$ASSET" -o "$TMP/$ASSET"
-  kit_verify_release "$TMP" "$BASE" "$REPO" "$TAG" "$MIN_SIGNED" "$ASSET"
+  curl -fsSL --proto '=https' --tlsv1.2 "$BASE/$ASSET" -o "$TMP/$ASSET"
+  kit_verify_release "$TMP" "$BASE" "$REPO" "$TAG" "$EFFECTIVE_MIN_SIGNED" "$ASSET"
   tar -xzf "$TMP/$ASSET" -C "$TMP"
   mkdir -p "$BIN_DIR"
   for bin in "$TMP/dam-$VER-$LABEL/bin/"*; do

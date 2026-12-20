@@ -18,6 +18,7 @@
 // default that is used, or a prop that is evaluated.
 
 use "heap/strings"
+use "std/sync"
 
 pub const StackRefInputType: str = "any"
 
@@ -45,6 +46,14 @@ fn sr_ident_byte(c: u8) bool {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
+fn sr_output_byte(c: u8) bool {
+  return sr_ident_byte(c) || c == '-'
+}
+
+fn sr_valid_delim(c: u8) bool {
+  return c == '}' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '?' || c == ':' || c == ',' || c == ']'
+}
+
 // Why a stack reference has no value, per `stack.K.O` (set by `dam project`
 // before it runs a stack), so the error names the cause: absent, sensitive,
 // not applied yet.
@@ -58,7 +67,7 @@ nocopy struct StackRefNotes {
   notes: []StackRefNote,
 }
 
-g_stack_ref_notes: StackRefNotes
+g_stack_ref_notes: sync.Locked<StackRefNotes>
 
 fn clone_stack_ref_notes(notes: []StackRefNote) []StackRefNote in region {
   copied := #alloc([]StackRefNote, notes.len)
@@ -81,14 +90,23 @@ fn set_stack_ref_notes_in(dst: *StackRefNotes, notes: []StackRefNote) {
 }
 
 pub fn set_stack_ref_notes(notes: []StackRefNote) {
-  set_stack_ref_notes_in(&g_stack_ref_notes, notes)
+  dst := sync.acquire(&g_stack_ref_notes)
+  set_stack_ref_notes_in(dst, notes)
+  sync.release(&g_stack_ref_notes)
 }
 
 /// The error for a stack reference `name` that has no value.
 pub fn stack_ref_missing_error(name: str) str in region {
-  for n in g_stack_ref_notes.notes {
-    if n.name == name { return strings.format("${{{}}} has no value: {}", name, n.why) }
+  found: str = ""
+  dst := sync.acquire(&g_stack_ref_notes)
+  for n in dst.notes {
+    if n.name == name {
+      found = strings.format("${{{}}} has no value: {}", name, n.why)
+      break
+    }
   }
+  sync.release(&g_stack_ref_notes)
+  if found.len > 0 { return found }
   r := split_stack_ref(name)
   return strings.format("${{{}}} has no value: run the stack in its project (dam project ...), which reads output '{}' from stack '{}', or pass --var {}=VALUE",
     name,
@@ -161,7 +179,7 @@ fn sr_rewrite_text(text: str, refs: *[..]str, err: *str) str in region {
       i += 1
       continue
     }
-    at_atom := i == 0 || !(sr_ident_byte(text[i - 1]) || text[i - 1] == '.')
+    at_atom := i == 0 || !(sr_output_byte(text[i - 1]) || text[i - 1] == '.')
     if at_atom && i + 6 <= text.len && text[i..i + 6] == "stack." {
       // stack.<key>.<output>, nothing deeper.
       j := i + 6
@@ -172,10 +190,10 @@ fn sr_rewrite_text(text: str, refs: *[..]str, err: *str) str in region {
       if j < text.len && text[j] == '.' {
         o0 := j + 1
         j += 1
-        for j < text.len && sr_ident_byte(text[j]) { j += 1 }
+        for j < text.len && sr_output_byte(text[j]) { j += 1 }
         out = text[o0..j]
       }
-      if key.len == 0 || out.len == 0 || (j < text.len && (text[j] == '.' || text[j] == '[')) {
+      if key.len == 0 || out.len == 0 || (j < text.len && !sr_valid_delim(text[j])) {
         end := j
         for end < text.len && text[end] != '}' && text[end] != ' ' { end += 1 }
         if err.len == 0 {
@@ -297,7 +315,7 @@ pub fn default_stack_ref(v: *const dcf.Value) str {
   if !strings.starts_with(t, "${input.stack.") || !strings.ends_with(t, "}") { return "" }
   name := t[8..t.len - 1]
   for c in name {
-    if !(sr_ident_byte(c) || c == '.') { return "" }
+    if !(sr_output_byte(c) || c == '.') { return "" }
   }
   if split_stack_ref(name).output.len == 0 { return "" }
   return name
@@ -356,24 +374,81 @@ pub fn merge_stack_ref_tables(a: *const dcf.Value, b: *const dcf.Value) *dcf.Val
   return out
 }
 
+fn sr_is_missing_err(e: str) bool {
+  return strings.contains(e, "${stack.") && strings.contains(e, "has no value")
+}
+
 /// For `dam project`: the first place stack `stack` needs a stack reference
-/// that has no value (an input default that is used, or a prop of a resource
-/// that is on), as the error to stop with; "" when there is
-/// none. Other input or prop errors are left to the command that runs next.
+/// that has no value (an input default that is used, a data source, resource
+/// prop/trigger/condition, output, or check), as the error to stop with; ""
+/// when there is none. Other input or prop errors are left to the command
+/// that runs next.
 pub fn stack_ref_problem(stack: *const StackSpec, cli_vars: []const KvPair, vars: *const dcf.Value) str in region {
   in_res := resolve_inputs(stack, cli_vars, vars)
   if !in_res.ok {
-    if strings.contains(in_res.error, "${stack.") && strings.contains(in_res.error, "has no value") { return in_res.error }
+    if sr_is_missing_err(in_res.error) { return in_res.error }
     return ""
   }
   no_live: []ResourceOutputsEntry
   exp := expand_stack_dynamic(stack, in_res.inputs, no_live, nil)
-  if !exp.ok { return "" }
+  if !exp.ok {
+    if sr_is_missing_err(exp.error) { return exp.error }
+    return ""
+  }
+  for ds in exp.stack.data_sources {
+    if ds.when_val != nil {
+      evw := eval_value_mode(ds.when_val, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !evw.ok && sr_is_missing_err(evw.error) { return strings.format("data '{}': {}", ds.name, evw.error) }
+    }
+    if ds.props != nil {
+      ev := eval_value_mode(ds.props, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !ev.ok && sr_is_missing_err(ev.error) { return strings.format("data '{}': {}", ds.name, ev.error) }
+    }
+    if ds.conditions != nil {
+      evc := eval_value_mode(ds.conditions, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !evc.ok && sr_is_missing_err(evc.error) { return strings.format("data '{}': {}", ds.name, evc.error) }
+    }
+  }
   for r in exp.stack.resources {
-    if r.props == nil { continue }
-    ev := eval_value_mode(r.props, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
-    if !ev.ok && strings.contains(ev.error, "${stack.") && strings.contains(ev.error, "has no value") {
-      return strings.format("resource '{}': {}", r.address, ev.error)
+    if r.props != nil {
+      ev := eval_value_mode(r.props, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !ev.ok && sr_is_missing_err(ev.error) {
+        return strings.format("resource '{}': {}", r.address, ev.error)
+      }
+    }
+    for kv in r.triggers {
+      evt := eval_value_mode(make_string_val(kv.value), in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !evt.ok && sr_is_missing_err(evt.error) {
+        return strings.format("resource '{}': {}", r.address, evt.error)
+      }
+    }
+    if r.conditions != nil {
+      evc := eval_value_mode(r.conditions, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !evc.ok && sr_is_missing_err(evc.error) {
+        return strings.format("resource '{}': {}", r.address, evc.error)
+      }
+    }
+  }
+  for o in exp.stack.outputs {
+    if o.value != nil {
+      evo := eval_value_mode(o.value, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !evo.ok && sr_is_missing_err(evo.error) {
+        return strings.format("output '{}': {}", o.name, evo.error)
+      }
+    }
+    if o.preconditions != nil {
+      evp := eval_value_mode(o.preconditions, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !evp.ok && sr_is_missing_err(evp.error) {
+        return strings.format("output '{}': {}", o.name, evp.error)
+      }
+    }
+  }
+  for c in exp.stack.checks {
+    if c.asserts != nil {
+      evc := eval_value_mode(c.asserts, in_res.inputs, no_live, nil, true, false, SecretsOrUnknown)
+      if !evc.ok && sr_is_missing_err(evc.error) {
+        return strings.format("check '{}': {}", c.name, evc.error)
+      }
     }
   }
   return ""

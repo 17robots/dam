@@ -12,38 +12,47 @@
 
 use "core/io"
 use "core/parse"
+use "core/slice"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/console"
-use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
 use "std/process"
 use "std/sync"
 use "std/thread/posix"
+use curlcfg "../curlcfg"
 use dcf "../../deps/dcf"
 
 const KiB: usize = 1024
 const MiB: usize = 1024 * 1024
 
 struct TrackedCr {
-  key: str,
-  provider_id: str,
+  used: bool,
+  in_flight: bool,
+  key_buf: [256]u8,
+  key_len: usize,
+  pid_buf: [512]u8,
+  pid_len: usize,
 }
 
 nocopy struct BridgeApp {
-  provider_host: str,
-  provider_port: u16,
+  provider_url: str,
   state: region,
   tracked: [..]TrackedCr,
   lock: sync.Mutex,
 }
 
-bridge_routes: [3]http.Route<BridgeApp> = [
+bridge_middlewares: [1]fn(*http.Response, *const http.Request, *BridgeApp, *http.Chain<BridgeApp, io.IoErr>) !io.IoErr = [
+  curlcfg.plugin_auth_middleware<BridgeApp>,
+]
+
+bridge_routes: [4]http.Route<BridgeApp> = [
   http.get("/health", handle_health),
   http.get("/schema", handle_schema),
   http.post("/reconcile", handle_reconcile),
+  http.post("/delete", handle_delete),
 ]
 
 fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
@@ -53,12 +62,16 @@ fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   })
 }
 
+fn json_err(msg: str) str in region {
+  return strings.format("{{\"error\":{}}}", json.write_string(msg))
+}
+
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *BridgeApp) !io.IoErr {
   try send_json(res, 404, "{\"error\":\"not found\"}")
 }
 
-fn handle_health(res: *http.Response, _req: *const http.Request, _app: *BridgeApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"role\":\"desk-dam-operator-bridge\"}")
+fn handle_health(res: *http.Response, req: *const http.Request, _app: *BridgeApp) !io.IoErr {
+  try curlcfg.respond_health(res, req, "{\"status\":\"ok\",\"role\":\"desk-dam-operator-bridge\"}")
 }
 
 fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *BridgeApp) !io.IoErr {
@@ -69,35 +82,120 @@ fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *BridgeAp
   })
 }
 
-fn call_dam_provider(host: str, port: u16, path: str, body: str) str!io.IoErr in region {
-  addr_str := strings.format("{}:{}", host, port)
-  sock := try socket.parse_ipv4(addr_str)
-  conn := try net.connect_tcp_ipv4(&sock)
-  defer net.connection_close(&conn)
-  resp := try http.client_do_connection(&conn, "POST", path, addr_str, body)
-  if resp.status < 200 || resp.status >= 300 { fail .InvalidInput }
-  return http.response_body_str(&resp)
+struct ProviderCallResp {
+  status: u16,
+  body: str,
+  ok: bool,
+  err: str,
 }
 
-fn find_tracked_pid(app: *BridgeApp, key: str) str {
-  for t in app.tracked {
-    if t.key == key { return t.provider_id }
+fn call_dam_provider(provider_url: str, path: str, body: str) ProviderCallResp in region {
+  url := strings.format("{}{}", provider_url, path)
+  hdrs: [..]http.Header
+  #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
+  tok := process.environment("DAM_PLUGIN_TOKEN") catch ""
+  if tok.len > 0 {
+    #push(&hdrs, .{ name: "Authorization", value: strings.format("Bearer {}", tok) })
   }
-  return ""
+  opts := curlcfg.RequestOptions{ timeout_secs: 60, max_redirects: 0, tls_insecure: false }
+  resp := curlcfg.request("POST", url, hdrs[..], body, opts) catch err {
+    return .{ status: 0, body: "", ok: false, err: io.text(err) }
+  }
+  return .{ status: resp.status, body: #cast(str, resp.body), ok: resp.ok, err: "" }
 }
 
-fn set_tracked_pid(app: *BridgeApp, key: str, pid: str) {
+fn forward_provider_error(res: *http.Response, what: str, r: *const ProviderCallResp) !io.IoErr in region {
+  if r.status == 0 {
+    try send_json(res, 502, json_err(strings.format("{} unreachable: {}", what, r.err)))
+    return
+  }
+  out_status: u16 = 502
+  if r.status >= 400 && r.status < 500 { out_status = r.status }
+  doc := json.parse_borrowed(r.body) catch nil
+  if doc != nil && json.is_object(doc) {
+    emsg := json.get<str>(doc, "error") catch ""
+    if emsg.len > 0 {
+      try send_json(res, out_status, json_err(strings.format("{}: {}", what, emsg)))
+      return
+    }
+  }
+  detail := strings.trim(r.body)
+  if detail.len > 512 { detail = detail[..512] }
+  try send_json(res, out_status, json_err(strings.format("{} returned HTTP {}: {}", what, r.status, detail)))
+}
+
+fn cr_key_str(t: *const TrackedCr) str {
+  return #cast(str, t.key_buf[..t.key_len])
+}
+
+fn cr_pid_str(t: *const TrackedCr) str {
+  return #cast(str, t.pid_buf[..t.pid_len])
+}
+
+fn copy_into_buf(dst: []u8, src: str) usize {
+  n := src.len
+  if n > dst.len { n = dst.len }
+  _ = slice.copy(dst[..n], src[..n])
+  return n
+}
+
+// Acquires exclusive in-flight ownership for `key`, returning false if another
+// worker is already reconciling/deleting it. Copies current provider_id into `pid_out`.
+fn acquire_cr(app: *BridgeApp, key: str, pid_out: *str) bool in region {
+  sync.lock(&app.lock)
+  defer sync.unlock(&app.lock)
+  free_idx: usize = app.tracked.len
+  for i in 0..app.tracked.len {
+    if !app.tracked[i].used {
+      if free_idx == app.tracked.len { free_idx = i }
+      continue
+    }
+    if cr_key_str(&app.tracked[i]) == key {
+      if app.tracked[i].in_flight { return false }
+      app.tracked[i].in_flight = true
+      pid_out.* = #clone(cr_pid_str(&app.tracked[i]))
+      return true
+    }
+  }
+  pid_out.* = ""
+  if free_idx < app.tracked.len {
+    app.tracked[free_idx].used = true
+    app.tracked[free_idx].in_flight = true
+    app.tracked[free_idx].key_len = copy_into_buf(app.tracked[free_idx].key_buf[..], key)
+    app.tracked[free_idx].pid_len = 0
+    return true
+  }
   in app.state {
-    for i in 0..app.tracked.len {
-      if app.tracked[i].key == key {
-        app.tracked[i].provider_id = #clone(pid)
+    slot := TrackedCr{ used: true, in_flight: true }
+    slot.key_len = copy_into_buf(slot.key_buf[..], key)
+    #push(&app.tracked, slot)
+  }
+  return true
+}
+
+// Releases in-flight ownership for `key`. If `update_pid` is true, updates or
+// removes the tracked entry in place (without allocating into app.state).
+fn release_cr(app: *BridgeApp, key: str, update_pid: bool, new_pid: str, remove_entry: bool) {
+  sync.lock(&app.lock)
+  defer sync.unlock(&app.lock)
+  for i in 0..app.tracked.len {
+    if app.tracked[i].used && cr_key_str(&app.tracked[i]) == key {
+      app.tracked[i].in_flight = false
+      if remove_entry {
+        app.tracked[i].used = false
+        app.tracked[i].key_len = 0
+        app.tracked[i].pid_len = 0
         return
       }
+      if update_pid {
+        app.tracked[i].pid_len = copy_into_buf(app.tracked[i].pid_buf[..], new_pid)
+      }
+      if app.tracked[i].pid_len == 0 {
+        app.tracked[i].used = false
+        app.tracked[i].key_len = 0
+      }
+      return
     }
-    #push(&app.tracked, .{
-      key: #clone(key),
-      provider_id: #clone(pid),
-    })
   }
 }
 
@@ -125,14 +223,18 @@ fn handle_reconcile(res: *http.Response, req: *const http.Request, app: *BridgeA
     }
 
     cr_key := strings.format("{}/{}/{}", ns, kind, name)
-    sync.lock(&app.lock)
-    // provider_id lives in monotonic app.state (never cleared).
-    prev_pid: str = find_tracked_pid(app, cr_key)
-    sync.unlock(&app.lock)
+    prev_pid: str = ""
+    if !acquire_cr(app, cr_key, &prev_pid) {
+      try send_json(res, 409, json_err("reconciliation already in progress for this resource"))
+      return
+    }
+    updated := false
+    final_pid: str = ""
+    defer release_cr(app, cr_key, updated, final_pid, false)
 
     verb := "/create"
     if prev_pid.len > 0 {
-      // Check live state via provider /read first
+      // Check live state via provider /read first; never fall back to /create on error!
       read_body := strings.format(
         "{{\"address\":{},\"kind\":{},\"provider_id\":{},\"props\":{}}}",
         json.write_string(name),
@@ -140,22 +242,24 @@ fn handle_reconcile(res: *http.Response, req: *const http.Request, app: *BridgeA
         json.write_string(prev_pid),
         props_json,
       )
-      read_raw := call_dam_provider(app.provider_host, app.provider_port, "/read", read_body) catch ""
-      if read_raw.len > 0 {
-        parsed_ok := true
-        rp := json.parse_borrowed(read_raw) catch {
-          parsed_ok = false
-          break nil
-        }
-        if parsed_ok && rp != nil {
-          ex := json.get<bool>(rp, "exists") catch false
-          if ex {
-            verb = "/update"
-          } else {
-            verb = "/create"
-            prev_pid = ""
-          }
-        }
+      rr := call_dam_provider(app.provider_url, "/read", read_body)
+      if !rr.ok {
+        try forward_provider_error(res, "dam provider /read", &rr)
+        return
+      }
+      rp := json.parse_borrowed(rr.body) catch {
+        try send_json(res, 502, json_err("invalid JSON from dam provider /read"))
+        return
+      }
+      ex := json.get<bool>(rp, "exists") catch {
+        try send_json(res, 502, json_err("dam provider /read reply missing 'exists' boolean"))
+        return
+      }
+      if ex {
+        verb = "/update"
+      } else {
+        verb = "/create"
+        prev_pid = ""
       }
     }
 
@@ -166,19 +270,19 @@ fn handle_reconcile(res: *http.Response, req: *const http.Request, app: *BridgeA
       json.write_string(prev_pid),
       props_json,
     )
-    prov_raw := call_dam_provider(app.provider_host, app.provider_port, verb, call_body) catch {
-      try send_json(res, 502, "{\"error\":\"dam provider call failed\"}")
+    pr := call_dam_provider(app.provider_url, verb, call_body)
+    if !pr.ok {
+      try forward_provider_error(res, strings.format("dam provider {}", verb), &pr)
       return
     }
-    prov_json := json.parse_borrowed(prov_raw) catch {
+    prov_json := json.parse_borrowed(pr.body) catch {
       try send_json(res, 502, "{\"error\":\"invalid JSON from dam provider\"}")
       return
     }
     new_pid := json.get<str>(prov_json, "provider_id") catch prev_pid
     if new_pid.len > 0 {
-      sync.lock(&app.lock)
-      set_tracked_pid(app, cr_key, new_pid)
-      sync.unlock(&app.lock)
+      updated = true
+      final_pid = new_pid
     }
 
     // Export every scalar output from the dam provider as an encrypted desk secret (`<name>-<key>`).
@@ -215,25 +319,66 @@ fn handle_reconcile(res: *http.Response, req: *const http.Request, app: *BridgeA
   }
 }
 
+fn handle_delete(res: *http.Response, req: *const http.Request, app: *BridgeApp) !io.IoErr {
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, "{\"error\":\"invalid JSON\"}")
+      return
+    }
+    kind := json.get<str>(parsed, "kind") catch ""
+    name := json.get<str>(parsed, "name") catch ""
+    ns := json.get<str>(parsed, "namespace") catch "default"
+    spec_dcf := json.get<str>(parsed, "spec_dcf") catch ""
+    req_pid := json.get<str>(parsed, "provider_id") catch ""
+
+    props_json: str = "{}"
+    if spec_dcf.len > 0 {
+      problem: dcf.Problem
+      _ = problem
+      val := dcf.parse_tree(spec_dcf, &problem) catch {
+        try send_json(res, 400, "{\"error\":\"invalid spec_dcf\"}")
+        return
+      }
+      props_json = dcf.to_json(val, false)
+    }
+
+    cr_key := strings.format("{}/{}/{}", ns, kind, name)
+    prev_pid: str = ""
+    if !acquire_cr(app, cr_key, &prev_pid) {
+      try send_json(res, 409, json_err("operation already in progress for this resource"))
+      return
+    }
+    removed := false
+    defer release_cr(app, cr_key, false, "", removed)
+
+    pid := prev_pid
+    if pid.len == 0 { pid = req_pid }
+    if pid.len == 0 {
+      removed = true
+      try send_json(res, 200, "{\"exists\":false,\"phase\":\"Deleted\"}")
+      return
+    }
+
+    del_body := strings.format(
+      "{{\"address\":{},\"kind\":{},\"provider_id\":{},\"props\":{}}}",
+      json.write_string(name),
+      json.write_string(kind),
+      json.write_string(pid),
+      props_json,
+    )
+    dr := call_dam_provider(app.provider_url, "/delete", del_body)
+    if !dr.ok {
+      try forward_provider_error(res, "dam provider /delete", &dr)
+      return
+    }
+    removed = true
+    try send_json(res, 200, "{\"exists\":false,\"phase\":\"Deleted\"}")
+  }
+}
+
 fn dispatch_bridge(res: *http.Response, req: *const http.Request, router: *http.Router<BridgeApp>) !io.IoErr {
   try http.dispatch(router, res, req)
 }
-
-fn parse_host_port(url: str) [2]str {
-  rest := url
-  if strings.starts_with(rest, "http://") { rest = rest[7..] }
-  for i in 0..rest.len {
-    if rest[i] == '/' {
-      rest = rest[..i]
-      break
-    }
-  }
-  for i in 0..rest.len {
-    if rest[i] == ':' { return [rest[..i], rest[i + 1..]] }
-  }
-  return [rest, "80"]
-}
-
 
 // Requests over the 1 MiB body limit (plus head room) get a JSON error dam
 // can show, instead of a bare 413.
@@ -242,6 +387,7 @@ fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
 }
 
 fn main() i32 {
+  defer curlcfg.close_pools()
   region {
     args := process.arguments() catch { return 1 }
 
@@ -262,16 +408,19 @@ fn main() i32 {
       i += 1
     }
     prov_url: str = if prov_url_idx > 0 { args[prov_url_idx] } else { "http://127.0.0.1:18933" }
-
-    hp := parse_host_port(prov_url)
-    pport := parse.value<u16>(hp[1]) catch 18933
+    ep_err := curlcfg.validate_endpoint_url(prov_url)
+    if ep_err.len > 0 {
+      console.eprintln("error: invalid --provider-url '{}': {}", prov_url, ep_err)
+      return 1
+    }
+    prov_url = curlcfg.trim_trailing_slash(prov_url)
 
     app: BridgeApp
-    app.provider_host = hp[0]
-    app.provider_port = pport
+    app.provider_url = prov_url
     spawner := posix.spawner()
     router := http.router(bridge_routes[..], &app)
     router.fallback = handle_fallback
+    router.middlewares = bridge_middlewares[..]
 
     config := evented.default_config()
     config.spawner = &spawner

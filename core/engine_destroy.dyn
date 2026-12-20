@@ -119,39 +119,6 @@ fn prepare_destroy(
       return .{ ok: false, error: strings.format("unknown --target address '{}' (not tracked in state for stack '{}')", t, stack.name) }
     }
   }
-  ambiguous := ambiguous_legacy_rows(store, stack.name, opts)
-  victims_arr: [..]ResourceState
-  #reserve(&victims_arr, owned.len)
-  kept_legacy: usize = 0
-  for st in owned {
-    if opts.targets.len > 0 && !targeted(opts.targets, st.address) { continue }
-    if !declared_in(stack, st.address) && legacy_unclaimed(&st, ambiguous) {
-      kept_legacy += 1
-      continue
-    }
-    #push(&victims_arr, st)
-  }
-  victims := victims_arr[..]
-
-  // Enforce lifecycle.prevent_destroy BEFORE planning or deleting any resource
-  // (including expanded `addr[idx]` instances).
-  spec_map := build_spec_map(stack)
-  defer #clear(&spec_map)
-  no_spec: *const ResourceSpec = nil
-  for st in victims {
-    sp := spec_map[st.address] catch no_spec
-    if sp == nil {
-      br := strings.find(st.address, "[") catch st.address.len
-      if br < st.address.len { sp = spec_map[st.address[..br]] catch no_spec }
-    }
-    if sp != nil && sp.lifecycle.prevent_destroy {
-      return .{
-        ok: false,
-        error: strings.format("refusing to destroy '{}': lifecycle.prevent_destroy is true", st.address),
-      }
-    }
-  }
-
   edges: [..]GraphEdge
   base_graph := build_graph(stack)
   if base_graph.ok {
@@ -167,6 +134,141 @@ fn prepare_destroy(
       eg := build_graph(expanded)
       if eg.ok {
         for e in eg.edges { #push(&edges, e) }
+      }
+    }
+  }
+
+  ambiguous := ambiguous_legacy_rows(store, stack.name, opts)
+  eligible: [..]ResourceState
+  #reserve(&eligible, owned.len)
+  kept_legacy: usize = 0
+  for st in owned {
+    if !declared_in(stack, st.address) && legacy_unclaimed(&st, ambiguous) {
+      if opts.targets.len == 0 || targeted(opts.targets, st.address) { kept_legacy += 1 }
+      continue
+    }
+    #push(&eligible, st)
+  }
+
+  victims_arr: [..]ResourceState
+  if opts.targets.len == 0 {
+    for st in eligible[..] { #push(&victims_arr, st) }
+  } else {
+    n := eligible.len
+    picked := #alloc([]bool, n)
+    queue: [..]usize
+    #reserve(&queue, n)
+    addr_idx: map[str]usize
+    defer #clear(&addr_idx)
+    #reserve(&addr_idx, n)
+    for i in 0..n {
+      addr_idx[eligible[i].address] = i
+      if targeted(opts.targets, eligible[i].address) {
+        picked[i] = true
+        #push(&queue, i)
+      }
+    }
+    // Reverse-adjacency list: rev_from -> rev_to means rev_to depends on rev_from
+    // (so destroying rev_from must also destroy rev_to).
+    rev_from: [..]usize
+    rev_to: [..]usize
+    #reserve(&rev_from, n + edges.len)
+    #reserve(&rev_to, n + edges.len)
+    for i in 0..n {
+      deps := eligible[i].depends_on
+      start: usize = 0
+      for start < deps.len {
+        end := start
+        for end < deps.len && deps[end] != '\n' { end += 1 }
+        if end > start {
+          dep_idx := addr_idx[deps[start..end]] catch n
+          if dep_idx < n && dep_idx != i {
+            #push(&rev_from, dep_idx)
+            #push(&rev_to, i)
+          }
+        }
+        start = end + 1
+      }
+    }
+    for e in edges[..] {
+      for j in 0..n {
+        if !address_matches(e.from, eligible[j].address) { continue }
+        for i in 0..n {
+          if i != j && address_matches(e.to, eligible[i].address) {
+            #push(&rev_from, j)
+            #push(&rev_to, i)
+          }
+        }
+      }
+    }
+    rev_head := #alloc([]usize, n + 1)
+    for u in rev_from[..] { rev_head[u + 1] += 1 }
+    for u in 0..n { rev_head[u + 1] += rev_head[u] }
+    rev_fill := #alloc([]usize, n)
+    rev_adj := #alloc([]usize, rev_from.len)
+    for ei in 0..rev_from.len {
+      u := rev_from[ei]
+      rev_adj[rev_head[u] + rev_fill[u]] = rev_to[ei]
+      rev_fill[u] += 1
+    }
+    qhead: usize = 0
+    for qhead < queue.len {
+      u := queue[qhead]
+      qhead += 1
+      for p in rev_head[u]..rev_head[u + 1] {
+        v := rev_adj[p]
+        if !picked[v] {
+          picked[v] = true
+          #push(&queue, v)
+        }
+      }
+    }
+    #reserve(&victims_arr, n)
+    for i in 0..n {
+      if picked[i] { #push(&victims_arr, eligible[i]) }
+    }
+    for t in opts.targets {
+      acted := false
+      for st in victims_arr[..] {
+        if address_matches(t, st.address) {
+          acted = true
+          break
+        }
+      }
+      if !acted {
+        return .{
+          ok: false,
+          error: strings.format("--target '{}' names only resources recorded before dam tracked their stack, in a state file other stacks share; pass --allow-other-stacks to destroy them as this stack's", t),
+        }
+      }
+    }
+  }
+  victims := victims_arr[..]
+
+  // Enforce lifecycle.prevent_destroy BEFORE planning or deleting any resource
+  // (including expanded `addr[idx]` instances). In test cleanup
+  // (`opts.ignore_prevent_destroy`), mock-created resources (`MockPrivate`)
+  // are cleaned up while real objects still honor `prevent_destroy`.
+  spec_map := build_spec_map(stack)
+  defer #clear(&spec_map)
+  no_spec: *const ResourceSpec = nil
+  for st in victims {
+    sp := spec_map[st.address] catch no_spec
+    if sp == nil {
+      br := strings.find(st.address, "[") catch st.address.len
+      if br < st.address.len { sp = spec_map[st.address[..br]] catch no_spec }
+    }
+    if sp != nil && sp.lifecycle.prevent_destroy {
+      if opts.ignore_prevent_destroy {
+        is_mock := false
+        region scratch {
+          is_mock = get_internal_secret(store, "private", st.address) == MockPrivate
+        }
+        if is_mock { continue }
+      }
+      return .{
+        ok: false,
+        error: strings.format("refusing to destroy '{}': lifecycle.prevent_destroy is true", st.address),
       }
     }
   }
@@ -203,16 +305,19 @@ fn plan_destroy_stack(
       destroys += 1
       sp := spec_map[st.address] catch no_spec
       if sp == nil {
-        br := strings.find(st.address, "[") catch st.address.len
-        if br < st.address.len { sp = spec_map[st.address[..br]] catch no_spec }
+        base_addr := st.address
+        dep_pos := strings.find(base_addr, "#deposed-") catch base_addr.len
+        if dep_pos < base_addr.len { base_addr = base_addr[..dep_pos] }
+        sp = spec_map[base_addr] catch no_spec
+        if sp == nil {
+          br := strings.find(base_addr, "[") catch base_addr.len
+          if br < base_addr.len { sp = spec_map[base_addr[..br]] catch no_spec }
+        }
       }
       region scratch {
         sens: []str
-        prev_text := st.props_dcf
-        if sp != nil {
-          sens = sp.sensitive
-          prev_text = without_credentials_text(provider_replace_rules(stack, sp.provider_name), st.kind, st.props_dcf)
-        }
+        if sp != nil { sens = sp.sensitive }
+        prev_text := without_credentials_text(provider_replace_rules(stack, st.provider), st.kind, st.props_dcf)
         d_diffs: [..]str
         old_v := parse_stored_dcf(prev_text)
         if dcf.kind(old_v) == .Table {
@@ -283,108 +388,7 @@ fn run_destroy_waves(
     if run_stopping() {
       return .{ destroyed: destroyed, ok: false, error: stop_reason(), policy: pol_rep, policy_checked: pol_checked }
     }
-    tasks: [..]DestroyTask
-    #reserve(&tasks, layer.len)
-    for vi in layer {
-      #push(&tasks, .{
-        stack: stack,
-        state: state_for_delete_cached(&int_secrets, &victims[vi]),
-        ready_lock: new_ready_lock(),
-      })
-    }
-    layer_err: str = ""
-    if tasks.len == 1 {
-      #clear(&worker_slots[0].mem)
-      t := &tasks[0]
-      t.slot = &worker_slots[0]
-      run_destroy_task(t)
-      if t.skipped {
-        layer_err = stop_reason()
-      } else if !t.res.ok {
-        layer_err = strings.format("destroy '{}': {}", t.state.address, t.res.error)
-      } else {
-        state_write_begin()
-        delete_resource(store, t.state.address) catch {}
-        state_write_end()
-        destroyed += 1
-      }
-    } else if tasks.len > 1 {
-      notify := WaveNotify{
-        mu: sync.mutex(),
-        cond: sync.condition(),
-        completed_count: 0,
-      }
-      slots_busy: [16]bool
-      slot_task: [16]usize
-      slot_thread: [16]*posix.Thread
-      for s in 0..MaxWaveWorkers {
-        slots_busy[s] = false
-        slot_thread[s] = nil
-      }
-      next_to_launch: usize = 0
-      in_flight: usize = 0
-      remaining := tasks.len
-      for remaining > 0 {
-        for in_flight < MaxWaveWorkers && next_to_launch < tasks.len {
-          slot: usize = 0
-          for s in 0..MaxWaveWorkers {
-            if !slots_busy[s] {
-              slot = s
-              break
-            }
-          }
-          #clear(&worker_slots[slot].mem)
-          ti := next_to_launch
-          next_to_launch += 1
-          tasks[ti].slot = &worker_slots[slot]
-          tasks[ti].notify = &notify
-          no_t: *posix.Thread = nil
-          th := posix.spawn<DestroyTask>(run_destroy_task, &tasks[ti], .{ stack_size: 512 * 1024 }) catch no_t
-          slot_thread[slot] = th
-          slot_task[slot] = ti
-          slots_busy[slot] = true
-          in_flight += 1
-          if th == nil {
-            run_destroy_task(&tasks[ti])
-          }
-        }
-        sync.lock(&notify.mu)
-        for notify.completed_count == 0 {
-          sync.condition_wait(&notify.cond, &notify.mu)
-        }
-        sync.unlock(&notify.mu)
-        for s in 0..MaxWaveWorkers {
-          if !slots_busy[s] { continue }
-          ti := slot_task[s]
-          if !destroy_task_done(&tasks[ti]) { continue }
-          if slot_thread[s] != nil {
-            posix.join(slot_thread[s]) catch {}
-            slot_thread[s] = nil
-          }
-          sync.lock(&notify.mu)
-          notify.completed_count -= 1
-          sync.unlock(&notify.mu)
-          slots_busy[s] = false
-          in_flight -= 1
-          remaining -= 1
-          t := &tasks[ti]
-          if t.skipped {
-            if layer_err.len == 0 { layer_err = stop_reason() }
-            continue
-          }
-          if !t.res.ok {
-            if layer_err.len == 0 {
-              layer_err = strings.format("destroy '{}': {}", t.state.address, t.res.error)
-            }
-            continue
-          }
-          state_write_begin()
-          delete_resource(store, t.state.address) catch {}
-          state_write_end()
-          destroyed += 1
-        }
-      }
-    }
+    layer_err := run_destroy_layer_parallel(store, stack, victims, layer, &int_secrets, &worker_slots, "destroy", &destroyed)
     region scratch {
       state_checkpoint(store)
     }
@@ -400,7 +404,15 @@ fn run_destroy_waves(
   }
 
   if opts.targets.len == 0 {
-    clear_outputs(store, stack.name, !prep.ambiguous) catch {}
+    clear_outputs(store, stack.name, !prep.ambiguous) catch {
+      return .{
+        destroyed: destroyed,
+        ok: false,
+        error: strings.format("failed to clear outputs for stack '{}'", stack.name),
+        policy: pol_rep,
+        policy_checked: pol_checked,
+      }
+    }
   }
   run_id := record_run(store, stack.name, "destroy", strings.format("destroyed={}", destroyed)) catch 0
   return .{ destroyed: destroyed, run_id: run_id, ok: true, policy: pol_rep, policy_checked: pol_checked }

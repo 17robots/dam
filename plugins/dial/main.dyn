@@ -20,6 +20,7 @@ use "std/net/socket"
 use "std/process"
 use "std/thread/posix"
 use "std/time"
+use curlcfg "../curlcfg"
 use schemas "../../schemas"
 use svc "../service_host"
 
@@ -36,6 +37,10 @@ const ProviderSchema: []const u8 = schemas.DialProviderSchemaSrc
 // dial server, so rotating it plans nothing. (dial.server's `root_token` is the
 // server's own configuration and stays a normal prop.)
 const ProviderInfo: str = "{\"provider\":\"dial\",\"credentials\":{\"dial.transit_key\":[\"token\"],\"dial.pki_ca\":[\"token\"],\"dial.pki_cert\":[\"token\"],\"dial.token\":[\"token\"],\"dial.kv_secret\":[\"token\"]},\"replace_on\":{}}"
+
+dial_middlewares: [1]fn(*http.Response, *const http.Request, *DialProviderApp, *http.Chain<DialProviderApp, io.IoErr>) !io.IoErr = [
+  curlcfg.plugin_auth_middleware<DialProviderApp>,
+]
 
 dial_routes: [7]http.Route<DialProviderApp> = [
   http.get("/health", handle_health),
@@ -63,15 +68,26 @@ fn sha256_hex(data: str) str in region {
   return #cast(str, out)
 }
 
-fn gen_password(n: usize) str in region {
+fn gen_password(n: usize) str!io.IoErr in region {
   len := n
-  if len < 12 { len = 32 }
-  if len > 128 { len = 128 }
+  if len < 12 { fail .InvalidInput }
+  if len > 128 { fail .InvalidInput }
   alpha := "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-  rb := #alloc([]u8, len)
-  random.fill(rb) catch {}
+  limit: u8 = #cast(u8, 256 - (256 % alpha.len))
   out := #alloc([]u8, len)
-  for i in 0..len { out[i] = alpha[#cast(usize, rb[i]) % alpha.len] }
+  filled: usize = 0
+  buf: [64]u8
+  for filled < len {
+    random.fill(buf[..]) catch { fail .InvalidInput }
+    for i in 0..buf.len {
+      if filled >= len { break }
+      b := buf[i]
+      if b < limit {
+        out[filled] = alpha[#cast(usize, b) % alpha.len]
+        filled += 1
+      }
+    }
+  }
   return #cast(str, out)
 }
 
@@ -223,8 +239,7 @@ struct DialResp {
 }
 
 fn dial_http(addr: str, tok: str, method: str, path: str, body: str) DialResp!io.IoErr in region {
-  base := addr
-  if strings.ends_with(base, "/") { base = base[..base.len - 1] }
+  base := curlcfg.trim_trailing_slash(addr)
   url := strings.format("{}{}", base, path)
   hdrs: [..]http.Header
   if tok.len > 0 {
@@ -233,15 +248,65 @@ fn dial_http(addr: str, tok: str, method: str, path: str, body: str) DialResp!io
   if body.len > 0 {
     #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
   }
-  pool := http.ClientPool{ tls_insecure_skip_verify: false, timeout_ns: 15 * time.Second }
-  defer http.pool_close(&pool)
-  r := try http.client_fetch(&pool, url, method, hdrs[..], body, 5)
-  return .{ status: r.status, body: http.response_body_str(&r), ok: r.status >= 200 && r.status < 300 }
+  opts := curlcfg.RequestOptions{ timeout_secs: 15, max_redirects: 0, tls_insecure: false }
+  attempt: usize = 0
+  for attempt < 3 {
+    r := try curlcfg.request(method, url, hdrs[..], body, opts)
+    if (r.status == 429 || r.status == 503) && attempt < 2 {
+      wait_ms: i64 = if attempt == 0 { 150 } else { 300 }
+      time.sleep(wait_ms * time.Millisecond)
+      attempt += 1
+      continue
+    }
+    return .{ status: r.status, body: #cast(str, r.body), ok: r.ok }
+  }
+  return .{ status: 503, body: "dial request retry budget exhausted", ok: false }
 }
 
-fn resolve_conn(props: *const json.Value) struct_conn in region {
-  addr := prop_str(props, "addr", "")
-  if addr.len == 0 { addr = env_str("DIAL_ADDR", "http://127.0.0.1:8200") }
+fn dial_resp_detail(r: *const DialResp) str in region {
+  b := trim_ascii(r.body)
+  if b.len > 512 { b = b[..512] }
+  if b.len > 0 { return strings.format("HTTP {}: {}", r.status, b) }
+  return strings.format("HTTP {}", r.status)
+}
+
+fn transit_keys_has_exact(body: str, name: str) bool in region {
+  doc := json.parse_borrowed(body) catch { return false }
+  list := doc
+  if json.is_object(doc) {
+    k := json.object_get(doc, "keys")
+    if k != nil && json.is_array(k) {
+      list = k
+    } else {
+      d := json.object_get(doc, "data")
+      if d != nil && json.is_object(d) {
+        dk := json.object_get(d, "keys")
+        if dk != nil && json.is_array(dk) { list = dk }
+      }
+    }
+  }
+  if !json.is_array(list) { return false }
+  it := list.first
+  for it != nil {
+    if json.is_string(it) && it.text == name { return true }
+    if json.is_object(it) {
+      kn := json.get<str>(it, "name") catch ""
+      if kn == name { return true }
+    }
+    it = it.next
+  }
+  return false
+}
+
+fn resolve_conn(props: *const json.Value, err: *str) struct_conn in region {
+  addr := trim_ascii(prop_str(props, "addr", ""))
+  if addr.len == 0 { addr = trim_ascii(env_str("DIAL_ADDR", "http://127.0.0.1:8200")) }
+  ep_err := curlcfg.validate_endpoint_url(addr)
+  if ep_err.len > 0 {
+    err.* = strings.format("dial addr '{}': {}", addr, ep_err)
+    return struct_conn{ addr: "", tok: "" }
+  }
+  addr = curlcfg.trim_trailing_slash(addr)
   tok := prop_str(props, "token", "")
   if tok.len == 0 { tok = env_str("DIAL_TOKEN", "") }
   return struct_conn{ addr: addr, tok: tok }
@@ -370,8 +435,8 @@ fn handle_info(res: *http.Response, _req: *const http.Request, _app: *DialProvid
   try send_json(res, 200, ProviderInfo)
 }
 
-fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"dial\",\"resources\":[\"dial.server\",\"dial.transit_key\",\"dial.pki_ca\",\"dial.pki_cert\",\"dial.token\",\"dial.kv_secret\"]}")
+fn handle_health(res: *http.Response, req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
+  try curlcfg.respond_health(res, req, "{\"status\":\"ok\",\"provider\":\"dial\",\"resources\":[\"dial.server\",\"dial.transit_key\",\"dial.pki_ca\",\"dial.pki_cert\",\"dial.token\",\"dial.kv_secret\"]}")
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
@@ -422,15 +487,28 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DialProvide
       return
     }
 
-    c := resolve_conn(props)
+    cerr: str = ""
+    c := resolve_conn(props, &cerr)
+    if cerr.len > 0 {
+      try send_json(res, 400, json_err(cerr))
+      return
+    }
 
     if kind == "dial.transit_key" {
       name := prop_str(props, "name", pid)
-      r := dial_http(c.addr, c.tok, "GET", "/v1/transit/keys", "") catch {
+      r := dial_http(c.addr, c.tok, "GET", "/v1/transit/keys", "") catch err {
+        try send_json(res, 502, json_err(strings.format("reading dial.transit_key '{}' failed: dial unreachable ({})", name, io.text(err))))
+        return
+      }
+      if r.status == 404 {
         try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
         return
       }
-      if !r.ok || !strings.contains(r.body, strings.format("\"{}\"", name)) {
+      if !r.ok {
+        try send_json(res, 502, json_err(strings.format("reading dial.transit_key '{}' failed: {}", name, dial_resp_detail(&r))))
+        return
+      }
+      if !transit_keys_has_exact(r.body, name) {
         try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
         return
       }
@@ -439,12 +517,16 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DialProvide
     }
 
     if kind == "dial.pki_ca" {
-      r := dial_http(c.addr, c.tok, "GET", "/v1/pki/ca", "") catch {
+      r := dial_http(c.addr, c.tok, "GET", "/v1/pki/ca", "") catch err {
+        try send_json(res, 502, json_err(strings.format("reading dial.pki_ca failed: dial unreachable ({})", io.text(err))))
+        return
+      }
+      if r.status == 404 {
         try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
         return
       }
       if !r.ok {
-        try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
+        try send_json(res, 502, json_err(strings.format("reading dial.pki_ca failed: {}", dial_resp_detail(&r))))
         return
       }
       jp := json.parse_borrowed_bytes(r.body) catch nil
@@ -464,20 +546,30 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DialProvide
     if kind == "dial.kv_secret" {
       ns := prop_str(props, "namespace", "default")
       kpath := prop_str(props, "path", "")
-      r := dial_http(c.addr, c.tok, "GET", strings.format("/v1/kv/get?ns={}&path={}", ns, kpath), "") catch {
+      qpath := strings.format("/v1/kv/get?ns={}&path={}", curlcfg.url_encode_component(ns), curlcfg.url_encode_component(kpath))
+      r := dial_http(c.addr, c.tok, "GET", qpath, "") catch err {
+        try send_json(res, 502, json_err(strings.format("reading dial.kv_secret '{}/{}' failed: dial unreachable ({})", ns, kpath, io.text(err))))
+        return
+      }
+      if r.status == 404 {
         try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
         return
       }
       if !r.ok {
-        try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
+        try send_json(res, 502, json_err(strings.format("reading dial.kv_secret '{}/{}' failed: {}", ns, kpath, dial_resp_detail(&r))))
         return
       }
       jp := json.parse_borrowed_bytes(r.body) catch nil
       ver := json.get<i64>(jp, "version") catch 1
       val := json.get<str>(jp, "value") catch ""
       vhash := sha256_hex(val)
+      decl := props
+      applied := svc.applied_props(parsed)
+      if applied != nil { decl = applied }
+      want_val := prop_str(decl, "value", "")
+      drifted_s := if want_val.len > 0 && sha256_hex(want_val) != vhash { "true" } else { "false" }
       // Persist ONLY metadata + SHA-256 hash; pass raw value ONLY in ephemeral_outputs!
-      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"namespace\":{},\"path\":{},\"version\":{},\"value_sha256\":{}}},\"ephemeral_outputs\":{{\"value\":{}}}}}", json.write_string(strings.format("{}/{}", ns, kpath)), json.write_string(ns), json.write_string(kpath), ver, json.write_string(vhash), json.write_string(val)))
+      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"namespace\":{},\"path\":{},\"version\":{},\"value_sha256\":{}}},\"ephemeral_outputs\":{{\"value\":{}}}}}", drifted_s, json.write_string(strings.format("{}/{}", ns, kpath)), json.write_string(ns), json.write_string(kpath), ver, json.write_string(vhash), json.write_string(val)))
       return
     }
 
@@ -491,14 +583,14 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DialProvide
 }
 
 fn handle_create(res: *http.Response, req: *const http.Request, app: *DialProviderApp) !io.IoErr {
-  try apply_dial(res, req, app)
+  try apply_dial(res, req, app, false)
 }
 
 fn handle_update(res: *http.Response, req: *const http.Request, app: *DialProviderApp) !io.IoErr {
-  try apply_dial(res, req, app)
+  try apply_dial(res, req, app, true)
 }
 
-fn apply_dial(res: *http.Response, req: *const http.Request, _app: *DialProviderApp) !io.IoErr {
+fn apply_dial(res: *http.Response, req: *const http.Request, _app: *DialProviderApp, is_update: bool) !io.IoErr {
   region {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
@@ -536,7 +628,12 @@ fn apply_dial(res: *http.Response, req: *const http.Request, _app: *DialProvider
       return
     }
 
-    c := resolve_conn(props)
+    cerr: str = ""
+    c := resolve_conn(props, &cerr)
+    if cerr.len > 0 {
+      try send_json(res, 400, json_err(cerr))
+      return
+    }
 
     if kind == "dial.transit_key" {
       name := prop_str(props, "name", "")
@@ -544,7 +641,7 @@ fn apply_dial(res: *http.Response, req: *const http.Request, _app: *DialProvider
         try send_json(res, 400, json_err("dial.transit_key requires props.name"))
         return
       }
-      r := dial_http(c.addr, c.tok, "POST", strings.format("/v1/transit/keys/{}", name), "{}") catch {
+      r := dial_http(c.addr, c.tok, "POST", strings.format("/v1/transit/keys/{}", curlcfg.url_encode_component(name)), "{}") catch {
         try send_json(res, 500, json_err("failed to reach dial server"))
         return
       }
@@ -651,8 +748,40 @@ fn apply_dial(res: *http.Response, req: *const http.Request, _app: *DialProvider
       }
       val := prop_str(props, "value", "")
       if val.len == 0 && prop_bool(props, "generate", false) {
-        glen := parse.value<usize>(prop_str(props, "length", "32")) catch 32
-        val = gen_password(glen)
+        len_str := prop_str(props, "length", "32")
+        glen := parse.value<usize>(len_str) catch {
+          try send_json(res, 400, json_err(strings.format("dial.kv_secret: invalid length '{}'", len_str)))
+          return
+        }
+        if glen < 12 || glen > 128 {
+          try send_json(res, 400, json_err(strings.format("dial.kv_secret: length {} must be between 12 and 128", glen)))
+          return
+        }
+        preserved := false
+        if is_update {
+          qpath := strings.format("/v1/kv/get?ns={}&path={}", curlcfg.url_encode_component(ns), curlcfg.url_encode_component(kpath))
+          er := dial_http(c.addr, c.tok, "GET", qpath, "") catch err {
+            try send_json(res, 502, json_err(strings.format("reading existing dial.kv_secret '{}/{}' before update failed: {}", ns, kpath, io.text(err))))
+            return
+          }
+          if er.ok {
+            ejp := json.parse_borrowed_bytes(er.body) catch nil
+            existing := json.get<str>(ejp, "value") catch ""
+            if existing.len > 0 {
+              val = existing
+              preserved = true
+            }
+          } else if er.status != 404 {
+            try send_json(res, 502, json_err(strings.format("reading existing dial.kv_secret '{}/{}' before update failed: {}", ns, kpath, dial_resp_detail(&er))))
+            return
+          }
+        }
+        if !preserved {
+          val = gen_password(glen) catch err {
+            try send_json(res, 500, json_err(strings.format("dial.kv_secret: CSPRNG failed while generating secret ({})", io.text(err))))
+            return
+          }
+        }
       }
       ttl_s := parse.value<i64>(prop_str(props, "ttl_secs", "0")) catch 0
       body := strings.format("{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(ns), json.write_string(kpath), json.write_string(val), ttl_s)
@@ -699,28 +828,59 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DialProvi
       return
     }
 
-    c := resolve_conn(props)
+    cerr: str = ""
+    c := resolve_conn(props, &cerr)
+    if cerr.len > 0 {
+      try send_json(res, 400, json_err(cerr))
+      return
+    }
 
-    no_r := DialResp{}
+    del_ok := true
+    del_err: str = ""
     case kind {
       "dial.kv_secret" => {
         ns := prop_str(props, "namespace", "default")
         kpath := prop_str(props, "path", "")
         if kpath.len > 0 {
-          _ = dial_http(c.addr, c.tok, "POST", "/v1/kv/delete", strings.format("{{\"namespace\":{},\"path\":{}}}", json.write_string(ns), json.write_string(kpath))) catch no_r
+          dr := dial_http(c.addr, c.tok, "POST", "/v1/kv/delete", strings.format("{{\"namespace\":{},\"path\":{}}}", json.write_string(ns), json.write_string(kpath))) catch err {
+            try send_json(res, 502, json_err(strings.format("deleting {} '{}' failed: dial unreachable ({})", kind, pid, io.text(err))))
+            return
+          }
+          if !dr.ok && dr.status != 404 {
+            del_ok = false
+            del_err = dial_resp_detail(&dr)
+          }
         }
       }
       "dial.token" => {
         if pid.len > 0 {
-          _ = dial_http(c.addr, c.tok, "POST", "/v1/auth/token/revoke", strings.format("{{\"id\":{}}}", json.write_string(pid))) catch no_r
+          dr := dial_http(c.addr, c.tok, "POST", "/v1/auth/token/revoke", strings.format("{{\"id\":{}}}", json.write_string(pid))) catch err {
+            try send_json(res, 502, json_err(strings.format("deleting {} '{}' failed: dial unreachable ({})", kind, pid, io.text(err))))
+            return
+          }
+          if !dr.ok && dr.status != 404 {
+            del_ok = false
+            del_err = dial_resp_detail(&dr)
+          }
         }
       }
       "dial.pki_cert" => {
         if pid.len > 0 {
-          _ = dial_http(c.addr, c.tok, "POST", "/v1/pki/revoke", strings.format("{{\"serial\":{}}}", json.write_string(pid))) catch no_r
+          dr := dial_http(c.addr, c.tok, "POST", "/v1/pki/revoke", strings.format("{{\"serial\":{}}}", json.write_string(pid))) catch err {
+            try send_json(res, 502, json_err(strings.format("deleting {} '{}' failed: dial unreachable ({})", kind, pid, io.text(err))))
+            return
+          }
+          if !dr.ok && dr.status != 404 {
+            del_ok = false
+            del_err = dial_resp_detail(&dr)
+          }
         }
       }
       _ => {}
+    }
+    if !del_ok {
+      try send_json(res, 502, json_err(strings.format("deleting {} '{}' failed: {}", kind, pid, del_err)))
+      return
     }
     try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
   }
@@ -756,10 +916,12 @@ fn main() i32 {
     }
   }
 
+  defer curlcfg.close_pools()
   app := DialProviderApp{ name: "dial" }
   spawner := posix.spawner()
   router := http.router(dial_routes[..], &app)
   router.fallback = handle_fallback
+  router.middlewares = dial_middlewares[..]
 
   config := evented.default_config()
   config.spawner = &spawner

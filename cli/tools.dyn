@@ -4,39 +4,38 @@
 use "core/parse"
 use "heap/strings"
 use "std/fs"
-use "std/net"
 use "std/net/socket"
 use "std/process"
+use "std/thread/posix"
 use "std/time"
 use kit "../deps/kit"
 
 fn cmd_plugin(args: []str) i32 in region {
-  if args.len == 0 || args[0] != "init" {
-    core.errln("usage: dam plugin init <name> [dir]")
+  usage: str = "usage: dam plugin init <name> [dir]"
+  if args.len == 0 {
+    core.errln("{}", usage)
+    return 2
+  }
+  if args[0] == "help" || has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
+  if args[0] != "init" {
+    core.errln("{}", usage)
     return 2
   }
   rest := args[1..]
-  pos0: str = ""
-  pos1: str = ""
-  i: usize = 0
-  for i < rest.len {
-    if strings.starts_with(rest[i], "--") {
-      i += 2
-      continue
-    }
-    if pos0.len == 0 {
-      pos0 = rest[i]
-    } else if pos1.len == 0 {
-      pos1 = rest[i]
-    }
-    i += 1
-  }
-  if pos0.len == 0 {
-    core.errln("usage: dam plugin init <name> [dir]")
+  pos := all_positionals(rest)
+  if pos.len == 0 {
+    core.errln("{}", usage)
     return 2
   }
-  pname := pos0
-  out_dir := pos1
+  pname := pos[0]
+  if !is_valid_provider_name(pname) {
+    core.errln("error: invalid provider name '{}' (use letters, digits, '_' or '-')", pname)
+    return 2
+  }
+  out_dir := if pos.len >= 2 { pos[1] } else { "" }
   if out_dir.len == 0 {
     out_dir = strings.format("dam-provider-{}", pname)
   }
@@ -139,15 +138,58 @@ fn expand_discover_targets(spec: str) []str in region {
 fn tcp_port_open(ip: str, port: u16) bool in region {
   addr_str := strings.format("{}:{}", ip, port)
   sa := socket.parse_ipv4(addr_str) catch { return false }
-  conn := net.connect_tcp_ipv4(&sa) catch { return false }
-  net.connection_close(&conn)
+  fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
+  defer socket.close(fd)
+  socket.nonblocking(fd, true) catch { return false }
+  connected := true
+  socket.connect_ipv4(fd, &sa) catch err {
+    if !socket.would_block(err) { return false }
+    connected = false
+  }
+  if connected { return true }
+  ev := socket.wait(fd, socket.PollWritable | socket.PollError | socket.PollHangup, 500 * time.Millisecond) catch { return false }
+  if ev == 0 { return false }
+  socket.pending_error(fd) catch { return false }
   return true
 }
 
+struct DiscoverProbeJob {
+  ip: str,
+  port: u16,
+  open: bool,
+}
+
+fn run_discover_probe(job: *DiscoverProbeJob) {
+  region scratch {
+    job.open = tcp_port_open(job.ip, job.port)
+  }
+}
+
+// Escapes a string for safe inclusion inside a double-quoted DCF string literal,
+// stripping ASCII control characters so untrusted remote output cannot inject DCF.
+fn dcf_escape_str(s: str) str in region {
+  b := strings.make_builder(s.len + 8)
+  for c in s {
+    if c == '\\' {
+      strings.push(&b, "\\\\")
+    } else if c == '"' {
+      strings.push(&b, "\\\"")
+    } else if c >= 0x20 && c != 0x7f {
+      strings.push_byte(&b, c)
+    }
+  }
+  return strings.text(&b)
+}
+
 fn cmd_discover(args: []str) i32 in region {
+  usage: str = "usage: dam discover <cidr|ip1,ip2> [--user root] [--port 22] [--key PATH] [--out inventory.dcf]"
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
   target_spec := first_positional(args)
   if target_spec.len == 0 {
-    core.errln("usage: dam discover <cidr|ip1,ip2> [--user root] [--port 22] [--key PATH] [--out inventory.dcf]")
+    core.errln("{}", usage)
     return 2
   }
   user := find_flag(args, "--user", "root")
@@ -169,21 +211,54 @@ fn cmd_discover(args: []str) i32 in region {
   }
 
   targets := expand_discover_targets(target_spec)
+  // Probe TCP port reachability with bounded concurrency (32 workers, 500ms timeout).
+  probe_jobs := #alloc([]DiscoverProbeJob, targets.len)
+  for ti in 0..targets.len {
+    probe_jobs[ti] = .{ ip: targets[ti], port: port, open: false }
+  }
+  max_batch: usize = 32
+  threads: [32]*posix.Thread
+  offset: usize = 0
+  for offset < probe_jobs.len {
+    end := offset + max_batch
+    if end > probe_jobs.len { end = probe_jobs.len }
+    bn := end - offset
+    for bi in 0..bn {
+      no_t: *posix.Thread = nil
+      th := posix.spawn<DiscoverProbeJob>(run_discover_probe, &probe_jobs[offset + bi], .{ stack_size: 256 * 1024 }) catch no_t
+      threads[bi] = th
+      if th == nil {
+        run_discover_probe(&probe_jobs[offset + bi])
+      }
+    }
+    for bi in 0..bn {
+      if threads[bi] != nil {
+        posix.join(threads[bi]) catch {}
+      }
+    }
+    offset = end
+  }
+
   out := strings.Builder{}
   strings.push(&out, "// Auto-discovered by `dam discover` — assign roles and wire into infra/stack.dcf\n\n")
   strings.push(&out, "discovered_nodes {\n")
 
   found: usize = 0
-  for ip in targets {
-    if !tcp_port_open(ip, port) { continue }
+  for ti in 0..probe_jobs.len {
+    if !probe_jobs[ti].open { continue }
+    ip := probe_jobs[ti].ip
     found += 1
-    // Probe hardware metadata over read-only SSH
+    // Probe hardware metadata over read-only SSH without mutating ~/.ssh/known_hosts.
     sargs: [..]str
     #push(&sargs, ssh_bin)
     #push(&sargs, "-o")
     #push(&sargs, "BatchMode=yes")
     #push(&sargs, "-o")
-    #push(&sargs, "StrictHostKeyChecking=accept-new")
+    #push(&sargs, "StrictHostKeyChecking=no")
+    #push(&sargs, "-o")
+    #push(&sargs, "UserKnownHostsFile=/dev/null")
+    #push(&sargs, "-o")
+    #push(&sargs, "LogLevel=ERROR")
     #push(&sargs, "-o")
     #push(&sargs, "ConnectTimeout=3")
     #push(&sargs, "-p")
@@ -236,14 +311,19 @@ fn cmd_discover(args: []str) i32 in region {
       role = "nas"
     }
     cnum := parse.value<u64>(cpus) catch 4
+    mnum := parse.value<u64>(mem_b) catch 4294967296
+    safe_hname := dcf_escape_str(hname)
+    if safe_hname.len == 0 { safe_hname = strings.format("node-{}", found) }
+    safe_ip := dcf_escape_str(ip)
+    safe_mac := dcf_escape_str(mac)
     strings.push_format(&out,
       "  \"{}\" {{\n    host = \"{}\"\n    mac = \"{}\"\n    suggested_role = \"{}\"\n    cpu_millicores = {}\n    memory_bytes = {}\n    gpus = {}\n  }}\n",
-      hname,
-      ip,
-      mac,
+      safe_hname,
+      safe_ip,
+      safe_mac,
       role,
       cnum * 1000,
-      mem_b,
+      mnum,
       gnum,
     )
   }

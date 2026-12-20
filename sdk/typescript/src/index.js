@@ -143,21 +143,66 @@ function failureSummary(result, stderr) {
   return lastLine(stderr);
 }
 
+const SUBCOMMANDS = new Set([
+  'state', 'project', 'policy', 'workspace', 'ws', 'secret', 'modules', 'plugin', 'schemas',
+]);
+
+/** @param {string[]} args */
+function inferCommand(args) {
+  const leading = [];
+  for (const a of args) {
+    if (a.startsWith('-')) break;
+    leading.push(a);
+    if (leading.length === 1 && !SUBCOMMANDS.has(a)) break;
+    if (leading.length === 2) break;
+  }
+  return leading.join(' ');
+}
+
+/** @param {string} name @param {string} val */
+function rejectFlag(name, val) {
+  if (val.startsWith('-')) {
+    throw new TypeError(`invalid ${name} ${JSON.stringify(val)}: must not start with '-'`);
+  }
+  return val;
+}
+
+/** @param {string} name @param {string[]} vals */
+function rejectFlags(name, vals) {
+  for (const v of vals) rejectFlag(name, v);
+  return vals;
+}
+
 /**
  * Runs dam once. Resolves with the result (whatever `ok` says); rejects when dam
  * could not start, was cancelled, printed an unknown schema or no result.
  *
  * @param {string[]} args
  * @param {{bin: string, cwd: string, env: Record<string, string|undefined>, command: string,
- *   onEvent?: (ev: any) => unknown, onStderr?: (line: string) => void, signal?: AbortSignal,
- *   timeoutMs?: number, graceMs?: number}} o
+ *   stdin?: string | Uint8Array, onEvent?: (ev: any) => unknown, onStderr?: (line: string) => unknown,
+ *   signal?: AbortSignal, timeoutMs?: number, graceMs?: number}} o
  * @returns {Promise<{result: any, exitCode: number|null, signal: string|null, stderr: string, pid: number|undefined}>}
  */
 function execute(args, o) {
   const fullArgs = [...args, '--output', 'json', '--events', 'jsonl'];
   const command = o.command;
-  const graceMs = o.graceMs ?? DEFAULT_GRACE_MS;
+  const rawGrace = o.graceMs ?? DEFAULT_GRACE_MS;
+  const graceMs = typeof rawGrace === 'number' && Number.isFinite(rawGrace)
+    ? Math.max(0, rawGrace)
+    : DEFAULT_GRACE_MS;
   return new Promise((resolve, reject) => {
+    if (o.timeoutMs !== undefined && o.timeoutMs !== null) {
+      if (typeof o.timeoutMs !== 'number' || Number.isNaN(o.timeoutMs)) {
+        reject(new TypeError('timeoutMs must be a number'));
+        return;
+      }
+      if (o.timeoutMs <= 0) {
+        reject(new DamTimeoutError(`dam ${command} timed out after ${o.timeoutMs} ms`, {
+          command, args: fullArgs,
+        }));
+        return;
+      }
+    }
     if (o.signal?.aborted) {
       reject(new DamCancelledError(`dam ${command} was cancelled before it started`, {
         command, args: fullArgs, cause: o.signal.reason,
@@ -168,7 +213,9 @@ function execute(args, o) {
     let child;
     try {
       child = spawn(o.bin, fullArgs, {
-        cwd: o.cwd, env: withInterruptGrace(o.env, graceMs), stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: o.cwd,
+        env: withInterruptGrace(o.env, graceMs),
+        stdio: [o.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
     } catch (e) {
       reject(new DamError(`cannot run dam (${o.bin}): ${/** @type {Error} */ (e).message}`, {
@@ -177,7 +224,13 @@ function execute(args, o) {
       return;
     }
 
+    if (o.stdin !== undefined && child.stdin) {
+      child.stdin.on('error', () => { /* child may exit before reading stdin (EPIPE) */ });
+      child.stdin.end(o.stdin);
+    }
+
     let settled = false;
+    let closing = false;
     let exited = false;
     /** @type {any} */ let result = null;
     /** @type {string|null} */ let unknownSchema = null;
@@ -186,6 +239,7 @@ function execute(args, o) {
     /** @type {NodeJS.Timeout|undefined} */ let timeoutTimer;
     /** @type {NodeJS.Timeout|undefined} */ let killTimer;
     /** @type {NodeJS.Timeout|undefined} */ let drainTimer;
+    /** @type {Set<Promise<unknown>>} */ const pendingCallbacks = new Set();
 
     const details = () => ({
       command, args: fullArgs, result, stderr, pid: child.pid,
@@ -193,7 +247,15 @@ function execute(args, o) {
 
     /** @param {'abort'|'timeout'|'callback'} reason @param {unknown} cause */
     const requestStop = (reason, cause) => {
-      if (stop || settled) return;
+      if (settled) return;
+      if (stop) {
+        // Keep the first stop reason, except a callback failure still surfaces if
+        // the prior stop was a late cancel/timeout that did not stop dam.
+        if (reason === 'callback' && stop.reason !== 'callback') {
+          stop = { reason, cause };
+        }
+        return;
+      }
       // A cancel that comes after dam exited changes nothing; a callback's error
       // still fails the call.
       if (exited && reason !== 'callback') return;
@@ -207,7 +269,7 @@ function execute(args, o) {
 
     const onAbort = () => requestStop('abort', o.signal?.reason);
     o.signal?.addEventListener('abort', onAbort, { once: true });
-    if (o.timeoutMs !== undefined && o.timeoutMs !== null && o.timeoutMs > 0) {
+    if (o.timeoutMs !== undefined && o.timeoutMs !== null && Number.isFinite(o.timeoutMs)) {
       timeoutTimer = setTimeout(() => requestStop('timeout', undefined), o.timeoutMs);
     }
 
@@ -221,6 +283,21 @@ function execute(args, o) {
     /** @param {unknown} e */
     const callbackFailed = (e) => requestStop('callback', e);
 
+    /** @param {(arg: any) => unknown} fn @param {any} arg */
+    const invokeCallback = (fn, arg) => {
+      if (stop?.reason === 'callback') return;
+      try {
+        const r = fn(arg);
+        if (r && typeof (/** @type {any} */ (r)).then === 'function') {
+          const p = Promise.resolve(r).then(undefined, callbackFailed);
+          pendingCallbacks.add(p);
+          p.finally(() => pendingCallbacks.delete(p));
+        }
+      } catch (e) {
+        callbackFailed(e);
+      }
+    };
+
     // stdout: events and the result, one JSON object per line.
     child.stdout.setEncoding('utf8');
     const out = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -233,14 +310,7 @@ function execute(args, o) {
       if (schema === EVENT_SCHEMA) {
         // After a cancel dam's last events (run_interrupted, run_end) still come.
         if (!o.onEvent || stop?.reason === 'callback') return;
-        try {
-          const r = o.onEvent(withRaw(obj));
-          if (r && typeof (/** @type {any} */ (r)).then === 'function') {
-            /** @type {Promise<unknown>} */ (r).then(undefined, callbackFailed);
-          }
-        } catch (e) {
-          callbackFailed(e);
-        }
+        invokeCallback(o.onEvent, withRaw(obj));
       } else if (schema === RESULT_SCHEMA) {
         result = withRaw(obj);
       } else if (typeof schema === 'string' && /^dam\.(result|event)\//.test(schema)) {
@@ -258,7 +328,8 @@ function execute(args, o) {
       const onStderr = o.onStderr;
       const errLines = createInterface({ input: child.stderr, crlfDelay: Infinity });
       errLines.on('line', (line) => {
-        try { onStderr(line); } catch (e) { callbackFailed(e); }
+        if (stop?.reason === 'callback') return;
+        invokeCallback(onStderr, line);
       });
     }
 
@@ -280,29 +351,40 @@ function execute(args, o) {
     });
 
     child.on('close', (code, sig) => {
-      if (settled) return;
-      settled = true;
+      if (closing || settled) return;
+      closing = true;
+      exited = true;
       cleanup();
-      if (stderr.length > STDERR_TAIL_CHARS) stderr = stderr.slice(-STDERR_TAIL_CHARS);
-      const d = { ...details(), exitCode: code, signal: sig };
-      if (stop?.reason === 'callback') {
-        reject(stop.cause);
-      } else if (stop?.reason === 'timeout') {
-        reject(new DamTimeoutError(`dam ${command} timed out after ${o.timeoutMs} ms`, d));
-      } else if (stop) {
-        reject(new DamCancelledError(`dam ${command} was cancelled`, { ...d, cause: stop.cause }));
-      } else if (unknownSchema) {
-        reject(new DamProtocolError(
-          `dam printed ${unknownSchema}, but this SDK speaks ${RESULT_SCHEMA} and ${EVENT_SCHEMA}: the dam is newer than the SDK`,
-          { ...d, schema: unknownSchema },
-        ));
-      } else if (!result) {
-        const how = sig ? `killed by ${sig}` : `exit ${code}`;
-        const tail = lastLine(stderr);
-        reject(new DamError(`dam ${command} ended without a result (${how})${tail ? `: ${tail}` : ''}`, d));
-      } else {
-        resolve({ result, exitCode: code, signal: sig, stderr, pid: child.pid });
-      }
+      const finish = async () => {
+        while (pendingCallbacks.size > 0) {
+          await Promise.allSettled([...pendingCallbacks]);
+        }
+        if (settled) return;
+        settled = true;
+        if (stderr.length > STDERR_TAIL_CHARS) stderr = stderr.slice(-STDERR_TAIL_CHARS);
+        const d = { ...details(), exitCode: code, signal: sig };
+        if (stop?.reason === 'callback') {
+          reject(stop.cause);
+        } else if (stop && (!result || !result.ok)) {
+          if (stop.reason === 'timeout') {
+            reject(new DamTimeoutError(`dam ${command} timed out after ${o.timeoutMs} ms`, d));
+          } else {
+            reject(new DamCancelledError(`dam ${command} was cancelled`, { ...d, cause: stop.cause }));
+          }
+        } else if (unknownSchema) {
+          reject(new DamProtocolError(
+            `dam printed ${unknownSchema}, but this SDK speaks ${RESULT_SCHEMA} and ${EVENT_SCHEMA}: the dam is newer than the SDK`,
+            { ...d, schema: unknownSchema },
+          ));
+        } else if (!result) {
+          const how = sig ? `killed by ${sig}` : `exit ${code}`;
+          const tail = lastLine(stderr);
+          reject(new DamError(`dam ${command} ended without a result (${how})${tail ? `: ${tail}` : ''}`, d));
+        } else {
+          resolve({ result, exitCode: code, signal: sig, stderr, pid: child.pid });
+        }
+      };
+      finish();
     });
   });
 }
@@ -346,7 +428,7 @@ export async function run(args, options = {}) {
     bin: resolveBin(o.damBin),
     cwd: o.cwd ?? process.cwd(),
     env: childEnv(o.env),
-    command: o.command ?? args.filter((a) => !a.startsWith('-')).slice(0, 1).join(' '),
+    command: o.command ?? inferCommand(args),
     onEvent: o.onEvent,
     onStderr: o.onStderr,
     signal: o.signal,
@@ -386,7 +468,8 @@ export async function version(options = {}) {
  * of the loop does not stop dam: call `run.cancel()` for that.
  */
 export class DamRun {
-  /** @type {object[]} */ #queue = [];
+  /** @type {any[]} */ #queue = [];
+  #head = 0;
   /** @type {(() => void)|null} */ #wake = null;
   #done = false;
   /** @type {unknown} */ #error = undefined;
@@ -440,9 +523,20 @@ export class DamRun {
     if (this.#iterated) throw new Error('DamRun events can be iterated once');
     this.#iterated = true;
     for (;;) {
-      if (this.#queue.length) {
-        yield this.#queue.shift();
+      if (this.#head < this.#queue.length) {
+        const ev = this.#queue[this.#head];
+        this.#queue[this.#head] = undefined;
+        this.#head += 1;
+        if (this.#head >= 1024 && this.#head * 2 >= this.#queue.length) {
+          this.#queue = this.#queue.slice(this.#head);
+          this.#head = 0;
+        }
+        yield ev;
         continue;
+      }
+      if (this.#head > 0) {
+        this.#queue.length = 0;
+        this.#head = 0;
       }
       if (this.#done) {
         if (this.#error !== undefined) throw this.#error;
@@ -461,7 +555,7 @@ export class DamRun {
 // Stack
 
 const STREAMABLE = new Set([
-  'plan', 'apply', 'destroy', 'refresh', 'outputs', 'stateList', 'drift', 'policyCheck', 'cost', 'test',
+  'plan', 'apply', 'destroy', 'refresh', 'output', 'outputs', 'stateList', 'drift', 'policyCheck', 'cost', 'test',
 ]);
 
 /** One stack: its file, working directory, workspace, inputs, environment and state. */
@@ -491,7 +585,7 @@ export class Stack {
   /** @param {string} command */
   #needFile(command) {
     if (!this.file) throw new TypeError(`Stack.${command} needs a stack file (new Stack({file}))`);
-    return this.file;
+    return rejectFlag('file', this.file);
   }
 
   /**
@@ -502,10 +596,14 @@ export class Stack {
    */
   async #call(command, args, o, how) {
     const a = [...args];
-    if (how.state && this.statePath) a.push('--state', this.statePath);
+    if (how.state && this.statePath) a.push('--state', rejectFlag('statePath', this.statePath));
+    /** @type {string|undefined} */ let stdin;
     if (how.vars) {
       const vars = { ...this.vars, ...(o.vars ?? {}) };
-      if (Object.keys(vars).length) a.push('--vars-json', JSON.stringify(vars));
+      if (Object.keys(vars).length) {
+        a.push('--vars-json', '-');
+        stdin = JSON.stringify(vars);
+      }
     }
     a.push(...list(o.extraArgs));
     const env = { ...this.env };
@@ -515,6 +613,7 @@ export class Stack {
       cwd: this.dir,
       env: childEnv(env),
       command,
+      stdin,
       onEvent: o.onEvent,
       onStderr: o.onStderr,
       signal: o.signal,
@@ -529,11 +628,11 @@ export class Stack {
   async plan(options = {}) {
     const o = /** @type {any} */ (options);
     const args = ['plan', this.#needFile('plan'), '--detailed-exitcode'];
-    if (o.out) args.push('--out', o.out);
-    for (const t of list(o.targets)) args.push('--target', t);
-    for (const r of list(o.replace)) args.push('--replace', r);
+    if (o.out) args.push('--out', rejectFlag('out', String(o.out)));
+    for (const t of rejectFlags('targets', list(o.targets))) args.push('--target', t);
+    for (const r of rejectFlags('replace', list(o.replace))) args.push('--replace', r);
     if (o.refresh === false) args.push('--refresh=false');
-    for (const p of list(o.policy)) args.push('--policy', p);
+    for (const p of rejectFlags('policy', list(o.policy))) args.push('--policy', p);
     return this.#call('plan', args, o, { vars: true, state: true });
   }
 
@@ -542,16 +641,17 @@ export class Stack {
     const o = /** @type {any} */ (options);
     let args;
     if (o.planFile) {
-      if (o.vars || list(o.targets).length || list(o.replace).length) {
+      const hasVars = o.vars !== undefined && o.vars !== null && Object.keys(o.vars).length > 0;
+      if (hasVars || list(o.targets).length || list(o.replace).length) {
         throw new TypeError('apply({planFile}) takes no vars, targets or replace: the saved plan records them');
       }
-      args = ['apply', o.planFile];
+      args = ['apply', rejectFlag('planFile', String(o.planFile))];
     } else {
       args = ['apply', this.#needFile('apply')];
-      for (const t of list(o.targets)) args.push('--target', t);
-      for (const r of list(o.replace)) args.push('--replace', r);
+      for (const t of rejectFlags('targets', list(o.targets))) args.push('--target', t);
+      for (const r of rejectFlags('replace', list(o.replace))) args.push('--replace', r);
     }
-    for (const p of list(o.policy)) args.push('--policy', p);
+    for (const p of rejectFlags('policy', list(o.policy))) args.push('--policy', p);
     return this.#call('apply', args, o, { vars: !o.planFile, state: true });
   }
 
@@ -559,8 +659,8 @@ export class Stack {
   async destroy(options = {}) {
     const o = /** @type {any} */ (options);
     const args = ['destroy', this.#needFile('destroy')];
-    for (const t of list(o.targets)) args.push('--target', t);
-    for (const p of list(o.policy)) args.push('--policy', p);
+    for (const t of rejectFlags('targets', list(o.targets))) args.push('--target', t);
+    for (const p of rejectFlags('policy', list(o.policy))) args.push('--policy', p);
     return this.#call('destroy', args, o, { vars: true, state: true });
   }
 
@@ -569,12 +669,17 @@ export class Stack {
     return this.#call('refresh', ['refresh', this.#needFile('refresh')], options, { vars: true, state: true });
   }
 
-  /** `dam output [--stack NAME]`: output name -> value (sensitive ones read "<sensitive>"). */
-  async outputs(options = {}) {
+  /** `dam output [--stack NAME]`: the whole result (`outputs` and `items`). */
+  async output(options = {}) {
     const o = /** @type {any} */ (options);
     const args = ['output'];
-    if (o.stackName) args.push('--stack', o.stackName);
-    const r = await this.#call('output', args, o, { state: true });
+    if (o.stackName) args.push('--stack', rejectFlag('stackName', String(o.stackName)));
+    return this.#call('output', args, o, { state: true });
+  }
+
+  /** `dam output [--stack NAME]`: output name -> value (sensitive ones read "<sensitive>"). */
+  async outputs(options = {}) {
+    const r = await this.output(options);
     return r.outputs ?? {};
   }
 
@@ -592,10 +697,13 @@ export class Stack {
   async policyCheck(options = {}) {
     const o = /** @type {any} */ (options);
     const policies = list(o.policy);
-    if (!policies.length) throw new TypeError('policyCheck needs at least one policy file');
+    if (!policies.length || policies.some((p) => !p)) {
+      throw new TypeError('policyCheck needs at least one policy file');
+    }
+    rejectFlags('policy', policies);
     const args = ['policy', 'check', this.#needFile('policyCheck')];
     for (const p of policies) args.push('--policy', p);
-    if (o.planFile) args.push('--plan', o.planFile);
+    if (o.planFile) args.push('--plan', rejectFlag('planFile', String(o.planFile)));
     return this.#call('policy check', args, o, {
       vars: true, state: true, accept: (r) => r.exit_code === 3 && typeof r.denies === 'number',
     });
@@ -605,12 +713,29 @@ export class Stack {
   async cost(options = {}) {
     const o = /** @type {any} */ (options);
     const prices = list(o.prices);
-    if (!prices.length) throw new TypeError('cost needs a prices file');
+    if (!prices.length || prices.some((p) => !p)) throw new TypeError('cost needs a prices file');
+    rejectFlags('prices', prices);
     const args = ['cost', this.#needFile('cost')];
     for (const p of prices) args.push('--prices', p);
-    if (o.ceiling !== undefined && o.ceiling !== null) args.push('--ceiling', String(o.ceiling));
-    if (o.approved) args.push('--approved', o.approved);
-    if (o.phase) args.push('--phase', o.phase);
+    if (o.ceiling !== undefined && o.ceiling !== null) {
+      if (Array.isArray(o.ceiling)) {
+        for (const c of o.ceiling) args.push('--ceiling', rejectFlag('ceiling', String(c)));
+      } else if (typeof o.ceiling === 'object') {
+        for (const [cloud, n] of Object.entries(o.ceiling)) {
+          rejectFlag('ceiling', cloud);
+          rejectFlag('ceiling', String(n));
+          args.push('--ceiling', `${cloud}=${n}`);
+        }
+      } else {
+        args.push('--ceiling', rejectFlag('ceiling', String(o.ceiling)));
+      }
+    }
+    if (o.approved) args.push('--approved', rejectFlag('approved', String(o.approved)));
+    if (o.phase) args.push('--phase', rejectFlag('phase', String(o.phase)));
+    if (o.maxCeiling !== undefined && o.maxCeiling !== null && o.maxCeiling !== '') {
+      args.push('--max-ceiling', rejectFlag('maxCeiling', String(o.maxCeiling)));
+    }
+    if (o.planFile) args.push('--plan', rejectFlag('planFile', String(o.planFile)));
     return this.#call('cost', args, o, {
       vars: true, state: true, accept: (r) => r.exit_code === 1 && Array.isArray(r.clouds),
     });
@@ -619,8 +744,8 @@ export class Stack {
   /** `dam test [PATH...]` in the stack's directory: failed tests return the result. */
   async test(options = {}) {
     const o = /** @type {any} */ (options);
-    const args = ['test', ...list(o.paths)];
-    if (o.filter) args.push('--filter', o.filter);
+    const args = ['test', ...rejectFlags('paths', list(o.paths))];
+    if (o.filter) args.push('--filter', rejectFlag('filter', String(o.filter)));
     if (o.allowReal) args.push('--allow-real');
     return this.#call('test', args, o, {
       accept: (r) => typeof r.passed === 'number' && Array.isArray(r.files),

@@ -316,7 +316,7 @@ expect_ok 'destroyed 1' "$DAM" destroy "$TMP/s14-app.dcf" --state "$ST14"
 expect_ok "s14-infra-dir" "$DAM" output where --stack infra --state "$ST14"
 expect_ok "infra_dir" "$DAM" state list --state "$ST14"
 # Rolling app back (its pre-destroy snapshot) restores app only.
-expect_ok "rolled back" "$DAM" rollback --state "$ST14"
+expect_ok "rolled back" "$DAM" rollback --latest --state "$ST14"
 expect_ok "s14-app-dir" "$DAM" output where --stack app --state "$ST14"
 expect_ok "s14-infra-dir" "$DAM" output where --stack infra --state "$ST14"
 # --target naming an orphan destroys it.

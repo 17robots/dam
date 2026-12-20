@@ -382,7 +382,8 @@ echo "==> 3. changed user_data replaces the droplet (-/+), guarded by prevent_de
 UD_WEB="$UD_WEB_2"
 set_vars
 out="$(plan)" || { echo "$out" >&2; fail "plan after a user_data change"; }
-expect_summary "$out" "0 create, 1 update, 0 drift, 0 destroy" "user_data change"
+# Replacing `web` also updates downstream `edge_ip_assignment` and `workload_resources` (which reference `${ref.web.id}`/`${ref.web.urn}`).
+expect_summary "$out" "0 create, 3 update, 0 drift, 0 destroy" "user_data change"
 grep -F -- '-/+ web: replace do.droplet (user_data forces replacement)' >/dev/null <<<"$out" || { echo "$out" >&2; fail "user_data change is not planned as a replacement of web"; }
 grep -F "ud-web-two" >/dev/null <<<"$out" && fail "the plan printed user_data"
 # prevent_destroy refuses the replacement in plan and apply.

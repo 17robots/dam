@@ -5,8 +5,13 @@ use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
+use "std/sync"
 use "std/time"
 use svc "../service_host"
+
+fn is_https_url(u: str) bool {
+  return u.len >= 8 && strings.equal_ascii_fold(u[..8], "https://")
+}
 
 // Where a door.target / door.connector talks to the gateway, and how it checks its TLS.
 struct DoorClient {
@@ -44,9 +49,9 @@ fn door_client(base_dir: str, props: *const json.Value) DoorClient in region {
   }
   pin := pin_prop
   if pin.len == 0 { pin = env_str("DOOR_PIN", "") }
-  https := strings.starts_with(c.server, "https://")
-  if (ca_prop.len > 0 || pin_prop.len > 0) && !https {
-    c.error = strings.format("props.ca and props.pin need an https:// server (props.server is '{}'); serve door with TLS (door.server tls_cert/tls_key) and use its addr", c.server)
+  https := is_https_url(c.server)
+  if (ca.len > 0 || pin.len > 0) && !https {
+    c.error = strings.format("props.ca/DOOR_CA and props.pin/DOOR_PIN need an https:// server (props.server is '{}'); serve door with TLS (door.server tls_cert/tls_key) and use its addr", c.server)
     return c
   }
   c.tls.ca_file = ca
@@ -72,6 +77,61 @@ struct DoorResp {
   error: str,
 }
 
+// Pooled persistent HTTP/HTTPS client slots so sequential and concurrent door API calls
+// reuse warm TCP + TLS connections without leaking credentials across different CA/pin configs.
+const DoorPoolSlots: usize = 16
+
+nocopy struct DoorPoolSlot {
+  pool: http.ClientPool,
+  tls_opts: ApiTlsOpts,
+  tls_key: str,
+  key_mem: region,
+  initialized: bool,
+}
+
+door_pool_mu: sync.Mutex
+door_pool_slots: [16]DoorPoolSlot
+door_pool_in_use: [16]bool
+
+fn tls_opts_key(https: bool, opts: *const ApiTlsOpts) str in region {
+  if !https { return "http" }
+  if opts.has_pin {
+    return strings.format("https|{}|{}", opts.ca_file, hex_lower(opts.pin[..]))
+  }
+  return strings.format("https|{}|", opts.ca_file)
+}
+
+fn door_checkout_slot(want_key: str) *DoorPoolSlot {
+  sync.lock(&door_pool_mu)
+  defer sync.unlock(&door_pool_mu)
+  // Prefer an idle slot already configured for the same TLS settings.
+  for i in 0..DoorPoolSlots {
+    if !door_pool_in_use[i] && door_pool_slots[i].initialized && door_pool_slots[i].tls_key == want_key {
+      door_pool_in_use[i] = true
+      return &door_pool_slots[i]
+    }
+  }
+  for i in 0..DoorPoolSlots {
+    if !door_pool_in_use[i] {
+      door_pool_in_use[i] = true
+      return &door_pool_slots[i]
+    }
+  }
+  return nil
+}
+
+fn door_checkin_slot(slot: *DoorPoolSlot) {
+  if slot == nil { return }
+  sync.lock(&door_pool_mu)
+  defer sync.unlock(&door_pool_mu)
+  for i in 0..DoorPoolSlots {
+    if &door_pool_slots[i] == slot {
+      door_pool_in_use[i] = false
+      return
+    }
+  }
+}
+
 fn door_http(cl: *const DoorClient, method: str, path: str, body: str) DoorResp in region out {
   region scratch {
     base := cl.server
@@ -84,18 +144,56 @@ fn door_http(cl: *const DoorClient, method: str, path: str, body: str) DoorResp 
     if body.len > 0 {
       #push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
     }
-    // An https:// gateway is always verified: system roots, `ca`, and/or `pin`.
+    https := is_https_url(base)
+    want_key := tls_opts_key(https, &cl.tls)
+    slot := door_checkout_slot(want_key)
+    if slot != nil {
+      defer door_checkin_slot(slot)
+      slot.pool.timeout_ns = 15 * time.Second
+      if !slot.initialized || slot.tls_key != want_key {
+        http.pool_close(&slot.pool)
+        slot.pool = http.ClientPool{ timeout_ns: 15 * time.Second }
+        #clear(&slot.key_mem)
+        in slot.key_mem {
+          slot.tls_opts = cl.tls
+          slot.tls_opts.ca_file = #clone(cl.tls.ca_file)
+          slot.tls_opts.last_error_len = 0
+          slot.tls_key = #clone(want_key)
+          if https {
+            terr := pool_apply_tls(&slot.pool, &slot.tls_opts)
+            if terr.len > 0 {
+              slot.initialized = false
+              in out { return .{ tls_failed: true, error: #clone(terr) } }
+            }
+          }
+        }
+        slot.initialized = true
+      } else {
+        slot.tls_opts.last_error_len = 0
+      }
+      r := http.client_fetch(&slot.pool, url, method, hdrs[..], body, 0) catch {
+        in out {
+          why := take_tls_error(&slot.tls_opts)
+          if why.len > 0 { return .{ tls_failed: true, error: strings.format("door server at {}: {}", cl.server, why) } }
+          return .{ error: strings.format("failed to reach door server at {}", cl.server) }
+        }
+      }
+      in out {
+        return .{ status: r.status, body: #clone(http.response_body_str(&r)), ok: r.status >= 200 && r.status < 300, reached: true }
+      }
+    }
+    // Fallback transient pool when all 16 pooled slots are simultaneously busy.
     pool := http.ClientPool{ timeout_ns: 15 * time.Second }
     defer http.pool_close(&pool)
     tls_opts := cl.tls
     tls_opts.last_error_len = 0
-    if strings.starts_with(base, "https://") {
+    if https {
       terr := pool_apply_tls(&pool, &tls_opts)
       if terr.len > 0 {
         in out { return .{ tls_failed: true, error: #clone(terr) } }
       }
     }
-    r := http.client_fetch(&pool, url, method, hdrs[..], body, 5) catch {
+    r := http.client_fetch(&pool, url, method, hdrs[..], body, 0) catch {
       in out {
         why := take_tls_error(&tls_opts)
         if why.len > 0 { return .{ tls_failed: true, error: strings.format("door server at {}: {}", cl.server, why) } }

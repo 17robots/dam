@@ -4,6 +4,7 @@ use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
+use curlcfg "../curlcfg"
 
 // Route53 names compare without the trailing dot and case-insensitively.
 fn same_dns_name(a: str, b: str) bool {
@@ -27,7 +28,7 @@ fn same_dns_name(a: str, b: str) bool {
 // exist, or the failed response in `failed`.
 fn route53_find_rrset(creds: *const AwsCreds, base: str, zone: str, name: str, rtype: str, failed: *AwsHttpResp) str in region {
   // Query keys in sorted order: the URL query is also the SigV4 canonical query.
-  url := strings.format("{}/2013-04-01/hostedzone/{}/rrset?maxitems=1&name={}&type={}", base, zone, url_encode(name), url_encode(rtype))
+  url := strings.format("{}/2013-04-01/hostedzone/{}/rrset?maxitems=1&name={}&type={}", base, curlcfg.url_encode_component(zone), url_encode(name), url_encode(rtype))
   r := aws_signed_request(creds, "route53", "GET", url, "", "")
   if !r.ok {
     failed.* = r
@@ -57,7 +58,7 @@ fn route53_delete(creds: *const AwsCreds, ep: str, zone: str, name: str, rtype: 
     if failed.status != 0 || failed.body.len > 0 { return failed }
     return .{ ok: true, status: 200 }
   }
-  url := strings.format("{}/2013-04-01/hostedzone/{}/rrset/", base, zone)
+  url := strings.format("{}/2013-04-01/hostedzone/{}/rrset/", base, curlcfg.url_encode_component(zone))
   xml := strings.format(
     "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>DELETE</Action>{}</Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>",
     block,
@@ -84,8 +85,13 @@ fn delete_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region
   kind := json.get<str>(parsed, "kind") catch ""
   pid := json.get<str>(parsed, "provider_id") catch ""
   props := json.object_get(parsed, "props")
-  creds := resolve_creds(props)
-  ep := json.get<str>(props, "endpoint") catch ""
+  ep: str = ""
+  creds := AwsCreds{}
+  cerr := resolve_creds_and_ep(props, &ep, &creds)
+  if cerr.len > 0 {
+    try send_json(res, 400, json_err(cerr))
+    return
+  }
   // Result of the deleting call; a failure other than "already gone" keeps the object in dam's state.
   del := AwsHttpResp{ ok: true, status: 200 }
   // A delete dam cannot carry out is an error, never a silent success that drops the object from state.
@@ -96,8 +102,12 @@ fn delete_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region
 
   case kind {
     "aws.s3_bucket" => {
-      url := strings.format("https://{}.s3.{}.amazonaws.com/", pid, creds.region)
-      if ep.len > 0 { url = strings.format("{}/{}", ep, pid) }
+      uerr: str = ""
+      url := s3_bucket_url(&creds, ep, pid, &uerr)
+      if uerr.len > 0 {
+        try send_json(res, 400, json_err(uerr))
+        return
+      }
       del = aws_signed_request(&creds, "s3", "DELETE", url, "", "")
     }
     "aws.ec2_instance" => {
@@ -152,8 +162,18 @@ fn delete_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region
       del = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     }
     "aws.route_table" => {
-      url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-      if ep.len > 0 { url = ep }
+      url := ec2_endpoint(&creds, ep)
+      // Disassociate non-main subnet associations before deleting the route table.
+      dr := ec2_call(&creds, url, strings.format("Action=DescribeRouteTables&RouteTableId.1={}&Version=2016-11-15", url_encode(pid)))
+      if dr.ok {
+        for assoc in xml_items(xml_section(dr.body, "associationSet")) {
+          if xml_text(assoc, "main") == "true" { continue }
+          aid := xml_text(assoc, "routeTableAssociationId")
+          if aid.len > 0 {
+            _ = ec2_call(&creds, url, strings.format("Action=DisassociateRouteTable&AssociationId={}&Version=2016-11-15", url_encode(aid)))
+          }
+        }
+      }
       form := strings.format("Action=DeleteRouteTable&RouteTableId={}&Version=2016-11-15", url_encode(pid))
       del = aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     }
@@ -171,22 +191,10 @@ fn delete_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region
     }
     "aws.route53_record" => {
       // provider_id is `<zone_id>:<name>:<type>`; props fill in what it lacks.
-      zone := json.get<str>(props, "zone_id") catch ""
-      rname := json.get<str>(props, "name") catch ""
-      rtype := json.get<str>(props, "type") catch "A"
-      c1 := strings.find(pid, ":") catch pid.len
-      if c1 < pid.len {
-        rest := pid[c1 + 1..]
-        c2 := rest.len
-        for k in 0..rest.len {
-          if rest[k] == ':' { c2 = k }
-        }
-        if c2 < rest.len {
-          zone = pid[..c1]
-          rname = rest[..c2]
-          rtype = rest[c2 + 1..]
-        }
-      }
+      zone: str = ""
+      rname: str = ""
+      rtype: str = ""
+      route53_parse_id(pid, props, &zone, &rname, &rtype)
       if zone.len == 0 || rname.len == 0 || rtype.len == 0 {
         try send_json(res, 400, json_err(strings.format("cannot delete {} '{}': zone_id, name and type are required", kind, pid)))
         return

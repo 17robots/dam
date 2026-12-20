@@ -4,6 +4,7 @@ use "core/crypto/sha256"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
+use svc "../service_host"
 
 fn trim_ascii(s: str) str {
   return strings.trim(s)
@@ -167,11 +168,87 @@ pub fn json_labels_csv(obj: *const json.Value, key: str) str in region {
   return json_str_or_int(obj, key, "")
 }
 
-fn resolve_file_content(base_dir: str, props: *const json.Value) str in region {
+pub struct FileContent {
+  content: str,
+  error: str,
+}
+
+const MaxLocalSourceBytes: usize = 16 * 1024 * 1024
+
+fn normalize_path(path: str) str in region {
+  is_abs := strings.starts_with(path, "/")
+  segs: [..]str
+  parts := strings.split(path, "/")
+  #reserve(&segs, parts.len)
+  for p in parts {
+    if p.len == 0 || p == "." { continue }
+    if p == ".." {
+      if segs.len > 0 && segs[segs.len - 1] != ".." {
+        _ = #pop(&segs) catch ""
+      } else if !is_abs {
+        #push(&segs, "..")
+      }
+      continue
+    }
+    #push(&segs, p)
+  }
+  joined := strings.join(segs[..], "/")
+  if is_abs { return strings.format("/{}", joined) }
+  if joined.len == 0 { return "." }
+  return joined
+}
+
+fn path_within_base(full: str, base: str) bool {
+  if full == base { return true }
+  if base == "/" { return strings.starts_with(full, "/") }
+  return full.len > base.len && strings.starts_with(full, base) && full[base.len] == '/'
+}
+
+pub fn resolve_file_content(base_dir: str, props: *const json.Value) FileContent in region {
   src := json_str_or_int(props, "source", "")
   if src.len > 0 {
-    full := if !strings.starts_with(src, "/") && base_dir.len > 0 { strings.format("{}/{}", base_dir, src) } else { src }
-    return fs.read_text(full) catch ""
+    if svc.has_control(src) {
+      return .{ error: "ssh.file: props.source must not contain control characters" }
+    }
+    full := src
+    if base_dir.len > 0 {
+      clean_base := normalize_path(base_dir)
+      cand := if strings.starts_with(src, "/") { src } else { strings.format("{}/{}", clean_base, src) }
+      full = normalize_path(cand)
+      if !path_within_base(full, clean_base) {
+        return .{ error: strings.format("ssh.file: props.source '{}' escapes stack directory '{}'", src, base_dir) }
+      }
+      // Reject symbolic links on the way down from clean_base to full.
+      at := clean_base.len
+      for at < full.len {
+        next := at + 1
+        for next < full.len && full[next] != '/' { next += 1 }
+        prefix := full[..next]
+        md := fs.link_metadata(prefix) catch {
+          return .{ error: strings.format("ssh.file: cannot read props.source '{}'", src) }
+        }
+        if fs.is_symbolic_link(md) {
+          return .{ error: strings.format("ssh.file: props.source '{}' traverses a symbolic link ({})", src, prefix) }
+        }
+        at = next
+      }
+    } else {
+      norm := normalize_path(src)
+      if strings.starts_with(norm, "..") {
+        return .{ error: strings.format("ssh.file: props.source '{}' must not traverse parent directories", src) }
+      }
+      full = norm
+    }
+    md := fs.metadata(full) catch {
+      return .{ error: strings.format("ssh.file: cannot read props.source '{}'", src) }
+    }
+    if !fs.is_file(md) {
+      return .{ error: strings.format("ssh.file: props.source '{}' is not a regular file", src) }
+    }
+    raw := fs.read_all(full, MaxLocalSourceBytes) catch {
+      return .{ error: strings.format("ssh.file: cannot read props.source '{}' (missing, unreadable, or larger than 16 MiB)", src) }
+    }
+    return .{ content: #cast(str, raw) }
   }
-  return json_str_or_int(props, "content", "")
+  return .{ content: json_str_or_int(props, "content", "") }
 }

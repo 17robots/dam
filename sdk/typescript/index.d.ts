@@ -73,6 +73,7 @@ export interface PlanResult extends ResultEnvelope {
   unchanged: number;
   has_changes: boolean;
   refreshed: boolean;
+  destroy_plan?: boolean;
   /** The `out` file, or "". */
   plan_file: string;
   resources: PlannedResource[];
@@ -160,9 +161,15 @@ export interface PolicyViolation {
 
 /** The policy report (`policy check`, and `policy` on a command run with `--policy`). */
 export interface PolicyReport {
+  ok: boolean;
   stack: string;
+  checked_resources: number;
+  checked_rules: number;
   denies: number;
   warns: number;
+  plan_checked: boolean;
+  checked_changes: number;
+  change_rules_skipped: number;
   violations: PolicyViolation[];
   [field: string]: unknown;
 }
@@ -198,8 +205,12 @@ export interface CostResource {
   [field: string]: unknown;
 }
 
-export interface CostResult extends ResultEnvelope {
+/** The cost report (`cost`, and `report` on `cost_result` events). */
+export interface CostReport {
+  ok: boolean;
   currency: string;
+  limit_source?: string;
+  phase?: string;
   /** The stack names priced. */
   stacks: string[];
   total: CostAmounts;
@@ -207,8 +218,11 @@ export interface CostResult extends ResultEnvelope {
   resources: CostResource[];
   /** Why the gate failed, when it did. */
   problems: string[];
-  limit_source?: string;
-  phase?: string;
+  [field: string]: unknown;
+}
+
+export interface CostResult extends ResultEnvelope, CostReport {
+  currency: string;
 }
 
 export interface TestRun {
@@ -226,7 +240,7 @@ export interface TestFile {
   runs: TestRun[];
   kept_dir?: string;
   retry?: string;
-  leaked?: unknown;
+  leaked?: string[];
 }
 
 export interface TestResult extends ResultEnvelope {
@@ -343,7 +357,7 @@ export interface PolicyResultEvent extends EventBase {
 
 export interface CostResultEvent extends EventBase {
   type: 'cost_result';
-  report: Record<string, unknown>;
+  report: CostReport;
 }
 
 export interface OutputsEvent extends EventBase {
@@ -458,7 +472,7 @@ export interface CallOptions {
   /** Called with each event as dam writes it. Throwing (or rejecting) cancels the call with that error. */
   onEvent?: (event: DamEvent) => unknown;
   /** Called with each line dam writes to stderr (human log lines). */
-  onStderr?: (line: string) => void;
+  onStderr?: (line: string) => unknown;
   /** Cancels the call: SIGINT, then SIGKILL after `graceMs`; the call rejects with DamCancelledError. */
   signal?: AbortSignal;
   /** Cancels the call after this many milliseconds (DamTimeoutError). */
@@ -522,10 +536,14 @@ export interface PolicyCheckOptions extends CallOptions, VarsOptions {
 
 export interface CostOptions extends CallOptions, VarsOptions {
   prices: string | string[];
-  /** `--ceiling N` or `--ceiling CLOUD=N`. */
-  ceiling?: number | string;
+  /** `--ceiling N`, `--ceiling CLOUD=N`, array of ceilings, or cloud -> limit map. */
+  ceiling?: number | string | Array<number | string> | Record<string, number>;
   approved?: string;
   phase?: string;
+  /** `--max-ceiling N`. */
+  maxCeiling?: number | string;
+  /** `--plan FILE`: price a saved plan. */
+  planFile?: string;
 }
 
 export interface TestOptions extends CallOptions {
@@ -559,7 +577,7 @@ export interface RunOptions extends CallOptions {
   cwd?: string;
   /** Added to the parent's environment. */
   env?: Record<string, string | undefined>;
-  /** The command name errors use (default: the first argument). */
+  /** The command name errors use (default: the leading command words). */
   command?: string;
 }
 
@@ -578,6 +596,7 @@ export interface StackMethods {
   apply: [ApplyOptions, ApplyResult];
   destroy: [DestroyOptions, DestroyResult];
   refresh: [RefreshOptions, RefreshResult];
+  output: [OutputsOptions, OutputResult];
   outputs: [OutputsOptions, OutputValues];
   stateList: [StateListOptions, StateListResult];
   drift: [DriftOptions, DriftResult];
@@ -617,6 +636,8 @@ export declare class Stack {
   apply(options?: ApplyOptions): Promise<ApplyResult>;
   destroy(options?: DestroyOptions): Promise<DestroyResult>;
   refresh(options?: RefreshOptions): Promise<RefreshResult>;
+  /** `dam output`: the whole result (`outputs` and `items`). */
+  output(options?: OutputsOptions): Promise<OutputResult>;
   /** `dam output`: name -> value; sensitive ones read "<sensitive>". */
   outputs(options?: OutputsOptions): Promise<OutputValues>;
   stateList(options?: StateListOptions): Promise<StateListResult>;

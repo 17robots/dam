@@ -34,6 +34,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       return
     }
     kind := json.get<str>(parsed, "kind") catch ""
+    address := json.get<str>(parsed, "address") catch ""
     base_dir := json.get<str>(parsed, "base_dir") catch ""
     props := json.object_get(parsed, "props")
     host := json_str_or_int(props, "host", "")
@@ -41,12 +42,14 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
     port := json_str_or_int(props, "port", "")
     key := json_str_or_int(props, "key", "")
     root := wants_root(kind, json_str_or_int(props, "sudo", ""))
+    sopts := ssh_opts_from_props(props, false)
 
     if host.len == 0 {
       try send_json(res, 400, json_err("ssh provider requires props.host"))
       return
     }
     conn_err := check_conn(host, user, port, key)
+    if conn_err.len == 0 { conn_err = check_ssh_opts(&sopts) }
     if conn_err.len > 0 {
       try send_invalid(res, kind, conn_err)
       return
@@ -54,11 +57,12 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
 
     if kind == "ssh.exec" {
       cmd := json_str_or_int(props, "create_cmd", "")
+      if cmd.len == 0 { cmd = json_str_or_int(props, "cmd", "") }
       if cmd.len == 0 {
-        try send_json(res, 400, json_err("ssh.exec requires props.create_cmd"))
+        try send_json(res, 400, json_err("ssh.exec requires props.create_cmd (or props.cmd)"))
         return
       }
-      cap := run_ssh_user_cmd(app.ssh_bin, host, user, port, key, root, cmd) catch {
+      cap := run_ssh_user_cmd_opts(app.ssh_bin, host, user, port, key, root, cmd, sopts) catch {
         try send_json(res, 500, json_err("failed to execute ssh"))
         return
       }
@@ -66,7 +70,8 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
         try send_json(res, 500, json_err(trim_ascii(cap.errors)))
         return
       }
-      pid := strings.format("ssh-exec-{}", host)
+      seed := if address.len > 0 { strings.format("{}:{}", host, address) } else { strings.format("{}:{}", host, cmd) }
+      pid := strings.format("ssh-exec-{}-{}", host, sha256_hex(seed)[..12])
       try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"host\":{},\"stdout\":{}}}}}", json.write_string(pid), json.write_string(host), json.write_string(trim_ascii(cap.output))))
       return
     }
@@ -82,10 +87,15 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
         try send_invalid(res, kind, fp.error)
         return
       }
-      content := resolve_file_content(base_dir, props)
+      fc := resolve_file_content(base_dir, props)
+      if fc.error.len > 0 {
+        try send_json(res, 400, json_err(fc.error))
+        return
+      }
+      content := fc.content
       digest := sha256_hex(content)
       remote := file_write_script(&fp, content, json_str_or_int(props, "reload_cmd", ""))
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, remote) catch {
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, remote, sopts) catch {
         try send_json(res, 500, json_err("failed to push ssh.file"))
         return
       }
@@ -106,7 +116,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
         return
       }
       remote := unit_install_script(up.name, up.unit_src, up.env_src, up.install_sn)
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, remote) catch {
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, remote, sopts) catch {
         try send_json(res, 500, json_err("failed to configure ssh.systemd_unit"))
         return
       }
@@ -134,16 +144,17 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
       if dm_secs < 5 { dm_secs = 5 }
       if dm_secs > 120 { dm_secs = 120 }
 
-      // 1. Validate with `nft -c -f` BEFORE touching live tables; if deadman_guard=true, snapshot live ruleset
-      //    and arm an auto-rollback timer so a bad MAC/port rule can NEVER lock out SSH! The snapshot and
-      //    the timer's PID live in the private run directory ($RD), never in a shared /tmp.
+      // 1. Validate with `nft -c -f` BEFORE touching live tables; the .nft file itself flushes
+      //    and replaces the tables in one atomic netlink transaction. If deadman_guard=true,
+      //    snapshot both live ruleset and /etc/nftables.d/homelab-edge.nft, and arm an
+      //    auto-rollback timer in $RD (never /tmp).
       stage := "set -e\nmkdir -p /etc/nftables.d\n"
-      load := "mv -f /etc/nftables.d/homelab-edge.nft.tmp /etc/nftables.d/homelab-edge.nft\nsysctl -w net.ipv4.ip_forward=1 >/dev/null\nnft delete table inet homelab_edge 2>/dev/null || true\nnft delete table ip homelab_nat 2>/dev/null || true\nnft -f /etc/nftables.d/homelab-edge.nft\n"
+      load := "mv -f /etc/nftables.d/homelab-edge.nft.tmp.$$ /etc/nftables.d/homelab-edge.nft\nsysctl -w net.ipv4.ip_forward=1 >/dev/null\nnft -f /etc/nftables.d/homelab-edge.nft\n"
       persist := "grep -q 'homelab-edge.nft' /etc/nftables.conf 2>/dev/null || printf '\\ninclude \"/etc/nftables.d/homelab-edge.nft\"\\n' >> /etc/nftables.conf\n"
       remote: str = ""
       if use_deadman {
         remote = strings.format(
-          "{}{}dam_dirs\nprintf '%s' '{}' | base64 -d > /etc/nftables.d/homelab-edge.nft.tmp\nnft -c -f /etc/nftables.d/homelab-edge.nft.tmp\ndam_kill_pidfile \"$RD/nft-deadman.pid\"\nnft list ruleset > \"$RD/nft-rollback.nft\" 2>/dev/null || true\n(sleep {}; if [ -f \"$RD/nft-rollback.nft\" ]; then nft flush ruleset && nft -f \"$RD/nft-rollback.nft\"; rm -f \"$RD/nft-rollback.nft\"; fi) >/dev/null 2>&1 </dev/null &\necho $! > \"$RD/nft-deadman.pid\"\n{}",
+          "{}{}dam_dirs\nprintf '%s' '{}' | base64 -d > /etc/nftables.d/homelab-edge.nft.tmp.$$\nnft -c -f /etc/nftables.d/homelab-edge.nft.tmp.$$\ndam_kill_pidfile \"$RD/nft-deadman.pid\"\nrm -f \"$RD/homelab-edge.nft.bak\" \"$RD/homelab-edge.nft.absent\"\nif [ -f /etc/nftables.d/homelab-edge.nft ]; then cp -p /etc/nftables.d/homelab-edge.nft \"$RD/homelab-edge.nft.bak\"; else : > \"$RD/homelab-edge.nft.absent\"; fi\nnft list ruleset > \"$RD/nft-rollback.nft\" 2>/dev/null || true\n(sleep {}; if [ -f \"$RD/nft-rollback.nft\" ]; then nft flush ruleset && nft -f \"$RD/nft-rollback.nft\"; if [ -f \"$RD/homelab-edge.nft.bak\" ]; then mv -f \"$RD/homelab-edge.nft.bak\" /etc/nftables.d/homelab-edge.nft; elif [ -f \"$RD/homelab-edge.nft.absent\" ]; then rm -f /etc/nftables.d/homelab-edge.nft \"$RD/homelab-edge.nft.absent\"; fi; rm -f \"$RD/nft-rollback.nft\"; fi) >/dev/null 2>&1 </dev/null &\necho $! > \"$RD/nft-deadman.pid\"\n{}",
           stage,
           svc.RemoteHelpersSh,
           b64,
@@ -152,23 +163,24 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
         )
       } else {
         remote = strings.format(
-          "{}printf '%s' '{}' | base64 -d > /etc/nftables.d/homelab-edge.nft.tmp\nnft -c -f /etc/nftables.d/homelab-edge.nft.tmp\n{}{}",
+          "{}printf '%s' '{}' | base64 -d > /etc/nftables.d/homelab-edge.nft.tmp.$$\nnft -c -f /etc/nftables.d/homelab-edge.nft.tmp.$$\n{}{}",
           stage,
           b64,
           load,
           persist,
         )
       }
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, remote) catch {
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, remote, sopts) catch {
         try send_json(res, 500, json_err("failed to apply ssh.nftables_edge"))
         return
       }
       if try remote_failed(res, &cap) { return }
-      // 2. If deadman_guard was armed, open a FRESH SSH connection to confirm admin access still works,
-      //    then disarm the rollback timer and persist `/etc/nftables.conf`!
+      // 2. If deadman_guard was armed, open a FRESH unmultiplexed SSH connection to confirm admin
+      //    access still works, then disarm the rollback timer and persist `/etc/nftables.conf`!
       if use_deadman {
-        disarm := strings.format("{}dam_paths\ndam_kill_pidfile \"$RD/nft-deadman.pid\"\nrm -f \"$RD/nft-rollback.nft\"\n{}", svc.RemoteHelpersSh, persist)
-        vcap := run_ssh(app.ssh_bin, host, user, port, key, root, disarm) catch {
+        disarm := strings.format("{}dam_paths\ndam_kill_pidfile \"$RD/nft-deadman.pid\"\nrm -f \"$RD/nft-rollback.nft\" \"$RD/homelab-edge.nft.bak\" \"$RD/homelab-edge.nft.absent\"\n{}", svc.RemoteHelpersSh, persist)
+        fresh_opts := ssh_opts_from_props(props, true)
+        vcap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, disarm, fresh_opts) catch {
           try send_json(res, 500, json_err("dead-man guard triggered: fresh SSH verification failed after nftables reload; previous firewall rules will auto-restore"))
           return
         }
@@ -198,7 +210,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
         try send_invalid(res, kind, np.error)
         return
       }
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, nfs_apply_script(&np)) catch {
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, nfs_apply_script(&np), sopts) catch {
         try send_json(res, 500, json_err("failed to configure ssh.nfs_export"))
         return
       }
@@ -214,7 +226,7 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
         try send_invalid(res, kind, ap.error)
         return
       }
-      cap := run_ssh(app.ssh_bin, host, user, port, key, root, agent_apply_script(&ap)) catch {
+      cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, agent_apply_script(&ap), sopts) catch {
         try send_json(res, 500, json_err("failed to launch remote desk agent over ssh"))
         return
       }
@@ -225,6 +237,12 @@ fn apply_ssh(res: *http.Response, req: *const http.Request, app: *SshApp) !io.Io
 
     try send_json(res, 400, json_err(strings.format("unsupported resource kind '{}'", kind)))
   }
+}
+
+fn delete_failed(res: *http.Response, kind: str, host: str, cap: *const process.CapturedText) bool!io.IoErr in region {
+  if cap.exit.finished && !cap.timed_out && cap.exit.code == 0 { return false }
+  try send_json(res, 502, json_err(ssh_failure_msg(kind, host, cap)))
+  return true
 }
 
 fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !io.IoErr {
@@ -241,10 +259,11 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !i
     port := json_str_or_int(props, "port", "")
     key := json_str_or_int(props, "key", "")
     root := wants_root(kind, json_str_or_int(props, "sudo", ""))
+    sopts := ssh_opts_from_props(props, false)
 
-    no_cap := process.CapturedText{}
     if host.len > 0 {
       conn_err := check_conn(host, user, port, key)
+      if conn_err.len == 0 { conn_err = check_ssh_opts(&sopts) }
       if conn_err.len > 0 {
         try send_invalid(res, kind, conn_err)
         return
@@ -252,7 +271,13 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !i
       case kind {
         "ssh.exec" => {
           dcmd := json_str_or_int(props, "destroy_cmd", "")
-          if dcmd.len > 0 { _ = run_ssh_user_cmd(app.ssh_bin, host, user, port, key, root, dcmd) catch no_cap }
+          if dcmd.len > 0 {
+            cap := run_ssh_user_cmd_opts(app.ssh_bin, host, user, port, key, root, dcmd, sopts) catch {
+              try send_json(res, 502, json_err(strings.format("ssh.exec on {}: failed to execute ssh", host)))
+              return
+            }
+            if try delete_failed(res, kind, host, &cap) { return }
+          }
         }
         "ssh.file" => {
           path := json_str_or_int(props, "path", "")
@@ -262,7 +287,11 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !i
               try send_invalid(res, kind, fp.error)
               return
             }
-            _ = run_ssh(app.ssh_bin, host, user, port, key, root, file_delete_script(&fp)) catch no_cap
+            cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, file_delete_script(&fp), sopts) catch {
+              try send_json(res, 502, json_err(strings.format("ssh.file on {}: failed to execute ssh", host)))
+              return
+            }
+            if try delete_failed(res, kind, host, &cap) { return }
           }
         }
         "ssh.systemd_unit" => {
@@ -272,20 +301,33 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !i
               try send_invalid(res, kind, svc.invalid("props.name", UnitNameRule))
               return
             }
-            _ = run_ssh(app.ssh_bin, host, user, port, key, root, unit_delete_script(name)) catch no_cap
+            cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, unit_delete_script(name), sopts) catch {
+              try send_json(res, 502, json_err(strings.format("ssh.systemd_unit on {}: failed to execute ssh", host)))
+              return
+            }
+            if try delete_failed(res, kind, host, &cap) { return }
           }
         }
         "ssh.nftables_edge" => {
-          _ = run_ssh(app.ssh_bin, host, user, port, key, root, "nft delete table inet homelab_edge 2>/dev/null || true\nnft delete table ip homelab_nat 2>/dev/null || true\nrm -f /etc/nftables.d/homelab-edge.nft\n") catch no_cap
+          del_nft := "set -e\nnft delete table inet homelab_edge 2>/dev/null || true\nnft delete table ip homelab_nat 2>/dev/null || true\nrm -f /etc/nftables.d/homelab-edge.nft\nif [ -f /etc/nftables.conf ]; then T=$(mktemp /etc/nftables.conf.dam.XXXXXX); trap 'rm -f -- \"$T\"' EXIT; grep -v 'homelab-edge\\.nft' /etc/nftables.conf > \"$T\" || true; chmod 644 \"$T\"; mv -f -- \"$T\" /etc/nftables.conf; trap - EXIT; fi\n"
+          cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, del_nft, sopts) catch {
+            try send_json(res, 502, json_err(strings.format("ssh.nftables_edge on {}: failed to execute ssh", host)))
+            return
+          }
+          if try delete_failed(res, kind, host, &cap) { return }
         }
         "ssh.nfs_export" => {
-          name := svc.sanitize_ident(json_str_or_int(props, "name", pid))
+          name := svc.sanitize_ident(json_str_or_int(props, "name", "share"))
           if name.len > 0 {
             if !svc.valid_unit_name(name) {
               try send_invalid(res, kind, svc.invalid("props.name", UnitNameRule))
               return
             }
-            _ = run_ssh(app.ssh_bin, host, user, port, key, root, strings.format("rm -f -- {} && exportfs -ra\n", nfs_file(name))) catch no_cap
+            cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, strings.format("set -e\nrm -f -- {} && exportfs -ra\n", nfs_file(name)), sopts) catch {
+              try send_json(res, 502, json_err(strings.format("ssh.nfs_export on {}: failed to execute ssh", host)))
+              return
+            }
+            if try delete_failed(res, kind, host, &cap) { return }
           }
         }
         "ssh.desk_agent" => {
@@ -296,10 +338,17 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *SshApp) !i
               try send_invalid(res, kind, svc.invalid("props.name", OneLineRule))
               return
             }
-            _ = run_ssh(app.ssh_bin, host, user, port, key, root, agent_delete_script(unit)) catch no_cap
+            cap := run_ssh_opts(app.ssh_bin, host, user, port, key, root, agent_delete_script(unit), sopts) catch {
+              try send_json(res, 502, json_err(strings.format("ssh.desk_agent on {}: failed to execute ssh", host)))
+              return
+            }
+            if try delete_failed(res, kind, host, &cap) { return }
           }
         }
-        _ => {}
+        _ => {
+          try send_json(res, 400, json_err(strings.format("unsupported resource kind '{}'", kind)))
+          return
+        }
       }
     }
     try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")

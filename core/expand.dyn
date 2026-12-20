@@ -64,10 +64,66 @@ fn quote_operand(t: str) str in region {
   return ""
 }
 
+const MaxExpandInstances: u64 = 10000
+const MaxDataFileBytes: usize = 4 * (1024 * 1024)
+
+fn escape_dcf_tokens(src: *const dcf.Value) *dcf.Value in region {
+  if src == nil { return nil }
+  out := #alloc(dcf.Value)
+  out.* = .{
+    text: if src.kind == .String { escape_tokens(src.text) } else if src.text.len > 0 { #clone(src.text) } else { "" },
+    key: if src.key.len > 0 { #clone(src.key) } else { "" },
+    magnitude: src.magnitude,
+    float: src.float,
+    count: 0,
+    first: nil,
+    last: nil,
+    next: nil,
+    ext: nil,
+    line: src.line,
+    column: src.column,
+    key_line: src.key_line,
+    key_column: src.key_column,
+    kind: src.kind,
+    negative: src.negative,
+    boolean: src.boolean,
+    flags: src.flags,
+  }
+  if src.kind == .Table {
+    child := src.first
+    for child != nil {
+      cloned := escape_dcf_tokens(child)
+      table_add(out, cloned.key, cloned)
+      child = child.next
+    }
+  } else if src.kind == .List {
+    child := src.first
+    for child != nil {
+      list_add(out, escape_dcf_tokens(child))
+      child = child.next
+    }
+  }
+  return out
+}
+
+fn check_for_each_key(res_addr: str, k: str, seen: *map[str]bool) str in region {
+  if k.len == 0 {
+    return strings.format("resource '{}' `for_each` contains an empty key", res_addr)
+  }
+  if strings.contains(k, "]") || strings.contains(k, "${") || strings.contains(k, "}") {
+    return strings.format("resource '{}' `for_each` key '{}' cannot contain ']', '}}', or '${{'", res_addr, k)
+  }
+  if k in seen.* {
+    return strings.format("resource '{}' `for_each` contains duplicate key '{}'", res_addr, k)
+  }
+  seen.*[k] = true
+  return ""
+}
+
 // Token body `body` (a conditional, `??` chain or list literal) with each
 // `each.*` operand replaced by its value as a literal (`[each.key]` ->
 // `['a']`) and each nested `${each.*}` substituted.
-fn subst_each_atoms(body: str, each_key: str, each_val_node: *const dcf.Value, each_val: str, each_idx: str) str in region {
+fn subst_each_atoms(body: str, each_key: str, each_val_node: *const dcf.Value, each_val: str, each_idx: str, is_count: bool) str in region {
   out := strings.Builder{}
   strings.reserve(&out, body.len + 16)
   pos: usize = 0
@@ -80,13 +136,14 @@ fn subst_each_atoms(body: str, each_key: str, each_val_node: *const dcf.Value, e
     lit: str = case atom {
       "each.key" => quote_operand(each_key)
       "each.index" => each_idx
+      "count.index" => if is_count { each_idx } else { "" }
       "each.value" => if each_val_node == nil { quote_operand(each_val) } else { each_operand_literal(resolve_each_expr_node(atom, each_val_node)) }
       _ => if strings.starts_with(atom, "each.") { each_operand_literal(resolve_each_expr_node(atom, each_val_node)) } else { "" }
     }
     if lit.len > 0 {
       strings.push(&out, lit)
     } else {
-      strings.push(&out, subst_each_str(atom, each_key, each_val_node, each_val, each_idx))
+      strings.push(&out, subst_each_str_mode(atom, each_key, each_val_node, each_val, each_idx, is_count))
     }
     last = pos
   }
@@ -95,7 +152,11 @@ fn subst_each_atoms(body: str, each_key: str, each_val_node: *const dcf.Value, e
 }
 
 fn subst_each_str(text: str, each_key: str, each_val_node: *const dcf.Value, each_val: str, each_idx: str) str in region {
-  if !strings.contains(text, "each.") { return text }
+  return subst_each_str_mode(text, each_key, each_val_node, each_val, each_idx, false)
+}
+
+fn subst_each_str_mode(text: str, each_key: str, each_val_node: *const dcf.Value, each_val: str, each_idx: str, is_count: bool) str in region {
+  if !strings.contains(text, "each.") && !(is_count && strings.contains(text, "count.index")) { return text }
   out := strings.Builder{}
   strings.reserve(&out, text.len + 16)
   seg_start: usize = 0
@@ -108,55 +169,50 @@ fn subst_each_str(text: str, each_key: str, each_val_node: *const dcf.Value, eac
       seg_start = i
       continue
     }
-    // A token expression (`${input.on ? [each.key] : []}`): its `each.*` operands.
     if text[i] == '$' && i + 1 < text.len && text[i + 1] == '{' {
       close := find_close_brace(text, i + 2)
       if close < text.len {
         body := trim_ascii(text[i + 2..close])
-        if strings.contains(body, "each.") && is_extended_expr(body) {
+        // A token expression (`${input.on ? [each.key] : []}`): its `each.*` operands.
+        if (strings.contains(body, "each.") || (is_count && strings.contains(body, "count.index"))) && is_extended_expr(body) {
           if i > seg_start { strings.push(&out, text[seg_start..i]) }
           strings.push(&out, "${")
-          strings.push(&out, subst_each_atoms(body, each_key, each_val_node, each_val, each_idx))
+          strings.push(&out, subst_each_atoms(body, each_key, each_val_node, each_val, each_idx, is_count))
           strings.push(&out, "}")
           i = close + 1
           seg_start = i
           continue
         }
-      }
-    }
-    if i + 7 < text.len && strings.starts_with(text[i..], "${each.") {
-      close := i + 7
-      for close < text.len && text[close] != '}' { close += 1 }
-      if close < text.len {
-        tok := trim_ascii(text[i + 2..close])
-        if tok == "each.key" {
+        if body == "each.key" {
           if i > seg_start { strings.push(&out, text[seg_start..i]) }
-          strings.push(&out, each_key)
+          strings.push(&out, escape_tokens(each_key))
           i = close + 1
           seg_start = i
           continue
         }
-        if tok == "each.value" {
+        if body == "each.value" {
           if i > seg_start { strings.push(&out, text[seg_start..i]) }
-          strings.push(&out, each_val)
+          strings.push(&out, escape_tokens(each_val))
           i = close + 1
           seg_start = i
           continue
         }
-        if tok == "each.index" {
+        if body == "each.index" || (is_count && body == "count.index") {
           if i > seg_start { strings.push(&out, text[seg_start..i]) }
           strings.push(&out, each_idx)
           i = close + 1
           seg_start = i
           continue
         }
-        field_node := resolve_each_expr_node(tok, each_val_node)
-        if field_node != nil {
-          if i > seg_start { strings.push(&out, text[seg_start..i]) }
-          strings.push(&out, value_to_interp_text(field_node))
-          i = close + 1
-          seg_start = i
-          continue
+        if strings.starts_with(body, "each.") {
+          field_node := resolve_each_expr_node(body, each_val_node)
+          if field_node != nil {
+            if i > seg_start { strings.push(&out, text[seg_start..i]) }
+            strings.push(&out, escape_tokens(value_to_interp_text(field_node)))
+            i = close + 1
+            seg_start = i
+            continue
+          }
         }
       }
     }
@@ -167,25 +223,29 @@ fn subst_each_str(text: str, each_key: str, each_val_node: *const dcf.Value, eac
 }
 
 fn subst_each_dcf(val: *const dcf.Value, each_key: str, each_val_node: *const dcf.Value, each_val_txt: str, each_idx: str) *dcf.Value in region {
+  return subst_each_dcf_mode(val, each_key, each_val_node, each_val_txt, each_idx, false)
+}
+
+fn subst_each_dcf_mode(val: *const dcf.Value, each_key: str, each_val_node: *const dcf.Value, each_val_txt: str, each_idx: str, is_count: bool) *dcf.Value in region {
   if val == nil { return nil }
   case dcf.kind(val) {
     .String => {
       trimmed := trim_ascii(val.text)
       // Exact `${each.value}` or `${each.<field>}` token preserves typed DCF values (int/bool/table/list)!
-      if strings.starts_with(trimmed, "${each.") && strings.ends_with(trimmed, "}") && each_val_node != nil {
+      if strings.starts_with(trimmed, "${") && strings.ends_with(trimmed, "}") && each_val_node != nil && find_close_brace(trimmed, 2) == trimmed.len - 1 {
         inner := trim_ascii(trimmed[2..trimmed.len - 1])
-        if !strings.contains(inner, "}") {
+        if strings.starts_with(inner, "each.") {
           node := resolve_each_expr_node(inner, each_val_node)
-          if node != nil { return clone_dcf_node(node) }
+          if node != nil { return escape_dcf_tokens(node) }
         }
       }
-      return make_string_val(subst_each_str(val.text, each_key, each_val_node, each_val_txt, each_idx))
+      return make_string_val(subst_each_str_mode(val.text, each_key, each_val_node, each_val_txt, each_idx, is_count))
     }
     .List => {
       out := make_list_val()
       it := val.first
       for it != nil {
-        list_add(out, subst_each_dcf(it, each_key, each_val_node, each_val_txt, each_idx))
+        list_add(out, subst_each_dcf_mode(it, each_key, each_val_node, each_val_txt, each_idx, is_count))
         it = it.next
       }
       return out
@@ -194,7 +254,7 @@ fn subst_each_dcf(val: *const dcf.Value, each_key: str, each_val_node: *const dc
       out := make_table_val()
       ch := val.first
       for ch != nil {
-        table_add(out, ch.key, subst_each_dcf(ch, each_key, each_val_node, each_val_txt, each_idx))
+        table_add(out, ch.key, subst_each_dcf_mode(ch, each_key, each_val_node, each_val_txt, each_idx, is_count))
         ch = ch.next
       }
       return out
@@ -208,8 +268,8 @@ fn subst_each_dcf(val: *const dcf.Value, each_key: str, each_val_node: *const dc
 // names a concrete address before the graph is built
 // (`${ref.conn[${input.which}].token}` -> `${ref.conn[a].token}`). Escapes
 // (`$${`) and every other token are kept as written.
-fn subst_ref_inputs_str(text: str, inputs: []const InputValue) str in region {
-  if !strings.contains(text, "${input.") { return text }
+fn subst_ref_inputs_str(text: str, inputs: []const InputValue, err: *str) str in region {
+  if !strings.contains(text, "${") || !strings.contains(text, "input.") { return text }
   out := strings.Builder{}
   changed := false
   seg_start: usize = 0
@@ -227,8 +287,9 @@ fn subst_ref_inputs_str(text: str, inputs: []const InputValue) str in region {
       if close < text.len {
         body := text[i + 2..close]
         tb := trim_ascii(body)
-        if (strings.starts_with(tb, "ref.") || strings.starts_with(tb, "data.") || is_extended_expr(tb)) && strings.contains(tb, "${input.") {
-          nb := subst_known_inputs(tb, inputs)
+        if (strings.starts_with(tb, "ref.") || strings.starts_with(tb, "data.") || is_extended_expr(tb)) && strings.contains(tb, "${") && strings.contains(tb, "input.") {
+          nb := subst_known_inputs(tb, inputs, err)
+          if err.len > 0 { return text }
           if nb != tb {
             if i > seg_start { strings.push(&out, text[seg_start..i]) }
             changed = true
@@ -252,27 +313,40 @@ fn subst_ref_inputs_str(text: str, inputs: []const InputValue) str in region {
 }
 
 // `body` with every `${input.NAME}` of a known, non-sensitive input replaced
-// by its text.
-fn subst_known_inputs(body: str, inputs: []const InputValue) str in region {
-  if !strings.contains(body, "${input.") { return body }
+// by its text. Rejects characters that could break out of the enclosing token.
+fn subst_known_inputs(body: str, inputs: []const InputValue, err: *str) str in region {
+  if !strings.contains(body, "${") || !strings.contains(body, "input.") { return body }
   out := strings.Builder{}
   seg_start: usize = 0
   i: usize = 0
   for i < body.len {
-    if i + 8 < body.len && strings.starts_with(body[i..], "${input.") {
+    if is_escaped_token(body, i) {
+      i += 3
+      continue
+    }
+    if i + 1 < body.len && body[i] == '$' && body[i + 1] == '{' {
       close := find_close_brace(body, i + 2)
       if close < body.len {
-        name := trim_ascii(body[i + 8..close])
-        for inp in inputs {
-          if inp.name == name && !inp.sensitive {
-            if i > seg_start { strings.push(&out, body[seg_start..i]) }
-            strings.push(&out, inp.as_text)
-            i = close + 1
-            seg_start = i
-            break
+        inner := trim_ascii(body[i + 2..close])
+        if strings.starts_with(inner, "input.") {
+          name := trim_ascii(inner[6..])
+          for inp in inputs {
+            if inp.name == name && !inp.sensitive {
+              if strings.contains(inp.as_text, "}") || strings.contains(inp.as_text, "${") || strings.contains(inp.as_text, "]") || strings.contains(inp.as_text, "\n") || strings.contains(inp.as_text, "\r") {
+                if err.len == 0 {
+                  err.* = strings.format("input '{}' value cannot contain '}}', ']', or '${{' when interpolated inside a reference", name)
+                }
+                return body
+              }
+              if i > seg_start { strings.push(&out, body[seg_start..i]) }
+              strings.push(&out, inp.as_text)
+              i = close + 1
+              seg_start = i
+              break
+            }
           }
+          if i == close + 1 && seg_start == i { continue }
         }
-        if i == close + 1 && seg_start == i { continue }
       }
     }
     i += 1
@@ -285,7 +359,7 @@ fn subst_known_inputs(body: str, inputs: []const InputValue) str in region {
 fn dcf_has_ref_input(val: *const dcf.Value) bool {
   if val == nil { return false }
   case dcf.kind(val) {
-    .String => return strings.contains(val.text, "${input.")
+    .String => return strings.contains(val.text, "${") && strings.contains(val.text, "input.")
     .List, .Table => {
       c := val.first
       for c != nil {
@@ -298,12 +372,12 @@ fn dcf_has_ref_input(val: *const dcf.Value) bool {
   }
 }
 
-fn subst_ref_inputs_dcf(val: *const dcf.Value, inputs: []const InputValue) *const dcf.Value in region {
+fn subst_ref_inputs_dcf(val: *const dcf.Value, inputs: []const InputValue, err: *str) *const dcf.Value in region {
   if val == nil || !dcf_has_ref_input(val) { return val }
   case dcf.kind(val) {
     .String => {
-      t := subst_ref_inputs_str(val.text, inputs)
-      if t == val.text { return val }
+      t := subst_ref_inputs_str(val.text, inputs, err)
+      if err.len > 0 || t == val.text { return val }
       v := make_string_val(t)
       v.key = val.key
       return v
@@ -312,7 +386,8 @@ fn subst_ref_inputs_dcf(val: *const dcf.Value, inputs: []const InputValue) *cons
       out := make_list_val()
       it := val.first
       for it != nil {
-        sub := subst_ref_inputs_dcf(it, inputs)
+        sub := subst_ref_inputs_dcf(it, inputs, err)
+        if err.len > 0 { return val }
         list_add(out, detach_dcf_node(sub, sub != it))
         it = it.next
       }
@@ -322,7 +397,8 @@ fn subst_ref_inputs_dcf(val: *const dcf.Value, inputs: []const InputValue) *cons
       out := make_table_val()
       ch := val.first
       for ch != nil {
-        sub := subst_ref_inputs_dcf(ch, inputs)
+        sub := subst_ref_inputs_dcf(ch, inputs, err)
+        if err.len > 0 { return val }
         table_add(out, ch.key, detach_dcf_node(sub, sub != ch))
         ch = ch.next
       }
@@ -398,14 +474,30 @@ fn data_source_on(
   return true
 }
 
-// `ds` with the `??` chains of its `when` and props resolved against the
-// data sources switched off before it (`off`, each `data.NAME`).
-fn resolve_data_defaults(ds: *const DataSourceSpec, off: []const str) DataSourceSpec in region {
+// `ds` with nested `${input.*}`, `??` chains, and decidable conditionals of
+// its `when`, props, and conditions resolved against `inputs` and the data
+// sources switched off before it (`off`, each `data.NAME`).
+fn resolve_data_defaults(
+  ds: *const DataSourceSpec,
+  off: []const str,
+  inputs: []const InputValue,
+  live: []const ResourceOutputsEntry,
+  err: *str,
+) DataSourceSpec in region {
   out := ds.*
-  err: str = ""
-  if ds.when_val != nil { out.when_val = resolve_defaults(ds.when_val, off, &err) }
-  out.props = resolve_defaults(ds.props, off, &err)
-  if ds.conditions != nil { out.conditions = expand_conditions(ds.conditions, strings.format("data.{}.", ds.name), off, &err) }
+  if inputs.len > 0 {
+    if out.when_val != nil { out.when_val = subst_ref_inputs_dcf(out.when_val, inputs, err) }
+    if err.len == 0 { out.props = subst_ref_inputs_dcf(out.props, inputs, err) }
+    if err.len == 0 && out.conditions != nil { out.conditions = subst_ref_inputs_dcf(out.conditions, inputs, err) }
+    if err.len > 0 { return out }
+  }
+  if out.when_val != nil { out.when_val = resolve_defaults(out.when_val, off, err) }
+  if err.len == 0 { out.props = resolve_defaults(out.props, off, err) }
+  if err.len == 0 && out.when_val != nil { out.when_val = resolve_conditionals(out.when_val, inputs, live, err) }
+  if err.len == 0 { out.props = resolve_conditionals(out.props, inputs, live, err) }
+  if err.len == 0 && out.conditions != nil {
+    out.conditions = expand_conditions(out.conditions, strings.format("data.{}.", ds.name), off, err)
+  }
   return out
 }
 
@@ -425,9 +517,9 @@ pub fn expand_stack_dynamic(
   // 0. Data sources switched off by `when` (`live_data` holds the ones read).
   for ds_in in stack.data_sources {
     why: str = ""
-    ds := ds_in
-    if defaults_syntax_error(ds_in.props).len == 0 && (ds_in.when_val == nil || defaults_syntax_error(ds_in.when_val).len == 0) {
-      ds = resolve_data_defaults(&ds_in, switched_off[..])
+    ds := resolve_data_defaults(&ds_in, switched_off[..], inputs, live_data, &why)
+    if why.len > 0 {
+      return .{ ok: false, error: strings.format("data '{}': {}", ds_in.name, why) }
     }
     if !data_source_on(&ds, switched_off[..], inputs, live_data, store, true, &why) {
       if why.len > 0 { return .{ ok: false, error: why } }
@@ -438,13 +530,30 @@ pub fn expand_stack_dynamic(
 
   for r_in in stack.resources {
     r := r_in
-    r.props = subst_ref_inputs_dcf(r_in.props, inputs)
+    rerr: str = ""
+    r.props = subst_ref_inputs_dcf(r_in.props, inputs, &rerr)
+    if rerr.len == 0 && r.when_val != nil { r.when_val = subst_ref_inputs_dcf(r.when_val, inputs, &rerr) }
+    if rerr.len == 0 && r.count_val != nil { r.count_val = subst_ref_inputs_dcf(r.count_val, inputs, &rerr) }
+    if rerr.len == 0 && r.for_each_val != nil { r.for_each_val = subst_ref_inputs_dcf(r.for_each_val, inputs, &rerr) }
+    if rerr.len == 0 && r.conditions != nil { r.conditions = subst_ref_inputs_dcf(r.conditions, inputs, &rerr) }
+    if rerr.len == 0 && r.triggers.len > 0 && inputs.len > 0 {
+      tr := #alloc([]KvPair, r.triggers.len)
+      for kv, ti in r.triggers {
+        tv := subst_ref_inputs_str(kv.value, inputs, &rerr)
+        if rerr.len > 0 { break }
+        tr[ti] = .{ key: kv.key, value: tv }
+      }
+      r.triggers = tr
+    }
+    if rerr.len > 0 {
+      return .{ ok: false, error: strings.format("resource '{}': {}", r.address, rerr) }
+    }
     before := expanded.len
     // `??` chains in `when`, `count` and `for_each` fall back for switched-off data sources.
     merr: str = ""
     if r.when_val != nil { r.when_val = resolve_defaults(r.when_val, switched_off[..data_off], &merr) }
-    if r.count_val != nil { r.count_val = resolve_defaults(r.count_val, switched_off[..data_off], &merr) }
-    if r.for_each_val != nil { r.for_each_val = resolve_defaults(r.for_each_val, switched_off[..data_off], &merr) }
+    if merr.len == 0 && r.count_val != nil { r.count_val = resolve_defaults(r.count_val, switched_off[..data_off], &merr) }
+    if merr.len == 0 && r.for_each_val != nil { r.for_each_val = resolve_defaults(r.for_each_val, switched_off[..data_off], &merr) }
     if merr.len > 0 {
       return .{ ok: false, error: strings.format("resource '{}': {}", r.address, merr) }
     }
@@ -491,6 +600,12 @@ pub fn expand_stack_dynamic(
       } else {
         return .{ ok: false, error: strings.format("resource '{}' `count` must be a non-negative integer", r.address) }
       }
+      if cnt > MaxExpandInstances {
+        return .{
+          ok: false,
+          error: strings.format("resource '{}' `count` ({}) exceeds maximum of {}", r.address, cnt, MaxExpandInstances),
+        }
+      }
       #reserve(&expanded, expanded.len + #cast(usize, cnt))
       idx_buf: [24]u8
       for idx in 0..#cast(usize, cnt) {
@@ -500,17 +615,17 @@ pub fn expand_stack_dynamic(
         inst.count_val = nil
         inst.for_each_val = nil
         inst.when_val = nil
-        inst.props = subst_each_dcf(r.props, idx_s, nil, idx_s, idx_s)
-        if r.conditions != nil { inst.conditions = subst_each_dcf(r.conditions, idx_s, nil, idx_s, idx_s) }
+        inst.props = subst_each_dcf_mode(r.props, idx_s, nil, idx_s, idx_s, true)
+        if r.conditions != nil { inst.conditions = subst_each_dcf_mode(r.conditions, idx_s, nil, idx_s, idx_s, true) }
         if r.depends_on.len > 0 {
           deps := #alloc([]str, r.depends_on.len)
-          for d, di in r.depends_on { deps[di] = subst_each_str(d, idx_s, nil, idx_s, idx_s) }
+          for d, di in r.depends_on { deps[di] = subst_each_str_mode(d, idx_s, nil, idx_s, idx_s, true) }
           inst.depends_on = deps
         }
         if r.triggers.len > 0 {
           tr := #alloc([]KvPair, r.triggers.len)
           for kv, ti in r.triggers {
-            tr[ti] = .{ key: kv.key, value: subst_each_str(kv.value, idx_s, nil, idx_s, idx_s) }
+            tr[ti] = .{ key: kv.key, value: subst_each_str_mode(kv.value, idx_s, nil, idx_s, idx_s, true) }
           }
           inst.triggers = tr
         }
@@ -529,7 +644,16 @@ pub fn expand_stack_dynamic(
       }
       fe := ev_fe.value
       if dcf.kind(fe) == .List {
+        if fe.count > MaxExpandInstances {
+          return .{
+            ok: false,
+            error: strings.format("resource '{}' `for_each` ({} items) exceeds maximum of {}", r.address, fe.count, MaxExpandInstances),
+          }
+        }
         #reserve(&expanded, expanded.len + fe.count)
+        seen_keys: map[str]bool
+        defer #clear(&seen_keys)
+        #reserve(&seen_keys, fe.count)
         idx_buf: [24]u8
         idx: usize = 0
         it := fe.first
@@ -537,6 +661,8 @@ pub fn expand_stack_dynamic(
           idx_s := #cast(str, cfmt.u64_decimal_to(idx_buf[..], idx))
           if dcf.kind(it) == .String {
             k := it.text
+            kerr := check_for_each_key(r.address, k, &seen_keys)
+            if kerr.len > 0 { return .{ ok: false, error: kerr } }
             inst := r
             inst.address = strings.format("{}[{}]", r.address, k)
             inst.count_val = nil
@@ -558,31 +684,37 @@ pub fn expand_stack_dynamic(
             }
             #push(&expanded, inst)
           } else {
+            kerr: str = ""
             region scratch {
               k := value_to_interp_text(it)
               in keep {
-                inst := r
-                inst.address = strings.format("{}[{}]", r.address, k)
-                inst.count_val = nil
-                inst.for_each_val = nil
-                inst.when_val = nil
-                inst.props = subst_each_dcf(r.props, k, it, k, idx_s)
-                if r.conditions != nil { inst.conditions = subst_each_dcf(r.conditions, k, it, k, idx_s) }
-                if r.depends_on.len > 0 {
-                  deps := #alloc([]str, r.depends_on.len)
-                  for d, di in r.depends_on { deps[di] = subst_each_str(d, k, it, k, idx_s) }
-                  inst.depends_on = deps
-                }
-                if r.triggers.len > 0 {
-                  tr := #alloc([]KvPair, r.triggers.len)
-                  for kv, ti in r.triggers {
-                    tr[ti] = .{ key: kv.key, value: subst_each_str(kv.value, k, it, k, idx_s) }
+                k_owned := #clone(k)
+                kerr = check_for_each_key(r.address, k_owned, &seen_keys)
+                if kerr.len == 0 {
+                  inst := r
+                  inst.address = strings.format("{}[{}]", r.address, k_owned)
+                  inst.count_val = nil
+                  inst.for_each_val = nil
+                  inst.when_val = nil
+                  inst.props = subst_each_dcf(r.props, k_owned, it, k_owned, idx_s)
+                  if r.conditions != nil { inst.conditions = subst_each_dcf(r.conditions, k_owned, it, k_owned, idx_s) }
+                  if r.depends_on.len > 0 {
+                    deps := #alloc([]str, r.depends_on.len)
+                    for d, di in r.depends_on { deps[di] = subst_each_str(d, k_owned, it, k_owned, idx_s) }
+                    inst.depends_on = deps
                   }
-                  inst.triggers = tr
+                  if r.triggers.len > 0 {
+                    tr := #alloc([]KvPair, r.triggers.len)
+                    for kv, ti in r.triggers {
+                      tr[ti] = .{ key: kv.key, value: subst_each_str(kv.value, k_owned, it, k_owned, idx_s) }
+                    }
+                    inst.triggers = tr
+                  }
+                  #push(&expanded, inst)
                 }
-                #push(&expanded, inst)
               }
             }
+            if kerr.len > 0 { return .{ ok: false, error: kerr } }
           }
           idx += 1
           it = it.next
@@ -590,12 +722,23 @@ pub fn expand_stack_dynamic(
         if expanded.len == before { #push(&switched_off, r.address) }
         continue
       } else if dcf.kind(fe) == .Table {
+        if fe.count > MaxExpandInstances {
+          return .{
+            ok: false,
+            error: strings.format("resource '{}' `for_each` ({} items) exceeds maximum of {}", r.address, fe.count, MaxExpandInstances),
+          }
+        }
         #reserve(&expanded, expanded.len + fe.count)
+        seen_keys: map[str]bool
+        defer #clear(&seen_keys)
+        #reserve(&seen_keys, fe.count)
         idx_buf: [24]u8
         idx: usize = 0
         ch := fe.first
         for ch != nil {
           idx_s := #cast(str, cfmt.u64_decimal_to(idx_buf[..], idx))
+          kerr := check_for_each_key(r.address, ch.key, &seen_keys)
+          if kerr.len > 0 { return .{ ok: false, error: kerr } }
           region scratch {
             k := ch.key
             v_txt := value_to_interp_text(ch)
@@ -650,7 +793,7 @@ pub fn expand_stack_dynamic(
     if derr.len == 0 && inst.conditions != nil {
       inst.conditions = expand_conditions(inst.conditions, self_ref_prefix(inst.address), switched_off[..], &derr)
     }
-    if inst.triggers.len > 0 {
+    if derr.len == 0 && inst.triggers.len > 0 {
       tr := #alloc([]KvPair, inst.triggers.len)
       for kv, ti in inst.triggers {
         tv := resolve_defaults_text(kv.value, switched_off[..], &derr)
@@ -670,14 +813,18 @@ pub fn expand_stack_dynamic(
     outs := #alloc([]OutputSpec, stack.outputs.len)
     for o, oi in stack.outputs {
       v := o.value
-      if inputs.len > 0 { v = subst_ref_inputs_dcf(v, inputs) }
+      pre_in := o.preconditions
       oerr: str = ""
-      v = resolve_defaults(v, switched_off[..], &oerr)
+      if inputs.len > 0 {
+        v = subst_ref_inputs_dcf(v, inputs, &oerr)
+        if oerr.len == 0 && pre_in != nil { pre_in = subst_ref_inputs_dcf(pre_in, inputs, &oerr) }
+      }
+      if oerr.len == 0 { v = resolve_defaults(v, switched_off[..], &oerr) }
       if oerr.len == 0 { v = resolve_conditionals(v, inputs, live_data, &oerr) }
       if oerr.len > 0 {
         return .{ ok: false, error: strings.format("output '{}': {}", o.name, oerr) }
       }
-      pre := expand_conditions(o.preconditions, "", switched_off[..], &oerr)
+      pre := expand_conditions(pre_in, "", switched_off[..], &oerr)
       if oerr.len > 0 {
         return .{ ok: false, error: strings.format("output '{}': {}", o.name, oerr) }
       }
@@ -689,7 +836,9 @@ pub fn expand_stack_dynamic(
     chs := #alloc([]CheckSpec, stack.checks.len)
     for c, ci in stack.checks {
       cerr: str = ""
-      a := expand_conditions(c.asserts, "", switched_off[..], &cerr)
+      a_in := c.asserts
+      if inputs.len > 0 && a_in != nil { a_in = subst_ref_inputs_dcf(a_in, inputs, &cerr) }
+      a := if cerr.len == 0 { expand_conditions(a_in, "", switched_off[..], &cerr) } else { a_in }
       if cerr.len > 0 {
         return .{ ok: false, error: strings.format("check '{}': {}", c.name, cerr) }
       }
@@ -885,9 +1034,15 @@ pub fn evaluate_data_sources_opts(
   warnings: [..]str
   for ds_in in stack.data_sources {
     why: str = ""
-    ds := ds_in
-    if defaults_syntax_error(ds_in.props).len == 0 && (ds_in.when_val == nil || defaults_syntax_error(ds_in.when_val).len == 0) {
-      ds = resolve_data_defaults(&ds_in, off[..])
+    ds := resolve_data_defaults(&ds_in, off[..], inputs, outs[..], &why)
+    if why.len > 0 {
+      derr := strings.format("data '{}': {}", ds_in.name, why)
+      if opts.tolerant {
+        #push(&warnings, derr)
+        continue
+      }
+      if !opts.use_recorded { return .{ ok: false, error: derr } }
+      continue
     }
     if !data_source_on(&ds, off[..], inputs, outs[..], store, opts.use_recorded, &why) {
       if why.len > 0 {
@@ -1020,9 +1175,16 @@ pub fn provider_read_data(
         table_add(tbl, "content", make_string_val(""))
         return .{ ok: true, exists: false, outputs: tbl }
       }
-      data := fs.read_text(full) catch {
-        return .{ ok: false, error: strings.format("cannot read file '{}'", full) }
+      md := fs.metadata(full) catch {
+        return .{ ok: false, error: strings.format("cannot stat file '{}'", full) }
       }
+      if !fs.is_file(md) {
+        return .{ ok: false, error: strings.format("data local.file '{}' is not a regular file", full) }
+      }
+      raw := fs.read_all(full, MaxDataFileBytes) catch {
+        return .{ ok: false, error: strings.format("cannot read file '{}' (at most {} bytes)", full, MaxDataFileBytes) }
+      }
+      data := #cast(str, raw)
       table_add(tbl, "exists", make_string_val("true"))
       table_add(tbl, "content", make_string_val(data))
       table_add(tbl, "sha256", make_string_val(short_hash(data)))
@@ -1047,7 +1209,7 @@ pub fn provider_read_data(
       if cmd.len == 0 { return .{ ok: false, error: "data local.exec requires `cmd`" } }
       cap := process.capture_text("/bin/sh",
         ["/bin/sh", "-c", cmd],
-        .{ directory: stack.base_dir, group: true },
+        .{ environment: inherit_base_env(), directory: stack.base_dir, group: true },
         .{ timeout: 60 * time.Second, output_limit: 512 * 1024, error_limit: 64 * 1024 },
       ) catch {
         return .{ ok: false, error: "data local.exec failed to run command" }

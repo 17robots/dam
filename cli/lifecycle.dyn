@@ -146,6 +146,10 @@ fn cmd_policy(args: []str) i32 in region {
     return 2
   }
   sub := args[0]
+  if sub == "help" || sub == "-h" || sub == "--help" || has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
   rest := args[1..]
   if sub != "check" {
     core.errln("{}", usage)
@@ -304,7 +308,7 @@ fn cmd_plan(args: []str) i32 in region {
   s3conn := core.S3StateConn{}
   if state_file.len == 0 {
     db_path = resolve_state_path(args, loaded.stack.state_path)
-    pg_url := find_flag(args, "--pg-url", "")
+    pg_url := resolve_pg_url(args)
     if !core.remote_pg_pull(pg_url, loaded.stack.name, db_path, false, &rconn) { return 1 }
     if loaded.stack.state_driver == "s3" {
       s3_why: str = ""
@@ -363,15 +367,16 @@ fn cmd_plan(args: []str) i32 in region {
     return 1
   }
   core.api_plan_events(&plan, "plan")
+  pol_json := has_flag(args, "--policy-json") && pol_paths.len > 0
   if pol_paths.len > 0 {
     ch_rc: i32 = 0
     if is_destroy {
-      ch_rc = run_destroy_change_gate(&store, &loaded.stack, &plan, &pol_set, has_flag(args, "--policy-json"))
+      ch_rc = run_destroy_change_gate(&store, &loaded.stack, &plan, &pol_set, pol_json)
     } else {
-      ch_rc = run_change_gate(&store, &loaded.stack, cli_vars, vars_file, &plan, &pol_set, &pol_static, has_flag(args, "--policy-json"))
+      ch_rc = run_change_gate(&store, &loaded.stack, cli_vars, vars_file, &plan, &pol_set, &pol_static, pol_json)
     }
     if ch_rc != 0 {
-      if !core.api_json() { core.out("{}", core.format_plan(&plan)) }
+      if !core.api_json() && !pol_json { core.out("{}", core.format_plan(&plan)) }
       core.errln("plan rejected by policy change rules (no plan file written)")
       return ch_rc
     }
@@ -383,14 +388,20 @@ fn cmd_plan(args: []str) i32 in region {
       core.errln("error: failed to write saved plan file '{}'", out_plan)
       return 1
     }
+    saved_msg: str = ""
     if plan.from_snapshot {
-      core.outln("saved snapshot plan -> {} (for review, policy and cost; dam apply refuses it)", out_plan)
+      saved_msg = strings.format("saved snapshot plan -> {} (for review, policy and cost; dam apply refuses it)", out_plan)
     } else if plan.unrefreshed {
-      core.outln("saved unrefreshed plan -> {} (for review, policy and cost; dam apply refuses it)", out_plan)
+      saved_msg = strings.format("saved unrefreshed plan -> {} (for review, policy and cost; dam apply refuses it)", out_plan)
     } else if plan.destroy {
-      core.outln("saved verified destroy plan -> {} (apply with: dam apply {})", out_plan, out_plan)
+      saved_msg = strings.format("saved verified destroy plan -> {} (apply with: dam apply {})", out_plan, out_plan)
     } else {
-      core.outln("saved verified plan -> {} (apply with: dam apply {})", out_plan, out_plan)
+      saved_msg = strings.format("saved verified plan -> {} (apply with: dam apply {})", out_plan, out_plan)
+    }
+    if pol_json && !core.api_json() {
+      core.errln("{}", saved_msg)
+    } else {
+      core.outln("{}", saved_msg)
     }
   }
 
@@ -413,7 +424,7 @@ fn cmd_plan(args: []str) i32 in region {
     if has_flag(args, "--detailed-exitcode") && plan.has_changes { return 2 }
     return 0
   }
-  core.out("{}", core.format_plan(&plan))
+  if !pol_json { core.out("{}", core.format_plan(&plan)) }
   if has_flag(args, "--detailed-exitcode") && plan.has_changes { return 2 }
   return 0
 }
@@ -445,9 +456,14 @@ fn snapshot_only_json_fields(plan: *const core.StackPlan) str in region {
 }
 
 fn cmd_drift(args: []str) i32 in region {
+  usage: str = "usage: dam drift <stack.dcf> [--json] [--var k=v] [--vars-file f.dcf] [--state PATH] [--pg-url URL]"
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
   path := first_positional(args)
   if path.len == 0 {
-    core.errln("usage: dam drift <stack.dcf> [--json] [--var k=v] [--vars-file f.dcf] [--state PATH]")
+    core.errln("{}", usage)
     return 2
   }
   loaded := load_stack_cli(path, args)
@@ -460,6 +476,27 @@ fn cmd_drift(args: []str) i32 in region {
   if !vars_ok { return 1 }
   cli_vars := collect_cli_vars(args)
   db_path := resolve_state_path(args, loaded.stack.state_path)
+  pg_url := resolve_pg_url(args)
+  rconn := core.PgRemoteConn{}
+  if !core.remote_pg_pull(pg_url, loaded.stack.name, db_path, false, &rconn) { return 1 }
+  defer core.remote_pg_close(&rconn)
+
+  s3conn := core.S3StateConn{}
+  if loaded.stack.state_driver == "s3" {
+    s3_why: str = ""
+    s3conn = core.s3_remote_begin_report(&loaded.stack.state_s3, core.current_workspace(), db_path, &s3_why) catch {
+      if s3_why.len > 0 {
+        core.errln("error: {}", s3_why)
+      } else {
+        core.errln("error: failed to pull/lock S3 remote state (check AWS credentials & bucket)")
+      }
+      return 1
+    }
+  }
+  defer {
+    core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
+  }
+
   store := core.open_sqlite_store(db_path) catch {
     core.errln("error: cannot open state store '{}'", db_path)
     return 1
@@ -504,9 +541,14 @@ fn cmd_drift(args: []str) i32 in region {
 }
 
 fn cmd_apply(args: []str) i32 in region {
+  usage: str = "usage: dam apply <stack.dcf|plan.json> [--var k=v] [--vars-file f.dcf] [--policy p.dcf] [--target ADDR] [--replace ADDR] [--state PATH] [--pg-url URL]"
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
   path := first_positional(args)
   if path.len == 0 {
-    core.errln("usage: dam apply <stack.dcf|plan.json> [--var k=v] [--vars-file f.dcf] [--state PATH]")
+    core.errln("{}", usage)
     return 2
   }
 
@@ -576,7 +618,7 @@ fn cmd_apply(args: []str) i32 in region {
   }
 
   db_path := resolve_state_path(args, loaded.stack.state_path)
-  pg_url := find_flag(args, "--pg-url", "")
+  pg_url := resolve_pg_url(args)
   rconn := core.PgRemoteConn{}
   if !core.remote_pg_pull(pg_url, loaded.stack.name, db_path, true, &rconn) { return 1 }
   defer core.remote_pg_close(&rconn)
@@ -651,7 +693,7 @@ fn cmd_apply(args: []str) i32 in region {
   }
   res := core.apply_stack_opts(&store, &loaded.stack, cli_vars, vars_file, &eng_opts)
   outs: []core.OutputState
-  if res.ok && core.api_events() || core.api_json() {
+  if res.ok && (core.api_events() || core.api_json()) {
     empty_outs: []core.OutputState
     outs = core.list_outputs(&store, loaded.stack.name) catch empty_outs
   }
@@ -707,44 +749,33 @@ fn cmd_apply(args: []str) i32 in region {
     outs_json,
     warnings_json_field(&res.plan),
   ))
-  core.out("{}", core.format_plan(&res.plan))
-  core.outln(
-    "applied run {} (created {}, updated {}, destroyed {})",
-    res.run_id,
-    res.created,
-    res.updated,
-    res.destroyed,
-  )
+  if !(pol_json && res.policy_checked && !core.api_json()) {
+    core.out("{}", core.format_plan(&res.plan))
+    core.outln(
+      "applied run {} (created {}, updated {}, destroyed {})",
+      res.run_id,
+      res.created,
+      res.updated,
+      res.destroyed,
+    )
+  }
   return 0
 }
 
 fn cmd_import(args: []str) i32 in region {
-  pos0: str = ""
-  pos1: str = ""
-  pos2: str = ""
-  i: usize = 0
-  for i < args.len {
-    if is_value_flag(args[i]) {
-      i += 2
-      continue
-    }
-    if strings.starts_with(args[i], "--") {
-      i += 1
-      continue
-    }
-    if pos0.len == 0 {
-      pos0 = args[i]
-    } else if pos1.len == 0 {
-      pos1 = args[i]
-    } else if pos2.len == 0 {
-      pos2 = args[i]
-    }
-    i += 1
+  usage: str = "usage: dam import <stack.dcf> <resource_addr> <provider_id> [--generate] [--var k=v] [--vars-file f.dcf] [--state PATH] [--pg-url URL]"
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
   }
-  if pos0.len == 0 || pos1.len == 0 || pos2.len == 0 {
-    core.errln("usage: dam import <stack.dcf> <resource_addr> <provider_id> [--generate] [--var k=v] [--state PATH] [--pg-url URL]")
+  pos := all_positionals(args)
+  if pos.len < 3 {
+    core.errln("{}", usage)
     return 2
   }
+  pos0 := pos[0]
+  pos1 := pos[1]
+  pos2 := pos[2]
   loaded := load_stack_cli(pos0, args)
   if !loaded.ok {
     core.errln("error: {}", loaded.error)
@@ -762,18 +793,34 @@ fn cmd_import(args: []str) i32 in region {
   }
 
   db_path := resolve_state_path(args, loaded.stack.state_path)
-  pg_url := find_flag(args, "--pg-url", "")
+  pg_url := resolve_pg_url(args)
   rconn := core.PgRemoteConn{}
   if !core.remote_pg_pull(pg_url, loaded.stack.name, db_path, true, &rconn) { return 1 }
   defer core.remote_pg_close(&rconn)
 
+  ws := core.current_workspace()
+  s3conn := core.S3StateConn{}
+  if loaded.stack.state_driver == "s3" {
+    s3_why: str = ""
+    s3conn = core.s3_remote_begin_report(&loaded.stack.state_s3, ws, db_path, &s3_why) catch {
+      if s3_why.len > 0 {
+        core.errln("error: {}", s3_why)
+      } else {
+        core.errln("error: failed to acquire S3 remote state lock")
+      }
+      return 1
+    }
+  }
+
   store := core.open_sqlite_store(db_path) catch {
+    core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
     core.errln("error: cannot open state store '{}'", db_path)
     return 1
   }
   plugins := core.start_stack_plugins(&loaded.stack)
   if !plugins.ok {
     core.close_store(&store)
+    core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
     core.errln("plugin error: {}", plugins.error)
     return 1
   }
@@ -782,13 +829,14 @@ fn cmd_import(args: []str) i32 in region {
   res := core.import_existing_resource(&store, &loaded.stack, pos1, pos2, cli_vars, vars_file)
   core.close_store(&store)
   if !res.ok {
+    core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
     core.errln("import failed: {}", res.error)
     return 1
   }
   core.state_write_begin()
-  pg_pushed := core.remote_pg_push(&rconn, db_path)
+  pushed := push_remote_state(&rconn, &s3conn, db_path)
   core.state_write_end()
-  if !pg_pushed { return 1 }
+  if !pushed { return 1 }
   core.outln("imported '{}' (id={}) into state", pos1, res.provider_id)
   if has_flag(args, "--generate") && res.generated_dcf.len > 0 {
     core.outln("")
@@ -798,9 +846,14 @@ fn cmd_import(args: []str) i32 in region {
 }
 
 fn cmd_refresh(args: []str) i32 in region {
+  usage: str = "usage: dam refresh <stack.dcf> [--state PATH] [--pg-url URL]"
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
   path := first_positional(args)
   if path.len == 0 {
-    core.errln("usage: dam refresh <stack.dcf> [--state PATH]")
+    core.errln("{}", usage)
     return 2
   }
   loaded := load_stack_cli(path, args)
@@ -809,24 +862,51 @@ fn cmd_refresh(args: []str) i32 in region {
     return 1
   }
   db_path := resolve_state_path(args, loaded.stack.state_path)
+  pg_url := resolve_pg_url(args)
+  rconn := core.PgRemoteConn{}
+  if !core.remote_pg_pull(pg_url, loaded.stack.name, db_path, true, &rconn) { return 1 }
+  defer core.remote_pg_close(&rconn)
+
+  ws := core.current_workspace()
+  s3conn := core.S3StateConn{}
+  if loaded.stack.state_driver == "s3" {
+    s3_why: str = ""
+    s3conn = core.s3_remote_begin_report(&loaded.stack.state_s3, ws, db_path, &s3_why) catch {
+      if s3_why.len > 0 {
+        core.errln("error: {}", s3_why)
+      } else {
+        core.errln("error: failed to acquire S3 remote state lock")
+      }
+      return 1
+    }
+  }
+
   store := core.open_sqlite_store(db_path) catch {
+    core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
     core.errln("error: cannot open state store '{}'", db_path)
     return 1
   }
-  defer core.close_store(&store)
 
   plugins := core.start_stack_plugins(&loaded.stack)
   if !plugins.ok {
+    core.close_store(&store)
+    core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
     core.errln("plugin error: {}", plugins.error)
     return 1
   }
   defer core.stop_stack_plugins(&plugins)
 
   res := core.refresh_stack(&store, &loaded.stack)
+  core.close_store(&store)
   if !res.ok {
+    core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
     core.errln("refresh failed: {}", res.error)
     return 1
   }
+  core.state_write_begin()
+  pushed := push_remote_state(&rconn, &s3conn, db_path)
+  core.state_write_end()
+  if !pushed { return 1 }
   core.api_set_result(strings.format("{{\"stack\":{},\"checked\":{},\"drifted\":{},\"missing\":{}}}", json.write_string(loaded.stack.name), res.checked, res.drifted, res.missing))
   core.api_emit("summary", strings.format(",\"stack\":{},\"phase\":\"refresh\",\"checked\":{},\"drifted\":{},\"missing\":{}", json.write_string(loaded.stack.name), res.checked, res.drifted, res.missing))
   core.outln("refreshed {} resource(s): {} drifted, {} missing", res.checked, res.drifted, res.missing)
@@ -854,9 +934,14 @@ fn push_remote_state(rconn: *core.PgRemoteConn, s3conn: *core.S3StateConn, db_pa
 }
 
 fn cmd_destroy(args: []str) i32 in region {
+  usage: str = "usage: dam destroy <stack.dcf> [--policy p.dcf] [--policy-json] [--target ADDR] [--var k=v] [--vars-file f.dcf] [--state PATH] [--pg-url URL]"
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
   path := first_positional(args)
   if path.len == 0 {
-    core.errln("usage: dam destroy <stack.dcf> [--policy p.dcf] [--policy-json] [--target ADDR] [--var k=v] [--vars-file f.dcf] [--state PATH]")
+    core.errln("{}", usage)
     return 2
   }
   loaded := load_stack_cli(path, args)
@@ -885,7 +970,7 @@ fn cmd_destroy(args: []str) i32 in region {
   if !vars_ok { return 1 }
   cli_vars := collect_cli_vars(args)
   db_path := resolve_state_path(args, loaded.stack.state_path)
-  pg_url := find_flag(args, "--pg-url", "")
+  pg_url := resolve_pg_url(args)
   rconn := core.PgRemoteConn{}
   if !core.remote_pg_pull(pg_url, loaded.stack.name, db_path, true, &rconn) { return 1 }
   defer core.remote_pg_close(&rconn)
@@ -956,6 +1041,10 @@ fn cmd_destroy(args: []str) i32 in region {
 // Exit 0 when the gate passes (or no ceiling was given), 1 when it fails, 2 on usage errors.
 fn cmd_cost(args: []str) i32 in region keep {
   usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf> [--phase NAME]] [--max-ceiling N] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]"
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
   paths := all_positionals(args)
   prices_path := find_flag(args, "--prices", "")
   if paths.len == 0 || prices_path.len == 0 {
@@ -1141,7 +1230,11 @@ fn cmd_cost(args: []str) i32 in region keep {
   cost_json := core.api_compact(core.format_cost_report_json(&rep))
   core.api_emit("cost_result", strings.format(",\"report\":{}", cost_json))
   if core.api_json() {
-    core.api_set_result(cost_json)
+    if g_cost_as_gate {
+      core.api_add_field("cost", cost_json)
+    } else {
+      core.api_set_result(cost_json)
+    }
   } else {
     core.out("{}", core.format_cost_report(&rep))
   }
@@ -1156,6 +1249,8 @@ fn if_str(c: bool, a: str, b: str) str {
 
 // dam policy check: the report is the result itself.
 g_policy_is_result := false
+// project plan / project apply pre-gate: attach cost as a field, not the top-level result.
+g_cost_as_gate := false
 
 // A policy report as a `policy_result` event and the result's "policy" field.
 fn api_policy(rep: *const core.PolicyReport) in region {

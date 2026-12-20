@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Stack is one dam stack and how to run dam for it.
@@ -48,6 +49,10 @@ type Stack struct {
 	Bin string
 	// StatePath, when set, is passed as --state.
 	StatePath string
+	// GracePeriod sets the default time between SIGINT and SIGKILL on
+	// cancellation (default DefaultGracePeriod). Per-call GracePeriod
+	// options override it.
+	GracePeriod time.Duration
 }
 
 // NewStack returns a Stack for file with Dir set to its directory.
@@ -84,18 +89,50 @@ type argOpts struct {
 	vars      bool // --vars-json
 }
 
+func (s *Stack) config(opts []Option) callConfig {
+	return newConfigWithGrace(s.GracePeriod, opts)
+}
+
+func rejectFlagValue(cmd, name, val string) error {
+	if strings.HasPrefix(val, "-") {
+		return &DamError{
+			Command:  cmd,
+			ExitCode: -1,
+			Err:      fmt.Errorf("invalid %s %q: must not start with '-'", name, val),
+		}
+	}
+	return nil
+}
+
+func rejectFlagValues(cmd, name string, vals []string) error {
+	for _, v := range vals {
+		if err := rejectFlagValue(cmd, name, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Stack) exec(ctx context.Context, words []string, a argOpts, extra []string, c callConfig) (*Result, error) {
+	cmdName := joinWords(words)
 	dir, file := s.dirAndFile()
 	args := append([]string{}, words...)
 	if a.stackFile {
 		if file == "" {
-			return nil, &DamError{Command: joinWords(words), ExitCode: -1, Err: fmt.Errorf("Stack.File is not set")}
+			return nil, &DamError{Command: cmdName, ExitCode: -1, Err: fmt.Errorf("Stack.File is not set")}
+		}
+		if err := rejectFlagValue(cmdName, "Stack.File", file); err != nil {
+			return nil, err
 		}
 		args = append(args, file)
 	}
 	if a.state && s.StatePath != "" {
+		if err := rejectFlagValue(cmdName, "Stack.StatePath", s.StatePath); err != nil {
+			return nil, err
+		}
 		args = append(args, "--state", s.StatePath)
 	}
+	var stdin []byte
 	if a.vars {
 		vars := map[string]any{}
 		for k, v := range s.Vars {
@@ -107,12 +144,13 @@ func (s *Stack) exec(ctx context.Context, words []string, a argOpts, extra []str
 		if len(vars) > 0 {
 			js, err := json.Marshal(vars)
 			if err != nil {
-				return nil, &DamError{Command: joinWords(words), ExitCode: -1, Err: fmt.Errorf("encoding vars: %w", err)}
+				return nil, &DamError{Command: cmdName, ExitCode: -1, Err: fmt.Errorf("encoding vars: %w", err)}
 			}
-			args = append(args, "--vars-json", string(js))
+			args = append(args, "--vars-json", "-")
+			stdin = js
 		}
 	} else if len(c.vars) > 0 {
-		return nil, &DamError{Command: joinWords(words), ExitCode: -1, Err: fmt.Errorf("this command takes no inputs (ExtraVars)")}
+		return nil, &DamError{Command: cmdName, ExitCode: -1, Err: fmt.Errorf("this command takes no inputs (ExtraVars)")}
 	}
 	args = append(args, extra...)
 	args = append(args, c.args...)
@@ -120,8 +158,9 @@ func (s *Stack) exec(ctx context.Context, words []string, a argOpts, extra []str
 		bin:     resolveBin(c.bin, s.Bin),
 		dir:     dir,
 		env:     s.env(),
-		command: joinWords(words),
+		command: cmdName,
 		args:    args,
+		stdin:   stdin,
 	}, c)
 }
 
@@ -150,6 +189,18 @@ type PlanOptions struct {
 // Plan runs `dam plan --detailed-exitcode`. Changes (exit 2) are not an
 // error: see HasChanges.
 func (s *Stack) Plan(ctx context.Context, o PlanOptions, opts ...Option) (*PlanResult, error) {
+	if err := rejectFlagValue("plan", "PlanOptions.Out", o.Out); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValues("plan", "PlanOptions.Targets", o.Targets); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValues("plan", "PlanOptions.Replace", o.Replace); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValues("plan", "PlanOptions.Policy", o.Policy); err != nil {
+		return nil, err
+	}
 	extra := []string{"--detailed-exitcode"}
 	if o.Out != "" {
 		extra = append(extra, "--out", o.Out)
@@ -160,15 +211,15 @@ func (s *Stack) Plan(ctx context.Context, o PlanOptions, opts ...Option) (*PlanR
 		extra = append(extra, "--refresh=false")
 	}
 	extra = append(extra, repeat("--policy", o.Policy)...)
-	env, err := s.exec(ctx, []string{"plan"}, argOpts{stackFile: true, state: true, vars: true}, extra, newConfig(opts))
+	env, err := s.exec(ctx, []string{"plan"}, argOpts{stackFile: true, state: true, vars: true}, extra, s.config(opts))
 	return finish[PlanResult](env, err, nil)
 }
 
 // ApplyOptions are the flags of Apply.
 type ApplyOptions struct {
 	// PlanFile applies this saved plan (from Plan with Out) instead of the
-	// stack. Inputs are not passed then: the plan records them, and
-	// ExtraVars is an error.
+	// stack. Inputs, targets and replacements are not passed then: the plan
+	// records them, and ExtraVars, Targets or Replace is an error.
 	PlanFile string
 	Targets  []string
 	Replace  []string
@@ -177,12 +228,32 @@ type ApplyOptions struct {
 
 // Apply runs `dam apply STACK`, or `dam apply PLANFILE`.
 func (s *Stack) Apply(ctx context.Context, o ApplyOptions, opts ...Option) (*ApplyResult, error) {
-	c := newConfig(opts)
+	c := s.config(opts)
+	if err := rejectFlagValues("apply", "ApplyOptions.Policy", o.Policy); err != nil {
+		return nil, err
+	}
 	var extra []string
 	a := argOpts{stackFile: true, state: true, vars: true}
 	if o.PlanFile != "" {
+		if len(o.Targets) > 0 || len(o.Replace) > 0 || len(c.vars) > 0 {
+			return nil, &DamError{
+				Command:  "apply",
+				ExitCode: -1,
+				Err:      fmt.Errorf("Apply with PlanFile takes no ExtraVars, Targets or Replace: the saved plan records them"),
+			}
+		}
+		if err := rejectFlagValue("apply", "ApplyOptions.PlanFile", o.PlanFile); err != nil {
+			return nil, err
+		}
 		a.stackFile, a.vars = false, false
 		extra = append(extra, o.PlanFile)
+	} else {
+		if err := rejectFlagValues("apply", "ApplyOptions.Targets", o.Targets); err != nil {
+			return nil, err
+		}
+		if err := rejectFlagValues("apply", "ApplyOptions.Replace", o.Replace); err != nil {
+			return nil, err
+		}
 	}
 	extra = append(extra, repeat("--target", o.Targets)...)
 	extra = append(extra, repeat("--replace", o.Replace)...)
@@ -199,48 +270,71 @@ type DestroyOptions struct {
 
 // Destroy runs `dam destroy`.
 func (s *Stack) Destroy(ctx context.Context, o DestroyOptions, opts ...Option) (*DestroyResult, error) {
+	if err := rejectFlagValues("destroy", "DestroyOptions.Targets", o.Targets); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValues("destroy", "DestroyOptions.Policy", o.Policy); err != nil {
+		return nil, err
+	}
 	extra := append(repeat("--target", o.Targets), repeat("--policy", o.Policy)...)
-	env, err := s.exec(ctx, []string{"destroy"}, argOpts{stackFile: true, state: true, vars: true}, extra, newConfig(opts))
+	env, err := s.exec(ctx, []string{"destroy"}, argOpts{stackFile: true, state: true, vars: true}, extra, s.config(opts))
 	return finish[DestroyResult](env, err, nil)
 }
 
 // Refresh runs `dam refresh`.
 func (s *Stack) Refresh(ctx context.Context, opts ...Option) (*RefreshResult, error) {
-	env, err := s.exec(ctx, []string{"refresh"}, argOpts{stackFile: true, state: true, vars: true}, nil, newConfig(opts))
+	env, err := s.exec(ctx, []string{"refresh"}, argOpts{stackFile: true, state: true, vars: true}, nil, s.config(opts))
 	return finish[RefreshResult](env, err, nil)
 }
 
 // Outputs runs `dam output` (`--stack stackName` unless it is "").
 // Result.Outputs maps name to value; sensitive outputs read "<sensitive>".
 func (s *Stack) Outputs(ctx context.Context, stackName string, opts ...Option) (*OutputResult, error) {
+	if err := rejectFlagValue("output", "stackName", stackName); err != nil {
+		return nil, err
+	}
 	var extra []string
 	if stackName != "" {
 		extra = []string{"--stack", stackName}
 	}
-	env, err := s.exec(ctx, []string{"output"}, argOpts{state: true}, extra, newConfig(opts))
+	env, err := s.exec(ctx, []string{"output"}, argOpts{state: true}, extra, s.config(opts))
 	return finish[OutputResult](env, err, nil)
 }
 
 // StateList runs `dam state list`.
 func (s *Stack) StateList(ctx context.Context, opts ...Option) (*StateListResult, error) {
-	env, err := s.exec(ctx, []string{"state", "list"}, argOpts{state: true}, nil, newConfig(opts))
+	env, err := s.exec(ctx, []string{"state", "list"}, argOpts{state: true}, nil, s.config(opts))
 	return finish[StateListResult](env, err, nil)
 }
 
 // Drift runs `dam drift`. Drift (exit 2) is not an error: see Drifted.
 func (s *Stack) Drift(ctx context.Context, opts ...Option) (*DriftResult, error) {
-	env, err := s.exec(ctx, []string{"drift"}, argOpts{stackFile: true, state: true, vars: true}, nil, newConfig(opts))
+	env, err := s.exec(ctx, []string{"drift"}, argOpts{stackFile: true, state: true, vars: true}, nil, s.config(opts))
 	return finish[DriftResult](env, err, nil)
 }
 
 // PolicyCheck runs `dam policy check --policy P... [--plan F]`. A denial
 // (exit 3) returns the report with OK false and a nil error.
 func (s *Stack) PolicyCheck(ctx context.Context, policy []string, planFile string, opts ...Option) (*PolicyCheckResult, error) {
+	if len(policy) == 0 {
+		return nil, &DamError{Command: "policy check", ExitCode: -1, Err: fmt.Errorf("PolicyCheck requires at least one policy file")}
+	}
+	for _, p := range policy {
+		if p == "" {
+			return nil, &DamError{Command: "policy check", ExitCode: -1, Err: fmt.Errorf("PolicyCheck policy path must not be empty")}
+		}
+		if err := rejectFlagValue("policy check", "policy", p); err != nil {
+			return nil, err
+		}
+	}
+	if err := rejectFlagValue("policy check", "planFile", planFile); err != nil {
+		return nil, err
+	}
 	extra := repeat("--policy", policy)
 	if planFile != "" {
 		extra = append(extra, "--plan", planFile)
 	}
-	env, err := s.exec(ctx, []string{"policy", "check"}, argOpts{stackFile: true, state: true, vars: true}, extra, newConfig(opts))
+	env, err := s.exec(ctx, []string{"policy", "check"}, argOpts{stackFile: true, state: true, vars: true}, extra, s.config(opts))
 	return finish[PolicyCheckResult](env, err, hasKey("denies"))
 }
 
@@ -257,10 +351,28 @@ type CostOptions struct {
 // Cost runs `dam cost`. A failed gate (exit 1 with a report) returns the
 // report with OK false and a nil error.
 func (s *Stack) Cost(ctx context.Context, o CostOptions, opts ...Option) (*CostResult, error) {
-	var extra []string
-	if o.Prices != "" {
-		extra = append(extra, "--prices", o.Prices)
+	if o.Prices == "" {
+		return nil, &DamError{Command: "cost", ExitCode: -1, Err: fmt.Errorf("Cost requires CostOptions.Prices")}
 	}
+	if err := rejectFlagValue("cost", "CostOptions.Prices", o.Prices); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValues("cost", "CostOptions.Ceiling", o.Ceiling); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValue("cost", "CostOptions.Approved", o.Approved); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValue("cost", "CostOptions.Phase", o.Phase); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValue("cost", "CostOptions.MaxCeiling", o.MaxCeiling); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValue("cost", "CostOptions.PlanFile", o.PlanFile); err != nil {
+		return nil, err
+	}
+	extra := []string{"--prices", o.Prices}
 	extra = append(extra, repeat("--ceiling", o.Ceiling)...)
 	if o.Approved != "" {
 		extra = append(extra, "--approved", o.Approved)
@@ -274,7 +386,7 @@ func (s *Stack) Cost(ctx context.Context, o CostOptions, opts ...Option) (*CostR
 	if o.PlanFile != "" {
 		extra = append(extra, "--plan", o.PlanFile)
 	}
-	env, err := s.exec(ctx, []string{"cost"}, argOpts{stackFile: true, state: true, vars: true}, extra, newConfig(opts))
+	env, err := s.exec(ctx, []string{"cost"}, argOpts{stackFile: true, state: true, vars: true}, extra, s.config(opts))
 	return finish[CostResult](env, err, hasKey("currency"))
 }
 
@@ -288,6 +400,12 @@ type TestOptions struct {
 // Test runs `dam test` in Dir. Failing tests return the result with OK
 // false and a nil error.
 func (s *Stack) Test(ctx context.Context, o TestOptions, opts ...Option) (*TestResult, error) {
+	if err := rejectFlagValues("test", "TestOptions.Paths", o.Paths); err != nil {
+		return nil, err
+	}
+	if err := rejectFlagValue("test", "TestOptions.Filter", o.Filter); err != nil {
+		return nil, err
+	}
 	extra := append([]string{}, o.Paths...)
 	if o.Filter != "" {
 		extra = append(extra, "--filter", o.Filter)
@@ -295,7 +413,7 @@ func (s *Stack) Test(ctx context.Context, o TestOptions, opts ...Option) (*TestR
 	if o.AllowReal {
 		extra = append(extra, "--allow-real")
 	}
-	env, err := s.exec(ctx, []string{"test"}, argOpts{}, extra, newConfig(opts))
+	env, err := s.exec(ctx, []string{"test"}, argOpts{}, extra, s.config(opts))
 	return finish[TestResult](env, err, hasKey("passed"))
 }
 

@@ -3,6 +3,7 @@
 // rewrites their in-memory ProviderSpec to `kind = "http"`, and cleanly shuts
 // them down when the dam command exits.
 
+use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/net"
@@ -10,12 +11,14 @@ use "std/net/http"
 use "std/net/socket"
 use unix "std/os/unix"
 use "std/process"
+use "std/crypto/random"
 use "std/time"
 
 pub struct ManagedPlugin {
   name: str,
   pid: isize,
   port: u16,
+  stderr_path: str,
 }
 
 pub struct PluginRuntime {
@@ -57,56 +60,154 @@ fn pick_free_port(seed: u16) u16 {
   return base
 }
 
+fn current_executable_dir() str in region {
+  exe := fs.read_link("/proc/self/exe") catch ""
+  if exe.len == 0 {
+    args := process.arguments() catch []
+    if args.len > 0 && args[0].len > 0 {
+      if strings.contains(args[0], "/") {
+        exe = args[0]
+      } else {
+        exe = process.find_executable(args[0]) catch ""
+      }
+    }
+  }
+  if exe.len == 0 { return "" }
+  d := dir_of(exe)
+  if d.len == 0 || d == "." { return "" }
+  return d
+}
+
 fn resolve_plugin_binary(base_dir: str, binary: str) str in region {
   if binary.len == 0 { return "" }
   if binary[0] == '/' {
     if fs.exists(binary) { return binary }
     return ""
   }
-  // 1. Relative to stack file directory
-  if base_dir.len > 0 && base_dir != "." {
-    rel := strings.format("{}/{}", base_dir, binary)
-    if fs.exists(rel) { return rel }
+  allow_local := process.environment_or("DAM_ALLOW_LOCAL_PLUGINS", "") == "1"
+  if strings.contains(binary, "/") {
+    if !allow_local { return "" }
+    if base_dir.len > 0 && base_dir != "." {
+      rel := strings.format("{}/{}", base_dir, binary)
+      if fs.exists(rel) { return rel }
+    }
+    if fs.exists(binary) { return binary }
+    return ""
   }
-  // 2. Relative to current working directory
-  if fs.exists(binary) { return binary }
-  // 3. Relative to ./build/<binary>
-  in_build := strings.format("build/{}", binary)
-  if fs.exists(in_build) { return in_build }
-  // 4. On PATH
+  // 1. Sibling of the running `dam` executable (e.g. ./build/dam -> ./build/dam-provider-*
+  //    or ~/.local/bin/dam -> ~/.local/bin/dam-provider-*).
+  exe_dir := current_executable_dir()
+  if exe_dir.len > 0 {
+    sibling := strings.format("{}/{}", exe_dir, binary)
+    if fs.is_executable(sibling) { return sibling }
+  }
+  // 2. On PATH.
   found := process.find_executable(binary) catch ""
-  return found
+  if found.len > 0 { return found }
+  // 3. Untrusted stack/CWD/build directories only when explicitly opted in.
+  if allow_local {
+    if base_dir.len > 0 && base_dir != "." {
+      rel := strings.format("{}/{}", base_dir, binary)
+      if fs.exists(rel) { return rel }
+    }
+    if fs.exists(binary) { return binary }
+    in_build := strings.format("build/{}", binary)
+    if fs.exists(in_build) { return in_build }
+  }
+  return ""
 }
 
-fn wait_plugin_healthy(port: u16) bool in region {
+fn generate_plugin_hex(nbytes: usize) str in region {
+  buf := #alloc([]u8, nbytes)
+  random.fill(buf) catch { return "" }
+  return hex_encode(buf)
+}
+
+fn plugin_health_proof_ok(body: str, token: str, nonce: str) bool in region {
+  if token.len == 0 { return true }
+  parsed := json.parse_borrowed(body) catch { return false }
+  if !json.is_object(parsed) { return false }
+  pv := json.object_get(parsed, "proof")
+  if !json.is_string(pv) || pv.text.len == 0 { return false }
+  want := sha256_hex(strings.format("{}:{}", token, nonce))
+  if pv.text.len != want.len { return false }
+  diff: u8 = 0
+  for i in 0..want.len {
+    diff = diff | (pv.text[i] ^ want[i])
+  }
+  return diff == 0
+}
+
+struct HealthWaitResult {
+  ok: bool,
+  child_exited: bool,
+  error: str,
+}
+
+fn wait_plugin_healthy(port: u16, child_pid: isize, token: str) HealthWaitResult in region keep {
   addr := socket.ipv4(127, 0, 0, 1, port)
   host := strings.format("127.0.0.1:{}", port)
   deadline := time.deadline_after(3 * time.Second)
   for !time.deadline_expired(&deadline) {
+    if child_pid > 0 {
+      no_wait := unix.Waited{}
+      w := unix.wait(child_pid, true) catch no_wait
+      if w.process == child_pid {
+        return .{ ok: false, child_exited: true, error: "exited during startup" }
+      }
+    }
     healthy := false
+    bad_proof := false
     region scratch {
       conn := net.connect_tcp_ipv4(&addr) catch {
         time.sleep(20 * time.Millisecond)
         continue
       }
-      resp := http.client_do_connection(&conn, "GET", "/health", host, "") catch {
+      nonce := if token.len > 0 { generate_plugin_hex(16) } else { "" }
+      target: str = if token.len > 0 && nonce.len > 0 { strings.format("/health?nonce={}", nonce) } else { "/health" }
+      hdr_buf: [1]http.Header
+      hdrs: []const http.Header
+      if token.len > 0 {
+        hdr_buf[0] = .{ name: "Authorization", value: strings.format("Bearer {}", token) }
+        hdrs = hdr_buf[..]
+      }
+      resp := http.client_do_with(
+        net.connection_reader(&conn),
+        net.connection_writer(&conn),
+        .{ method: "GET", target: target, host: host, headers: hdrs },
+      ) catch {
         net.connection_close(&conn)
         time.sleep(20 * time.Millisecond)
         continue
       }
       net.connection_close(&conn)
-      if resp.status >= 200 && resp.status < 300 { healthy = true }
+      if resp.status >= 200 && resp.status < 300 {
+        if token.len == 0 || plugin_health_proof_ok(http.response_body_str(&resp), token, nonce) {
+          healthy = true
+        } else {
+          bad_proof = true
+        }
+      }
     }
-    if healthy { return true }
+    if healthy { return .{ ok: true } }
+    if bad_proof {
+      exited := false
+      if child_pid > 0 {
+        no_wait := unix.Waited{}
+        w := unix.wait(child_pid, true) catch no_wait
+        if w.process == child_pid { exited = true }
+      }
+      return .{ ok: false, child_exited: exited, error: "health challenge proof mismatch (another process may own this port)" }
+    }
     time.sleep(20 * time.Millisecond)
   }
-  return false
+  return .{ ok: false, error: "timed out waiting for /health" }
 }
 
-// Variables every auto-launched plugin gets.
-const CommonPluginEnv: [16]str = [
-  "PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "TMPDIR", "SSH_AUTH_SOCK",
-  "DIAL_ADDR", "DIAL_TOKEN", "DIAL_NAMESPACE", "DESK_ADDR", "DESK_TOKEN", "DOOR_ADDR", "DOOR_TOKEN",
+// Variables every auto-launched plugin gets. Per-provider secrets (SSH_AUTH_SOCK,
+// DIAL_*, DESK_*, DOOR_*) are scoped to the specific plugins that need them below.
+const CommonPluginEnv: [8]str = [
+  "PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "TMPDIR",
   // Tool resolution (plugins/service_host/tools.dyn) and its downloads.
   "DAM_TOOLS_DIR", "DAM_OFFLINE", "SSL_CERT_FILE",
 ]
@@ -121,6 +222,9 @@ const CloudflareEnvPrefixes: [1]str = ["CLOUDFLARE_"]
 // TF_TOKEN_*, TF_LOG). A bridged provider's credentials are listed in the stack's
 // `providers { tf { env = [...] } }`.
 const TfEnvPrefixes: [2]str = ["DAM_TF_", "TF_"]
+const DialEnvPrefixes: [1]str = ["DIAL_"]
+const DeskEnvPrefixes: [1]str = ["DESK_"]
+const DoorEnvPrefixes: [1]str = ["DOOR_"]
 
 fn provider_env_prefixes(name: str) []const str {
   none: []const str
@@ -129,7 +233,27 @@ fn provider_env_prefixes(name: str) []const str {
   if name == "gcp" { return GcpEnvPrefixes[..] }
   if name == "cloudflare" { return CloudflareEnvPrefixes[..] }
   if name == "tf" { return TfEnvPrefixes[..] }
+  if name == "dial" { return DialEnvPrefixes[..] }
+  if name == "desk" || name == "desk_operator" { return DeskEnvPrefixes[..] }
+  if name == "door" { return DoorEnvPrefixes[..] }
   return none
+}
+
+fn provider_scoped_env_allowed(prov: str, name: str) bool {
+  if prov.len == 0 { return false }
+  if name == "SSH_AUTH_SOCK" {
+    return prov == "ssh" || prov == "door" || prov == "desk" || prov == "dial" || prov == "draw"
+  }
+  if name == "DIAL_ADDR" || name == "DIAL_TOKEN" || name == "DIAL_NAMESPACE" {
+    return prov == "dial" || prov == "desk" || prov == "door"
+  }
+  if name == "DESK_ADDR" || name == "DESK_TOKEN" {
+    return prov == "desk" || prov == "ssh" || prov == "desk_operator"
+  }
+  if name == "DOOR_ADDR" || name == "DOOR_TOKEN" {
+    return prov == "door"
+  }
+  return false
 }
 
 // The provider a plugin binary implements: "dam-provider-do" -> "do".
@@ -162,8 +286,9 @@ fn name_has_prefix(name: str, prefixes: []const str) bool {
 // own prefixes, and the names the stack lists in the provider's `env`.
 pub fn select_plugin_env(provider_name: str, binary: str, extra: []const str, environ: []const str) []str in region {
   list: [..]str
+  bin_prov := plugin_binary_provider(binary)
   own := provider_env_prefixes(provider_name)
-  bin_own := provider_env_prefixes(plugin_binary_provider(binary))
+  bin_own := provider_env_prefixes(bin_prov)
   for entry in environ {
     name := env_entry_name(entry)
     if name.len == 0 || name.len == entry.len { continue }
@@ -175,6 +300,7 @@ pub fn select_plugin_env(provider_name: str, binary: str, extra: []const str, en
       if k == name { keep = true }
     }
     if name_has_prefix(name, own) || name_has_prefix(name, bin_own) { keep = true }
+    if provider_scoped_env_allowed(provider_name, name) || provider_scoped_env_allowed(bin_prov, name) { keep = true }
     if !keep { continue }
     dup := false
     for e in list[..] {
@@ -238,6 +364,26 @@ fn inherit_plugin_env(p: *const ProviderSpec) []str in region {
   return select_plugin_env(p.name, p.binary, p.env, current_environ())
 }
 
+fn auto_discover_one_provider(stack: *const StackSpec, provs: *[..]ProviderSpec, prov_name: str) in region keep {
+  if prov_name.len == 0 || prov_name == "local" { return }
+  for p in provs[..] {
+    if p.name == prov_name { return }
+  }
+  region scratch {
+    cand_bin := strings.format("dam-provider-{}", prov_name)
+    exe := resolve_plugin_binary(stack.base_dir, cand_bin)
+    if exe.len > 0 {
+      in keep {
+        #push(provs, .{
+          kind: "plugin",
+          name: prov_name,
+          binary: #clone(cand_bin),
+        })
+      }
+    }
+  }
+}
+
 pub fn auto_discover_stack_plugins(stack: *StackSpec) in region keep {
   provs: [..]ProviderSpec
   #reserve(&provs, stack.providers.len)
@@ -245,30 +391,41 @@ pub fn auto_discover_stack_plugins(stack: *StackSpec) in region keep {
     #push(&provs, p)
   }
   for r in stack.resources {
-    if r.provider_name.len == 0 || r.provider_name == "local" { continue }
-    already := false
-    for p in provs[..] {
-      if p.name == r.provider_name {
-        already = true
-        break
-      }
-    }
-    if already { continue }
-    region scratch {
-      cand_bin := strings.format("dam-provider-{}", r.provider_name)
-      exe := resolve_plugin_binary(stack.base_dir, cand_bin)
-      if exe.len > 0 {
-        in keep {
-          #push(&provs, .{
-            kind: "plugin",
-            name: r.provider_name,
-            binary: #clone(cand_bin),
-          })
-        }
-      }
-    }
+    auto_discover_one_provider(stack, &provs, r.provider_name)
+  }
+  for ds in stack.data_sources {
+    auto_discover_one_provider(stack, &provs, ds.provider_name)
   }
   stack.providers = provs[..]
+}
+
+fn read_plugin_stderr_tail(path: str) str in region {
+  if path.len == 0 { return "" }
+  empty: []u8
+  raw := fs.read_all(path, 64 * 1024) catch empty
+  if raw.len == 0 { return "" }
+  text := trim_ascii(#cast(str, raw))
+  if text.len == 0 { return "" }
+  max_tail: usize = 1024
+  if text.len > max_tail {
+    cut := text.len - max_tail
+    // Advance to the next newline or ASCII char boundary so we don't split UTF-8.
+    for cut < text.len && (text[cut] & 0xC0) == 0x80 { cut += 1 }
+    text = text[cut..]
+  }
+  return #clone(text)
+}
+
+fn plugin_env_with_token(p: *const ProviderSpec, token: str) []str in region {
+  base := inherit_plugin_env(p)
+  out: [..]str
+  #reserve(&out, base.len + 1)
+  for e in base {
+    if env_entry_name(e) == "DAM_PLUGIN_TOKEN" { continue }
+    #push(&out, e)
+  }
+  #push(&out, strings.format("DAM_PLUGIN_TOKEN={}", token))
+  return out[..]
 }
 
 pub fn start_stack_plugins(stack: *StackSpec) PluginRuntime in region keep {
@@ -276,6 +433,8 @@ pub fn start_stack_plugins(stack: *StackSpec) PluginRuntime in region keep {
   started: [..]ManagedPlugin
   #reserve(&started, stack.providers.len)
   pid_seed := #cast(u16, 19400 + (#cast(u64, process.process_id()) % 1000) * 8)
+  tmp_root := trim_ascii(process.environment_or("TMPDIR", "/tmp"))
+  if tmp_root.len == 0 { tmp_root = "/tmp" }
 
   for i in 0..stack.providers.len {
     p := &stack.providers[i]
@@ -287,62 +446,96 @@ pub fn start_stack_plugins(stack: *StackSpec) PluginRuntime in region keep {
       if exe.len == 0 {
         in keep { err_msg = strings.format("plugin provider '{}': binary '{}' not found", p.name, p.binary) }
       } else {
-        port := ephemeral_port()
-        if port == 0 { port = pick_free_port(pid_seed + #cast(u16, i * 2)) }
-        argv: [..]str
-        #reserve(&argv, 3 + p.args.len)
-        #push(&argv, exe)
-        #push(&argv, "--port")
-        #push(&argv, strings.format("{}", port))
-        for a in p.args {
-          #push(&argv, a)
-        }
-
-        dev_ok := true
-        dev_null := fs.open("/dev/null") catch {
-          dev_ok = false
-          break fs.File{}
-        }
-        if !dev_ok {
-          err_msg = "failed to open /dev/null for plugin"
+        tok := generate_plugin_hex(32)
+        if tok.len == 0 {
+          in keep { err_msg = strings.format("plugin provider '{}': failed to generate auth token", p.name) }
         } else {
-          spawn_ok := true
-          no_child: *process.Child = nil
-          child := process.spawn(exe, argv[..], .{
-            input: process.redirect(dev_null.descriptor),
-            output: process.redirect(dev_null.descriptor),
-            error: process.redirect(dev_null.descriptor),
-            environment: inherit_plugin_env(p),
-            group: true,
-          }) catch {
-            spawn_ok = false
-            break no_child
+          port := ephemeral_port()
+          if port == 0 { port = pick_free_port(pid_seed + #cast(u16, i * 2)) }
+          argv: [..]str
+          #reserve(&argv, 3 + p.args.len)
+          #push(&argv, exe)
+          #push(&argv, "--port")
+          #push(&argv, strings.format("{}", port))
+          for a in p.args {
+            #push(&argv, a)
           }
-          fs.close(&dev_null)
-          if !spawn_ok {
-            in keep { err_msg = strings.format("plugin provider '{}': failed to spawn '{}'", p.name, exe) }
+
+          dev_ok := true
+          dev_null := fs.open("/dev/null") catch {
+            dev_ok = false
+            break fs.File{}
+          }
+          if !dev_ok {
+            err_msg = "failed to open /dev/null for plugin"
           } else {
-            in keep {
-              #push(&started, .{
-                name: p.name,
-                pid: child.handle,
-                port: port,
-              })
+            err_path := strings.format("{}/dam-plugin-{}-{}-{}.err", tmp_root, process.process_id(), port, i)
+            err_file_ok := true
+            err_file := fs.create_private(err_path) catch {
+              err_file_ok = false
+              break fs.File{}
             }
-            if !wait_plugin_healthy(port) {
-              in keep { err_msg = strings.format("plugin provider '{}' ({}) did not become healthy on :{}", p.name, exe, port) }
+            err_fd := if err_file_ok { err_file.descriptor } else { dev_null.descriptor }
+            if !err_file_ok { err_path = "" }
+
+            spawn_ok := true
+            no_child: *process.Child = nil
+            child := process.spawn(exe, argv[..], .{
+              input: process.redirect(dev_null.descriptor),
+              output: process.redirect(dev_null.descriptor),
+              error: process.redirect(err_fd),
+              environment: plugin_env_with_token(p, tok),
+              group: true,
+            }) catch {
+              spawn_ok = false
+              break no_child
+            }
+            fs.close(&dev_null)
+            if err_file_ok { fs.close(&err_file) }
+            if !spawn_ok {
+              if err_path.len > 0 { fs.remove(err_path) catch {} }
+              in keep { err_msg = strings.format("plugin provider '{}': failed to spawn '{}'", p.name, exe) }
             } else {
-              // Healthy, but the plugin itself exited: something else answers on its port.
-              no_wait := unix.Waited{}
-              w := unix.wait(child.handle, true) catch no_wait
-              if w.process == child.handle {
-                started[started.len - 1].pid = 0
-                in keep { err_msg = strings.format("plugin provider '{}' ({}) exited at start: port :{} is taken", p.name, exe, port) }
-              } else {
-                // Rewrite provider spec in memory so engine dispatches over HTTP seamlessly.
+              in keep {
+                #push(&started, .{
+                  name: p.name,
+                  pid: child.handle,
+                  port: port,
+                  stderr_path: #clone(err_path),
+                })
+              }
+              hw := wait_plugin_healthy(port, child.handle, tok)
+              if !hw.ok {
+                if hw.child_exited { started[started.len - 1].pid = 0 }
+                tail := read_plugin_stderr_tail(err_path)
                 in keep {
-                  p.kind = "http"
-                  p.endpoint = strings.format("http://127.0.0.1:{}", port)
+                  if tail.len > 0 {
+                    err_msg = strings.format("plugin provider '{}' ({}) did not become healthy on :{}: {}\nstderr:\n{}", p.name, exe, port, hw.error, tail)
+                  } else {
+                    err_msg = strings.format("plugin provider '{}' ({}) did not become healthy on :{}: {}", p.name, exe, port, hw.error)
+                  }
+                }
+              } else {
+                // Healthy, but check once more that the plugin itself is still running.
+                no_wait := unix.Waited{}
+                w := unix.wait(child.handle, true) catch no_wait
+                if w.process == child.handle {
+                  started[started.len - 1].pid = 0
+                  tail := read_plugin_stderr_tail(err_path)
+                  in keep {
+                    if tail.len > 0 {
+                      err_msg = strings.format("plugin provider '{}' ({}) exited at start: port :{} is taken\nstderr:\n{}", p.name, exe, port, tail)
+                    } else {
+                      err_msg = strings.format("plugin provider '{}' ({}) exited at start: port :{} is taken", p.name, exe, port)
+                    }
+                  }
+                } else {
+                  // Rewrite provider spec in memory so engine dispatches over HTTP seamlessly.
+                  in keep {
+                    p.kind = "http"
+                    p.endpoint = strings.format("http://127.0.0.1:{}", port)
+                    p.auth_header = strings.format("Bearer {}", tok)
+                  }
                 }
               }
             }
@@ -362,12 +555,15 @@ pub fn start_stack_plugins(stack: *StackSpec) PluginRuntime in region keep {
     p := &stack.providers[i]
     if p.kind == "http" {
       region scratch {
-        body := fetch_provider_info_body(p)
-        in keep {
-          p.replace_rules = parse_provider_info(body)
-          p.limits = parse_provider_limits(body)
-          p.binary_props = parse_provider_binary(body)
-          p.info_read = true
+        info_ok := false
+        body := fetch_provider_info_body_ex(p, &info_ok)
+        if info_ok {
+          in keep {
+            p.replace_rules = parse_provider_info(body)
+            p.limits = parse_provider_limits(body)
+            p.binary_props = parse_provider_binary(body)
+            p.info_read = true
+          }
         }
       }
     }
@@ -379,29 +575,33 @@ pub fn start_stack_plugins(stack: *StackSpec) PluginRuntime in region keep {
 pub fn stop_stack_plugins(rt: *PluginRuntime) {
   close_local_http_pools()
   for p in rt.plugins {
-    if p.pid <= 0 { continue }
-    unix.send_signal(0 - p.pid, 15) catch {}
-    unix.send_signal(p.pid, 15) catch {}
-    deadline := time.deadline_after(1 * time.Second)
-    exited := false
-    for !time.deadline_expired(&deadline) {
-      no_wait := unix.Waited{}
-      w := unix.wait(p.pid, true) catch no_wait
-      if w.process == p.pid {
-        exited = true
-        break
+    if p.pid > 0 {
+      unix.send_signal(0 - p.pid, 15) catch {}
+      unix.send_signal(p.pid, 15) catch {}
+      deadline := time.deadline_after(1 * time.Second)
+      exited := false
+      for !time.deadline_expired(&deadline) {
+        no_wait := unix.Waited{}
+        w := unix.wait(p.pid, true) catch no_wait
+        if w.process == p.pid {
+          exited = true
+          break
+        }
+        unix.send_signal(p.pid, 0) catch {
+          exited = true
+          break
+        }
+        time.sleep(15 * time.Millisecond)
       }
-      unix.send_signal(p.pid, 0) catch {
-        exited = true
-        break
+      if !exited {
+        unix.send_signal(0 - p.pid, 9) catch {}
+        unix.send_signal(p.pid, 9) catch {}
+        no_wait := unix.Waited{}
+        _ = unix.wait(p.pid, false) catch no_wait
       }
-      time.sleep(15 * time.Millisecond)
     }
-    if !exited {
-      unix.send_signal(0 - p.pid, 9) catch {}
-      unix.send_signal(p.pid, 9) catch {}
-      no_wait := unix.Waited{}
-      _ = unix.wait(p.pid, true) catch no_wait
+    if p.stderr_path.len > 0 {
+      fs.remove(p.stderr_path) catch {}
     }
   }
   rt.plugins = []

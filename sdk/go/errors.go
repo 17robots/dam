@@ -24,8 +24,8 @@ var (
 type DamError struct {
 	// Command is the dam command: "plan", "state list", ...
 	Command string
-	// Args are the arguments dam ran with (they include --vars-json, so
-	// they may hold input values; Error does not print them).
+	// Args are the arguments dam ran with (vars are sent over stdin via
+	// --vars-json -, so Args does not contain raw input values).
 	Args []string
 	// ExitCode is the result's exit_code, else the process exit code (-1 when
 	// it was killed by a signal or never started).

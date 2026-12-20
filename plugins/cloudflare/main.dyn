@@ -12,6 +12,7 @@ use "std/net/http/evented"
 use "std/net/socket"
 use "std/process"
 use "std/thread/posix"
+use "std/time"
 use curlcfg "../curlcfg"
 use schemas "../../schemas"
 
@@ -27,7 +28,11 @@ const ProviderSchema: []const u8 = schemas.CloudflareProviderSchemaSrc
 // Props whose change cannot be applied in place (`GET /info`): /update of a
 // renamed R2 bucket would create a second one and leave the old one behind,
 // so dam plans this change as a replacement instead.
-const ProviderInfo: str = "{\"provider\":\"cloudflare\",\"credentials\":{\"*\":[\"api_token\"]},\"replace_on\":{\"cloudflare.r2_bucket\":[\"name\"]}}"
+const ProviderInfo: str = "{\"provider\":\"cloudflare\",\"credentials\":{\"*\":[\"api_token\"]},\"replace_on\":{\"cloudflare.r2_bucket\":[\"account_id\",\"name\",\"location\"],\"cloudflare.dns_record\":[\"zone_id\"]}}"
+
+cf_middlewares: [1]fn(*http.Response, *const http.Request, *CfApp, *http.Chain<CfApp, io.IoErr>) !io.IoErr = [
+  curlcfg.plugin_auth_middleware<CfApp>,
+]
 
 cf_routes: [7]http.Route<CfApp> = [
   http.get("/health", handle_health),
@@ -65,48 +70,127 @@ fn json_err(msg: str) str in region {
   return strings.format("{{\"error\":{}}}", json.write_string(msg))
 }
 
-fn cf_api_call(
-  method: str,
-  url: str,
-  token: str,
-  body: str,
-) curlcfg.HttpResp!io.IoErr in region {
-  hdrs: [2]http.Header = [
-    .{ name: "Authorization", value: strings.format("Bearer {}", token) },
-    .{ name: "Content-Type", value: "application/json" },
-  ]
-  return try curlcfg.request(method, url, hdrs[..], body, curlcfg.default_options())
+fn is_digits(s: str) bool {
+  if s.len == 0 || s.len > 9 { return false }
+  for ch in s {
+    if ch < '0' || ch > '9' { return false }
+  }
+  return true
+}
+
+fn parse_pos_int(s: str) i64 {
+  n: i64 = 0
+  for ch in s { n = n * 10 + (ch - '0') }
+  return n
+}
+
+fn prop_scalar(props: *const json.Value, key: str) str {
+  v := json.object_get(props, key)
+  if v == nil || v.kind == .Missing || v.kind == .Null { return "" }
+  if v.kind == .String || v.kind == .Number { return v.text }
+  if v.kind == .Bool {
+    if v.boolean { return "true" }
+    return "false"
+  }
+  return ""
+}
+
+fn prop_bool(props: *const json.Value, key: str, fallback: bool, bad: *bool) bool {
+  v := json.object_get(props, key)
+  if v == nil || v.kind == .Missing || v.kind == .Null { return fallback }
+  if v.kind == .Bool { return v.boolean }
+  if v.kind == .String {
+    if v.text == "true" { return true }
+    if v.text == "false" { return false }
+  }
+  bad.* = true
+  return fallback
 }
 
 struct CfResp {
   // HTTP status, or 0 when no HTTP response arrived (connection error, timeout).
   status: u16,
   body: str,
+  ok: bool,
 }
 
-// Like `cf_api_call`, also returning the HTTP status so callers can tell a
-// definite 404 from an outage, an auth failure or a rate limit.
-fn cf_api_status(method: str, url: str, token: str) CfResp in region {
-  hdrs: [1]http.Header = [
-    .{ name: "Authorization", value: strings.format("Bearer {}", token) },
-  ]
-  resp := curlcfg.request(method, url, hdrs[..], "", curlcfg.default_options()) catch {
-    return .{ status: 0, body: "" }
+fn cf_retry_wait_ms(resp: *const curlcfg.HttpResp, attempt: usize) i64 {
+  ra := trim_ascii(curlcfg.resp_header(resp, "Retry-After"))
+  if ra.len > 0 && is_digits(ra) {
+    secs := parse_pos_int(ra)
+    if secs > 0 && secs <= 5 { return secs * 1000 }
+    if secs > 5 { return 5000 }
   }
-  return .{ status: resp.status, body: #cast(str, resp.body) }
+  if attempt == 0 { return 150 }
+  return 300
+}
+
+fn cf_api_request(method: str, url: str, token: str, body: str, has_body: bool) CfResp in region {
+  hdrs: [..]http.Header
+  #push(&hdrs, .{ name: "Authorization", value: strings.format("Bearer {}", token) })
+  if has_body { #push(&hdrs, .{ name: "Content-Type", value: "application/json" }) }
+  req_body: []const u8 = if has_body { body } else { "" }
+  attempt: usize = 0
+  for attempt < 3 {
+    resp := curlcfg.request(method, url, hdrs[..], req_body, curlcfg.default_options()) catch err {
+      return .{ status: 0, body: io.text(err), ok: false }
+    }
+    if (resp.status == 429 || resp.status == 503) && attempt < 2 {
+      time.sleep(cf_retry_wait_ms(&resp, attempt) * time.Millisecond)
+      attempt += 1
+      continue
+    }
+    return .{ status: resp.status, body: #cast(str, resp.body), ok: resp.ok }
+  }
+  return .{ status: 503, body: "Cloudflare request retry budget exhausted", ok: false }
+}
+
+fn cf_error_detail(r: *const CfResp) str in region {
+  if r.status == 0 {
+    if r.body.len > 0 { return strings.format("Cloudflare API unreachable: {}", trim_ascii(r.body)) }
+    return "Cloudflare API unreachable"
+  }
+  doc := json.parse_borrowed(r.body) catch nil
+  if doc != nil && json.is_object(doc) {
+    errs := json.object_get(doc, "errors")
+    if errs != nil && json.is_array(errs) && errs.first != nil && json.is_object(errs.first) {
+      msg := json.get<str>(errs.first, "message") catch ""
+      code := prop_scalar(errs.first, "code")
+      if msg.len > 0 && code.len > 0 {
+        return strings.format("Cloudflare HTTP {} (code {}): {}", r.status, code, msg)
+      }
+      if msg.len > 0 {
+        return strings.format("Cloudflare HTTP {}: {}", r.status, msg)
+      }
+    }
+  }
+  body := trim_ascii(r.body)
+  if body.len > 512 { body = body[..512] }
+  return strings.format("Cloudflare HTTP {}: {}", r.status, body)
 }
 
 fn cf_read_error(what: str, r: *const CfResp) str in region {
-  if r.status == 0 {
-    return json_err(strings.format("Cloudflare API unreachable while reading {}", what))
-  }
-  return json_err(strings.format("Cloudflare API returned HTTP {} while reading {}: {}", r.status, what, trim_ascii(r.body)))
+  return json_err(strings.format("reading {} failed: {}", what, cf_error_detail(r)))
 }
 
-fn api_base_of(props: *const json.Value) str {
-  b := json.get<str>(props, "api_base") catch ""
-  if b.len > 0 { return b }
-  return "https://api.cloudflare.com/client/v4"
+fn resolve_api_base(props: *const json.Value, base_out: *str) str in region {
+  b := trim_ascii(json.get<str>(props, "api_base") catch "")
+  if b.len == 0 {
+    base_out.* = "https://api.cloudflare.com/client/v4"
+    return ""
+  }
+  err := curlcfg.validate_endpoint_url(b)
+  if err.len > 0 { return err }
+  base_out.* = curlcfg.trim_trailing_slash(b)
+  return ""
+}
+
+fn cf_json_success(body: str, out_doc: **const json.Value) bool in region {
+  doc := json.parse_borrowed(body) catch { return false }
+  ok_v := json.object_get(doc, "success")
+  if !json.is_bool(ok_v) || !ok_v.boolean { return false }
+  out_doc.* = doc
+  return true
 }
 
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *CfApp) !io.IoErr {
@@ -119,8 +203,8 @@ fn handle_info(res: *http.Response, _req: *const http.Request, _app: *CfApp) !io
   try http.respond_str(res, ProviderInfo, .{ status: 200, content_type: "application/json" })
 }
 
-fn handle_health(res: *http.Response, _req: *const http.Request, _app: *CfApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"cloudflare\",\"resources\":[\"cloudflare.dns_record\",\"cloudflare.r2_bucket\"]}")
+fn handle_health(res: *http.Response, req: *const http.Request, _app: *CfApp) !io.IoErr {
+  try curlcfg.respond_health(res, req, "{\"status\":\"ok\",\"provider\":\"cloudflare\",\"resources\":[\"cloudflare.dns_record\",\"cloudflare.r2_bucket\"]}")
 }
 
 // Reports `exists:false` only for a definite HTTP 404 from Cloudflare. Any
@@ -135,6 +219,12 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *CfApp) !io.
     kind := json.get<str>(parsed, "kind") catch ""
     pid := json.get<str>(parsed, "provider_id") catch ""
     props := json.object_get(parsed, "props")
+    base: str = ""
+    berr := resolve_api_base(props, &base)
+    if berr.len > 0 {
+      try send_json(res, 400, json_err(berr))
+      return
+    }
     if kind == "cloudflare.r2_bucket" {
       acc := json.get<str>(props, "account_id") catch ""
       bname := pid
@@ -144,13 +234,14 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *CfApp) !io.
         try send_json(res, 400, json_err("cloudflare.r2_bucket read requires account_id, name and api_token (or CLOUDFLARE_API_TOKEN)"))
         return
       }
-      url := strings.format("{}/accounts/{}/r2/buckets/{}", api_base_of(props), acc, bname)
-      r := cf_api_status("GET", url, token)
+      url := strings.format("{}/accounts/{}/r2/buckets/{}", base, curlcfg.url_encode_component(acc), curlcfg.url_encode_component(bname))
+      r := cf_api_request("GET", url, token, "", false)
       if r.status == 404 {
         try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(bname)))
         return
       }
-      if r.status == 200 && (strings.contains(r.body, "\"success\":true") || strings.contains(r.body, "\"success\": true")) {
+      doc: *const json.Value = nil
+      if r.ok && cf_json_success(r.body, &doc) {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"account_id\":{}}}}}", json.write_string(bname), json.write_string(bname), json.write_string(bname), json.write_string(acc)))
         return
       }
@@ -167,23 +258,15 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *CfApp) !io.
       try send_json(res, 400, json_err("cloudflare.dns_record read requires zone_id, api_token (or CLOUDFLARE_API_TOKEN) and a record id"))
       return
     }
-    url := strings.format("{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, pid)
-    r := cf_api_status("GET", url, token)
+    url := strings.format("{}/zones/{}/dns_records/{}", base, curlcfg.url_encode_component(zone_id), curlcfg.url_encode_component(pid))
+    r := cf_api_request("GET", url, token, "", false)
     if r.status == 404 {
       try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
       return
     }
     what := strings.format("DNS record '{}'", pid)
-    if r.status != 200 {
-      try send_json(res, 502, cf_read_error(what, &r))
-      return
-    }
-    resp_json := json.parse_borrowed(r.body) catch {
-      try send_json(res, 502, cf_read_error(what, &r))
-      return
-    }
-    ok_v := json.object_get(resp_json, "success")
-    if !json.is_bool(ok_v) || !ok_v.boolean {
+    resp_json: *const json.Value = nil
+    if !r.ok || !cf_json_success(r.body, &resp_json) {
       try send_json(res, 502, cf_read_error(what, &r))
       return
     }
@@ -191,11 +274,32 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *CfApp) !io.
     r_name := json.get<str>(result, "name") catch ""
     r_type := json.get<str>(result, "type") catch ""
     r_content := json.get<str>(result, "content") catch ""
+    decl := props
+    applied := json.object_get(parsed, "applied_props")
+    if json.is_object(applied) { decl = applied }
+    drifted := false
+    want_name := json.get<str>(decl, "name") catch ""
+    want_type := json.get<str>(decl, "type") catch ""
+    want_content := json.get<str>(decl, "content") catch ""
+    if want_name.len > 0 && r_name.len > 0 && r_name != want_name { drifted = true }
+    if want_type.len > 0 && r_type.len > 0 && r_type != want_type { drifted = true }
+    if want_content.len > 0 && r_content.len > 0 && r_content != want_content { drifted = true }
+    live_ttl := prop_scalar(result, "ttl")
+    want_ttl := trim_ascii(prop_scalar(decl, "ttl"))
+    if want_ttl.len == 0 { want_ttl = "1" }
+    if live_ttl.len > 0 && live_ttl != want_ttl { drifted = true }
+    px_live := json.object_get(result, "proxied")
+    if json.is_bool(px_live) {
+      bad_px := false
+      want_px := prop_bool(decl, "proxied", false, &bad_px)
+      if !bad_px && px_live.boolean != want_px { drifted = true }
+    }
     try send_json(
       res,
       200,
       strings.format(
-        "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"type\":{},\"content\":{}}}}}",
+        "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"type\":{},\"content\":{}}}}}",
+        drifted,
         json.write_string(pid),
         json.write_string(pid),
         json.write_string(r_name),
@@ -223,9 +327,16 @@ fn apply_cf(res: *http.Response, req: *const http.Request, _app: *CfApp, is_upda
     kind := json.get<str>(parsed, "kind") catch ""
     prev_id := json.get<str>(parsed, "provider_id") catch ""
     props := json.object_get(parsed, "props")
+    base: str = ""
+    berr := resolve_api_base(props, &base)
+    if berr.len > 0 {
+      try send_json(res, 400, json_err(berr))
+      return
+    }
     if kind == "cloudflare.r2_bucket" {
       acc := json.get<str>(props, "account_id") catch ""
       bname := json.get<str>(props, "name") catch ""
+      loc := trim_ascii(json.get<str>(props, "location") catch "")
       token := cf_token(props)
       if acc.len == 0 || bname.len == 0 || token.len == 0 {
         try send_json(res, 400, json_err("cloudflare.r2_bucket requires account_id, name and api_token (or CLOUDFLARE_API_TOKEN)"))
@@ -235,14 +346,15 @@ fn apply_cf(res: *http.Response, req: *const http.Request, _app: *CfApp, is_upda
         try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"account_id\":{}}}}}", json.write_string(bname), json.write_string(bname), json.write_string(bname), json.write_string(acc)))
         return
       }
-      url := strings.format("{}/accounts/{}/r2/buckets", api_base_of(props), acc)
-      payload := strings.format("{{\"name\":{}}}", json.write_string(bname))
-      resp := cf_api_call("POST", url, token, payload) catch {
-        try send_json(res, 500, json_err("failed to create Cloudflare R2 bucket"))
-        return
-      }
-      if !strings.contains(#cast(str, resp.body), "\"success\":true") && !strings.contains(#cast(str, resp.body), "\"success\": true") {
-        try send_json(res, 500, json_err(strings.format("Cloudflare R2 API error: {}", trim_ascii(#cast(str, resp.body)))))
+      url := strings.format("{}/accounts/{}/r2/buckets", base, curlcfg.url_encode_component(acc))
+      pb: strings.Builder
+      strings.push_format(&pb, "{{\"name\":{}", json.write_string(bname))
+      if loc.len > 0 { strings.push_format(&pb, ",\"locationHint\":{}", json.write_string(loc)) }
+      strings.push(&pb, "}")
+      r := cf_api_request("POST", url, token, strings.text(&pb), true)
+      doc: *const json.Value = nil
+      if !r.ok || !cf_json_success(r.body, &doc) {
+        try send_json(res, 500, json_err(strings.format("Cloudflare R2 create failed: {}", cf_error_detail(&r))))
         return
       }
       try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"account_id\":{}}}}}", json.write_string(bname), json.write_string(bname), json.write_string(bname), json.write_string(acc)))
@@ -261,12 +373,19 @@ fn apply_cf(res: *http.Response, req: *const http.Request, _app: *CfApp, is_upda
       try send_json(res, 400, json_err("cloudflare.dns_record requires zone_id, name, content and api_token (or CLOUDFLARE_API_TOKEN)"))
       return
     }
-    proxied := "false"
-    px_v := json.object_get(props, "proxied")
-    if json.is_bool(px_v) && px_v.boolean { proxied = "true" }
-    ttl := "1"
-    ttl_v := json.object_get(props, "ttl")
-    if json.is_number(ttl_v) && ttl_v.text.len > 0 { ttl = ttl_v.text }
+    bad_px := false
+    px := prop_bool(props, "proxied", false, &bad_px)
+    if bad_px {
+      try send_json(res, 400, json_err("cloudflare.dns_record: proxied must be true or false"))
+      return
+    }
+    proxied := if px { "true" } else { "false" }
+    ttl := trim_ascii(prop_scalar(props, "ttl"))
+    if ttl.len == 0 { ttl = "1" }
+    if !is_digits(ttl) || parse_pos_int(ttl) < 1 {
+      try send_json(res, 400, json_err(strings.format("cloudflare.dns_record: ttl '{}' must be a positive integer", ttl)))
+      return
+    }
 
     payload := strings.format(
       "{{\"type\":{},\"name\":{},\"content\":{},\"ttl\":{},\"proxied\":{}}}",
@@ -278,23 +397,17 @@ fn apply_cf(res: *http.Response, req: *const http.Request, _app: *CfApp, is_upda
     )
 
     method := "POST"
-    url := strings.format("{}/zones/{}/dns_records", api_base_of(props), zone_id)
+    ez := curlcfg.url_encode_component(zone_id)
+    url := strings.format("{}/zones/{}/dns_records", base, ez)
     if is_update && prev_id.len > 0 {
       method = "PUT"
-      url = strings.format("{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, prev_id)
+      url = strings.format("{}/zones/{}/dns_records/{}", base, ez, curlcfg.url_encode_component(prev_id))
     }
 
-    resp := cf_api_call(method, url, token, payload) catch {
-      try send_json(res, 500, json_err("failed to call Cloudflare API"))
-      return
-    }
-    resp_json := json.parse_borrowed_bytes(resp.body) catch {
-      try send_json(res, 500, json_err(strings.format("invalid Cloudflare response: {}", trim_ascii(#cast(str, resp.body)))))
-      return
-    }
-    ok_v := json.object_get(resp_json, "success")
-    if !json.is_bool(ok_v) || !ok_v.boolean {
-      try send_json(res, 500, json_err(strings.format("Cloudflare API error: {}", trim_ascii(#cast(str, resp.body)))))
+    r := cf_api_request(method, url, token, payload, true)
+    resp_json: *const json.Value = nil
+    if !r.ok || !cf_json_success(r.body, &resp_json) {
+      try send_json(res, 500, json_err(strings.format("Cloudflare DNS {} failed: {}", method, cf_error_detail(&r))))
       return
     }
     result := json.object_get(resp_json, "result")
@@ -323,17 +436,23 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *CfApp) !i
     kind := json.get<str>(parsed, "kind") catch ""
     pid := json.get<str>(parsed, "provider_id") catch ""
     props := json.object_get(parsed, "props")
+    base: str = ""
+    berr := resolve_api_base(props, &base)
+    if berr.len > 0 {
+      try send_json(res, 400, json_err(berr))
+      return
+    }
     token := cf_token(props)
     url: str = ""
     if kind == "cloudflare.r2_bucket" {
       acc := json.get<str>(props, "account_id") catch ""
       if acc.len > 0 && pid.len > 0 && token.len > 0 {
-        url = strings.format("{}/accounts/{}/r2/buckets/{}", api_base_of(props), acc, pid)
+        url = strings.format("{}/accounts/{}/r2/buckets/{}", base, curlcfg.url_encode_component(acc), curlcfg.url_encode_component(pid))
       }
     } else if kind == "cloudflare.dns_record" {
       zone_id := json.get<str>(props, "zone_id") catch ""
       if zone_id.len > 0 && pid.len > 0 && token.len > 0 {
-        url = strings.format("{}/zones/{}/dns_records/{}", api_base_of(props), zone_id, pid)
+        url = strings.format("{}/zones/{}/dns_records/{}", base, curlcfg.url_encode_component(zone_id), curlcfg.url_encode_component(pid))
       }
     } else {
       try send_json(res, 400, json_err(strings.format("cannot delete unsupported resource kind '{}'", kind)))
@@ -344,11 +463,9 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *CfApp) !i
       return
     }
     // Gone already (404) counts as deleted; any other failure must keep the object in state.
-    r := cf_api_status("DELETE", url, token)
-    if r.status != 404 && (r.status < 200 || r.status > 299) {
-      detail := "Cloudflare API unreachable"
-      if r.status != 0 { detail = strings.format("Cloudflare API returned HTTP {}: {}", r.status, trim_ascii(r.body)) }
-      try send_json(res, 502, json_err(strings.format("delete {} '{}' failed: {}", kind, pid, detail)))
+    r := cf_api_request("DELETE", url, token, "", false)
+    if r.status != 404 && !r.ok {
+      try send_json(res, 502, json_err(strings.format("delete {} '{}' failed: {}", kind, pid, cf_error_detail(&r))))
       return
     }
     try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
@@ -390,6 +507,7 @@ fn main() i32 {
   spawner := posix.spawner()
   router := http.router(cf_routes[..], &app)
   router.fallback = handle_fallback
+  router.middlewares = cf_middlewares[..]
 
   config := evented.default_config()
   config.spawner = &spawner

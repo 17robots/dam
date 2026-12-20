@@ -159,31 +159,73 @@ fn next_path(u: str) str {
   return p
 }
 
+fn clone_json(v: *const json.Value) *json.Value in region {
+  if v == nil || v.kind == .Null || v.kind == .Missing { return json.push_null() }
+  if v.kind == .Bool { return json.push_bool(v.boolean) }
+  if v.kind == .Number { return json.push_number(#clone(v.text)) }
+  if v.kind == .String { return json.push_string(#clone(v.text)) }
+  if v.kind == .Array {
+    arr := json.push_array()
+    it := v.first
+    for it != nil {
+      json.add(arr, clone_json(it))
+      it = it.next
+    }
+    return arr
+  }
+  obj := json.push_object()
+  it := v.first
+  for it != nil {
+    json.add_member(obj, #clone(it.key), clone_json(it))
+    it = it.next
+  }
+  return obj
+}
+
 // Every item of a paginated list (`key` is the array member, such as
-// "ssh_keys"), following links.pages.next.
-pub fn api_list(c: *const Ctx, path: str, key: str, out: *[..]*const json.Value) Resp in region {
+// "ssh_keys"), following links.pages.next. Each page is fetched and parsed in
+// a scratch region so raw response bodies are not retained across pages.
+pub fn api_list(c: *const Ctx, path: str, key: str, out: *[..]*const json.Value) Resp in region keep {
   p := path
   pages: usize = 0
   for p.len > 0 {
     pages += 1
     if pages > 1000 { return fail_resp(strings.format("listing {}: more than 1000 pages", path)) }
-    r := api(c, "GET", p, "")
-    if !r.ok { return r }
-    parsed := json.parse_borrowed(r.body) catch { return fail_resp(strings.format("listing {}: invalid JSON", path)) }
-    items := json.object_get(parsed, key)
-    if json_present(items) && items.kind == .Array {
-      it := items.first
-      for it != nil {
-        #push(out, it)
-        it = it.next
+    page_err := Resp{ status: 200, ok: true }
+    next_p: str = ""
+    region scratch {
+      r := api(c, "GET", p, "")
+      if !r.ok {
+        in keep {
+          page_err = .{ status: r.status, body: #clone(r.body), retry_after: r.retry_after, ok: false }
+        }
+      } else {
+        parsed := json.parse_borrowed(r.body) catch nil
+        if parsed == nil {
+          in keep { page_err = fail_resp(strings.format("listing {}: invalid JSON", path)) }
+        } else {
+          items := json.object_get(parsed, key)
+          if json_present(items) && items.kind == .Array {
+            it := items.first
+            for it != nil {
+              in keep { #push(out, clone_json(it)) }
+              it = it.next
+            }
+          }
+          nx := json.object_get(json.object_get(json.object_get(parsed, "links"), "pages"), "next")
+          if json_present(nx) && nx.kind == .String && nx.text.len > 0 {
+            np := next_path(nx.text)
+            if np.len == 0 {
+              in keep { page_err = fail_resp(strings.format("listing {}: unexpected next page link '{}'", path, nx.text)) }
+            } else {
+              in keep { next_p = #clone(np) }
+            }
+          }
+        }
       }
     }
-    nx := json.object_get(json.object_get(json.object_get(parsed, "links"), "pages"), "next")
-    p = ""
-    if json_present(nx) && nx.kind == .String && nx.text.len > 0 {
-      p = next_path(nx.text)
-      if p.len == 0 { return fail_resp(strings.format("listing {}: unexpected next page link '{}'", path, nx.text)) }
-    }
+    if !page_err.ok { return page_err }
+    p = next_p
   }
   return .{ status: 200, ok: true }
 }
@@ -243,6 +285,9 @@ pub fn spaces_base(c: *const Ctx, reg: str) str in region {
 // A path-style request to /<bucket>[?<query>]. `acl` sets x-amz-acl and
 // `md5` Content-MD5 when not empty.
 pub fn spaces(c: *const Ctx, reg: str, method: str, bucket: str, query: str, body: str, acl: str, md5: str) Resp in region {
+  if c.spaces_endpoint.len == 0 && !valid_region(reg) {
+    return fail_resp(strings.format("invalid DigitalOcean region '{}': expected lowercase letters, digits, and hyphens", reg))
+  }
   base := spaces_base(c, reg)
   path := strings.format("/{}", uri_encode(bucket, false))
   url := strings.format("{}{}", base, path)

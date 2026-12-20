@@ -94,9 +94,61 @@ fn format_inline_val(v: *const dcf.Value) str in region {
   return s
 }
 
-fn diff_dcf_values(
+fn dcf_nodes_equal(a: *const dcf.Value, b: *const dcf.Value) bool in region {
+  if dcf_values_equal(a, b) { return true }
+  ka := dcf.kind(a)
+  kb := dcf.kind(b)
+  if ka != kb { return false }
+  if ka == .Table {
+    if a.count != b.count { return false }
+    c := a.first
+    for c != nil {
+      bc := dcf.get(b, c.key)
+      if dcf.is_missing(bc) || !dcf_nodes_equal(c, bc) { return false }
+      c = c.next
+    }
+    return true
+  }
+  return format_inline_val(a) == format_inline_val(b)
+}
+
+fn value_contains_sensitive_marker(v: *const dcf.Value) bool {
+  if v == nil || dcf.is_missing(v) { return false }
+  k := dcf.kind(v)
+  if k == .String { return strings.contains(v.text, "<sensitive>") }
+  if k == .List || k == .Table {
+    c := v.first
+    for c != nil {
+      if value_contains_sensitive_marker(c) { return true }
+      c = c.next
+    }
+  }
+  return false
+}
+
+fn value_is_real_known(v: *const dcf.Value) bool {
+  if v == nil || dcf.is_missing(v) { return false }
+  k := dcf.kind(v)
+  if k == .String {
+    if v.text == "<sensitive>" || v.text == RedactedMarker { return false }
+    if strings.contains(v.text, "<known after ") || strings.contains(v.text, UnknownMarker) { return false }
+    return true
+  }
+  if k == .List || k == .Table {
+    c := v.first
+    for c != nil {
+      if !value_is_real_known(c) { return false }
+      c = c.next
+    }
+  }
+  return true
+}
+
+fn diff_dcf_values_with_real(
   old_v: *const dcf.Value,
   new_v: *const dcf.Value,
+  old_real: *const dcf.Value,
+  new_real: *const dcf.Value,
   prefix: str,
   sensitive_keys: []const str,
   out: *[..]str,
@@ -107,6 +159,8 @@ fn diff_dcf_values(
     for nc != nil {
       kpath := if prefix.len > 0 { strings.format("{}.{}", prefix, nc.key) } else { nc.key }
       oc := dcf.get(old_v, nc.key)
+      or_c: *const dcf.Value = if old_real != nil && dcf.kind(old_real) == .Table { dcf.get(old_real, nc.key) } else { nil }
+      nr_c: *const dcf.Value = if new_real != nil && dcf.kind(new_real) == .Table { dcf.get(new_real, nc.key) } else { nil }
       sens := is_sensitive_key(nc.key, sensitive_keys) || is_sensitive_key(kpath, sensitive_keys)
       if dcf.is_missing(oc) {
         if sens {
@@ -115,19 +169,28 @@ fn diff_dcf_values(
           #push(out, strings.format("+ {} = {}", kpath, format_inline_val(nc)))
         }
       } else if sens {
-        if !dcf_values_equal(oc, nc) {
-          differ := false
-          region scratch {
-            old_s := format_inline_val(oc)
-            new_s := format_inline_val(nc)
-            if old_s != new_s { differ = true }
+        if dcf.kind(oc) == .String && oc.text == RedactedMarker {
+          nc = nc.next
+          continue
+        }
+        have_real := value_is_real_known(or_c) && value_is_real_known(nr_c)
+        changed := false
+        region scratch {
+          if have_real {
+            changed = !dcf_nodes_equal(or_c, nr_c)
+          } else {
+            changed = !dcf_nodes_equal(oc, nc)
           }
-          if differ {
+        }
+        if changed {
+          if have_real {
+            #push(out, strings.format("~ {}: <sensitive> -> <sensitive> (changed)", kpath))
+          } else {
             #push(out, strings.format("~ {}: <sensitive> -> <sensitive>", kpath))
           }
         }
       } else {
-        diff_dcf_values(oc, nc, kpath, sensitive_keys, out)
+        diff_dcf_values_with_real(oc, nc, or_c, nr_c, kpath, sensitive_keys, out)
       }
       nc = nc.next
     }
@@ -146,7 +209,20 @@ fn diff_dcf_values(
     }
     return
   }
-  if dcf_values_equal(old_v, new_v) { return }
+  if dcf_values_equal(old_v, new_v) {
+    // Redacted views match (e.g. both "<sensitive>" or "tok=<sensitive>");
+    // check real known values so changed secrets still produce a safe diff line.
+    if value_is_real_known(old_real) && value_is_real_known(new_real) && (is_sensitive_key(prefix, sensitive_keys) || value_contains_sensitive_marker(old_v) || value_contains_sensitive_marker(new_v)) {
+      real_changed := false
+      region scratch {
+        real_changed = !dcf_nodes_equal(old_real, new_real)
+      }
+      if real_changed {
+        #push(out, strings.format("~ {}: <sensitive> -> <sensitive> (changed)", prefix))
+      }
+    }
+    return
+  }
   old_s := format_inline_val(old_v)
   new_s := format_inline_val(new_v)
   if old_s != new_s {
@@ -158,6 +234,16 @@ fn diff_dcf_values(
       #push(out, strings.format("~ {}: {} -> {}", prefix, old_s, new_s))
     }
   }
+}
+
+fn diff_dcf_values(
+  old_v: *const dcf.Value,
+  new_v: *const dcf.Value,
+  prefix: str,
+  sensitive_keys: []const str,
+  out: *[..]str,
+) in region keep {
+  diff_dcf_values_with_real(old_v, new_v, nil, nil, prefix, sensitive_keys, out)
 }
 
 fn is_multiline_text(v: *const dcf.Value) bool {
@@ -250,12 +336,24 @@ fn push_text_diff(prop: str, old_v: *const dcf.Value, new_v: *const dcf.Value, o
       }
     }
     in keep {
-      #push(out, strings.format("~ {}: {} removed, {} added ({} -> {} lines)", prop, removed, added, n, m))
-      for l in lines[..] {
-        #push(out, #clone(l))
-      }
-      if total_diff_lines > lines.len {
-        #push(out, strings.format("    ... {} more diff lines", total_diff_lines - lines.len))
+      if removed == 0 && added == 0 {
+        old_has_nl := dcf.kind(old_v) == .String && old_v.text.len > 0 && old_v.text[old_v.text.len - 1] == '\n'
+        new_has_nl := dcf.kind(new_v) == .String && new_v.text.len > 0 && new_v.text[new_v.text.len - 1] == '\n'
+        if !old_has_nl && new_has_nl {
+          #push(out, strings.format("~ {}: trailing newline added ({} lines)", prop, m))
+        } else if old_has_nl && !new_has_nl {
+          #push(out, strings.format("~ {}: trailing newline removed ({} lines)", prop, m))
+        } else {
+          #push(out, strings.format("~ {}: text changed ({} -> {} lines)", prop, n, m))
+        }
+      } else {
+        #push(out, strings.format("~ {}: {} removed, {} added ({} -> {} lines)", prop, removed, added, n, m))
+        for l in lines[..] {
+          #push(out, #clone(l))
+        }
+        if total_diff_lines > lines.len {
+          #push(out, strings.format("    ... {} more diff lines", total_diff_lines - lines.len))
+        }
       }
     }
   }
@@ -269,6 +367,20 @@ fn compute_prop_diffs(
   old_val := parse_stored_dcf(prev_props_dcf)
   out: [..]str
   diff_dcf_values(old_val, new_props, "", sensitive_keys, &out)
+  return out[..]
+}
+
+fn compute_prop_diffs_with_real(
+  prev_props_dcf: str,
+  new_props: *const dcf.Value,
+  prev_real_dcf: str,
+  new_real: *const dcf.Value,
+  sensitive_keys: []const str,
+) []str in region {
+  old_val := parse_stored_dcf(prev_props_dcf)
+  old_real_val: *const dcf.Value = if prev_real_dcf.len > 0 { parse_stored_dcf(prev_real_dcf) } else { nil }
+  out: [..]str
+  diff_dcf_values_with_real(old_val, new_props, old_real_val, new_real, "", sensitive_keys, &out)
   return out[..]
 }
 

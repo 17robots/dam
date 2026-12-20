@@ -111,6 +111,9 @@ pub struct EngineOptions {
   // The data sources the snapshot recorded: a snapshot plan reads these
   // instead of providers (see evaluate_data_sources_opts).
   snapshot_data: []SnapshotData,
+  // Used by `dam test` throwaway state cleanup so stacks with
+  // `lifecycle.prevent_destroy = true` can still tear down their test state.
+  ignore_prevent_destroy: bool,
 }
 
 fn str_in_slice(list: []const str, needle: str) bool {
@@ -487,20 +490,59 @@ fn select_orphans(stack: *const StackSpec, tracked: []const ResourceState, ambig
   if opts.targets.len == 0 { return .{ items: cands[..], kept_legacy: kept } }
 
   picked := #alloc([]bool, cands.len)
+  queue: [..]usize
+  #reserve(&queue, cands.len)
+  addr_idx: map[str]usize
+  defer #clear(&addr_idx)
+  #reserve(&addr_idx, cands.len)
   for i in 0..cands.len {
-    if targeted(opts.targets, cands[i].address) { picked[i] = true }
+    addr_idx[cands[i].address] = i
+    if targeted(opts.targets, cands[i].address) {
+      picked[i] = true
+      #push(&queue, i)
+    }
   }
-  grew := true
-  for grew {
-    grew = false
-    for i in 0..cands.len {
-      if picked[i] { continue }
-      for j in 0..cands.len {
-        if picked[j] && stored_dep_contains(cands[i].depends_on, cands[j].address) {
-          picked[i] = true
-          grew = true
-          break
+  // Build O(N + E) reverse-adjacency CSR: rev_dep[head[j]..head[j+1]] are candidates depending on j.
+  rev_from: [..]usize
+  rev_to: [..]usize
+  #reserve(&rev_from, cands.len)
+  #reserve(&rev_to, cands.len)
+  for i in 0..cands.len {
+    deps := cands[i].depends_on
+    start: usize = 0
+    for start < deps.len {
+      end := start
+      for end < deps.len && deps[end] != '\n' { end += 1 }
+      if end > start {
+        dep_idx := addr_idx[deps[start..end]] catch cands.len
+        if dep_idx < cands.len && dep_idx != i {
+          #push(&rev_from, dep_idx)
+          #push(&rev_to, i)
         }
+      }
+      start = end + 1
+    }
+  }
+  rev_head := #alloc([]usize, cands.len + 1)
+  for u in rev_from[..] { rev_head[u + 1] += 1 }
+  for u in 0..cands.len { rev_head[u + 1] += rev_head[u] }
+  rev_fill := #alloc([]usize, cands.len)
+  rev_adj := #alloc([]usize, rev_from.len)
+  for ei in 0..rev_from.len {
+    u := rev_from[ei]
+    rev_adj[rev_head[u] + rev_fill[u]] = rev_to[ei]
+    rev_fill[u] += 1
+  }
+  // Reverse-adjacency BFS from initially targeted orphans.
+  qhead: usize = 0
+  for qhead < queue.len {
+    u := queue[qhead]
+    qhead += 1
+    for p in rev_head[u]..rev_head[u + 1] {
+      v := rev_adj[p]
+      if !picked[v] {
+        picked[v] = true
+        #push(&queue, v)
       }
     }
   }
@@ -599,6 +641,43 @@ fn is_sensitive_key(key: str, extra_sensitive: []const str) bool {
     return true
   }
   return false
+}
+
+fn props_need_key_masking(val: *const dcf.Value, extra_sensitive: []const str, prefix: str) bool in region {
+  if val == nil || dcf.kind(val) != .Table { return false }
+  c := val.first
+  for c != nil {
+    kpath := if prefix.len > 0 { strings.format("{}.{}", prefix, c.key) } else { c.key }
+    if is_sensitive_key(c.key, extra_sensitive) || is_sensitive_key(kpath, extra_sensitive) {
+      if !(dcf.kind(c) == .String && c.text == "<sensitive>") { return true }
+    } else if dcf.kind(c) == .Table {
+      if props_need_key_masking(c, extra_sensitive, kpath) { return true }
+    }
+    c = c.next
+  }
+  return false
+}
+
+// Masks any prop whose key (or dotted path) is listed in `extra_sensitive` or matches
+// `is_sensitive_key`, replacing its value with `"<sensitive>"`. Returns `val` unchanged
+// when no key needs masking.
+fn mask_sensitive_props(val: *const dcf.Value, extra_sensitive: []const str, prefix: str) *const dcf.Value in region {
+  if val == nil || dcf.kind(val) != .Table { return val }
+  if !props_need_key_masking(val, extra_sensitive, prefix) { return val }
+  out := make_table_val()
+  c := val.first
+  for c != nil {
+    kpath := if prefix.len > 0 { strings.format("{}.{}", prefix, c.key) } else { c.key }
+    if is_sensitive_key(c.key, extra_sensitive) || is_sensitive_key(kpath, extra_sensitive) {
+      table_add(out, c.key, make_string_val("<sensitive>"))
+    } else if dcf.kind(c) == .Table {
+      table_add(out, c.key, clone_dcf_node(mask_sensitive_props(c, extra_sensitive, kpath)))
+    } else {
+      table_add(out, c.key, clone_dcf_node(c))
+    }
+    c = c.next
+  }
+  return out
 }
 
 fn apply_ignore_changes(

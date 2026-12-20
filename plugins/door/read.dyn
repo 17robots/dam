@@ -2,6 +2,7 @@
 // props dam last applied.
 
 use "core/io"
+use "core/parse"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
@@ -28,6 +29,53 @@ pub fn target_via_drifted(baseline: *const json.Value, have_via: str) bool in re
   return via_csv(baseline) != have_via
 }
 
+fn csv_to_slice(csv: str) []str in region {
+  out: [..]str
+  pos: usize = 0
+  for pos < csv.len {
+    e := pos
+    for e < csv.len && csv[e] != ',' { e += 1 }
+    v := svc.trim_ascii(csv[pos..e])
+    if v.len > 0 { #push(&out, v) }
+    pos = e + 1
+  }
+  return out[..]
+}
+
+/// Whether any managed field of a door.target on the gateway (`t`) drifted from `baseline`.
+pub fn target_drifted(baseline: *const json.Value, t: *const json.Value) bool in region {
+  if t == nil { return true }
+  have_via := json.get<str>(t, "via") catch ""
+  if target_via_drifted(baseline, have_via) { return true }
+  want_proto := svc.prop_str(baseline, "protocol", "tcp")
+  have_proto := json.get<str>(t, "protocol") catch ""
+  if have_proto.len > 0 && have_proto != want_proto { return true }
+  want_addr := svc.prop_str(baseline, "address", "")
+  have_addr := json.get<str>(t, "address") catch ""
+  if want_addr.len > 0 && have_addr != want_addr { return true }
+  if !json.is_missing(json.object_get(t, "allowed_roles")) {
+    have_roles := json.get<str>(t, "allowed_roles") catch ""
+    want_roles := csv_to_slice(compile_roles_csv(baseline))
+    if !roles_match(have_roles, want_roles) { return true }
+  }
+  if !json.is_missing(json.object_get(t, "require_approval")) {
+    want_ra := svc.prop_bool(baseline, "require_approval", false)
+    have_ra := json.get<bool>(t, "require_approval") catch false
+    if have_ra != want_ra { return true }
+  }
+  if !json.is_missing(json.object_get(t, "record_session")) {
+    want_rs := svc.prop_bool(baseline, "record_session", true)
+    have_rs := json.get<bool>(t, "record_session") catch true
+    if have_rs != want_rs { return true }
+  }
+  if !json.is_missing(json.object_get(t, "max_session_secs")) {
+    want_ms := parse.value<i64>(svc.prop_str(baseline, "max_session_secs", "3600")) catch 3600
+    have_ms := json.get<i64>(t, "max_session_secs") catch 3600
+    if have_ms != want_ms { return true }
+  }
+  return false
+}
+
 fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProviderApp) !io.IoErr {
   region {
     parsed := json.parse_borrowed_bytes(req.body) catch {
@@ -50,12 +98,17 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProvide
         ap = &aspec
       }
       rr := svc.read_service_since(&spec, ap, pid)
+      if rr.error.len > 0 {
+        st: u16 = if rr.status > 0 { rr.status } else { 502 }
+        try send_json(res, st, json_err(rr.error))
+        return
+      }
       if !rr.exists {
         try send_json(res, 200, exists_false(pid))
         return
       }
       drifted_s := if rr.drifted { "true" } else { "false" }
-      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{{}}}}}", drifted_s, json.write_string(pid), door_server_outputs(base_dir, props, &spec, rr.mode)))
+      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{{}}}}}", drifted_s, json.write_string(pid), door_server_outputs_ex(base_dir, props, &spec, rr.mode, false)))
       return
     }
 
@@ -87,9 +140,8 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProvide
         return
       }
       have_via := json.get<str>(t, "via") catch ""
-      // A target whose `via` changed on the gateway (lost: it would be dialed by the gateway
-      // itself) is drift; a `via` changed in the stack is an update the plan shows.
-      drifted := target_via_drifted(baseline, have_via)
+      // Compare all managed target fields on the gateway against the applied baseline.
+      drifted := target_drifted(baseline, t)
       ds := if drifted { "true" } else { "false" }
       proto := json.get<str>(t, "protocol") catch ""
       addr := json.get<str>(t, "address") catch ""
@@ -135,6 +187,10 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *DoorProvide
         return
       }
       sp := token_spec(props, json.get<str>(parsed, "address") catch "")
+      if sp.error.len > 0 {
+        try send_json(res, 400, json_err(sp.error))
+        return
+      }
       lk := lookup_token(&cl, pid)
       if lk.down {
         // Drift, so the apply checks the token again once its door.server is back up

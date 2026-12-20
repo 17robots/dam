@@ -2,10 +2,13 @@
 // Guarantees GitOps / PR review safety by verifying that neither the live state nor
 // the stack manifest changed between planning and applying.
 
+use "core/crypto/hmac"
 use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
+use "std/process"
+use "std/time"
 use dcf "../deps/dcf"
 
 // Format written and read by this release: the --vars-file inputs, encrypted
@@ -62,6 +65,114 @@ pub struct SavedPlanFile {
   from_snapshot: bool,
   snapshot_serial: i64,
   snapshot_digest: str,
+  // Raw format string from JSON (before normalizing unrefreshed/snapshot) and
+  // HMAC-SHA256 tag authenticating the serialized plan fields under master_key.
+  raw_format: str,
+  hmac: str,
+  // Original serialized vars/enc_vars captured at load time for HMAC check even
+  // if resolve_saved_plan_inputs later decrypts enc_vars into vars.
+  raw_vars_canon: str,
+}
+
+fn plan_hmac_key(master_key: *const [32]u8) [32]u8 {
+  k: [32]u8
+  _ = hmac.sha256(k[..], master_key.*[..], "dam-plan-hmac-v1")
+  return k
+}
+
+fn plan_push_field(b: *strings.Builder, tag: str, val: str) in region {
+  strings.push_format(b, "{}={}:{}\n", tag, val.len, val)
+}
+
+fn plan_vars_canonical(vars: []const KvPair, enc_vars: []const KvPair) str in region {
+  b := strings.Builder{}
+  for v in vars {
+    plan_push_field(&b, "var_k", v.key)
+    plan_push_field(&b, "var_v", v.value)
+  }
+  for ev in enc_vars {
+    plan_push_field(&b, "evar_k", ev.key)
+    plan_push_field(&b, "evar_v", ev.value)
+  }
+  return strings.text(&b)
+}
+
+fn plan_canonical_body(
+  raw_format: str,
+  refreshed: bool,
+  destroy: bool,
+  stack_path: str,
+  stack_name: str,
+  stack_hash: str,
+  state_hash: str,
+  vf_path: str,
+  vf_sha: str,
+  vf_dcf: str,
+  vf_secret: str,
+  vars_canon: str,
+  targets: []const str,
+  replaces: []const str,
+  actions: []const SavedPlanAction,
+  from_snapshot: bool,
+  snapshot_serial: i64,
+  snapshot_digest: str,
+) str in region {
+  b := strings.Builder{}
+  plan_push_field(&b, "format", raw_format)
+  plan_push_field(&b, "refreshed", bool_json(refreshed))
+  plan_push_field(&b, "destroy", bool_json(destroy))
+  plan_push_field(&b, "stack_path", stack_path)
+  plan_push_field(&b, "stack_name", stack_name)
+  plan_push_field(&b, "stack_hash", stack_hash)
+  plan_push_field(&b, "state_hash", state_hash)
+  plan_push_field(&b, "vf_path", vf_path)
+  plan_push_field(&b, "vf_sha", vf_sha)
+  plan_push_field(&b, "vf_dcf", vf_dcf)
+  plan_push_field(&b, "vf_sec", vf_secret)
+  plan_push_field(&b, "vars", vars_canon)
+  for t in targets { plan_push_field(&b, "tgt", t) }
+  for r in replaces { plan_push_field(&b, "rep", r) }
+  for a in actions {
+    plan_push_field(&b, "act", a.action)
+    plan_push_field(&b, "addr", a.address)
+    plan_push_field(&b, "kind", a.kind)
+    plan_push_field(&b, "ar", bool_json(a.replace))
+    plan_push_field(&b, "nh", a.new_hash)
+  }
+  plan_push_field(&b, "snap", bool_json(from_snapshot))
+  if from_snapshot {
+    plan_push_field(&b, "sser", strings.format("{}", snapshot_serial))
+    plan_push_field(&b, "sdig", snapshot_digest)
+  }
+  return strings.text(&b)
+}
+
+fn plan_compute_hmac(master_key: *const [32]u8, canonical: str) str in region {
+  k := plan_hmac_key(master_key)
+  mac: [32]u8
+  _ = hmac.sha256(mac[..], k[..], canonical)
+  return hex_encode(mac[..])
+}
+
+fn plan_hmac_equal(a: str, b: str) bool {
+  if a.len != b.len || a.len == 0 { return false }
+  diff: u8 = 0
+  for i in 0..a.len { diff |= a[i] ^ b[i] }
+  return diff == 0
+}
+
+fn hash_vars_file_paths(vars_file_path: str) str!io.IoErr in region {
+  all_vf := strings.Builder{}
+  start: usize = 0
+  for i in 0..vars_file_path.len + 1 {
+    if i == vars_file_path.len || vars_file_path[i] == ',' {
+      p := vars_file_path[start..i]
+      raw := try fs.read_all(p, 4 * (1024 * 1024))
+      strings.push_bytes(&all_vf, raw)
+      start = i + 1
+    }
+  }
+  return sha256_hex(strings.bytes(&all_vf))
 }
 
 // Computes a deterministic fingerprint over all tracked resource states in `store`.
@@ -98,9 +209,13 @@ pub fn compute_state_fingerprint(store: *const StateStore) str in region {
 
   b := strings.Builder{}
   for r in sorted[..] {
-    strings.push_format(&b, "{}|{}|{}|{}\n", r.address, r.kind, r.provider_id, r.props_hash)
+    strings.push_format(&b, "{}|{}|{}|{}|{}|{}|{}\n", r.address, r.kind, r.provider_id, r.props_hash, r.status, r.depends_on, r.outputs_dcf)
   }
-  return short_hash(strings.text(&b))
+  outs := list_outputs(store, "") catch []
+  for o in outs {
+    strings.push_format(&b, "out|{}|{}|{}|{}\n", o.stack, o.name, bool_json(o.sensitive), o.value_dcf)
+  }
+  return sha256_hex(strings.text(&b))
 }
 
 fn plan_action_name(k: PlanActionKind) str {
@@ -142,13 +257,18 @@ pub fn save_plan_file(
         // `stack { K { O } }`, where resolve_inputs looks it up.
         rv := vars_stack_ref(vars_file, decl.name)
         if rv == nil { continue }
+        if decl.sensitive && plan.from_snapshot {
+          strings.push_format(&plain_vf, "{} = {}\n", decl.name, dcf.format_value(make_string_val(RedactedMarker)))
+          continue
+        }
         lone := make_table_val()
         table_add(lone, "v", clone_dcf_node(rv))
         ftxt := dcf.format_value(lone)
         if strings.starts_with(ftxt, "v") {
-          strings.push(&plain_vf, decl.name)
-          strings.push(&plain_vf, ftxt[1..])
-          if !strings.ends_with(ftxt, "\n") { strings.push(&plain_vf, "\n") }
+          dst := if decl.sensitive { &secret_vf } else { &plain_vf }
+          strings.push(dst, decl.name)
+          strings.push(dst, ftxt[1..])
+          if !strings.ends_with(ftxt, "\n") { strings.push(dst, "\n") }
         }
         continue
       }
@@ -211,15 +331,20 @@ pub fn save_plan_file(
     json.write_string(strings.text(&plain_vf)),
     json.write_string(vf_secret),
   )
+  plain_vars: [..]KvPair
+  sealed_vars: [..]KvPair
   for i in 0..cli_vars.len {
     if i > 0 { strings.push(&b, ",") }
     if input_is_sensitive(stack, cli_vars[i].key) && plan.from_snapshot {
       strings.push_format(&b, "{{\"key\":{},\"value\":{}}}", json.write_string(cli_vars[i].key), json.write_string(RedactedMarker))
+      #push(&plain_vars, .{ key: cli_vars[i].key, value: RedactedMarker })
     } else if input_is_sensitive(stack, cli_vars[i].key) {
       sealed := try encrypt_secret(&store.master_key, plan_var_aad(cli_vars[i].key), cli_vars[i].value)
       strings.push_format(&b, "{{\"key\":{},\"sealed\":{}}}", json.write_string(cli_vars[i].key), json.write_string(sealed))
+      #push(&sealed_vars, .{ key: cli_vars[i].key, value: sealed })
     } else {
       strings.push_format(&b, "{{\"key\":{},\"value\":{}}}", json.write_string(cli_vars[i].key), json.write_string(cli_vars[i].value))
+      #push(&plain_vars, .{ key: cli_vars[i].key, value: cli_vars[i].value })
     }
   }
   strings.push(&b, "],\"targets\":[")
@@ -233,12 +358,22 @@ pub fn save_plan_file(
     strings.push(&b, json.write_string(opts.replace[i]))
   }
   strings.push(&b, "],\"actions\":[")
+  saved_acts: [..]SavedPlanAction
+  #reserve(&saved_acts, plan.items.len)
   for i in 0..plan.items.len {
     if i > 0 { strings.push(&b, ",") }
     it := &plan.items[i]
+    act_name := plan_action_name(it.kind)
+    #push(&saved_acts, .{
+      action: act_name,
+      address: it.address,
+      new_hash: it.new_hash,
+      kind: it.resource_kind,
+      replace: it.replace,
+    })
     strings.push_format(&b,
       "{{\"action\":{},\"address\":{},\"kind\":{},\"replace\":{},\"old_hash\":{},\"new_hash\":{},\"summary\":{}}}",
-      json.write_string(plan_action_name(it.kind)),
+      json.write_string(act_name),
       json.write_string(it.address),
       json.write_string(it.resource_kind),
       bool_json(it.replace),
@@ -259,12 +394,45 @@ pub fn save_plan_file(
       json.write_string(plan.snapshot.digest),
     )
   }
-  strings.push(&b, "}\n")
+  canon := plan_canonical_body(
+    plan_format,
+    !plan.unrefreshed,
+    plan.destroy,
+    stack_path,
+    stack.name,
+    stack.stack_hash,
+    state_fp,
+    vars_file_path,
+    vf_sha,
+    strings.text(&plain_vf),
+    vf_secret,
+    plan_vars_canonical(plain_vars[..], sealed_vars[..]),
+    opts.targets,
+    opts.replace,
+    saved_acts[..],
+    plan.from_snapshot,
+    plan.snapshot.serial,
+    plan.snapshot.digest,
+  )
+  mac := plan_compute_hmac(&store.master_key, canon)
+  strings.push_format(&b, ",\"hmac\":{}}}\n", json.write_string(mac))
   pdir := parent_dir_of(out_path)
   if pdir.len > 0 && pdir != "." && pdir != ":memory:" {
     try fs.make_directory_all(pdir)
   }
-  try fs.write_text(out_path, strings.text(&b))
+  tmp_path := strings.format("{}.tmp-{}-{}", out_path, process.process_id(), time.monotonic_ns())
+  f := try fs.create_private(tmp_path)
+  w_ok := true
+  io.write_str(fs.writer(&f), strings.text(&b)) catch { w_ok = false }
+  fs.close(&f)
+  if !w_ok {
+    _ = fs.remove(tmp_path) catch {}
+    fail .InvalidInput
+  }
+  fs.rename(tmp_path, out_path) catch err {
+    _ = fs.remove(tmp_path) catch {}
+    fail err
+  }
 }
 
 // Loads a saved plan file from disk without verifying live state yet.
@@ -275,7 +443,8 @@ pub fn load_plan_file(path: str) SavedPlanFile in region {
   parsed := json.parse_borrowed_bytes(raw) catch {
     return .{ ok: false, error: strings.format("invalid JSON in plan file '{}'", path) }
   }
-  fmt := json.get<str>(parsed, "format") catch ""
+  raw_fmt := json.get<str>(parsed, "format") catch ""
+  fmt := raw_fmt
   from_snapshot := fmt == PlanFormatSnapshot
   unrefreshed := fmt == PlanFormatUnrefreshed || from_snapshot
   if unrefreshed { fmt = PlanFormat }
@@ -340,6 +509,10 @@ pub fn load_plan_file(path: str) SavedPlanFile in region {
   }
   sum := json.object_get(parsed, "summary")
   is_destroy := json.get<bool>(parsed, "destroy") catch false
+  has_refreshed := json.get<bool>(parsed, "refreshed") catch !unrefreshed
+  eff_refreshed := !unrefreshed && has_refreshed
+  mac := json.get<str>(parsed, "hmac") catch ""
+  raw_vc := plan_vars_canonical(vars[..], enc_vars[..])
   return .{
     ok: true,
     format: fmt,
@@ -361,16 +534,51 @@ pub fn load_plan_file(path: str) SavedPlanFile in region {
     moves: json.get<i64>(sum, "moves") catch 0,
     drifts: json.get<i64>(sum, "drifts") catch 0,
     destroys: json.get<i64>(sum, "destroys") catch 0,
-    refreshed: !unrefreshed,
+    refreshed: eff_refreshed,
     destroy: is_destroy,
     from_snapshot: from_snapshot,
     snapshot_serial: json.get<i64>(json.object_get(parsed, "snapshot"), "serial") catch 0,
     snapshot_digest: json.get<str>(json.object_get(parsed, "snapshot"), "digest") catch "",
+    raw_format: raw_fmt,
+    hmac: mac,
+    raw_vars_canon: raw_vc,
   }
 }
 
-// Verifies that the saved plan matches BOTH the current stack manifest hash AND the live state fingerprint.
+// Verifies HMAC integrity (against master_key), current stack manifest hash,
+// live state fingerprint, and vars_file checksum.
 pub fn verify_saved_plan(pf: *const SavedPlanFile, stack: *const StackSpec, store: *const StateStore) str in region {
+  if !pf.from_snapshot {
+    if pf.hmac.len == 0 {
+      return "plan file integrity check failed: missing HMAC signature — re-run `dam plan --out`"
+    }
+    rfmt := if pf.raw_format.len > 0 { pf.raw_format } else { pf.format }
+    vc := if pf.raw_vars_canon.len > 0 || (pf.vars.len == 0 && pf.enc_vars.len == 0) { pf.raw_vars_canon } else { plan_vars_canonical(pf.vars, pf.enc_vars) }
+    canon := plan_canonical_body(
+      rfmt,
+      pf.refreshed,
+      pf.destroy,
+      pf.stack_path,
+      pf.stack_name,
+      pf.stack_hash,
+      pf.state_hash,
+      pf.vars_file_path,
+      pf.vars_file_sha256,
+      pf.vars_file_dcf,
+      pf.vars_file_secret,
+      vc,
+      pf.targets,
+      pf.replace,
+      pf.actions,
+      pf.from_snapshot,
+      pf.snapshot_serial,
+      pf.snapshot_digest,
+    )
+    want := plan_compute_hmac(&store.master_key, canon)
+    if !plan_hmac_equal(pf.hmac, want) {
+      return "plan file integrity check failed (HMAC mismatch): plan file was modified or created with a different state master key"
+    }
+  }
   if pf.stack_hash != stack.stack_hash {
     return strings.format("stale plan file: stack '{}' changed since plan (expected hash {}, current {})", pf.stack_path, pf.stack_hash, stack.stack_hash)
   }
@@ -426,41 +634,48 @@ pub fn resolve_saved_plan_inputs(pf: *SavedPlanFile, store: *const StateStore) s
 }
 
 // Compares the actions apply is about to take with the ones the saved plan
-// recorded. Returns "" when they match, else a description of the first difference.
+// recorded in O(N) time. Returns "" when they match, else a description of the first difference.
 pub fn compare_plan_actions(expected: []const SavedPlanAction, plan: *const StackPlan) str in region {
+  idx_map: map[str]usize
+  #reserve(&idx_map, expected.len)
+  for i in 0..expected.len {
+    ex := &expected[i]
+    k := if ex.action == "move" { strings.format("m:{}", ex.address) } else { strings.format("n:{}", ex.address) }
+    idx_map[k] = i
+  }
+  seen := #alloc([]bool, expected.len)
   for it in plan.items {
     name := plan_action_name(it.kind)
-    found := false
-    for ex in expected {
-      if ex.address != it.address || (ex.action == "move") != (it.kind == .Move) { continue }
-      found = true
-      if ex.action != name {
-        return strings.format("'{}' was planned as {} but would now be {}", it.address, ex.action, name)
-      }
-      if ex.replace != it.replace {
-        was := "an in-place change"
-        now := "a replacement"
-        if ex.replace {
-          was = "a replacement"
-          now = "an in-place change"
-        }
-        return strings.format("'{}' was planned as {} but would now be {}", it.address, was, now)
-      }
-      if ex.new_hash != it.new_hash {
-        return strings.format("'{}' would be applied with different props than planned (hash {} -> {})", it.address, ex.new_hash, it.new_hash)
-      }
+    k := if it.kind == .Move { strings.format("m:{}", it.address) } else { strings.format("n:{}", it.address) }
+    found := true
+    ei := idx_map[k] catch {
+      found = false
+      break 0
     }
     if !found {
       return strings.format("'{}' would now be {}, but the saved plan has no action for it", it.address, name)
     }
-  }
-  for ex in expected {
-    found := false
-    for it in plan.items {
-      if ex.address == it.address && (ex.action == "move") == (it.kind == .Move) { found = true }
+    seen[ei] = true
+    ex := &expected[ei]
+    if ex.action != name {
+      return strings.format("'{}' was planned as {} but would now be {}", it.address, ex.action, name)
     }
-    if !found {
-      return strings.format("the saved plan has {} '{}', which apply would no longer do", ex.action, ex.address)
+    if ex.replace != it.replace {
+      was := "an in-place change"
+      now := "a replacement"
+      if ex.replace {
+        was = "a replacement"
+        now = "an in-place change"
+      }
+      return strings.format("'{}' was planned as {} but would now be {}", it.address, was, now)
+    }
+    if ex.new_hash != it.new_hash {
+      return strings.format("'{}' would be applied with different props than planned (hash {} -> {})", it.address, ex.new_hash, it.new_hash)
+    }
+  }
+  for i in 0..expected.len {
+    if !seen[i] {
+      return strings.format("the saved plan has {} '{}', which apply would no longer do", expected[i].action, expected[i].address)
     }
   }
   return ""

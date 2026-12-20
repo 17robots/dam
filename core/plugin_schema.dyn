@@ -26,10 +26,40 @@ fn schema_name_seen(list: []const str, target: str) bool {
   return false
 }
 
+// Counts net `{` and `}` on one DCF schema line, skipping `"..."` string literals
+// (with `\` escapes) and `//` line comments.
+fn count_schema_line_braces(line: str, depth: *usize) {
+  in_str := false
+  esc := false
+  i: usize = 0
+  for i < line.len {
+    c := line[i]
+    if in_str {
+      if esc {
+        esc = false
+      } else if c == '\\' {
+        esc = true
+      } else if c == '"' {
+        in_str = false
+      }
+      i += 1
+      continue
+    }
+    if c == '/' && i + 1 < line.len && line[i + 1] == '/' { break }
+    if c == '"' {
+      in_str = true
+      i += 1
+      continue
+    }
+    if c == '{' { depth.* += 1 }
+    if c == '}' && depth.* > 0 { depth.* -= 1 }
+    i += 1
+  }
+}
+
 // Injects `use ../resource_meta.schema.dcf` into each `type <Name> = {` block that does not
 // already inherit `resource_meta.schema.dcf`, so third-party `--schema` plugins stay concise.
 pub fn normalize_provider_schema(src: str) str in region {
-  if strings.contains(src, "resource_meta.schema.dcf") { return src }
   out := strings.Builder{}
   start: usize = 0
   for start < src.len {
@@ -37,11 +67,35 @@ pub fn normalize_provider_schema(src: str) str in region {
     for nl < src.len && src[nl] != '\n' { nl += 1 }
     line := src[start..nl]
     trimmed := trim_ascii(line)
+    if strings.starts_with(trimmed, "type ") && strings.ends_with(trimmed, "{") && strings.contains(trimmed, "=") {
+      // Collect this entire type block and check if it already references resource_meta.schema.dcf.
+      block_start := start
+      depth: usize = 0
+      count_schema_line_braces(line, &depth)
+      has_meta := strings.contains(line, "resource_meta.schema.dcf")
+      first_end := nl
+      pos := if nl < src.len { nl + 1 } else { src.len }
+      for pos < src.len && depth > 0 {
+        bnl := pos
+        for bnl < src.len && src[bnl] != '\n' { bnl += 1 }
+        bline := src[pos..bnl]
+        if strings.contains(bline, "resource_meta.schema.dcf") { has_meta = true }
+        count_schema_line_braces(bline, &depth)
+        pos = if bnl < src.len { bnl + 1 } else { src.len }
+      }
+      strings.push(&out, src[block_start..first_end])
+      if first_end < src.len { strings.push(&out, "\n") }
+      if !has_meta {
+        strings.push(&out, "  use ../resource_meta.schema.dcf\n")
+      }
+      if first_end + 1 < pos {
+        strings.push(&out, src[first_end + 1..pos])
+      }
+      start = pos
+      continue
+    }
     strings.push(&out, line)
     if nl < src.len { strings.push(&out, "\n") }
-    if strings.starts_with(trimmed, "type ") && strings.ends_with(trimmed, "{") && strings.contains(trimmed, "=") {
-      strings.push(&out, "  use ../resource_meta.schema.dcf\n")
-    }
     if nl >= src.len { break }
     start = nl + 1
   }
@@ -75,10 +129,7 @@ pub fn extract_resource_type_names(src: str, out: *[..]str) in region {
       if strings.starts_with(trimmed, "kind:") && strings.contains(trimmed, "\"") {
         has_kind_lit = true
       }
-      for c in line {
-        if c == '{' { depth += 1 }
-        if c == '}' && depth > 0 { depth -= 1 }
-      }
+      count_schema_line_braces(line, &depth)
       if depth == 0 {
         if has_kind_lit && cur_name.len > 0 && !schema_name_seen(out[..], cur_name) {
           #push(out, cur_name)
@@ -136,11 +187,22 @@ pub fn compile_plugin_schema(prov: str, published: str) *const dcf.Schema in reg
   return sch
 }
 
-// Runs `<binary> --schema` (2 s at most). "" when it fails or prints nothing.
+fn schema_probe_env() []str in region {
+  keys: [6]str = ["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL"]
+  list: [..]str
+  #reserve(&list, keys.len)
+  for k in keys {
+    val := process.environment(k) catch { continue }
+    #push(&list, strings.format("{}={}", k, val))
+  }
+  return list[..]
+}
+
+// Runs `<binary> --schema` (2 s at most) with a stripped environment. "" when it fails or prints nothing.
 fn plugin_published_schema(exe: str) str in region {
   cap := process.capture_text(exe,
     [exe, "--schema"],
-    .{ group: true },
+    .{ environment: schema_probe_env(), group: true },
     .{ timeout: 2 * time.Second, output_limit: 512 * 1024, error_limit: 16 * 1024 },
   ) catch { return "" }
   if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 { return "" }

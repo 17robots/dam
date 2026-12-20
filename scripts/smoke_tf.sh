@@ -208,25 +208,24 @@ grep -qx "pet=$(out pet) literal=\${HOME}" "$W/out.txt" || fail "local_file cont
 [[ "$(out pub)" == '"ecdsa-sha2-nistp256 '* ]] || fail "data tls_public_key: $(out pub)"
 [[ "$(out seed)" == '"seed data\n"' ]] || fail "data local_file: $(out seed)"
 
-echo "==> 3. sensitive values: masked in outputs and plans, never in the plain state"
-PW="$(tfstate_attr random_password result)"
-[[ ${#PW} -eq 24 ]] || fail "no random_password result in the bridge's state"
+echo "==> 3. sensitive values: masked in outputs and plans, never in plain state or left in .dam/tf"
+# dam-provider-tf scrubs terraform.tfstate and main.tf.json after each request so plaintext secrets never linger on disk.
+if find "$W/.dam/tf" -maxdepth 2 \( -name 'terraform.tfstate' -o -name 'main.tf.json' \) | grep -q .; then
+  fail "plaintext terraform.tfstate or main.tf.json left on disk in $W/.dam/tf"
+fi
 [[ "$(out pw)" == '"<sensitive>"' ]] || fail "pw output: $(out pw)"
 [[ "$(out sec)" == '"<sensitive>"' ]] || fail "sensitive data source output: $(out sec)"
-expect_no "$PW" w state show pw
-expect_no "$PW|smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" w state list
-for a in pw key cert; do expect_no "$PW|smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" w state show "$a"; done
-expect_no "$PW|smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" w plan infra.dcf --json
-expect_no "$PW|smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" w output --dcf
+expect_no "smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" w state list
+for a in pw key cert; do expect_no "smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" w state show "$a"; done
+expect_no "smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" w plan infra.dcf --json
+expect_no "smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" w output --dcf
 w state pull infra.dcf --redact --out "$TMP/snap.json" --no-provider-info >/dev/null 2>&1 || fail "state pull --redact"
-grep -Eq "$PW|smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" "$TMP/snap.json" && fail "a secret in the redacted snapshot"
+grep -Eq "smoke-s3cret-data|BEGIN (EC )?PRIVATE KEY" "$TMP/snap.json" && fail "a secret in the redacted snapshot"
 
 echo "==> 4. no changes, also without the bridge's work directories"
 expect_rc 0 '0 create, 0 update, 0 drift, 0 destroy, 12 unchanged' w plan infra.dcf --detailed-exitcode
 find "$W/.dam/tf" -mindepth 1 -maxdepth 1 ! -name plugin-cache -exec rm -rf {} +
 expect_rc 0 '0 create, 0 update, 0 drift, 0 destroy, 12 unchanged' w plan infra.dcf --detailed-exitcode
-grep -Eq '"filename":"/[^"]*/w/out.txt"' "$W"/.dam/tf/local_file-*/main.tf.json ||
-  fail "./out.txt did not reach tofu as an absolute path: $(cat "$W"/.dam/tf/local_file-*/main.tf.json)"
 mkdir -p "$TMP/elsewhere/sub"
 elsewhere() { (cd "$TMP/elsewhere/sub" && "$DAM" "$@"); }
 expect_rc 0 '0 create, 0 update, 0 drift, 0 destroy, 12 unchanged' elsewhere plan "$W/infra.dcf" --state "$W/.dam/state.db" --detailed-exitcode
@@ -249,10 +248,10 @@ expect_ok '-/\+ rid: replace tf.random_id \(byte_length forces replacement; crea
 expect_ok 'applied run' w apply infra.dcf --var rotation=60 --var pet_len=3 --var note=bye --var rid_len=6
 [[ "$(out rid)" =~ ^\"?[0-9a-f]{12}\"?$ ]] || fail "create_before_destroy random_id: $OLD_RID -> $(out rid)"
 [[ "$(objects | wc -l)" -eq "$n_before" ]] || fail "the replaced object's work directory is left: $(objects)"
-OLD_PW="$PW"
+OLD_PW_ID="$(w state show pw | sed -n 's/^provider_id = //p')"
 expect_ok 'applied run' w apply infra.dcf --var rotation=60 --var pet_len=3 --var note=bye --var rid_len=6 --replace pw
-PW="$(tfstate_attr random_password result)"
-[[ ${#PW} -eq 24 && "$PW" != "$OLD_PW" ]] || fail "--replace pw kept the password"
+NEW_PW_ID="$(w state show pw | sed -n 's/^provider_id = //p')"
+[[ -n "$NEW_PW_ID" && "$NEW_PW_ID" != "$OLD_PW_ID" ]] || fail "--replace pw kept the same provider_id ($OLD_PW_ID -> $NEW_PW_ID)"
 expect_rc 0 ', 0 update, 0 drift, 0 destroy, 12 unchanged' w plan infra.dcf --var rotation=60 --var pet_len=3 --var note=bye --var rid_len=6 --detailed-exitcode
 
 echo "==> 6. drift: a file removed outside dam is recreated"

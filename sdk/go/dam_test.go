@@ -784,9 +784,10 @@ func TestNoResult(t *testing.T) {
 
 func TestArgsAndEnv(t *testing.T) {
 	t.Parallel()
-	// The fake prints its arguments, cwd and workspace as the result.
+	// The fake prints its arguments, stdin, cwd and workspace as the result.
 	bin := fakeDam(t, `args=$(printf '%s' "$*" | sed 's/"/\\"/g')
-printf '{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[],"args":"%s","cwd":"%s","ws":"%s","extra":"%s"}\n' "$args" "$(pwd)" "$DAM_WORKSPACE" "$EXTRA"`)
+stdin=$(cat | sed 's/"/\\"/g')
+printf '{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[],"args":"%s","stdin":"%s","cwd":"%s","ws":"%s","extra":"%s"}\n' "$args" "$stdin" "$(pwd)" "$DAM_WORKSPACE" "$EXTRA"`)
 	dir := t.TempDir()
 	s := &Stack{File: "x.dcf", Dir: dir, Bin: bin, Workspace: "w1", StatePath: "st.db",
 		Vars: map[string]any{"a": 1}, Env: map[string]string{"EXTRA": "e"}}
@@ -794,16 +795,167 @@ printf '{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,"dam_
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got struct{ Args, Cwd, Ws, Extra string }
+	var got struct{ Args, Stdin, Cwd, Ws, Extra string }
 	if err := json.Unmarshal(res.Raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	wantArgs := `plan x.dcf --state st.db --vars-json {"a":1} --detailed-exitcode --target f --refresh=false --lock-timeout 5s --output json --events jsonl`
-	if got.Args != wantArgs || got.Ws != "w1" || got.Extra != "e" {
-		t.Fatalf("got %+v\nwant args %s", got, wantArgs)
+	wantArgs := `plan x.dcf --state st.db --vars-json - --detailed-exitcode --target f --refresh=false --lock-timeout 5s --output json --events jsonl`
+	if got.Args != wantArgs || got.Stdin != `{"a":1}` || got.Ws != "w1" || got.Extra != "e" {
+		t.Fatalf("got %+v\nwant args %s, stdin %s", got, wantArgs, `{"a":1}`)
 	}
 	if real, _ := filepath.EvalSymlinks(dir); got.Cwd != dir && got.Cwd != real {
 		t.Fatalf("cwd %s, want %s", got.Cwd, dir)
+	}
+}
+
+func TestVarsStdinNotInDamErrorArgs(t *testing.T) {
+	t.Parallel()
+	bin := fakeDam(t, `cat >/dev/null
+printf '{"schema":"dam.result/v1","command":"plan","ok":false,"exit_code":1,"dam_version":"x","duration_ms":0,"diagnostics":[{"severity":"error","message":"boom"}]}\n'
+exit 1`)
+	s := &Stack{File: "x.dcf", Dir: t.TempDir(), Bin: bin, Vars: map[string]any{"secret": "super-secret-value"}}
+	_, err := s.Plan(ctxT(t), PlanOptions{})
+	var de *DamError
+	if !errors.As(err, &de) {
+		t.Fatalf("want *DamError, got %v", err)
+	}
+	joined := strings.Join(de.Args, " ")
+	if !strings.Contains(joined, "--vars-json -") {
+		t.Fatalf("expected --vars-json - in args, got %v", de.Args)
+	}
+	if strings.Contains(joined, "super-secret-value") || strings.Contains(err.Error(), "super-secret-value") {
+		t.Fatalf("secret leaked into DamError: args=%v err=%v", de.Args, err)
+	}
+}
+
+func TestFlagInjectionRejected(t *testing.T) {
+	t.Parallel()
+	ctx := ctxT(t)
+	s := &Stack{File: "x.dcf", Dir: t.TempDir(), Bin: "/nonexistent/dam"}
+
+	cases := []struct {
+		name string
+		fn   func() error
+	}{
+		{"stack file", func() error { _, err := (&Stack{File: "--evil.dcf", Dir: s.Dir, Bin: s.Bin}).Plan(ctx, PlanOptions{}); return err }},
+		{"state path", func() error { _, err := (&Stack{File: "x.dcf", Dir: s.Dir, Bin: s.Bin, StatePath: "--evil"}).Plan(ctx, PlanOptions{}); return err }},
+		{"plan out", func() error { _, err := s.Plan(ctx, PlanOptions{Out: "--evil"}); return err }},
+		{"plan target", func() error { _, err := s.Plan(ctx, PlanOptions{Targets: []string{"--evil"}}); return err }},
+		{"plan replace", func() error { _, err := s.Plan(ctx, PlanOptions{Replace: []string{"-r"}}); return err }},
+		{"plan policy", func() error { _, err := s.Plan(ctx, PlanOptions{Policy: []string{"--events-file=/tmp/x"}}); return err }},
+		{"apply planfile", func() error { _, err := s.Apply(ctx, ApplyOptions{PlanFile: "--evil"}); return err }},
+		{"apply target", func() error { _, err := s.Apply(ctx, ApplyOptions{Targets: []string{"--evil"}}); return err }},
+		{"destroy target", func() error { _, err := s.Destroy(ctx, DestroyOptions{Targets: []string{"--evil"}}); return err }},
+		{"outputs stack", func() error { _, err := s.Outputs(ctx, "--evil"); return err }},
+		{"policy check policy", func() error { _, err := s.PolicyCheck(ctx, []string{"--evil"}, ""); return err }},
+		{"policy check plan", func() error { _, err := s.PolicyCheck(ctx, []string{"p.dcf"}, "--evil"); return err }},
+		{"cost prices", func() error { _, err := s.Cost(ctx, CostOptions{Prices: "--evil"}); return err }},
+		{"cost ceiling", func() error { _, err := s.Cost(ctx, CostOptions{Prices: "p.dcf", Ceiling: []string{"-5"}}); return err }},
+		{"cost approved", func() error { _, err := s.Cost(ctx, CostOptions{Prices: "p.dcf", Approved: "--evil"}); return err }},
+		{"cost phase", func() error { _, err := s.Cost(ctx, CostOptions{Prices: "p.dcf", Phase: "--evil"}); return err }},
+		{"cost max ceiling", func() error { _, err := s.Cost(ctx, CostOptions{Prices: "p.dcf", MaxCeiling: "-1"}); return err }},
+		{"cost plan", func() error { _, err := s.Cost(ctx, CostOptions{Prices: "p.dcf", PlanFile: "--evil"}); return err }},
+		{"test paths", func() error { _, err := s.Test(ctx, TestOptions{Paths: []string{"--allow-real"}}); return err }},
+		{"test filter", func() error { _, err := s.Test(ctx, TestOptions{Filter: "--allow-real"}); return err }},
+	}
+	for _, tc := range cases {
+		err := tc.fn()
+		if err == nil || !strings.Contains(err.Error(), "must not start with '-'") {
+			t.Errorf("%s: want flag-rejection error, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestResolveBinRelative(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script")
+	}
+	// Create a fake dam relative to caller's cwd, and a decoy ./dam in stack dir.
+	realBin := fakeDam(t, `printf '{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,"dam_version":"real","duration_ms":0,"diagnostics":[]}\n'`)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, realBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stackDir := t.TempDir()
+	decoy := filepath.Join(stackDir, "dam")
+	write(t, decoy, "#!/bin/sh\necho decoy >&2\nexit 99\n")
+	if err := os.Chmod(decoy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Stack{File: "x.dcf", Dir: stackDir, Bin: rel}
+	res, err := s.Plan(ctxT(t), PlanOptions{})
+	if err != nil {
+		t.Fatalf("relative Bin failed: %v", err)
+	}
+	if res.DamVersion != "real" {
+		t.Fatalf("ran wrong binary: %+v", res)
+	}
+}
+
+func TestStackGracePeriodAndValidation(t *testing.T) {
+	t.Parallel()
+	ctx := ctxT(t)
+	bin := fakeDam(t, `printf '{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[],"g":"%s"}\n' "$DAM_INTERRUPT_GRACE"`)
+	s := &Stack{File: "x.dcf", Dir: t.TempDir(), Bin: bin, GracePeriod: 20 * time.Second}
+	res, err := s.Plan(ctx, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g string
+	if _, err := res.Lookup("g", &g); err != nil || g != "14" {
+		t.Fatalf("Stack.GracePeriod=20s: got DAM_INTERRUPT_GRACE=%q (err=%v), want 14", g, err)
+	}
+	// Per-call GracePeriod overrides Stack.GracePeriod.
+	res, err = s.Plan(ctx, PlanOptions{}, GracePeriod(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := res.Lookup("g", &g); err != nil || g != "24" {
+		t.Fatalf("override GracePeriod=30s: got DAM_INTERRUPT_GRACE=%q (err=%v), want 24", g, err)
+	}
+
+	// Apply rejects Targets and Replace alongside PlanFile.
+	if _, err := s.Apply(ctx, ApplyOptions{PlanFile: "p.plan", Targets: []string{"a"}}); err == nil {
+		t.Fatal("Apply with PlanFile + Targets must fail")
+	}
+	if _, err := s.Apply(ctx, ApplyOptions{PlanFile: "p.plan", Replace: []string{"a"}}); err == nil {
+		t.Fatal("Apply with PlanFile + Replace must fail")
+	}
+
+	// PolicyCheck rejects empty policy; Cost rejects empty Prices.
+	if _, err := s.PolicyCheck(ctx, nil, ""); err == nil {
+		t.Fatal("PolicyCheck with empty policy must fail")
+	}
+	if _, err := s.Cost(ctx, CostOptions{}); err == nil {
+		t.Fatal("Cost with empty Prices must fail")
+	}
+}
+
+func TestSummaryEventAndDestroyPlanFields(t *testing.T) {
+	t.Parallel()
+	rawEv := `{"schema":"dam.event/v1","seq":5,"time":"2026-01-01T00:00:00Z","elapsed_ms":10,"type":"summary","stack":"s","phase":"plan","run_id":7,"created":1,"updated":2,"destroyed":3,"checked":4,"drifted":5,"missing":6,"create":7,"update":8,"move":9,"drift":10,"destroy":11,"unchanged":12,"has_changes":true}`
+	var ev Event
+	if err := json.Unmarshal([]byte(rawEv), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.RunID != 7 || ev.Created != 1 || ev.Updated != 2 || ev.Destroyed != 3 ||
+		ev.Checked != 4 || ev.Drifted != 5 || ev.Missing != 6 ||
+		ev.Create != 7 || ev.Update != 8 || ev.Move != 9 || ev.Drift != 10 ||
+		ev.Destroy != 11 || ev.Unchanged != 12 || !ev.HasChanges {
+		t.Fatalf("summary event fields mismatch: %+v", ev)
+	}
+	rawPlan := `{"schema":"dam.result/v1","command":"plan","ok":true,"exit_code":2,"dam_version":"x","duration_ms":1,"diagnostics":[],"stack":"s","destroy_plan":true,"has_changes":true,"destroy":1}`
+	var pr PlanResult
+	if err := json.Unmarshal([]byte(rawPlan), &pr); err != nil {
+		t.Fatal(err)
+	}
+	if !pr.DestroyPlan {
+		t.Fatalf("expected DestroyPlan=true, got %+v", pr)
 	}
 }
 

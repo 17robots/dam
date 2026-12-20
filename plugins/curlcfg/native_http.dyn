@@ -49,6 +49,7 @@ nocopy struct PoolSlot {
 pool_mu: sync.Mutex
 http_slots: [16]PoolSlot
 http_pool_in_use: [16]bool
+http_pool_close_pending: [16]bool
 
 fn checkout_slot(timeout_ns: i64) *PoolSlot {
   sync.lock(&pool_mu)
@@ -56,6 +57,7 @@ fn checkout_slot(timeout_ns: i64) *PoolSlot {
   for i in 0..HttpPoolSlots {
     if !http_pool_in_use[i] {
       http_pool_in_use[i] = true
+      http_pool_close_pending[i] = false
       s := &http_slots[i]
       s.pool.timeout_ns = timeout_ns
       return s
@@ -70,8 +72,22 @@ fn checkin_slot(slot: *PoolSlot) {
   defer sync.unlock(&pool_mu)
   for i in 0..HttpPoolSlots {
     if &http_slots[i] == slot {
+      if http_pool_close_pending[i] {
+        http.pool_close(&http_slots[i].pool)
+        http_slots[i].pool.tls_anchors = []
+        #clear(&http_slots[i].roots_mem)
+        http_pool_close_pending[i] = false
+      }
       http_pool_in_use[i] = false
       return
+    }
+  }
+}
+
+fn ensure_slot_roots(s: *PoolSlot) {
+  if s.pool.tls_anchors.len == 0 {
+    in s.roots_mem {
+      _ = http.pool_load_system_roots(&s.pool) catch {}
     }
   }
 }
@@ -79,6 +95,7 @@ fn checkin_slot(slot: *PoolSlot) {
 pub fn checkout_pool(timeout_ns: i64) *http.ClientPool {
   s := checkout_slot(timeout_ns)
   if s == nil { return nil }
+  ensure_slot_roots(s)
   return &s.pool
 }
 
@@ -88,6 +105,12 @@ pub fn checkin_pool(pool: *http.ClientPool) {
   defer sync.unlock(&pool_mu)
   for i in 0..HttpPoolSlots {
     if &http_slots[i].pool == pool {
+      if http_pool_close_pending[i] {
+        http.pool_close(&http_slots[i].pool)
+        http_slots[i].pool.tls_anchors = []
+        #clear(&http_slots[i].roots_mem)
+        http_pool_close_pending[i] = false
+      }
       http_pool_in_use[i] = false
       return
     }
@@ -102,6 +125,9 @@ pub fn close_pools() {
       http.pool_close(&http_slots[i].pool)
       http_slots[i].pool.tls_anchors = []
       #clear(&http_slots[i].roots_mem)
+      http_pool_close_pending[i] = false
+    } else {
+      http_pool_close_pending[i] = true
     }
   }
 }
@@ -152,13 +178,16 @@ pub fn request(
     defer checkin_slot(slot)
     if !opts.tls_insecure && is_https_url(url) && slot.pool.tls_anchors.len == 0 {
       in slot.roots_mem {
-        _ = http.pool_load_system_roots(&slot.pool) catch {}
+        try http.pool_load_system_roots(&slot.pool)
       }
     }
     return try request_with_pool(&slot.pool, method, url, headers, body, opts)
   }
   local_pool := http.ClientPool{}
   defer http.pool_close(&local_pool)
+  if !opts.tls_insecure && is_https_url(url) {
+    try http.pool_load_system_roots(&local_pool)
+  }
   return try request_with_pool(&local_pool, method, url, headers, body, opts)
 }
 

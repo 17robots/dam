@@ -65,6 +65,9 @@ struct ApplyTask {
   res: ProviderResult,
   // create_before_destroy: the old object's delete error (the new one exists).
   deposed_err: str,
+  // destroy-before-create replace: true when provider_delete succeeded before
+  // provider_create was attempted (so state must not keep the deleted object).
+  deleted_old: bool,
   // Set (under ready_lock) when the operation has finished; skipped when it
   // never started (the run was stopping: run_stopping).
   done: bool,
@@ -74,6 +77,7 @@ struct ApplyTask {
 fn run_apply_task_body(t: *ApplyTask) in region {
   r := ProviderResult{}
   dep_err: str = ""
+  deleted_old := false
   op: str = "update"
   if t.is_replace && t.prev_state != nil {
     op = "replace"
@@ -97,6 +101,7 @@ fn run_apply_task_body(t: *ApplyTask) in region {
       if !del.ok {
         r = del
       } else {
+        deleted_old = true
         r = provider_create(t.stack, t.spec, t.desired_props)
       }
     }
@@ -110,6 +115,7 @@ fn run_apply_task_body(t: *ApplyTask) in region {
   sync.lock(t.ready_lock)
   t.res = r
   t.deposed_err = dep_err
+  t.deleted_old = deleted_old
   t.done = true
   sync.unlock(t.ready_lock)
 }
@@ -155,6 +161,14 @@ fn commit_apply_task(
   if !t.res.ok {
     verb := if t.is_create { "create" } else { "update" }
     if t.is_replace { verb = "replace" }
+    if t.deleted_old {
+      del_ok := true
+      delete_resource(store, t.address) catch { del_ok = false }
+      if !del_ok {
+        return strings.format("{} '{}': old object was destroyed, create failed ({}), and removing stale state row failed", verb, t.address, t.res.error)
+      }
+      return strings.format("{} '{}': old object was destroyed and removed from state, but create failed: {}", verb, t.address, t.res.error)
+    }
     return strings.format("{} '{}': {}", verb, t.address, t.res.error)
   }
   dep_err: str = if t.deposed_err.len > 0 { #clone(t.deposed_err) } else { "" }
@@ -251,6 +265,37 @@ fn check_unplanned_replace(
   return ""
 }
 
+fn plan_marks_action(plan: *const StackPlan, addr: str, action: str) bool {
+  for it in plan.items {
+    if it.kind == .Move || it.address != addr { continue }
+    act := plan_action_name(it.kind)
+    if it.replace { act = "replace" }
+    if act == action { return true }
+  }
+  return false
+}
+
+// Enforce change policy when apply discovers an unplanned update or drift_repair
+// (for example, an upstream output changed during apply or live state drifted between plan and apply).
+fn check_unplanned_action(
+  plan: *const StackPlan,
+  stack_name: str,
+  spec: *const ResourceSpec,
+  addr: str,
+  action: str,
+  old_props: *const dcf.Value,
+  opts: *const EngineOptions,
+) str in region {
+  if plan_marks_action(plan, addr, action) { return "" }
+  if opts.change_policy != nil && policy_change_rule_count(opts.change_policy) > 0 {
+    rep := evaluate_change_policy(stack_name, [.{ address: addr, kind: spec.kind, action: action, props: old_props }], opts.change_policy)
+    if !rep.ok {
+      return strings.format("policy denied unplanned {} of '{}'; nothing more was applied", action, addr)
+    }
+  }
+  return ""
+}
+
 // Keeps an object a create_before_destroy replace could not delete as a
 // `<address>#deposed-<hash>` record. It is no longer declared, so later applies
 // retry the delete as an orphan and `dam destroy` cleans it up.
@@ -267,13 +312,19 @@ fn keep_deposed(store: *const StateStore, t: *const ApplyTask, stack_name: str) 
     outputs_dcf: old.outputs_dcf,
     status: DeposedStatus,
     updated_at: now_unix_secs(),
-    depends_on: t.depends_on,
+    depends_on: old.depends_on,
     stack: stack_name,
   }
   put_resource(store, &rec) catch { return "" }
   full_old: str = if t.prev_state != nil && t.prev_state.props_dcf != old.props_dcf { t.prev_state.props_dcf } else { "" }
-  if !save_internal_secret(store, "props", addr, full_old) { return "" }
-  if t.prev_state != nil && !save_internal_secret(store, "private", addr, t.prev_state.private) { return "" }
+  if !save_internal_secret(store, "props", addr, full_old) {
+    delete_resource(store, addr) catch {}
+    return ""
+  }
+  if t.prev_state != nil && !save_internal_secret(store, "private", addr, t.prev_state.private) {
+    delete_resource(store, addr) catch {}
+    return ""
+  }
   return addr
 }
 
@@ -316,6 +367,134 @@ fn run_destroy_task(t: *DestroyTask) {
     sync.unlock(t.ready_lock)
   }
   wave_notify_done(t.notify)
+}
+
+fn run_destroy_layer_parallel(
+  store: *const StateStore,
+  stack: *const StackSpec,
+  victims: []const ResourceState,
+  layer: []const usize,
+  int_secrets: *const map[str]str,
+  worker_slots: *[16]WorkerSlot,
+  verb_label: str,
+  destroyed: *usize,
+) str in region {
+  if layer.len == 0 { return "" }
+  tasks: [..]DestroyTask
+  #reserve(&tasks, layer.len)
+  for vi in layer {
+    #push(&tasks, .{
+      stack: stack,
+      state: state_for_delete_cached(int_secrets, &victims[vi]),
+      ready_lock: new_ready_lock(),
+    })
+  }
+  layer_errs: [..]str
+  stop_noted := false
+  if tasks.len == 1 {
+    #clear(&worker_slots.*[0].mem)
+    t := &tasks[0]
+    t.slot = &worker_slots.*[0]
+    run_destroy_task(t)
+    if t.skipped {
+      #push(&layer_errs, stop_reason())
+    } else if !t.res.ok {
+      #push(&layer_errs, strings.format("{} '{}': {}", verb_label, t.state.address, t.res.error))
+    } else {
+      state_write_begin()
+      del_ok := true
+      delete_resource(store, t.state.address) catch { del_ok = false }
+      state_write_end()
+      if !del_ok {
+        #push(&layer_errs, strings.format("failed to remove '{}' from state after destroy", t.state.address))
+      } else {
+        destroyed.* += 1
+      }
+    }
+  } else {
+    notify := WaveNotify{
+      mu: sync.mutex(),
+      cond: sync.condition(),
+      completed_count: 0,
+    }
+    slots_busy: [16]bool
+    slot_task: [16]usize
+    slot_thread: [16]*posix.Thread
+    for s in 0..MaxWaveWorkers {
+      slots_busy[s] = false
+      slot_thread[s] = nil
+    }
+    next_to_launch: usize = 0
+    in_flight: usize = 0
+    remaining := tasks.len
+    for remaining > 0 {
+      for in_flight < MaxWaveWorkers && next_to_launch < tasks.len {
+        slot: usize = 0
+        for s in 0..MaxWaveWorkers {
+          if !slots_busy[s] {
+            slot = s
+            break
+          }
+        }
+        #clear(&worker_slots.*[slot].mem)
+        ti := next_to_launch
+        next_to_launch += 1
+        tasks[ti].slot = &worker_slots.*[slot]
+        tasks[ti].notify = &notify
+        no_t: *posix.Thread = nil
+        th := posix.spawn<DestroyTask>(run_destroy_task, &tasks[ti], .{ stack_size: 512 * 1024 }) catch no_t
+        slot_thread[slot] = th
+        slot_task[slot] = ti
+        slots_busy[slot] = true
+        in_flight += 1
+        if th == nil {
+          run_destroy_task(&tasks[ti])
+        }
+      }
+      sync.lock(&notify.mu)
+      for notify.completed_count == 0 {
+        sync.condition_wait(&notify.cond, &notify.mu)
+      }
+      sync.unlock(&notify.mu)
+      for s in 0..MaxWaveWorkers {
+        if !slots_busy[s] { continue }
+        ti := slot_task[s]
+        if !destroy_task_done(&tasks[ti]) { continue }
+        if slot_thread[s] != nil {
+          posix.join(slot_thread[s]) catch {}
+          slot_thread[s] = nil
+        }
+        sync.lock(&notify.mu)
+        notify.completed_count -= 1
+        sync.unlock(&notify.mu)
+        slots_busy[s] = false
+        in_flight -= 1
+        remaining -= 1
+        t := &tasks[ti]
+        if t.skipped {
+          if !stop_noted {
+            #push(&layer_errs, stop_reason())
+            stop_noted = true
+          }
+          continue
+        }
+        if !t.res.ok {
+          #push(&layer_errs, strings.format("{} '{}': {}", verb_label, t.state.address, t.res.error))
+          continue
+        }
+        state_write_begin()
+        del_ok := true
+        delete_resource(store, t.state.address) catch { del_ok = false }
+        state_write_end()
+        if !del_ok {
+          #push(&layer_errs, strings.format("failed to remove '{}' from state after destroy", t.state.address))
+        } else {
+          destroyed.* += 1
+        }
+      }
+    }
+  }
+  return join_lines(layer_errs[..])
 }
 
 // Applies `stack` in topological order under an exclusive state lock,
@@ -449,12 +628,16 @@ pub fn apply_stack_opts(
   // 0a. Execute declarative `moved` blocks atomically in state before reconciling resources!
   empty_rs := ResourceState{}
   for m in stack_in.moved {
+    if opts.targets.len > 0 && !targeted(opts.targets, m.from_addr) && !targeted(opts.targets, m.to_addr) { continue }
     move_err: str = ""
     region scratch {
       has_from := true
-      _ = get_resource(store, m.from_addr) catch {
+      from_row := get_resource(store, m.from_addr) catch {
         has_from = false
         break empty_rs
+      }
+      if has_from && !opts.allow_other_stacks && !owned_by(&from_row, stack_in.name) {
+        has_from = false
       }
       has_to := true
       _ = get_resource(store, m.to_addr) catch {
@@ -579,7 +762,8 @@ pub fn apply_stack_opts(
         effective_val = apply_ignore_changes(eval_res.value, prev_full_props_cached(&int_secrets, prev), ignore)
       }
 
-      // Redacted snapshot stored in SQLite when sensitive values were used so plaintext secrets stay out of state.
+      // Redacted snapshot stored in SQLite when sensitive values or sensitive prop keys are used
+      // so plaintext secrets stay out of state.
       state_base := eval_res.value
       if eval_res.has_sensitive {
         masked := eval_value_mode_indexed(spec.props, inputs, live_outs[..], &eval_idx, store, false, true, SecretsRequired)
@@ -588,6 +772,7 @@ pub fn apply_stack_opts(
         }
         state_base = masked.value
       }
+      state_base = mask_sensitive_props(state_base, spec.sensitive, "")
       props_for_state_dcf: str = ""
       full_props_dcf: str = ""
       region scratch {
@@ -686,6 +871,14 @@ pub fn apply_stack_opts(
               }
               drift_hit := drift_counts(r_drifted, r_dkeys, ignore)
               if !r_exists {
+                region scratch {
+                  old_full := parse_stored_dcf(prev_full_props_cached(&int_secrets, prev))
+                  ue := check_unplanned_action(&plan, stack_in.name, spec, addr, "drift_repair", old_full, opts)
+                  if ue.len > 0 {
+                    in keep { wave_err = #clone(ue) }
+                  }
+                }
+                if wave_err.len > 0 { break }
                 need_create = true
               } else if drift_hit || prev.props_hash != item.desired_hash || prev.kind != spec.kind {
                 rep_err: str = ""
@@ -703,6 +896,12 @@ pub fn apply_stack_opts(
                       in keep { rep_err = #clone(re) }
                     } else {
                       is_rep = true
+                    }
+                  } else {
+                    unplanned_act := if drift_hit { "drift_repair" } else { "update" }
+                    ue := check_unplanned_action(&plan, stack_in.name, spec, addr, unplanned_act, old_full, opts)
+                    if ue.len > 0 {
+                      in keep { rep_err = #clone(ue) }
                     }
                   }
                 }
@@ -756,19 +955,21 @@ pub fn apply_stack_opts(
     if run_stopping() {
       return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason() }
     }
-    layer_err: str = ""
+    layer_errs: [..]str
+    stop_noted := false
     if tasks.len == 1 {
       #clear(&worker_slots[0].mem)
       tasks[0].slot = &worker_slots[0]
       run_apply_task(&tasks[0])
       if tasks[0].skipped {
-        layer_err = stop_reason()
+        #push(&layer_errs, stop_reason())
       } else {
         state_write_begin()
         store_begin(store)
-        layer_err = commit_apply_task(store, &tasks[0], stack_in.name, &live_outs, &live_idx, &created, &updated)
+        e := commit_apply_task(store, &tasks[0], stack_in.name, &live_outs, &live_idx, &created, &updated)
         store_commit(store)
         state_write_end()
+        if e.len > 0 { #push(&layer_errs, e) }
       }
     } else if tasks.len > 1 {
       notify := WaveNotify{
@@ -830,7 +1031,10 @@ pub fn apply_stack_opts(
           in_flight -= 1
           remaining -= 1
           if tasks[ti].skipped {
-            if layer_err.len == 0 { layer_err = stop_reason() }
+            if !stop_noted {
+              #push(&layer_errs, stop_reason())
+              stop_noted = true
+            }
             continue
           }
           state_write_begin()
@@ -838,13 +1042,14 @@ pub fn apply_stack_opts(
           e := commit_apply_task(store, &tasks[ti], stack_in.name, &live_outs, &live_idx, &created, &updated)
           store_commit(store)
           state_write_end()
-          if e != "" && layer_err.len == 0 { layer_err = e }
+          if e.len > 0 { #push(&layer_errs, e) }
         }
       }
     }
     region scratch {
       state_checkpoint(store)
     }
+    layer_err := join_lines(layer_errs[..])
     if layer_err.len > 0 {
       return .{
         plan: plan,
@@ -868,55 +1073,46 @@ pub fn apply_stack_opts(
   ambiguous := ambiguous_legacy_rows(store, stack_in.name, opts)
   // Keep every declared resource's dependency edges and owning stack current,
   // including ones this run left unchanged (state from older releases has neither).
+  meta_err: str = ""
   store_begin(store)
   for addr in graph.apply_order {
     if opts.targets.len > 0 && !targeted(opts.targets, addr) { continue }
     if !(addr in state_map) { continue }
-    set_resource_meta(store, addr, deps_map[addr] catch "", stack_in.name) catch {}
+    set_resource_meta(store, addr, deps_map[addr] catch "", stack_in.name) catch {
+      if meta_err.len == 0 {
+        meta_err = strings.format("failed to update state metadata for '{}'", addr)
+      }
+    }
   }
   store_commit(store)
+  if meta_err.len > 0 {
+    return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: meta_err }
+  }
 
   // 2. Destroy orphaned resources no longer declared in stack (with --target,
   // only targeted ones and the orphans that depend on them), dependents before
-  // what they depend on (edges recorded in state).
+  // what they depend on (edges recorded in state), in parallel per layer.
   osel := select_orphans(stack, tracked, ambiguous, opts)
   if osel.error.len > 0 { return .{ plan: plan, created: created, updated: updated, ok: false, error: osel.error } }
   no_edges: []GraphEdge
   for layer in destroy_layers_for(osel.items, no_edges) {
     lease_wave_check()
-    for oi in layer {
-      if run_stopping() {
-        return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason() }
-      }
-      st := &osel.items[oi]
-      del_err: str = ""
-      region scratch {
-        op_started := api_op_start(stack.name, st.address, st.kind, "delete")
-        del := provider_delete(stack, state_for_delete_cached(&int_secrets, st))
-        api_op_end(stack.name, st.address, st.kind, "delete", op_started, del.ok, del.error, st.provider_id)
-        if !del.ok {
-          in keep { del_err = strings.format("destroy orphan '{}': {}", st.address, del.error) }
-        }
-      }
-      if del_err.len > 0 {
-        return .{
-          plan: plan,
-          created: created,
-          updated: updated,
-          destroyed: destroyed,
-          ok: false,
-          error: del_err,
-        }
-      }
-      state_write_begin()
-      store_begin(store)
-      delete_resource(store, st.address) catch {}
-      store_commit(store)
-      state_write_end()
-      destroyed += 1
+    if run_stopping() {
+      return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: stop_reason() }
     }
+    orphan_err := run_destroy_layer_parallel(store, stack, osel.items, layer, &int_secrets, &worker_slots, "destroy orphan", &destroyed)
     region scratch {
       state_checkpoint(store)
+    }
+    if orphan_err.len > 0 {
+      return .{
+        plan: plan,
+        created: created,
+        updated: updated,
+        destroyed: destroyed,
+        ok: false,
+        error: orphan_err,
+      }
     }
   }
 
@@ -946,12 +1142,23 @@ pub fn apply_stack_opts(
     formatted := trim_ascii(dcf.format_value(tmp))
     eval_outs[oi] = .{ name: out.name, value: formatted, sensitive: ev.has_sensitive }
   }
+  out_err: str = ""
   store_begin(store)
-  clear_outputs(store, stack_in.name, !ambiguous) catch {}
-  for ow in eval_outs {
-    put_output(store, stack_in.name, ow.name, ow.value, ow.sensitive) catch {}
+  clear_outputs(store, stack_in.name, !ambiguous) catch {
+    out_err = strings.format("failed to clear previous outputs for stack '{}'", stack_in.name)
+  }
+  if out_err.len == 0 {
+    for ow in eval_outs {
+      put_output(store, stack_in.name, ow.name, ow.value, ow.sensitive) catch {
+        out_err = strings.format("failed to save output '{}' for stack '{}'", ow.name, stack_in.name)
+        break
+      }
+    }
   }
   store_commit(store)
+  if out_err.len > 0 {
+    return .{ plan: plan, created: created, updated: updated, destroyed: destroyed, ok: false, error: out_err }
+  }
 
   summary := strings.format("created={}, updated={}, destroyed={}", created, updated, destroyed)
   run_id := record_run(store, stack.name, "apply", summary) catch 0

@@ -1,0 +1,335 @@
+// Security, concurrency, and correctness regression tests for core state,
+// crypto, S3, PostgreSQL, KMS, dial secrets, planfile, store, snapshot, and lease.
+
+use aead "core/crypto/chacha20poly1305"
+use "core/io"
+use "heap/encoding/base64"
+use "heap/strings"
+use "std/fs"
+use "std/sync"
+use "std/testing"
+use "std/time"
+use dcf "../deps/dcf"
+
+fn test_s3_encryption_downgrade_rejected_and_pbkdf2() {
+  region {
+    legacy: [32]u8
+    has_legacy := false
+    k1 := s3_derive_key_from_text("correct-horse-battery-staple", &legacy, &has_legacy)
+    testing.expect(has_legacy, "passphrase sets legacy fallback key")
+    // Derived PBKDF2 key must differ from single-SHA256 legacy key.
+    differs := false
+    for i in 0..32 {
+      if k1[i] != legacy[i] { differs = true }
+    }
+    testing.expect(differs, "PBKDF2 key differs from unsalted SHA-256")
+
+    // 64-char hex key uses raw 32 bytes without legacy fallback.
+    hex_k := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    k_hex := s3_derive_key_from_text(hex_k, &legacy, &has_legacy)
+    testing.expect(!has_legacy && k_hex[0] == 0x01 && k_hex[31] == 0xef, "64-hex key decoded directly")
+
+    // Plaintext base64 payload MUST be rejected when require_encrypted=true.
+    plain_b64 := base64.encode_str("SQLite format 3\x00fake")
+    aad := "s3://prod-bucket/dam/state.db"
+    empty: []u8
+    got_err: io.IoErr = .InvalidInput
+    dec_ok := true
+    _ = s3_decrypt_state_payload_ex(&k1, aad, plain_b64, true) catch err {
+      dec_ok = false
+      got_err = err
+      break empty
+    }
+    testing.expect(!dec_ok && got_err == .PermissionDenied, "plaintext downgrade rejected with PermissionDenied")
+
+    // Encrypted payload succeeds when require_encrypted=true.
+    enc := s3_encrypt_state_payload(&k1, aad, "SQLite format 3\x00real") catch {
+      testing.expect(false, "encrypt failed")
+      return
+    }
+    dec := s3_decrypt_state_payload_ex(&k1, aad, enc, true) catch {
+      testing.expect(false, "decrypt failed")
+      return
+    }
+    testing.expect(#cast(str, dec) == "SQLite format 3\x00real", "roundtrip decrypt")
+  }
+}
+
+fn test_s3_uri_encoding_xml_escaping_and_workspace_validation() {
+  region {
+    c := S3StateConn{
+      endpoint: "http://127.0.0.1:9000",
+      bucket: "my-bucket",
+      region: "us-east-1",
+    }
+    url := s3_object_url(&c, "dir/with space+plus#frag?q=1.db")
+    testing.expect(url == "http://127.0.0.1:9000/my-bucket/dir/with%20space%2Bplus%23frag%3Fq%3D1.db", url)
+
+    esc := s3_xml_escape("\"abc\"<Part>&'x'")
+    testing.expect(esc == "&quot;abc&quot;&lt;Part&gt;&amp;&apos;x&apos;", esc)
+
+    testing.expect(is_valid_workspace_name("default"), "default valid")
+    testing.expect(is_valid_workspace_name("prod-us_1.2"), "alnum._- valid")
+    testing.expect(!is_valid_workspace_name(""), "empty rejected")
+    testing.expect(!is_valid_workspace_name("."), "dot rejected")
+    testing.expect(!is_valid_workspace_name(".."), "dotdot rejected")
+    testing.expect(!is_valid_workspace_name("../evil"), "traversal rejected")
+    testing.expect(!is_valid_workspace_name("a/b"), "slash rejected")
+    testing.expect(!is_valid_workspace_name("a\\b"), "backslash rejected")
+    testing.expect(!is_valid_workspace_name("-dash"), "leading dash rejected")
+
+    set_ok := true
+    set_current_workspace("..") catch { set_ok = false }
+    testing.expect(!set_ok, "set_current_workspace rejects ..")
+    testing.expect(workspace_state_path(".dam/state.db", "..") == ".dam/state.db", "workspace_state_path rejects traversal")
+  }
+}
+
+fn test_pg_strict_loopback_and_sslmode_upgrade() {
+  region {
+    testing.expect(pg_is_strict_loopback("localhost"), "localhost")
+    testing.expect(pg_is_strict_loopback("LOCALHOST"), "LOCALHOST")
+    testing.expect(pg_is_strict_loopback("::1"), "::1")
+    testing.expect(pg_is_strict_loopback("[::1]"), "[::1]")
+    testing.expect(pg_is_strict_loopback("127.0.0.1"), "127.0.0.1")
+    testing.expect(pg_is_strict_loopback("127.255.0.1"), "127.255.0.1")
+
+    testing.expect(!pg_is_strict_loopback("127.db.example.com"), "127. DNS bypass rejected")
+    testing.expect(!pg_is_strict_loopback("127.0.0.1.evil.com"), "extra label rejected")
+    testing.expect(!pg_is_strict_loopback("127.999.0.1"), "out-of-range octet rejected")
+    testing.expect(!pg_is_strict_loopback("127.0.0"), "short IPv4 rejected")
+    testing.expect(!pg_is_strict_loopback("127."), "trailing dot rejected")
+    testing.expect(!pg_is_strict_loopback("db.internal"), "remote host rejected")
+
+    m: str = ""
+    testing.expect(pg_effective_sslmode_for_host("", "", "127.0.0.1", &m).len == 0 && m == "prefer", "loopback keeps prefer")
+    testing.expect(pg_effective_sslmode_for_host("", "", "127.db.example.com", &m).len == 0 && m == "require", "non-loopback 127.* upgrades to require")
+    testing.expect(pg_effective_sslmode_for_host("prefer", "", "db.prod.example", &m).len == 0 && m == "require", "explicit prefer on remote upgrades to require")
+    testing.expect(pg_effective_sslmode_for_host("disable", "", "db.prod.example", &m).len == 0 && m == "disable", "explicit disable honored")
+  }
+}
+
+fn test_vault_kms_uri_host_check_and_path_validation() {
+  region {
+    // True loopback uses http for vault://
+    v_loc := parse_vault_kms_uri("vault://localhost:8200/v1/transit/keys/k1")
+    testing.expect(v_loc.ok && v_loc.base_url == "http://localhost:8200", v_loc.base_url)
+    v_ip6 := parse_vault_kms_uri("vault://[::1]:8200/v1/transit/keys/k1")
+    testing.expect(v_ip6.ok && v_ip6.base_url == "http://[::1]:8200", v_ip6.base_url)
+
+    // Lookalike hosts MUST stay https!
+    v_spoof1 := parse_vault_kms_uri("vault://localhost.corp.internal:8200/v1/transit/keys/k1")
+    testing.expect(v_spoof1.ok && v_spoof1.base_url == "https://localhost.corp.internal:8200", v_spoof1.base_url)
+    v_spoof2 := parse_vault_kms_uri("vault://127.0.0.1.evil.com/v1/transit/keys/k1")
+    testing.expect(v_spoof2.ok && v_spoof2.base_url == "https://127.0.0.1.evil.com", v_spoof2.base_url)
+
+    // Path traversal, query, and fragment injection rejected
+    testing.expect(!parse_vault_kms_uri("vault://127.0.0.1:8200/v1/transit/keys/../sys").ok, "dotdot rejected")
+    testing.expect(!parse_vault_kms_uri("vault://127.0.0.1:8200/v1/transit/keys/k1?foo=bar").ok, "query rejected")
+    testing.expect(!parse_vault_kms_uri("vault://127.0.0.1:8200/v1/transit/keys/k1#frag").ok, "fragment rejected")
+    testing.expect(!parse_vault_kms_uri("vault://127.0.0.1:8200/v1/transit/keys/k1\r\nX: y").ok, "CRLF rejected")
+  }
+}
+
+fn test_planfile_hmac_tamper_and_sensitive_stack_ref() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+
+    store := open_sqlite_store(tmp_path("/tmp/dam-audit-plan/state.db")) catch {
+      testing.expect(false, "open store failed")
+      return
+    }
+    defer close_store(&store)
+
+    src := tmp_path("name = psec\ninputs {\n  env = dev\n  \"stack.net.api_secret\" { type = string, sensitive = true }\n}\nresources {\n  f {\n    kind = local.file\n    path = \"/tmp/dam-audit-plan/out.txt\"\n    content = \"${input.env}:${input.stack.net.api_secret}\"\n  }\n}\n")
+    loaded := parse_stack_source(src, "psec.dcf")
+    testing.expect(loaded.ok, loaded.error)
+
+    vf_path := tmp_path("/tmp/dam-audit-plan/vars.dcf")
+    fs.write_text(vf_path, "env = prod\nstack.net.api_secret = \"super-secret-stack-ref\"\n") catch {}
+    vf := load_vars_dcf_file(vf_path) catch {
+      testing.expect(false, "load vars file failed")
+      return
+    }
+    opts := EngineOptions{}
+    plan := plan_stack_opts(&store, &loaded.stack, [], vf, &opts)
+    testing.expect(plan.ok, plan.error)
+
+    plan_path := tmp_path("/tmp/dam-audit-plan/plan.json")
+    save_ok := true
+    save_plan_file(plan_path, "psec.dcf", &loaded.stack, &store, [], vf, vf_path, &opts, &plan) catch { save_ok = false }
+    testing.expect(save_ok, "save_plan_file succeeded")
+
+    // Sensitive stack.K.O must NOT appear in plaintext in the saved plan JSON!
+    raw := fs.read_text(plan_path) catch ""
+    testing.expect(!strings.contains(raw, "super-secret-stack-ref"), "sensitive stack ref sealed")
+    testing.expect(strings.contains(raw, "\"hmac\":"), "plan has hmac field")
+
+    // Fresh plan verifies cleanly.
+    pf := load_plan_file(plan_path)
+    testing.expect(pf.ok, pf.error)
+    verr := verify_saved_plan(&pf, &loaded.stack, &store)
+    testing.expect(verr.len == 0, verr)
+
+    // Tampering with `"destroy":false` -> `"destroy":true` is caught by HMAC.
+    tampered_path := tmp_path("/tmp/dam-audit-plan/tampered.json")
+    tampered := bytes_replace(raw, "\"destroy\":false", "\"destroy\":true")
+    fs.write_text(tampered_path, tampered) catch {}
+    pf_bad := load_plan_file(tampered_path)
+    testing.expect(pf_bad.ok, pf_bad.error)
+    terr := verify_saved_plan(&pf_bad, &loaded.stack, &store)
+    testing.expect(strings.contains(terr, "HMAC mismatch"), terr)
+
+    // Tampering with embedded vars_file inputs inside the plan JSON is caught by HMAC.
+    tampered_vf_path := tmp_path("/tmp/dam-audit-plan/tampered-vf.json")
+    tampered_vf := bytes_replace(raw, "env = prod", "env = evil")
+    fs.write_text(tampered_vf_path, tampered_vf) catch {}
+    pf_bad_vf := load_plan_file(tampered_vf_path)
+    testing.expect(pf_bad_vf.ok, pf_bad_vf.error)
+    vferr := verify_saved_plan(&pf_bad_vf, &loaded.stack, &store)
+    testing.expect(strings.contains(vferr, "HMAC mismatch"), vferr)
+  }
+}
+
+fn test_dial_secrets_traversal_and_sops_improvements() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+
+    testing.expect(ds_is_safe_secret_filename("api_token"), "plain name ok")
+    testing.expect(!ds_is_safe_secret_filename("../etc/passwd"), "dotdot slash rejected")
+    testing.expect(!ds_is_safe_secret_filename("a/b"), "slash rejected")
+    testing.expect(!ds_is_safe_secret_filename("a\\b"), "backslash rejected")
+    testing.expect(!ds_is_safe_secret_filename(".."), "dotdot rejected")
+    testing.expect(!ds_is_safe_secret_filename("."), "dot rejected")
+
+    // Verify ds_read_secret_file refuses traversal
+    sdir := tmp_path("/tmp/dam-audit-sdir/sub")
+    fs.make_directory_all(sdir) catch {}
+    fs.write_text(tmp_path("/tmp/dam-audit-sdir/outside"), "leaked-secret\n") catch {}
+    fs.write_text(tmp_path("/tmp/dam-audit-sdir/sub/inside"), "valid-secret\n") catch {}
+    testing.expect(ds_read_secret_file(sdir, "inside") == "valid-secret", "normal secret read")
+    testing.expect(ds_read_secret_file(sdir, "../outside").len == 0, "traversal blocked")
+
+    // Test unquoted ENC[dial-v1:...], quoted escapes, and SOPS decrypt error propagation
+    key_hex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    key32 := ds_hex_decode_32(key_hex) catch {
+      testing.expect(false, "decode key")
+      return
+    }
+    nonce: [12]u8 = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2]
+    tag: [16]u8
+    plain := "unquoted-sops-secret"
+    cipher := #alloc([]u8, plain.len)
+    aead.seal(cipher, tag[..], plain, "sops:dcf:unq_key", key32[..], nonce[..]) catch {
+      testing.expect(false, "seal")
+      return
+    }
+    env := strings.format("dial-v1:{}:{}:{}", base64.encode_str(nonce[..]), base64.encode_str(tag[..]), base64.encode_str(cipher))
+    sfile := tmp_path("/tmp/dam-audit-sops.dcf")
+    // Include a broken encrypted entry alongside a valid unquoted one and escaped quoted string:
+    // looking up `unq_key` should NOT fail because of `broken_key`, and looking up `broken_key`
+    // should fail with PermissionDenied/InvalidInput rather than NotFound.
+    fs.write_text(sfile, strings.format("unq_key = ENC[{}]\nesc_key = \"a\\\"b\\\\c\"\nbroken_key = \"ENC[dial-v1:AAAA:BBBB:CCCC]\"\n", env)) catch {}
+
+    set_dial_secrets_config(sfile, "", key_hex)
+    defer set_dial_secrets_config("", "", "")
+
+    got_unq := dial_resolve_secret_fallback("unq_key") catch ""
+    testing.expect(got_unq == plain, "unquoted ENC[dial-v1:...] decrypted without touching broken_key")
+    got_esc := dial_resolve_secret_fallback("esc_key") catch ""
+    testing.expect(got_esc == "a\"b\\c", got_esc)
+
+    broken_err: io.IoErr = .NotFound
+    _ = dial_resolve_secret_fallback("broken_key") catch err {
+      broken_err = err
+      break ""
+    }
+    testing.expect(broken_err != .NotFound, "broken SOPS entry surfaces error instead of NotFound")
+  }
+}
+
+fn test_store_snapshot_restores_internal_secrets_and_snapshot_redacts_runs() {
+  region {
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+
+    r1 := ResourceState{
+      address: "app",
+      kind: "local.file",
+      provider: "local",
+      provider_id: "id-with-SuperSecretTok123",
+      props_dcf: "path = /tmp/x\n",
+      props_hash: "h1",
+      outputs_dcf: "",
+      status: "ready",
+      updated_at: now_unix_secs(),
+      stack: "s1",
+    }
+    put_resource(&store, &r1) catch { testing.expect(false, "put_resource") }
+    put_internal_secret(&store, "props", "app", "token = SuperSecretTok123\n") catch { testing.expect(false, "put_internal_secret") }
+    put_secret(&store, "empty_secret", "") catch { testing.expect(false, "put empty secret") }
+    put_secret(&store, "api_tok", "SuperSecretTok123") catch { testing.expect(false, "put secret") }
+    _ = record_run(&store, "s1", "apply", "applied SuperSecretTok123 successfully") catch 0
+
+    // Create rollback snapshot, mutate resource & internal secret, then restore.
+    snap_id := create_state_snapshot(&store, "s1", "pre-change") catch {
+      testing.expect(false, "create_state_snapshot")
+      return
+    }
+    put_internal_secret(&store, "props", "app", "token = NEW-VAL\n") catch {}
+    delete_resource(&store, "app") catch {}
+    testing.expect(get_internal_secret(&store, "props", "app").len == 0, "deleted internal secret")
+
+    _ = restore_state_snapshot(&store, snap_id) catch {
+      testing.expect(false, "restore_state_snapshot")
+      return
+    }
+    testing.expect(get_internal_secret(&store, "props", "app") == "token = SuperSecretTok123\n", "rollback restored dam-internal secret")
+
+    // Redacted snapshot: runs[].summary and provider_id must be taint-redacted,
+    // and empty_secret must NOT increment unreadable_secrets.
+    st := StackSpec{ name: "s1" }
+    rsnap := build_redacted_snapshot(&store, &st, "default", "local", [])
+    testing.expect(rsnap.ok, rsnap.error)
+    testing.expect(rsnap.header.unreadable_secrets == 0, "empty secret not counted unreadable")
+    testing.expect(rsnap.resources.len == 1 && rsnap.resources[0].provider_id == RedactedMarker, "provider_id redacted")
+    testing.expect(rsnap.runs.len >= 1 && rsnap.runs[0].summary == RedactedMarker, "run summary redacted")
+
+    // dam_version is bound into snapshot_digest
+    txt := format_redacted_snapshot(&rsnap)
+    tampered_ver := bytes_replace(txt, strings.format("\"dam_version\":\"{}\"", rsnap.header.dam_version), "\"dam_version\":\"0.0.0-tampered\"")
+    parsed_bad := parse_redacted_snapshot(tampered_ver)
+    testing.expect(!parsed_bad.ok && strings.contains(parsed_bad.error, "digest mismatch"), "dam_version tamper rejected")
+  }
+}
+
+fn test_lease_fence_atomic_pair_safety() {
+  region {
+    // Verify ActiveFence reads/writes under g_fence never observe torn pairs.
+    future := fence_from_now(3600)
+    af := sync.acquire(&g_fence)
+    prev_have := af.have
+    prev_f := af.fence
+    af.have = true
+    af.fence = future
+    sync.release(&g_fence)
+
+    af2 := sync.acquire(&g_fence)
+    testing.expect(af2.have && af2.fence.mono_ns == future.mono_ns && af2.fence.wall == future.wall, "fence pair consistent")
+    af2.have = prev_have
+    af2.fence = prev_f
+    sync.release(&g_fence)
+
+    // Verify lock_fence_passed works on complete fence pair.
+    testing.expect(!lock_fence_passed(&future, time.monotonic_ns(), now_unix_secs()), "future fence not passed")
+    past := LockFence{ mono_ns: 1, wall: 1 }
+    testing.expect(lock_fence_passed(&past, time.monotonic_ns(), now_unix_secs()), "past fence passed")
+    testing.expect(!pg_is_strict_loopback("127.0.0.1.nip.io"), "nip.io not loopback")
+    testing.expect(!is_valid_workspace_name("../prod"), "dotdot workspace rejected")
+  }
+}

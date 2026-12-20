@@ -544,17 +544,35 @@ pub fn is_escaped_token(text: str, i: usize) bool {
 
 // The `}` that closes the token whose body starts at `start`. A `${` inside
 // the body opens a nested token (`${ref.conn[${each.key}].token}`), so its
-// `}` does not close the outer one.
+// `}` does not close the outer one. Quoted strings (`'...'` and `"..."` with
+// `\` escapes) are skipped so literals like `'{}'` or `'{a}'` do not close
+// the token early.
 pub fn find_close_brace(text: str, start: usize) usize {
   depth: usize = 0
+  quote: u8 = 0
   i := start
   for i < text.len {
-    if text[i] == '$' && i + 1 < text.len && text[i + 1] == '{' {
+    c := text[i]
+    if quote != 0 {
+      if c == '\\' && i + 1 < text.len && (text[i + 1] == quote || text[i + 1] == '\\') {
+        i += 2
+        continue
+      }
+      if c == quote { quote = 0 }
+      i += 1
+      continue
+    }
+    if (c == '\'' || c == '"') && (i == start || text[i - 1] == ' ' || text[i - 1] == '\t' || text[i - 1] == '\n' || text[i - 1] == '\r' || text[i - 1] == '(' || text[i - 1] == '[' || text[i - 1] == ',' || text[i - 1] == '?' || text[i - 1] == ':') {
+      quote = c
+      i += 1
+      continue
+    }
+    if c == '$' && i + 1 < text.len && text[i + 1] == '{' {
       depth += 1
       i += 2
       continue
     }
-    if text[i] == '}' {
+    if c == '}' {
       if depth == 0 { return i }
       depth -= 1
     }
@@ -748,11 +766,10 @@ fn eval_value_mode_inner(
   case dcf.kind(val) {
     .String => {
       if !strings.contains(val.text, "${") { return .{ value: val, ok: true } }
-      return eval_string(val.text, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+      return eval_string_d(val.text, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, 0)
     }
     .List => {
-      if !dcf_needs_eval(val) { return .{ value: val, ok: true } }
-      list := make_list_val()
+      list: *dcf.Value = nil
       has_unk := false
       has_sens := false
       item := val.first
@@ -763,17 +780,27 @@ fn eval_value_mode_inner(
           if is_cloud_config_table(item) { sub.error = strings.format("[{}]: {}", i_idx, sub.error) }
           return sub
         }
-        i_idx += 1
         if sub.has_unknown { has_unk = true }
         if sub.has_sensitive { has_sens = true }
-        list_add(list, detach_dcf_node(sub.value, sub.owned))
+        if list == nil && (sub.owned || sub.value != item) {
+          list = make_list_val()
+          prev := val.first
+          for prev != item {
+            list_add(list, detach_dcf_node(prev, false))
+            prev = prev.next
+          }
+        }
+        if list != nil {
+          list_add(list, detach_dcf_node(sub.value, sub.owned))
+        }
+        i_idx += 1
         item = item.next
       }
+      if list == nil { return .{ value: val, has_unknown: has_unk, has_sensitive: has_sens, ok: true } }
       return .{ value: list, has_unknown: has_unk, has_sensitive: has_sens, owned: true, ok: true }
     }
     .Table => {
-      if !dcf_needs_eval(val) { return .{ value: val, ok: true } }
-      tbl := make_table_val()
+      tbl: *dcf.Value = nil
       has_unk := false
       has_sens := false
       child := val.first
@@ -785,9 +812,20 @@ fn eval_value_mode_inner(
         }
         if sub.has_unknown { has_unk = true }
         if sub.has_sensitive { has_sens = true }
-        table_add(tbl, child.key, detach_dcf_node(sub.value, sub.owned))
+        if tbl == nil && (sub.owned || sub.value != child) {
+          tbl = make_table_val()
+          prev := val.first
+          for prev != child {
+            table_add(tbl, prev.key, detach_dcf_node(prev, false))
+            prev = prev.next
+          }
+        }
+        if tbl != nil {
+          table_add(tbl, child.key, detach_dcf_node(sub.value, sub.owned))
+        }
         child = child.next
       }
+      if tbl == nil { return .{ value: val, has_unknown: has_unk, has_sensitive: has_sens, ok: true } }
       return .{ value: tbl, has_unknown: has_unk, has_sensitive: has_sens, owned: true, ok: true }
     }
     _ => {
@@ -810,7 +848,7 @@ fn eval_member(
   secrets: u8,
 ) EvalResult in region {
   if is_cloud_config_table(val) {
-    r := eval_cloud_config(val, inputs, live_outputs, store, allow_unknown, mask_sensitive, secrets)
+    r := eval_cloud_config_indexed(val, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
     r.owned = true
     return r
   }
@@ -825,34 +863,67 @@ fn is_all_digits(s: str) bool {
   return true
 }
 
+fn numeric_key_less(a: str, b: str) bool {
+  // Strip leading zeros for canonical numeric comparison.
+  sa := a
+  for sa.len > 1 && sa[0] == '0' { sa = sa[1..] }
+  sb := b
+  for sb.len > 1 && sb[0] == '0' { sb = sb[1..] }
+  if sa.len != sb.len { return sa.len < sb.len }
+  return strings.compare(sa, sb) < 0
+}
+
 fn eval_splat_ref(
   base: str,
   attr: str,
   live_outputs: []const ResourceOutputsEntry,
   allow_unknown: bool,
+  mask_sensitive: bool,
 ) EvalResult in region {
   prefix := strings.format("{}[", base)
   keys: [..]str
   vals: [..]*const dcf.Value
+  owned_flags: [..]bool
   all_numeric := true
   matched_any := false
+  missing_any := false
+  has_sens := false
   for entry in live_outputs {
     if strings.starts_with(entry.address, prefix) && strings.ends_with(entry.address, "]") && entry.address.len > prefix.len + 1 {
       matched_any = true
       key := entry.address[prefix.len..entry.address.len - 1]
       if !is_all_digits(key) { all_numeric = false }
+      found := false
       if entry.outputs != nil {
         v := dcf.get(entry.outputs, attr)
         if !dcf.is_missing(v) {
           #push(&keys, key)
           #push(&vals, v)
+          #push(&owned_flags, false)
+          found = true
         }
       }
+      if !found && entry.ephemeral_outputs != nil {
+        ef := dcf.get(entry.ephemeral_outputs, attr)
+        if !dcf.is_missing(ef) {
+          has_sens = true
+          #push(&keys, key)
+          if mask_sensitive {
+            #push(&vals, make_string_val("<ephemeral>"))
+            #push(&owned_flags, true)
+          } else {
+            #push(&vals, ef)
+            #push(&owned_flags, false)
+          }
+          found = true
+        }
+      }
+      if !found { missing_any = true }
     }
   }
-  if vals.len == 0 {
+  if vals.len == 0 || missing_any {
     if allow_unknown {
-      return .{ value: make_string_val("<known after apply>"), has_unknown: true, ok: true }
+      return .{ value: make_string_val("<known after apply>"), has_unknown: true, has_sensitive: has_sens, owned: true, ok: true }
     }
     if !matched_any {
       return .{ ok: false, error: strings.format("referenced wildcard '{}[*]' matched no expanded resources", base) }
@@ -860,18 +931,36 @@ fn eval_splat_ref(
     return .{ ok: false, error: strings.format("wildcard '{}[*]' has no output attribute '{}'", base, attr) }
   }
   if all_numeric {
-    list := make_list_val()
-    for v in vals[..] {
-      list_add(list, detach_dcf_node(v, false))
+    // Sort numeric instance keys ascending so "2" precedes "10".
+    for i in 1..keys.len {
+      j := i
+      for j > 0 && numeric_key_less(keys[j], keys[j - 1]) {
+        tk := keys[j - 1]
+        keys[j - 1] = keys[j]
+        keys[j] = tk
+        tv := vals[j - 1]
+        vals[j - 1] = vals[j]
+        vals[j] = tv
+        to := owned_flags[j - 1]
+        owned_flags[j - 1] = owned_flags[j]
+        owned_flags[j] = to
+        j -= 1
+      }
     }
-    return .{ value: list, owned: true, ok: true }
+    list := make_list_val()
+    for i in 0..vals.len {
+      list_add(list, detach_dcf_node(vals[i], owned_flags[i]))
+    }
+    return .{ value: list, has_sensitive: has_sens, owned: true, ok: true }
   }
   tbl := make_table_val()
   for i in 0..keys.len {
-    table_add(tbl, keys[i], detach_dcf_node(vals[i], false))
+    table_add(tbl, keys[i], detach_dcf_node(vals[i], owned_flags[i]))
   }
-  return .{ value: tbl, owned: true, ok: true }
+  return .{ value: tbl, has_sensitive: has_sens, owned: true, ok: true }
 }
+
+const MaxEvalDepth: usize = 16
 
 fn eval_single_token(
   expr: str,
@@ -883,10 +972,27 @@ fn eval_single_token(
   mask_sensitive: bool,
   secrets: u8,
 ) EvalResult in region {
+  return eval_single_token_d(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, 0)
+}
+
+fn eval_single_token_d(
+  expr: str,
+  inputs: []const InputValue,
+  live_outputs: []const ResourceOutputsEntry,
+  idx: *const EvalIndex,
+  store: *const StateStore,
+  allow_unknown: bool,
+  mask_sensitive: bool,
+  secrets: u8,
+  depth: usize,
+) EvalResult in region {
+  if depth > MaxEvalDepth {
+    return .{ ok: false, error: strings.format("expression '${{{}}}' exceeds maximum evaluation depth ({})", expr, MaxEvalDepth) }
+  }
   // A conditional (cond.dyn) that expansion could not decide: its condition
   // is decided now, or the value is unknown.
   if is_conditional(expr) {
-    return eval_conditional(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+    return eval_conditional_d(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, depth + 1)
   }
   // Expansion resolves each `??` chain once it knows what is switched off
   // (resolve_defaults). A chain still here belongs to a stack evaluated as
@@ -898,7 +1004,7 @@ fn eval_single_token(
     }
     pos: usize = 0
     first := next_default_operand(expr, &pos)
-    return eval_single_token(first, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+    return eval_single_token_d(first, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, depth + 1)
   }
   // A literal operand: a quoted string (plain text), a number, true/false, or
   // a list literal of operands.
@@ -910,13 +1016,13 @@ fn eval_single_token(
     return .{ value: literal_node(expr), owned: true, ok: true }
   }
   if lk == FallbackList {
-    return eval_list_literal(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+    return eval_list_literal_d(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, depth + 1)
   }
   // A nested token in a reference (`ref.conn[${input.which}].token`): its
   // value becomes part of the address. Expansion has already replaced
   // `${each.*}` and known `${input.*}` there; this covers outputs.
   if strings.contains(expr, "${") && (strings.starts_with(expr, "ref.") || strings.starts_with(expr, "data.")) {
-    inner := eval_string(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+    inner := eval_string_d(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, depth + 1)
     if !inner.ok { return inner }
     if inner.has_sensitive {
       return .{ ok: false, error: strings.format("reference '${{{}}}' uses a sensitive value as its index", expr) }
@@ -927,7 +1033,7 @@ fn eval_single_token(
       }
       return .{ ok: false, error: strings.format("reference '${{{}}}' has an index that is not known yet", expr) }
     }
-    return eval_single_token(value_to_interp_text(inner.value), inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+    return eval_single_token_d(value_to_interp_text(inner.value), inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, depth + 1)
   }
   if strings.starts_with(expr, "input.") {
     name := expr[6..]
@@ -966,6 +1072,9 @@ fn eval_single_token(
 
   if strings.starts_with(expr, "secret.") {
     name := expr[7..]
+    if is_internal_secret_name(name) {
+      return .{ ok: false, error: strings.format("secret '{}' is reserved for internal dam state", name) }
+    }
     if secrets == SecretsByReference {
       return .{ value: make_string_val(strings.format("${{secret.{}}}", name)), owned: true, ok: true }
     }
@@ -976,8 +1085,17 @@ fn eval_single_token(
       return .{ value: make_string_val("<sensitive>"), has_sensitive: true, owned: true, ok: true }
     }
     if store != nil && store.open {
-      plain := get_secret(store, name) catch ""
-      if plain.len > 0 {
+      found_store := true
+      store_err := false
+      plain := get_secret(store, name) catch e {
+        found_store = false
+        if e != .NotFound { store_err = true }
+        break ""
+      }
+      if store_err {
+        return .{ ok: false, error: strings.format("failed to read secret '{}' from state store", name) }
+      }
+      if found_store {
         return .{ value: make_string_val(plain), has_sensitive: true, owned: true, ok: true }
       }
     }
@@ -1038,7 +1156,7 @@ fn eval_single_token(
     res_addr := rest[..dot]
     attr := rest[dot + 1..]
     if strings.ends_with(res_addr, "[*]") && res_addr.len > 3 {
-      sp := eval_splat_ref(res_addr[..res_addr.len - 3], attr, live_outputs, allow_unknown)
+      sp := eval_splat_ref(res_addr[..res_addr.len - 3], attr, live_outputs, allow_unknown, mask_sensitive)
       if sp.has_unknown && secrets != SecretsRequired {
         sp.value = make_string_val(strings.format("<known after apply: {}>", expr))
         sp.owned = true
@@ -1083,7 +1201,7 @@ fn eval_single_token(
 }
 
 // A list literal (`[input.role, 'x', 3]`) as a list of its evaluated items.
-fn eval_list_literal(
+fn eval_list_literal_d(
   expr: str,
   inputs: []const InputValue,
   live_outputs: []const ResourceOutputsEntry,
@@ -1092,6 +1210,7 @@ fn eval_list_literal(
   allow_unknown: bool,
   mask_sensitive: bool,
   secrets: u8,
+  depth: usize,
 ) EvalResult in region {
   list := make_list_val()
   has_unk := false
@@ -1104,7 +1223,7 @@ fn eval_list_literal(
       return .{ ok: false, error: strings.format("invalid list '${{{}}}': unexpected '{}'", expr, bad) }
     }
     if item.len == 0 { break }
-    sub := eval_single_token(item, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+    sub := eval_single_token_d(item, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, depth + 1)
     if !sub.ok { return sub }
     if sub.has_unknown { has_unk = true }
     if sub.has_sensitive { has_sens = true }
@@ -1116,7 +1235,7 @@ fn eval_list_literal(
 // `${COND ? THEN : ELSE}`: the condition (as written, a `??` chain's first
 // operand) decides the branch. An unknown condition makes the value unknown;
 // a sensitive one makes it sensitive.
-fn eval_conditional(
+fn eval_conditional_d(
   expr: str,
   inputs: []const InputValue,
   live_outputs: []const ResourceOutputsEntry,
@@ -1125,13 +1244,14 @@ fn eval_conditional(
   allow_unknown: bool,
   mask_sensitive: bool,
   secrets: u8,
+  depth: usize,
 ) EvalResult in region {
   why := token_expr_error(expr, true)
   if why.len > 0 { return .{ ok: false, error: why } }
   parts := split_conditional(expr)
   cpos: usize = 0
   cop := next_default_operand(parts.cond, &cpos)
-  cv := eval_single_token(cop, inputs, live_outputs, idx, store, allow_unknown, false, secrets)
+  cv := eval_single_token_d(cop, inputs, live_outputs, idx, store, allow_unknown, false, secrets, depth + 1)
   if !cv.ok { return cv }
   if cv.has_unknown {
     return .{ value: cv.value, has_unknown: true, has_sensitive: cv.has_sensitive, owned: cv.owned, ok: true }
@@ -1144,7 +1264,7 @@ fn eval_conditional(
   if b { branch = parts.then_part }
   bpos: usize = 0
   bop := next_default_operand(branch, &bpos)
-  r := eval_single_token(bop, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+  r := eval_single_token_d(bop, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, depth + 1)
   if !r.ok { return r }
   if cv.has_sensitive {
     r.has_sensitive = true
@@ -1156,7 +1276,7 @@ fn eval_conditional(
   return r
 }
 
-fn eval_string(
+fn eval_string_d(
   text: str,
   inputs: []const InputValue,
   live_outputs: []const ResourceOutputsEntry,
@@ -1165,6 +1285,7 @@ fn eval_string(
   allow_unknown: bool,
   mask_sensitive: bool,
   secrets: u8,
+  depth: usize,
 ) EvalResult in region {
   if !strings.contains(text, "${") {
     return .{ value: make_string_val(text), owned: true, ok: true }
@@ -1174,7 +1295,7 @@ fn eval_string(
     close := find_close_brace(text, 2)
     if close == text.len - 1 {
       expr := trim_ascii(text[2..close])
-      return eval_single_token(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+      return eval_single_token_d(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, depth)
     }
   }
 
@@ -1199,7 +1320,7 @@ fn eval_string(
       if close < text.len {
         if i > seg_start { strings.push(&out, text[seg_start..i]) }
         expr := trim_ascii(text[i + 2..close])
-        tok := eval_single_token(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets)
+        tok := eval_single_token_d(expr, inputs, live_outputs, idx, store, allow_unknown, mask_sensitive, secrets, depth)
         if !tok.ok { return tok }
         if tok.has_unknown { has_unk = true }
         if tok.has_sensitive { has_sens = true }

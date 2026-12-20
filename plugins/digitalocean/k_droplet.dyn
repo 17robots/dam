@@ -56,6 +56,10 @@ fn droplet_spec(p: *const json.Value, err: *str) DropletSpec in region {
   }
   if s.name.len == 0 || s.region.len == 0 || s.size.len == 0 || s.image.len == 0 {
     err.* = "do.droplet requires name, region, size and image"
+    return s
+  }
+  if !valid_region(s.region) {
+    err.* = strings.format("do.droplet: invalid region '{}' (expected lowercase letters, digits, and hyphens)", s.region)
   }
   return s
 }
@@ -185,19 +189,44 @@ fn droplet_action(c: *const Ctx, id: str, body: str, what: str) Resp in region {
   return run_action(c, strings.format("/v2/droplets/{}/actions", uri_encode(id, false)), body, what)
 }
 
-// Polls until the droplet is active.
-fn wait_active(c: *const Ctx, id: str, out: **const json.Value) Resp in region {
+// Polls until the droplet is active. Each poll runs in an inner scratch region
+// so response bodies do not accumulate in the 4 MiB request arena.
+fn wait_active(c: *const Ctx, id: str, out: **const json.Value) Resp in region keep {
   deadline := time.deadline_after(c.wait_secs * time.Second)
   for true {
-    r := Resp{}
-    d := droplet_get(c, id, &r)
-    if d == nil { return r }
-    st := prop_str(d, "status")
-    if st == "active" {
-      out.* = d
-      return r
+    done := false
+    res := Resp{}
+    region scratch {
+      r := Resp{}
+      d := droplet_get(c, id, &r)
+      if d == nil {
+        in keep {
+          res = .{ status: r.status, body: #clone(r.body), retry_after: r.retry_after, ok: r.ok }
+        }
+        done = true
+      } else {
+        st := prop_str(d, "status")
+        if st == "active" {
+          in keep {
+            cloned_body := #clone(r.body)
+            res = .{ status: r.status, body: cloned_body, retry_after: r.retry_after, ok: r.ok }
+            out.* = body_member(&res, "droplet")
+          }
+          done = true
+        } else if st == "off" || st == "archive" {
+          in keep {
+            res = fail_resp(strings.format("droplet {} entered terminal state '{}' before becoming active", id, st))
+          }
+          done = true
+        } else if time.deadline_expired(&deadline) {
+          in keep {
+            res = fail_resp(strings.format("droplet {} is still '{}' after {}s", id, st, c.wait_secs))
+          }
+          done = true
+        }
+      }
     }
-    if time.deadline_expired(&deadline) { return fail_resp(strings.format("droplet {} is still '{}' after {}s", id, st, c.wait_secs)) }
+    if done { return res }
     time.sleep(c.poll_ms * time.Millisecond)
   }
   return fail_resp("unreachable")

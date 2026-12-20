@@ -87,7 +87,7 @@ pub const RemoteHelpersSh := "dam_paths() { if [ \"$(id -u)\" -eq 0 ]; then RD=/
 pub fn write_private_file_sh(path_expr: str, content: str) str in region {
   if content.len == 0 { return strings.format("rm -f {}\n", path_expr) }
   return strings.format(
-    "(umask 077; printf '%s' '{}' | base64 -d > {}.tmp); chmod 600 {}.tmp; mv -f {}.tmp {}\n",
+    "(umask 077; printf '%s' '{}' | base64 -d > {}.tmp.$$); chmod 600 {}.tmp.$$; mv -f {}.tmp.$$ {}\n",
     base64.encode_str(content),
     path_expr,
     path_expr,
@@ -109,21 +109,94 @@ fn script_stdin(script: str) fs.File!io.IoErr in region {
     region scratch {
       now := time.realtime_now()
       path := strings.format("{}/dam-ssh-{}-{}{}-{}.sh", tmp, process.process_id(), now.seconds, now.nanoseconds, attempt - 1)
-      wf := fs.create_private(path) catch { continue }
-      written := true
-      io.write_str(fs.writer(&wf), body) catch { written = false }
-      fs.close(&wf)
-      if !written {
-        fs.remove(path) catch {}
-        fail .InvalidInput
+      wf := fs.create_private(path) catch err {
+        if err == io.IoErr.AlreadyExists { continue }
+        fail err
       }
-      rf := fs.open(path) catch {
+      io.write_str(fs.writer(&wf), body) catch err {
+        fs.close(&wf)
         fs.remove(path) catch {}
-        fail .InvalidInput
+        fail err
+      }
+      fs.close(&wf)
+      rf := fs.open(path) catch err {
+        fs.remove(path) catch {}
+        fail err
       }
       fs.remove(path) catch {}
       return fs.adopt_handle(rf.descriptor)
     }
+  }
+  fail .AlreadyExists
+}
+
+/// Optional SSH connection controls: strict host key pinning and ControlMaster override.
+pub struct SshOpts {
+  host_key: str,
+  known_hosts: str,
+  no_mux: bool,
+}
+
+fn ensure_private_dir(path: str) bool {
+  fs.make_directory_exclusive(path, 448) catch err {
+    if err != io.IoErr.AlreadyExists { return false }
+  }
+  md := fs.link_metadata(path) catch { return false }
+  return fs.is_directory(md) && !fs.is_symbolic_link(md)
+}
+
+// Returns a short ControlPath inside a 0700 per-user directory, or "" when no safe
+// private directory can be created.
+fn ssh_control_path(host: str, user: str, port: str, key: str) str in region {
+  base := ""
+  xdg := process.environment("XDG_RUNTIME_DIR") catch ""
+  if xdg.len > 0 && xdg.len <= 64 {
+    cand := strings.format("{}/dam-ssh", xdg)
+    if ensure_private_dir(cand) { base = cand }
+  }
+  if base.len == 0 {
+    home := process.environment("HOME") catch ""
+    if home.len > 0 && home.len <= 60 {
+      dam_dir := strings.format("{}/.dam", home)
+      fs.make_directory_all(dam_dir) catch {}
+      cand := strings.format("{}/ssh", dam_dir)
+      if ensure_private_dir(cand) { base = cand }
+    }
+  }
+  if base.len == 0 { return "" }
+  h := sha256_hex(strings.format("{}@{}:{}:{}", user, host, port, key))
+  return strings.format("{}/cm-{}", base, h[..16])
+}
+
+fn write_temp_known_hosts(host: str, port: str, host_key: str) str!io.IoErr in region {
+  tmp := process.environment_or("TMPDIR", "/tmp")
+  if tmp.len == 0 { tmp = "/tmp" }
+  line := ""
+  if strings.starts_with(host_key, "ssh-") || strings.starts_with(host_key, "ecdsa-") || strings.starts_with(host_key, "sk-") {
+    if port.len > 0 && port != "22" {
+      line = strings.format("[{}]:{} {}\n", host, port, host_key)
+    } else {
+      line = strings.format("{} {}\n", host, host_key)
+    }
+  } else {
+    line = strings.format("{}\n", host_key)
+  }
+  attempt: usize = 0
+  for attempt < 16 {
+    attempt += 1
+    now := time.realtime_now()
+    path := strings.format("{}/dam-kh-{}-{}{}-{}.tmp", tmp, process.process_id(), now.seconds, now.nanoseconds, attempt - 1)
+    wf := fs.create_private(path) catch err {
+      if err == io.IoErr.AlreadyExists { continue }
+      fail err
+    }
+    io.write_str(fs.writer(&wf), line) catch err {
+      fs.close(&wf)
+      fs.remove(path) catch {}
+      fail err
+    }
+    fs.close(&wf)
+    return path
   }
   fail .AlreadyExists
 }
@@ -144,13 +217,63 @@ pub fn ssh_capture(
   cmd: str,
   via_stdin: bool,
 ) process.CapturedText!io.IoErr in region {
+  return try ssh_capture_opts(ssh_bin, host, user, port, key, as_root, cmd, via_stdin, SshOpts{})
+}
+
+/// Like `ssh_capture`, with explicit host key verification and ControlMaster options.
+pub fn ssh_capture_opts(
+  ssh_bin: str,
+  host: str,
+  user: str,
+  port: str,
+  key: str,
+  as_root: bool,
+  cmd: str,
+  via_stdin: bool,
+  opts: SshOpts,
+) process.CapturedText!io.IoErr in region {
   if check_ssh_target(host, user, port, key, "port").len > 0 { fail .InvalidInput }
+  if opts.host_key.len > 0 && has_control(opts.host_key) { fail .InvalidInput }
+  if opts.known_hosts.len > 0 && (has_control(opts.known_hosts) || opts.known_hosts[0] == '-') { fail .InvalidInput }
+  tmp_kh: str = ""
+  defer {
+    if tmp_kh.len > 0 { fs.remove(tmp_kh) catch {} }
+  }
   args: [..]str
   #push(&args, ssh_bin)
   #push(&args, "-o")
   #push(&args, "BatchMode=yes")
-  #push(&args, "-o")
-  #push(&args, "StrictHostKeyChecking=accept-new")
+  if opts.host_key.len > 0 {
+    tmp_kh = try write_temp_known_hosts(host, port, opts.host_key)
+    #push(&args, "-o")
+    #push(&args, "StrictHostKeyChecking=yes")
+    #push(&args, "-o")
+    #push(&args, strings.format("UserKnownHostsFile={}", tmp_kh))
+  } else if opts.known_hosts.len > 0 {
+    #push(&args, "-o")
+    #push(&args, "StrictHostKeyChecking=yes")
+    #push(&args, "-o")
+    #push(&args, strings.format("UserKnownHostsFile={}", opts.known_hosts))
+  } else {
+    #push(&args, "-o")
+    #push(&args, "StrictHostKeyChecking=accept-new")
+  }
+  if opts.no_mux {
+    #push(&args, "-o")
+    #push(&args, "ControlMaster=no")
+    #push(&args, "-o")
+    #push(&args, "ControlPath=none")
+  } else {
+    cp := ssh_control_path(host, user, port, key)
+    if cp.len > 0 {
+      #push(&args, "-o")
+      #push(&args, "ControlMaster=auto")
+      #push(&args, "-o")
+      #push(&args, "ControlPersist=60s")
+      #push(&args, "-o")
+      #push(&args, strings.format("ControlPath={}", cp))
+    }
+  }
   #push(&args, "-o")
   #push(&args, "ConnectTimeout=10")
   // Keep ssh's own notices (known-hosts additions, key-exchange advisories) out of error text.
@@ -243,13 +366,15 @@ pub fn build_install_snippet(repo: str, ver: str, bin_name: str) str in region {
   if v[0] == 'v' && v.len > 1 { v = v[1..] }
   bin_path := sh_quote(strings.format("/usr/local/bin/{}", bin_name))
   return strings.format(
-    "if [ ! -x {} ] || ! {}; then ARCH=$(uname -m); [ \"$ARCH\" = \"aarch64\" ] && LBL=linux-aarch64 || LBL=linux-x86_64; A={}\"-$LBL\"; U={}; TMPD=$(mktemp -d); curl -fsSL -o \"$TMPD/a.tgz\" \"$U/$A.tar.gz\"; curl -fsSL -o \"$TMPD/sums\" \"$U/SHA256SUMS.txt\"; WANT=$(awk -v f=\"$A.tar.gz\" '$2==f{{print $1}}' \"$TMPD/sums\"); GOT=$(sha256sum \"$TMPD/a.tgz\" | awk '{{print $1}}'); if [ -z \"$WANT\" ] || [ \"$GOT\" != \"$WANT\" ]; then echo {} >&2; rm -rf \"$TMPD\"; exit 1; fi; tar -xzf \"$TMPD/a.tgz\" -C \"$TMPD\"; install -m 755 \"$TMPD/$A/bin/\"{} {}; rm -rf \"$TMPD\"; fi\n",
+    "if [ ! -x {} ] || ! {}; then ( set -e; ARCH=$(uname -m); case \"$ARCH\" in x86_64|amd64) LBL=linux-x86_64;; aarch64|arm64) LBL=linux-aarch64;; *) echo \"unsupported arch: $ARCH\" >&2; exit 1;; esac; A={}\"-$LBL\"; U={}; TMPD=$(mktemp -d); trap 'rm -rf \"$TMPD\"' EXIT; curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 -o \"$TMPD/a.tgz\" \"$U/$A.tar.gz\"; curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 -o \"$TMPD/sums\" \"$U/SHA256SUMS.txt\"; WANT=$(awk -v f=\"$A.tar.gz\" '{{n=$2; sub(/^\\*/, \"\", n); if(n==f){{print $1; exit}}}}' \"$TMPD/sums\"); GOT=$(sha256sum \"$TMPD/a.tgz\" | awk '{{print $1}}'); if [ -z \"$WANT\" ] || [ \"$GOT\" != \"$WANT\" ]; then echo {} >&2; exit 1; fi; tar -xzf \"$TMPD/a.tgz\" --no-same-owner --no-same-permissions -C \"$TMPD\"; BIN=\"$TMPD/$A/bin/\"{}; [ -f \"$BIN\" ] && [ ! -L \"$BIN\" ] || {{ echo 'extracted binary is not a regular file' >&2; exit 1; }}; install -m 755 \"$BIN\" {}.tmp.$$; mv -f {}.tmp.$$ {} ); fi\n",
     bin_path,
     installed_version_check_sh(bin_path, v),
     sh_quote(strings.format("{}-{}", bin_name, v)),
     sh_quote(strings.format("https://github.com/{}/releases/download/v{}", repo, v)),
     sh_quote(strings.format("{} v{}: checksum mismatch", bin_name, v)),
     sh_quote(bin_name),
+    bin_path,
+    bin_path,
     bin_path,
   )
 }
@@ -319,11 +444,33 @@ fn run_ssh(
   return try ssh_capture(ssh_bin, host, user, ssh_port, key, true, remote_cmd, true)
 }
 
+fn run_ssh_spec(spec: *const ServiceSpec, remote_cmd: str) process.CapturedText!io.IoErr in region {
+  ssh_bin: str = process.find_executable("ssh") catch ""
+  if ssh_bin.len == 0 { ssh_bin = "/usr/bin/ssh" }
+  return try ssh_capture_opts(
+    ssh_bin,
+    spec.host,
+    spec.user,
+    spec.ssh_port,
+    spec.key,
+    true,
+    remote_cmd,
+    true,
+    .{ host_key: spec.host_key, known_hosts: spec.known_hosts },
+  )
+}
+
 /// Checks every value of a remote (`host` set) spec that reaches the remote script, the unit or
 /// the install snippet. Returns "" or an error naming the prop.
 pub fn check_remote_spec(spec: *const ServiceSpec) str in region {
   e := check_ssh_target(spec.host, spec.user, spec.ssh_port, spec.key, "ssh_port")
   if e.len > 0 { return e }
+  if spec.host_key.len > 0 && has_control(spec.host_key) {
+    return invalid("props.host_key", "must be a single-line SSH host key without control characters")
+  }
+  if spec.known_hosts.len > 0 && (has_control(spec.known_hosts) || spec.known_hosts[0] == '-') {
+    return invalid("props.known_hosts", "must be a file path without control characters, not starting with '-'")
+  }
   if !valid_unit_name(sanitize_ident(spec.unit_name)) { return invalid("props.name", "must be a unit name matching [A-Za-z0-9_][A-Za-z0-9._-]*") }
   if !valid_line(spec.description) { return invalid("description", "must be one line without control characters") }
   if spec.bin_override.len > 0 {

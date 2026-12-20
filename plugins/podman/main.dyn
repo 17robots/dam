@@ -19,6 +19,7 @@ use "std/process"
 use "std/thread/posix"
 use "std/time"
 use schemas "../../schemas"
+use curlcfg "../curlcfg"
 
 const KiB: usize = 1024
 const MiB: usize = 1024 * 1024
@@ -57,16 +58,46 @@ fn inherit_env() []str in region {
   return list[..]
 }
 
-fn run_podman(bin: str, args: []const str) process.CapturedText!io.IoErr in region {
+fn has_control(s: str) bool {
+  for c in s {
+    if c < 0x20 || c == 0x7f { return true }
+  }
+  return false
+}
+
+fn valid_podman_arg(s: str) bool {
+  return s.len > 0 && s[0] != '-' && !has_control(s)
+}
+
+fn resolve_rel(base_dir: str, p: str) str in region {
+  if p.len == 0 || p[0] == '/' || base_dir.len == 0 || base_dir == "." { return p }
+  if strings.starts_with(p, "./") { return strings.format("{}/{}", base_dir, p[2..]) }
+  return strings.format("{}/{}", base_dir, p)
+}
+
+fn run_podman_ex(bin: str, args: []const str, extra_env: []const str, timeout_secs: i64) process.CapturedText!io.IoErr in region {
   argv := #alloc([]str, args.len + 1)
   argv[0] = bin
   for i in 0..args.len { argv[i + 1] = args[i] }
+  env: [..]str
+  base_env := inherit_env()
+  #reserve(&env, base_env.len + extra_env.len)
+  for e in base_env { #push(&env, e) }
+  for e in extra_env {
+    if e.len > 0 { #push(&env, e) }
+  }
+  t := if timeout_secs > 0 { timeout_secs } else { 60 }
   return try process.capture_text(
     bin,
     argv,
-    .{ environment: inherit_env(), group: true },
-    .{ timeout: 60 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 },
+    .{ environment: env[..], group: true },
+    .{ timeout: t * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 },
   )
+}
+
+fn run_podman(bin: str, args: []const str) process.CapturedText!io.IoErr in region {
+  no_env: []const str
+  return try run_podman_ex(bin, args, no_env, 60)
 }
 
 fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
@@ -86,8 +117,8 @@ fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *Plugin
   }
 }
 
-fn handle_health(res: *http.Response, _req: *const http.Request, _app: *PluginApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"podman\",\"resources\":[\"podman.network\",\"podman.volume\",\"podman.image\",\"podman.container\"]}")
+fn handle_health(res: *http.Response, req: *const http.Request, _app: *PluginApp) !io.IoErr {
+  try curlcfg.respond_health(res, req, "{\"status\":\"ok\",\"provider\":\"podman\",\"resources\":[\"podman.network\",\"podman.volume\",\"podman.image\",\"podman.container\"]}")
 }
 
 fn json_scalar_str(jv: *const json.Value) str {
@@ -96,6 +127,93 @@ fn json_scalar_str(jv: *const json.Value) str {
     .Number => jv.text
     .Bool => if jv.boolean { "true" } else { "false" }
     _ => ""
+  }
+}
+
+fn prop_bool(obj: *const json.Value, key: str, fallback: bool) bool {
+  if obj == nil { return fallback }
+  v := json.object_get(obj, key)
+  if v == nil || json.is_missing(v) { return fallback }
+  if json.is_bool(v) { return v.boolean }
+  if json.is_string(v) {
+    s := trim_ascii(v.text)
+    if s == "true" || s == "1" { return true }
+    if s == "false" || s == "0" { return false }
+  }
+  return fallback
+}
+
+fn collect_csv_or_list(v: *const json.Value, out: *[..]str) in region {
+  if v == nil || json.is_missing(v) { return }
+  if json.is_string(v) {
+    s := trim_ascii(v.text)
+    if s.len == 0 { return }
+    pos: usize = 0
+    for pos < s.len {
+      e := pos
+      for e < s.len && s[e] != ',' { e += 1 }
+      item := trim_ascii(s[pos..e])
+      if item.len > 0 { #push(out, item) }
+      pos = e + 1
+    }
+    return
+  }
+  if json.is_array(v) {
+    item := v.first
+    for item != nil {
+      s := trim_ascii(json_scalar_str(item))
+      if s.len > 0 { #push(out, s) }
+      item = item.next
+    }
+  }
+}
+
+fn collect_ports(props: *const json.Value, out: *[..]str) in region {
+  ports := json.object_get(props, "ports")
+  if ports == nil || json.is_missing(ports) { return }
+  if json.is_object(ports) {
+    child := ports.first
+    for child != nil {
+      pstr := trim_ascii(json_scalar_str(child))
+      if child.key.len > 0 && pstr.len > 0 {
+        if strings.contains(pstr, ":") {
+          #push(out, pstr)
+        } else {
+          #push(out, strings.format("{}:{}", child.key, pstr))
+        }
+      }
+      child = child.next
+    }
+    return
+  }
+  collect_csv_or_list(ports, out)
+}
+
+fn collect_env_entries(props: *const json.Value, out: *[..]str) in region {
+  env_v := json.object_get(props, "env")
+  if env_v == nil || json.is_missing(env_v) { return }
+  if json.is_object(env_v) {
+    child := env_v.first
+    for child != nil {
+      if child.key.len > 0 {
+        #push(out, strings.format("{}={}", child.key, json_scalar_str(child)))
+      }
+      child = child.next
+    }
+    return
+  }
+  if json.is_array(env_v) {
+    item := env_v.first
+    for item != nil {
+      s := json_scalar_str(item)
+      if s.len > 0 { #push(out, s) }
+      item = item.next
+    }
+    return
+  }
+  if json.is_string(env_v) {
+    s := trim_ascii(env_v.text)
+    if s.len > 0 { #push(out, s) }
   }
 }
 
@@ -175,6 +293,95 @@ fn send_podman_unavailable(res: *http.Response, kind: str, pid: str) !io.IoErr i
   try send_json(res, 502, json_err(strings.format("reading {} '{}' failed: cannot run podman", kind, pid)))
 }
 
+fn split_line(s: str) []str in region {
+  out: [..]str
+  pos: usize = 0
+  for pos <= s.len {
+    end := pos
+    for end < s.len && s[end] != '\n' { end += 1 }
+    line := s[pos..end]
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    #push(&out, line)
+    if end == s.len { break }
+    pos = end + 1
+  }
+  return out[..]
+}
+
+fn image_matches(want: str, have: str) bool in region {
+  if want.len == 0 || have.len == 0 { return true }
+  if want == have { return true }
+  if strings.ends_with(have, strings.format("/{}", want)) { return true }
+  if !strings.contains(want, ":") {
+    w_latest := strings.format("{}:latest", want)
+    if have == w_latest || strings.ends_with(have, strings.format("/{}", w_latest)) { return true }
+  }
+  return false
+}
+
+fn container_drifted(baseline: *const json.Value, have_img: str, ports_json: str, env_json: str) bool in region {
+  if baseline == nil || !json.is_object(baseline) { return false }
+  want_img := json.get<str>(baseline, "image") catch ""
+  if want_img.len > 0 && !image_matches(want_img, have_img) { return true }
+
+  // Check declared env entries are present with expected values in container config.
+  want_envs: [..]str
+  collect_env_entries(baseline, &want_envs)
+  if want_envs.len > 0 {
+    parsed_env := json.parse_borrowed(env_json) catch nil
+    if parsed_env == nil || !json.is_array(parsed_env) { return true }
+    for we in want_envs {
+      if !strings.contains(we, "=") { continue }
+      found := false
+      it := parsed_env.first
+      for it != nil {
+        if json.is_string(it) && it.text == we {
+          found = true
+          break
+        }
+        it = it.next
+      }
+      if !found { return true }
+    }
+  }
+
+  // Check declared port bindings are present in container HostConfig.PortBindings.
+  want_ports: [..]str
+  collect_ports(baseline, &want_ports)
+  if want_ports.len > 0 {
+    parsed_ports := json.parse_borrowed(ports_json) catch nil
+    if parsed_ports == nil || !json.is_object(parsed_ports) { return true }
+    for wp in want_ports {
+      col := strings.find_byte(wp, ':') catch wp.len
+      if col == wp.len { continue }
+      // Handle host:container or ip:host:container
+      last_col := col
+      for idx in col + 1..wp.len {
+        if wp[idx] == ':' { last_col = idx }
+      }
+      cport := wp[last_col + 1..]
+      if !strings.contains(cport, "/") { cport = strings.format("{}/tcp", cport) }
+      hpart := wp[..last_col]
+      hcol := strings.find_byte(hpart, ':') catch hpart.len
+      hport := if hcol < hpart.len { hpart[hcol + 1..] } else { hpart }
+      bindings := json.object_get(parsed_ports, cport)
+      if bindings == nil || !json.is_array(bindings) { return true }
+      matched := false
+      bit := bindings.first
+      for bit != nil {
+        hp := json.get<str>(bit, "HostPort") catch ""
+        if hp == hport {
+          matched = true
+          break
+        }
+        bit = bit.next
+      }
+      if !matched { return true }
+    }
+  }
+  return false
+}
+
 fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !io.IoErr {
   region {
     parsed := json.parse_borrowed_bytes(req.body) catch {
@@ -183,9 +390,14 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
     }
     kind := json.get<str>(parsed, "kind") catch ""
     pid := json.get<str>(parsed, "provider_id") catch ""
+    base_dir := json.get<str>(parsed, "base_dir") catch ""
+    if !valid_podman_arg(pid) {
+      try send_json(res, 400, json_err("invalid provider_id"))
+      return
+    }
 
     if kind == "podman.network" {
-      a: [3]str = ["network", "exists", pid]
+      a: [4]str = ["network", "exists", "--", pid]
       cap := run_podman(app.podman_bin, a[..]) catch {
         try send_podman_unavailable(res, kind, pid)
         return
@@ -207,13 +419,20 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
     }
 
     if kind == "podman.volume" {
-      a: [3]str = ["volume", "exists", pid]
-      cap := run_podman(app.podman_bin, a[..]) catch {
+      ex := run_podman(app.podman_bin, ["volume", "exists", "--", pid]) catch {
+        try send_podman_unavailable(res, kind, pid)
+        return
+      }
+      if !ex.exit.finished || ex.exit.code != 0 {
+        try send_exists_failure(res, &ex, kind, pid)
+        return
+      }
+      cap := run_podman(app.podman_bin, ["volume", "inspect", "--format", "{{.Mountpoint}}", "--", pid]) catch {
         try send_podman_unavailable(res, kind, pid)
         return
       }
       if cap.exit.finished && cap.exit.code == 0 {
-        mp := volume_mountpoint(app.podman_bin, pid)
+        mp := trim_ascii(cap.output)
         try send_json(
           res,
           200,
@@ -226,26 +445,35 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
         )
         return
       }
-      try send_exists_failure(res, &cap, kind, pid)
+      try send_json(res, 502, json_err(strings.format("reading {} '{}' failed: {}", kind, pid, podman_failure_detail(&cap))))
       return
     }
 
     if kind == "podman.image" {
-      a: [3]str = ["image", "exists", pid]
-      cap := run_podman(app.podman_bin, a[..]) catch {
+      ex := run_podman(app.podman_bin, ["image", "exists", "--", pid]) catch {
+        try send_podman_unavailable(res, kind, pid)
+        return
+      }
+      if !ex.exit.finished || ex.exit.code != 0 {
+        try send_exists_failure(res, &ex, kind, pid)
+        return
+      }
+      cap := run_podman(app.podman_bin, ["image", "inspect", "--format", "{{.Id}}\n{{index .Config.Labels \"dam.context_hash\"}}", "--", pid]) catch {
         try send_podman_unavailable(res, kind, pid)
         return
       }
       if cap.exit.finished && cap.exit.code == 0 {
-        img_id := image_id(app.podman_bin, pid)
+        lines := split_line(cap.output)
+        img_id := if lines.len > 0 { trim_ascii(lines[0]) } else { "" }
+        label_hash := if lines.len > 1 { trim_ascii(lines[1]) } else { "" }
+        if label_hash == "<no value>" { label_hash = "" }
         props := json.object_get(parsed, "props")
-        ctx_dir := json.get<str>(props, "context") catch ""
-        dockerfile := json.get<str>(props, "dockerfile") catch ""
+        ctx_dir := resolve_rel(base_dir, json.get<str>(props, "context") catch "")
+        dockerfile := resolve_rel(base_dir, json.get<str>(props, "dockerfile") catch "")
         drifted := false
         live_ctx_hash := ""
         if ctx_dir.len > 0 {
           live_ctx_hash = hash_build_context(ctx_dir, dockerfile)
-          label_hash := image_context_hash(app.podman_bin, pid)
           if live_ctx_hash.len > 0 && live_ctx_hash != label_hash {
             drifted = true
           }
@@ -265,30 +493,38 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
         )
         return
       }
-      try send_exists_failure(res, &cap, kind, pid)
+      try send_json(res, 502, json_err(strings.format("reading {} '{}' failed: {}", kind, pid, podman_failure_detail(&cap))))
       return
     }
 
     if kind == "podman.container" {
-      cap := run_podman(app.podman_bin, ["container", "inspect", "--format", "{{.State.Running}}", pid]) catch {
+      cap := run_podman(app.podman_bin, ["container", "inspect", "--format", "{{.State.Running}}\n{{.Config.Image}}\n{{json .HostConfig.PortBindings}}\n{{json .Config.Env}}", "--", pid]) catch {
         try send_podman_unavailable(res, kind, pid)
         return
       }
-      if cap.exit.finished && cap.exit.code == 0 && trim_ascii(cap.output) == "true" {
+      if cap.exit.finished && cap.exit.code == 0 {
+        lines := split_line(cap.output)
+        running := lines.len > 0 && trim_ascii(lines[0]) == "true"
+        if !running {
+          try send_not_found(res, pid)
+          return
+        }
+        have_img := if lines.len > 1 { trim_ascii(lines[1]) } else { "" }
+        ports_json := if lines.len > 2 { trim_ascii(lines[2]) } else { "{}" }
+        env_json := if lines.len > 3 { trim_ascii(lines[3]) } else { "[]" }
+        baseline := json.object_get(parsed, "applied_props")
+        if !json.is_object(baseline) { baseline = json.object_get(parsed, "props") }
+        drifted_str := if container_drifted(baseline, have_img, ports_json, env_json) { "true" } else { "false" }
         try send_json(
           res,
           200,
           strings.format(
-            "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"running\":true}}}}",
+            "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"id\":{},\"running\":true}}}}",
+            drifted_str,
             json.write_string(pid),
             json.write_string(pid),
           ),
         )
-        return
-      }
-      // A stopped container, or "no such container", needs (re)creating; any other inspect failure is an error.
-      if cap.exit.finished && cap.exit.code == 0 {
-        try send_not_found(res, pid)
         return
       }
       if podman_says_missing(&cap, kind, -1) {
@@ -304,24 +540,14 @@ fn handle_read(res: *http.Response, req: *const http.Request, app: *PluginApp) !
 }
 
 fn volume_mountpoint(bin: str, name: str) str in region {
-  cap := run_podman(bin, ["volume", "inspect", "--format", "{{.Mountpoint}}", name]) catch { return "" }
+  cap := run_podman(bin, ["volume", "inspect", "--format", "{{.Mountpoint}}", "--", name]) catch { return "" }
   if cap.exit.finished && cap.exit.code == 0 { return trim_ascii(cap.output) }
   return ""
 }
 
 fn image_id(bin: str, tag: str) str in region {
-  cap := run_podman(bin, ["image", "inspect", "--format", "{{.Id}}", tag]) catch { return "" }
+  cap := run_podman(bin, ["image", "inspect", "--format", "{{.Id}}", "--", tag]) catch { return "" }
   if cap.exit.finished && cap.exit.code == 0 { return trim_ascii(cap.output) }
-  return ""
-}
-
-fn image_context_hash(bin: str, tag: str) str in region {
-  cap := run_podman(bin, ["image", "inspect", "--format", "{{index .Config.Labels \"dam.context_hash\"}}", tag]) catch { return "" }
-  if cap.exit.finished && cap.exit.code == 0 {
-    val := trim_ascii(cap.output)
-    if val == "<no value>" { return "" }
-    return val
-  }
   return ""
 }
 
@@ -381,9 +607,17 @@ fn walk_hash_dir(dir_path: str, rel_prefix: str, b: *strings.Builder, depth: usi
     if fs.is_directory(meta) {
       walk_hash_dir(full, rel, b, depth + 1)
     } else if fs.is_file(meta) {
-      data := fs.read_all(full, 4 * MiB) catch { continue }
       d: [32]u8
-      _ = sha256.sum(d[..], data)
+      ok := true
+      region scratch {
+        empty_b: []u8
+        data := fs.read_all(full, 4 * MiB) catch {
+          ok = false
+          break empty_b
+        }
+        if ok { _ = sha256.sum(d[..], data) }
+      }
+      if !ok { continue }
       strings.push(b, rel)
       strings.push(b, ":")
       strings.push(b, hex_short(d[..]))
@@ -398,9 +632,12 @@ fn hash_build_context(context_dir: str, dockerfile: str) str in region {
     walk_hash_dir(context_dir, "", &b, 0)
   }
   if dockerfile.len > 0 && fs.exists(dockerfile) {
-    data := fs.read_all(dockerfile, 1 * MiB) catch []
     d: [32]u8
-    _ = sha256.sum(d[..], data)
+    region scratch {
+      empty_b: []u8
+      data := fs.read_all(dockerfile, 1 * MiB) catch empty_b
+      _ = sha256.sum(d[..], data)
+    }
     strings.push(&b, "__dockerfile__:")
     strings.push(&b, hex_short(d[..]))
     strings.push(&b, "\n")
@@ -428,27 +665,37 @@ fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp
     }
     kind := json.get<str>(parsed, "kind") catch ""
     prev_id := json.get<str>(parsed, "provider_id") catch ""
+    base_dir := json.get<str>(parsed, "base_dir") catch ""
     props := json.object_get(parsed, "props")
+    if prev_id.len > 0 && !valid_podman_arg(prev_id) {
+      try send_json(res, 400, json_err("invalid provider_id"))
+      return
+    }
 
     if kind == "podman.network" {
       name := json.get<str>(props, "name") catch ""
-      if name.len == 0 {
-        try send_json(res, 400, json_err("podman.network requires props.name"))
+      if !valid_podman_arg(name) {
+        try send_json(res, 400, json_err("podman.network requires valid props.name (non-empty, must not start with '-' or contain control chars)"))
         return
       }
-      if is_update && prev_id.len > 0 {
-        rm_a: [4]str = ["network", "rm", "-f", prev_id]
+      subnet := json.get<str>(props, "subnet") catch ""
+      if subnet.len > 0 && !valid_podman_arg(subnet) {
+        try send_json(res, 400, json_err("podman.network: invalid props.subnet"))
+        return
+      }
+      if is_update && prev_id.len > 0 && prev_id == name {
+        rm_a: [5]str = ["network", "rm", "-f", "--", prev_id]
         no_cap := process.CapturedText{}
         _ = run_podman(app.podman_bin, rm_a[..]) catch no_cap
       }
       args: [..]str
       #push(&args, "network")
       #push(&args, "create")
-      subnet := json.get<str>(props, "subnet") catch ""
       if subnet.len > 0 {
         #push(&args, "--subnet")
         #push(&args, subnet)
       }
+      #push(&args, "--")
       #push(&args, name)
       cap := run_podman(app.podman_bin, args[..]) catch {
         try send_json(res, 500, json_err("failed to invoke podman network create"))
@@ -457,6 +704,11 @@ fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp
       if !cap.exit.finished || cap.exit.code != 0 {
         try send_json(res, 500, json_err(trim_ascii(cap.errors)))
         return
+      }
+      if is_update && prev_id.len > 0 && prev_id != name {
+        rm_a: [5]str = ["network", "rm", "-f", "--", prev_id]
+        no_cap := process.CapturedText{}
+        _ = run_podman(app.podman_bin, rm_a[..]) catch no_cap
       }
       try send_json(
         res,
@@ -472,11 +724,11 @@ fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp
 
     if kind == "podman.volume" {
       name := json.get<str>(props, "name") catch ""
-      if name.len == 0 {
-        try send_json(res, 400, json_err("podman.volume requires props.name"))
+      if !valid_podman_arg(name) {
+        try send_json(res, 400, json_err("podman.volume requires valid props.name (non-empty, must not start with '-' or contain control chars)"))
         return
       }
-      args: [3]str = ["volume", "create", name]
+      args: [4]str = ["volume", "create", "--", name]
       cap := run_podman(app.podman_bin, args[..]) catch {
         try send_json(res, 500, json_err("failed to invoke podman volume create"))
         return
@@ -484,6 +736,11 @@ fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp
       if !cap.exit.finished || cap.exit.code != 0 {
         try send_json(res, 500, json_err(trim_ascii(cap.errors)))
         return
+      }
+      if is_update && prev_id.len > 0 && prev_id != name {
+        rm_a: [5]str = ["volume", "rm", "-f", "--", prev_id]
+        no_cap := process.CapturedText{}
+        _ = run_podman(app.podman_bin, rm_a[..]) catch no_cap
       }
       mp := volume_mountpoint(app.podman_bin, name)
       try send_json(
@@ -501,16 +758,22 @@ fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp
 
     if kind == "podman.image" {
       tag := json.get<str>(props, "tag") catch ""
-      context := json.get<str>(props, "context") catch ""
-      if tag.len == 0 || context.len == 0 {
-        try send_json(res, 400, json_err("podman.image requires props.tag and props.context"))
+      raw_context := json.get<str>(props, "context") catch ""
+      if !valid_podman_arg(tag) || !valid_podman_arg(raw_context) {
+        try send_json(res, 400, json_err("podman.image requires valid props.tag and props.context (non-empty, must not start with '-' or contain control chars)"))
         return
       }
+      context := resolve_rel(base_dir, raw_context)
+      raw_dockerfile := json.get<str>(props, "dockerfile") catch ""
+      if raw_dockerfile.len > 0 && !valid_podman_arg(raw_dockerfile) {
+        try send_json(res, 400, json_err("podman.image: invalid props.dockerfile"))
+        return
+      }
+      dockerfile := resolve_rel(base_dir, raw_dockerfile)
       args: [..]str
       #push(&args, "build")
       #push(&args, "-t")
       #push(&args, tag)
-      dockerfile := json.get<str>(props, "dockerfile") catch ""
       if dockerfile.len > 0 {
         #push(&args, "-f")
         #push(&args, dockerfile)
@@ -524,14 +787,31 @@ fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp
       if json.is_object(build_args) {
         child := build_args.first
         for child != nil {
+          if child.key.len == 0 || child.key[0] == '-' || has_control(child.key) {
+            try send_json(res, 400, json_err("podman.image: invalid build_args key"))
+            return
+          }
           val := json_scalar_str(child)
           #push(&args, "--build-arg")
           #push(&args, strings.format("{}={}", child.key, val))
           child = child.next
         }
+      } else if json.is_string(build_args) {
+        ba_list: [..]str
+        collect_csv_or_list(build_args, &ba_list)
+        for ba in ba_list {
+          if has_control(ba) {
+            try send_json(res, 400, json_err("podman.image: invalid build_args entry"))
+            return
+          }
+          #push(&args, "--build-arg")
+          #push(&args, ba)
+        }
       }
+      #push(&args, "--")
       #push(&args, context)
-      cap := run_podman(app.podman_bin, args[..]) catch {
+      no_env: []const str
+      cap := run_podman_ex(app.podman_bin, args[..], no_env, 600) catch {
         try send_json(res, 500, json_err("failed to invoke podman build"))
         return
       }
@@ -542,17 +822,18 @@ fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp
         return
       }
       img_id := image_id(app.podman_bin, tag)
-      should_push := json.get<bool>(props, "push") catch false
+      should_push := prop_bool(props, "push", false)
       pushed_str: str = "false"
       if should_push {
         p_args: [..]str
         #push(&p_args, "push")
-        tls_verify := json.get<bool>(props, "tls_verify") catch true
+        tls_verify := prop_bool(props, "tls_verify", true)
         if !tls_verify {
           #push(&p_args, "--tls-verify=false")
         }
+        #push(&p_args, "--")
         #push(&p_args, tag)
-        pcap := run_podman(app.podman_bin, p_args[..]) catch {
+        pcap := run_podman_ex(app.podman_bin, p_args[..], no_env, 600) catch {
           try send_json(res, 500, json_err("failed to invoke podman push"))
           return
         }
@@ -582,86 +863,75 @@ fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp
     if kind == "podman.container" {
       name := json.get<str>(props, "name") catch ""
       image := json.get<str>(props, "image") catch ""
-      if name.len == 0 || image.len == 0 {
-        try send_json(res, 400, json_err("podman.container requires props.name and props.image"))
+      if !valid_podman_arg(name) || !valid_podman_arg(image) {
+        try send_json(res, 400, json_err("podman.container requires valid props.name and props.image (non-empty, must not start with '-' or contain control chars)"))
         return
       }
-      // Remove existing container on update/recreate
-      rm_id := prev_id
-      if rm_id.len == 0 { rm_id = name }
-      no_cap := process.CapturedText{}
-      _ = run_podman(app.podman_bin, ["rm", "-f", rm_id]) catch no_cap
+      net_name := json.get<str>(props, "network") catch ""
+      if net_name.len > 0 && !valid_podman_arg(net_name) {
+        try send_json(res, 400, json_err("podman.container: invalid props.network"))
+        return
+      }
 
+      // Build and validate all run arguments and env vars BEFORE touching any running container.
       args: [..]str
+      extra_env: [..]str
       #push(&args, "run")
       #push(&args, "-d")
       #push(&args, "--init")
       #push(&args, "--name")
       #push(&args, name)
-      net_name := json.get<str>(props, "network") catch ""
       if net_name.len > 0 {
         #push(&args, "--network")
         #push(&args, net_name)
       }
       vol := json.get<str>(props, "volume") catch ""
       if vol.len > 0 {
+        if has_control(vol) {
+          try send_json(res, 400, json_err("podman.container: invalid props.volume"))
+          return
+        }
         #push(&args, "-v")
         #push(&args, vol)
       }
-      vols := json.object_get(props, "volumes")
-      if json.is_array(vols) {
-        item := vols.first
-        for item != nil {
-          vstr := json_scalar_str(item)
-          if vstr.len > 0 {
-            #push(&args, "-v")
-            #push(&args, vstr)
-          }
-          item = item.next
+      vol_list: [..]str
+      collect_csv_or_list(json.object_get(props, "volumes"), &vol_list)
+      for vstr in vol_list {
+        if has_control(vstr) {
+          try send_json(res, 400, json_err("podman.container: invalid props.volumes entry"))
+          return
+        }
+        #push(&args, "-v")
+        #push(&args, vstr)
+      }
+      port_list: [..]str
+      collect_ports(props, &port_list)
+      for pstr in port_list {
+        if has_control(pstr) {
+          try send_json(res, 400, json_err("podman.container: invalid props.ports entry"))
+          return
+        }
+        #push(&args, "-p")
+        #push(&args, pstr)
+      }
+      env_list: [..]str
+      collect_env_entries(props, &env_list)
+      for estr in env_list {
+        eq := strings.find_byte(estr, '=') catch estr.len
+        key := estr[..eq]
+        if key.len == 0 || key[0] == '-' || has_control(key) {
+          try send_json(res, 400, json_err("podman.container: invalid props.env key"))
+          return
+        }
+        // Pass -e KEY (without =VALUE) and supply KEY=VALUE via child process environment
+        // so secrets never appear in `podman` argv.
+        #push(&args, "-e")
+        #push(&args, key)
+        if eq < estr.len {
+          #push(&extra_env, estr)
         }
       }
-      ports := json.object_get(props, "ports")
-      if json.is_array(ports) {
-        item := ports.first
-        for item != nil {
-          pstr := json_scalar_str(item)
-          if pstr.len > 0 {
-            #push(&args, "-p")
-            #push(&args, pstr)
-          }
-          item = item.next
-        }
-      } else if json.is_object(ports) {
-        child := ports.first
-        for child != nil {
-          pstr := json_scalar_str(child)
-          if pstr.len > 0 {
-            #push(&args, "-p")
-            #push(&args, pstr)
-          }
-          child = child.next
-        }
-      }
-      env_v := json.object_get(props, "env")
-      if json.is_object(env_v) {
-        child := env_v.first
-        for child != nil {
-          val := json_scalar_str(child)
-          #push(&args, "-e")
-          #push(&args, strings.format("{}={}", child.key, val))
-          child = child.next
-        }
-      } else if json.is_array(env_v) {
-        item := env_v.first
-        for item != nil {
-          estr := json_scalar_str(item)
-          if estr.len > 0 {
-            #push(&args, "-e")
-            #push(&args, estr)
-          }
-          item = item.next
-        }
-      }
+      #push(&args, "--")
       #push(&args, image)
       cmd_v := json.object_get(props, "cmd")
       if json.is_array(cmd_v) {
@@ -671,8 +941,39 @@ fn apply_resource(res: *http.Response, req: *const http.Request, app: *PluginApp
           #push(&args, cstr)
           item = item.next
         }
+      } else if json.is_string(cmd_v) && cmd_v.text.len > 0 {
+        #push(&args, cmd_v.text)
       }
-      cap := run_podman(app.podman_bin, args[..]) catch {
+
+      // Ensure the target image is available before stopping/removing any existing container.
+      ex_cap := run_podman(app.podman_bin, ["image", "exists", "--", image]) catch {
+        try send_json(res, 500, json_err("failed to verify container image with podman"))
+        return
+      }
+      if !(ex_cap.exit.finished && ex_cap.exit.code == 0) {
+        no_env: []const str
+        pull_cap := run_podman_ex(app.podman_bin, ["pull", "--", image], no_env, 300) catch {
+          try send_json(res, 500, json_err(strings.format("failed to pull image '{}'", image)))
+          return
+        }
+        if !pull_cap.exit.finished || pull_cap.exit.code != 0 {
+          perr := trim_ascii(pull_cap.errors)
+          if perr.len == 0 { perr = trim_ascii(pull_cap.output) }
+          try send_json(res, 500, json_err(strings.format("failed to pull image '{}': {}", image, perr)))
+          return
+        }
+      }
+
+      // Remove existing container on update/recreate after verifying image & args.
+      rm_id := prev_id
+      if rm_id.len == 0 { rm_id = name }
+      no_cap := process.CapturedText{}
+      _ = run_podman(app.podman_bin, ["rm", "-f", "--", rm_id]) catch no_cap
+      if prev_id.len > 0 && prev_id != name {
+        _ = run_podman(app.podman_bin, ["rm", "-f", "--", name]) catch no_cap
+      }
+
+      cap := run_podman_ex(app.podman_bin, args[..], extra_env[..], 120) catch {
         try send_json(res, 500, json_err("failed to invoke podman run"))
         return
       }
@@ -707,6 +1008,10 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *PluginApp)
     }
     kind := json.get<str>(parsed, "kind") catch ""
     pid := json.get<str>(parsed, "provider_id") catch ""
+    if !valid_podman_arg(pid) {
+      try send_json(res, 400, json_err("deleting resource failed: invalid or empty provider_id"))
+      return
+    }
 
     // An object that is already gone counts as deleted; any other failure is
     // reported so dam keeps the object in state and the delete can be retried.
@@ -714,41 +1019,39 @@ fn handle_delete(res: *http.Response, req: *const http.Request, app: *PluginApp)
     ran := true
     called := false
     cap := process.CapturedText{}
-    if pid.len > 0 {
-      case kind {
-        "podman.network" => {
-          a: [4]str = ["network", "rm", "-f", pid]
-          called = true
-          cap = run_podman(app.podman_bin, a[..]) catch {
-            ran = false
-            break no_cap
-          }
+    case kind {
+      "podman.network" => {
+        a: [5]str = ["network", "rm", "-f", "--", pid]
+        called = true
+        cap = run_podman(app.podman_bin, a[..]) catch {
+          ran = false
+          break no_cap
         }
-        "podman.volume" => {
-          a: [4]str = ["volume", "rm", "-f", pid]
-          called = true
-          cap = run_podman(app.podman_bin, a[..]) catch {
-            ran = false
-            break no_cap
-          }
-        }
-        "podman.image" => {
-          a: [3]str = ["rmi", "-f", pid]
-          called = true
-          cap = run_podman(app.podman_bin, a[..]) catch {
-            ran = false
-            break no_cap
-          }
-        }
-        "podman.container" => {
-          called = true
-          cap = run_podman(app.podman_bin, ["rm", "-f", pid]) catch {
-            ran = false
-            break no_cap
-          }
-        }
-        _ => {}
       }
+      "podman.volume" => {
+        a: [5]str = ["volume", "rm", "-f", "--", pid]
+        called = true
+        cap = run_podman(app.podman_bin, a[..]) catch {
+          ran = false
+          break no_cap
+        }
+      }
+      "podman.image" => {
+        a: [4]str = ["rmi", "-f", "--", pid]
+        called = true
+        cap = run_podman(app.podman_bin, a[..]) catch {
+          ran = false
+          break no_cap
+        }
+      }
+      "podman.container" => {
+        called = true
+        cap = run_podman(app.podman_bin, ["rm", "-f", "--", pid]) catch {
+          ran = false
+          break no_cap
+        }
+      }
+      _ => {}
     }
     if !ran {
       try send_json(res, 502, json_err(strings.format("deleting {} '{}' failed: cannot run podman", kind, pid)))
@@ -805,6 +1108,8 @@ fn main() i32 {
     app := PluginApp{ podman_bin: podman_bin }
     spawner := posix.spawner()
     router := http.router(plugin_routes[..], &app)
+    mws: [1]fn(*http.Response, *const http.Request, *PluginApp, *http.Chain<PluginApp, io.IoErr>) !io.IoErr = [curlcfg.plugin_auth_middleware]
+    router.middlewares = mws[..]
     router.fallback = handle_fallback
 
     config := evented.default_config()

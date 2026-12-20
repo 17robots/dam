@@ -411,6 +411,9 @@ fn dt_eval_token(ctx: *const TestEvalCtx, expr: str) EvalResult in region {
     }
     out := dt_find_output(ctx.stack, name)
     if out == nil { return .{ ok: false, error: strings.format("the stack has no output '{}'", name) } }
+    if value_refs_switched_off(ctx.stack, out.value) {
+      return .{ ok: false, error: strings.format("output '{}' is absent (switched off)", name) }
+    }
     ev := eval_value(out.value, ctx.inputs, ctx.live, ctx.store, ctx.allow_unknown, false)
     if !ev.ok || ev.has_unknown || sub.len == 0 { return ev }
     v := dcf.get(ev.value, sub)
@@ -535,33 +538,42 @@ fn dt_overridden(list: []const MockOutputs, address: str) bool {
 // resource. Each is "PROVIDER: KIND 'ADDRESS'".
 fn dt_unmocked(stack: *const StackSpec, file: *const TestFileSpec, run: *const TestRunSpec) []str in region {
   out: [..]str
-  #reserve(&out, stack.resources.len)
-  for r in stack.resources {
+  #reserve(&out, stack.resources.len + stack.data_sources.len)
+  if run.command == TestCommandApply {
+    for r in stack.resources {
+      mocked := false
+      for mp in file.providers {
+        if mp.name == r.provider_name { mocked = true }
+      }
+      if mocked || dt_overridden(file.resources, r.address) || dt_overridden(run.resources, r.address) { continue }
+      #push(&out, strings.format("{}: {} '{}'", r.provider_name, r.kind, r.address))
+    }
+  }
+  for ds in stack.data_sources {
     mocked := false
     for mp in file.providers {
-      if mp.name == r.provider_name { mocked = true }
+      if mp.name == ds.provider_name { mocked = true }
     }
-    if mocked || dt_overridden(file.resources, r.address) || dt_overridden(run.resources, r.address) { continue }
-    #push(&out, strings.format("{}: {} '{}'", r.provider_name, r.kind, r.address))
+    if mocked || dt_overridden(file.data, ds.name) || dt_overridden(run.data, ds.name) { continue }
+    #push(&out, strings.format("{}: data {} '{}'", ds.provider_name, ds.kind, ds.name))
   }
   return out[..]
 }
 
-// Why the file may not run: an apply run that reaches real providers without
-// --allow-real or `allow_real = true`. "" when it may.
+// Why the file may not run: an apply run (or a plan run with real data sources)
+// that reaches real providers without --allow-real or `allow_real = true`. "" when it may.
 fn dt_real_guard(stack: *const StackSpec, file: *const TestFileSpec, opts: *const TestOptions) str in region {
   if opts.allow_real || file.allow_real { return "" }
   lines: [..]str
   #reserve(&lines, file.runs.len)
   for i in 0..file.runs.len {
     run := &file.runs[i]
-    if run.command != TestCommandApply { continue }
     real := dt_unmocked(stack, file, run)
     if real.len == 0 { continue }
-    #push(&lines, strings.format("run '{}' (apply) would reach real providers: {}", run.name, strings.join(real, ", ")))
+    #push(&lines, strings.format("run '{}' ({}) would reach real providers: {}", run.name, run.command, strings.join(real, ", ")))
   }
   if lines.len == 0 { return "" }
-  return strings.format("{}; mock them (`mock_providers`, `override_resource`) or allow real infrastructure with --allow-real or `allow_real = true` in the test file (nothing was run)",
+  return strings.format("{}; mock them (`mock_providers`, `override_resource`, `override_data`) or allow real infrastructure with --allow-real or `allow_real = true` in the test file (nothing was run)",
     strings.join(lines[..], "; "),
   )
 }
@@ -656,8 +668,10 @@ fn dt_run_one(
     plan = plan_stack_opts(store, stack, cli, vars_file, &eng)
     if !plan.ok { run_error = plan.error }
   } else {
-    last_vars.* = vars_file
-    last_cli.* = cli
+    if run.expect_error.len == 0 {
+      last_vars.* = vars_file
+      last_cli.* = cli
+    }
     ap := apply_stack_opts(store, stack, cli, vars_file, &eng)
     if !ap.ok { run_error = ap.error }
     plan = ap.plan
@@ -699,16 +713,25 @@ fn dt_run_one(
     }
     if !changing { #push(&live, e) }
   }
+  ds_entries: []ResourceOutputsEntry
   if stack.data_sources.len > 0 {
     ds := evaluate_data_sources(stack, in_res.inputs, store)
     if !ds.ok {
       #push(&failures, strings.format("data sources: {}", ds.error))
       return .{ name: run.name, command: run.command, ok: false, failures: failures[..] }
     }
+    ds_entries = ds.entries
     for e in ds.entries { #push(&live, e) }
   }
+  assert_stack: *const StackSpec = stack
+  exp := expand_stack_dynamic(stack, in_res.inputs, ds_entries, store)
+  if exp.ok {
+    exp_copy := #alloc(StackSpec)
+    exp_copy.* = exp.stack
+    assert_stack = exp_copy
+  }
   ctx := TestEvalCtx{
-    stack: stack,
+    stack: assert_stack,
     store: store,
     inputs: in_res.inputs,
     live: live[..],
@@ -788,7 +811,7 @@ pub fn run_test_spec(file: *const TestFileSpec, opts: *const TestOptions) TestFi
   left := list_resources(&store) catch []
   if left.len > 0 {
     stack.test_mocks = dt_mocks_for(file, nil)
-    eng := EngineOptions{}
+    eng := EngineOptions{ ignore_prevent_destroy: true }
     // The cleanup runs even after a signal (a second one still stops at once).
     interrupt_hold()
     dr := destroy_stack_full(&store, stack, last_cli, last_vars, &eng)

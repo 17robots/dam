@@ -2,6 +2,7 @@
 // with provider schemas discovered on PATH, `dam tf-schema`, and `dam init`.
 
 use "heap/strings"
+use json "heap/encoding/json"
 use "std/fs"
 use "std/process"
 use "std/time"
@@ -51,6 +52,26 @@ struct SchemaInstallInfo {
 
 fn is_ident_char(c: u8) bool {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn is_valid_provider_name(name: str) bool {
+  if name.len == 0 || name.len > 64 { return false }
+  for c in name {
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn schema_probe_env() []str in region {
+  keys: [4]str = ["PATH", "HOME", "USER", "TMPDIR"]
+  env: [..]str
+  #reserve(&env, keys.len)
+  for k in keys {
+    v := process.environment(k) catch { continue }
+    #push(&env, strings.format("{}={}", k, v))
+  }
+  return env[..]
 }
 
 fn str_list_contains(list: []const str, target: str) bool {
@@ -132,28 +153,42 @@ fn discover_path_provider_schemas(pdir: str) []str in region keep {
   discovered: [..]str
   seen: [..]str
   scan_dirs: [..]str
+  allow_local := kit.env_or("DAM_ALLOW_LOCAL_PLUGINS", "") == "1"
 
-  if fs.exists("build") { #push(&scan_dirs, "build") }
+  // 1. Directory beside the running `dam` binary (trusted install dir).
+  exe := kit.self_executable("dam")
+  if exe.len > 0 {
+    exe_dir := core.parent_dir_of(exe)
+    if exe_dir.len > 0 && exe_dir != "." && !str_list_contains(scan_dirs[..], exe_dir) {
+      #push(&scan_dirs, exe_dir)
+    }
+  }
+  // 2. Trusted PATH entries (skip "." unless DAM_ALLOW_LOCAL_PLUGINS=1).
   path_env := kit.env_or("PATH", "")
   pstart: usize = 0
   for pstart < path_env.len {
     colon := pstart
     for colon < path_env.len && path_env[colon] != ':' { colon += 1 }
     d := path_env[pstart..colon]
-    if d.len > 0 && !str_list_contains(scan_dirs[..], d) {
+    if d.len > 0 && (d != "." || allow_local) && !str_list_contains(scan_dirs[..], d) {
       #push(&scan_dirs, d)
     }
     if colon >= path_env.len { break }
     pstart = colon + 1
   }
+  // 3. CWD ./build only when explicitly opted in via DAM_ALLOW_LOCAL_PLUGINS=1.
+  if allow_local && fs.exists("build") && !str_list_contains(scan_dirs[..], "build") {
+    #push(&scan_dirs, "build")
+  }
 
+  probe_env := schema_probe_env()
   for sdir in scan_dirs[..] {
     region dir_scratch {
       entries := fs.list(sdir) catch { continue }
       for ent in entries {
         if !strings.starts_with(ent.name, "dam-provider-") { continue }
         prov := strings.strip_suffix(ent.name[13..], ".exe")
-        if prov.len == 0 || str_list_contains(seen[..], prov) { continue }
+        if !is_valid_provider_name(prov) || str_list_contains(seen[..], prov) { continue }
         prov_keep: str = ""
         in keep {
           prov_keep = #clone(prov)
@@ -164,7 +199,7 @@ fn discover_path_provider_schemas(pdir: str) []str in region keep {
           full_bin := strings.format("{}/{}", sdir, ent.name)
           cap := process.capture_text(full_bin,
             [full_bin, "--schema"],
-            .{ group: true },
+            .{ environment: probe_env, group: true },
             .{ timeout: 2 * time.Second, output_limit: 512 * 1024, error_limit: 16 * 1024 },
           ) catch { continue }
           if !cap.timed_out && cap.exit.finished && cap.exit.code == 0 {
@@ -220,7 +255,7 @@ fn assemble_resource_schema(dir: str, pdir: str) SchemaInstallInfo in region kee
   for ent in entries {
     if !strings.ends_with(ent.name, ".schema.dcf") { continue }
     pname := strings.strip_suffix(ent.name, ".schema.dcf")
-    if pname.len == 0 || str_list_contains(prov_names[..], pname) { continue }
+    if !is_valid_provider_name(pname) || str_list_contains(prov_names[..], pname) { continue }
     region scratch {
       pfile := strings.format("{}/{}", pdir, ent.name)
       src := fs.read_text(pfile) catch ""
@@ -245,7 +280,8 @@ fn assemble_resource_schema(dir: str, pdir: str) SchemaInstallInfo in region kee
     strings.push_format(&out, "use ./providers/{}.schema.dcf\n", p)
   }
   strings.push(&out, "\ntype LocalDir = {\n  use ./resource_meta.schema.dcf\n  /// Local filesystem directory managed by dam.\n  kind: \"local.dir\"\n  /// Directory path (relative to stack directory or absolute).\n  path?: string min 1\n}\n\n")
-  strings.push(&out, "type LocalFile = {\n  use ./resource_meta.schema.dcf\n  /// Local filesystem file managed by dam.\n  kind: \"local.file\"\n  /// File path (relative to stack directory or absolute).\n  path?: string min 1\n  /// File text contents.\n  content?: string\n  /// Optional octal file permissions mode (e.g. \"0644\").\n  mode?: string min 1\n}\n\n")
+  strings.push(&out, "/// Cloud-init user data written as DCF data: `{ cloud_config = ... }` renders as `#cloud-config` and block YAML once its tokens resolve (docs/stacks.md, \"Cloud-init user data\").\ntype LocalCloudConfig = {\n  /// The cloud-config document: a table, or a list of tables (fragments) merged in order: tables merge by key, lists append, a later scalar replaces an earlier one.\n  cloud_config: map { any } | [map { any }] | string min 1\n  /// Refuse the rendered text when it is longer (the gzip bytes, with compress): a size such as 64KiB, or a number of bytes.\n  max_bytes?: size | u64 | string min 1\n  /// Send the document gzip-compressed (plans and state keep the text). Only for a prop the provider takes as bytes.\n  compress?: \"gzip\"\n}\n\n")
+  strings.push(&out, "type LocalFile = {\n  use ./resource_meta.schema.dcf\n  /// Local filesystem file managed by dam.\n  kind: \"local.file\"\n  /// File path (relative to stack directory or absolute).\n  path?: string min 1\n  /// File text contents: text, or `{ cloud_config = ... }` (rendered as `#cloud-config` YAML).\n  content?: string | LocalCloudConfig\n  /// Optional octal file permissions mode (e.g. \"0644\").\n  mode?: string min 1\n}\n\n")
   strings.push(&out, "type LocalTemplateDcf = {\n  use ./resource_meta.schema.dcf\n  /// Rendered canonical `.dcf` file written from structured `data` (e.g. for `desk` to `use`).\n  kind: \"local.template_dcf\"\n  /// Destination `.dcf` file path.\n  path?: string min 1\n  /// Structured DCF table rendered into the target file.\n  data?: map { any } | string min 1\n}\n\n")
   strings.push(&out, "type LocalExec = {\n  use ./resource_meta.schema.dcf\n  /// Local shell command resource managed by dam.\n  kind: \"local.exec\"\n  /// Command argv list or shell string run on create/update.\n  create_cmd?: [string min 1] | string min 1\n  /// Optional command argv list or shell string run on read/refresh.\n  read_cmd?: [string min 1] | string min 1\n  /// Optional command argv list or shell string run on destroy.\n  destroy_cmd?: [string min 1] | string min 1\n  /// Optional working directory for command execution.\n  workdir?: string min 1\n}\n\n")
   strings.push(&out, "type GenericResource = {\n  use ./resource_meta.schema.dcf\n  /// Provider-qualified resource kind (e.g. custom.widget, local.file, aws.vpc).\n  kind: string min 1 max 128\n  /// Flat resource properties forwarded directly to the provider (merged with `props` if both are present).\n  ...: any\n}\n\n")
@@ -286,10 +322,15 @@ fn install_dam_schemas() str in region {
 }
 
 fn cmd_tf_schema(args: []str) i32 in region {
+  usage: str = "usage: dam tf-schema <provider_source> [--version V] [--from-json FILE] [--out FILE]"
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("{}", usage)
+    return 0
+  }
   from_json := find_flag(args, "--from-json", "")
   prov_src := first_positional(args)
   if from_json.len == 0 && prov_src.len == 0 {
-    core.errln("usage: dam tf-schema <provider_source> [--version V] [--from-json FILE] [--out FILE]")
+    core.errln("{}", usage)
     return 2
   }
   res := core.TfSchemaCompileResult{}
@@ -338,21 +379,32 @@ fn cmd_tf_schema(args: []str) i32 in region {
 fn cmd_schemas(args: []str) i32 in region {
   dir_override: str = ""
   for a in args {
-    if a == "--help" || a == "-h" || a == "help" || strings.starts_with(a, "-") {
-      return kit.run_schemas_cmd("dam", core.dam_version(), "stack", "", DamBaseSchemas[..], args)
+    if a == "--help" || a == "-h" || a == "help" {
+      core.outln("usage: dam schemas [DIR]")
+      core.outln("  Writes embedded DCF schemas under $HOME/.dam/schemas (or DIR) and registers $dam for dcf lsp.")
+      core.outln("  Then start files with: //@schema $dam/stack")
+      return 0
+    }
+    if a == "--json" { continue }
+    if strings.starts_with(a, "-") {
+      core.errln("dam: unknown flag '{}' for schemas", a)
+      return 2
     }
     if a == "install" && dir_override.len == 0 { continue }
     if dir_override.len > 0 {
-      return kit.run_schemas_cmd("dam", core.dam_version(), "stack", "", DamBaseSchemas[..], args)
+      core.errln("dam: unexpected argument '{}'", a)
+      return 2
     }
     dir_override = a
   }
 
-  rc := kit.run_schemas_cmd("dam", core.dam_version(), "stack", "built-in + PATH providers", DamBaseSchemas[..], args)
-  if rc != 0 { return rc }
+  dir := kit.install_schemas("dam", core.dam_version(), DamBaseSchemas[..], dir_override) catch {
+    core.errln("dam: failed to install schemas")
+    return 1
+  }
+  core.outln("installed DCF schemas for dcf lsp -> $dam/stack (built-in + PATH providers) [{}]", dir)
+  core.outln("add at top of file: //@schema $dam/stack")
 
-  dir := dir_override
-  if dir.len == 0 { dir = kit.default_schemas_dir("dam") }
   pdir := strings.format("{}/providers", dir)
   discovered := discover_path_provider_schemas(pdir)
   info := assemble_resource_schema(dir, pdir)
@@ -361,6 +413,18 @@ fn cmd_schemas(args: []str) i32 in region {
     info.provider_count,
     info.type_count,
   )
+  db := strings.Builder{}
+  for i in 0..discovered.len {
+    if i > 0 { strings.push(&db, ",") }
+    strings.push(&db, json.write_string(discovered[i]))
+  }
+  core.api_set_result(strings.format(
+    "{{\"dir\":{},\"provider_count\":{},\"type_count\":{},\"discovered\":[{}]}}",
+    json.write_string(dir),
+    info.provider_count,
+    info.type_count,
+    strings.text(&db),
+  ))
   if discovered.len > 0 {
     b := strings.Builder{}
     for i in 0..discovered.len {
@@ -373,6 +437,10 @@ fn cmd_schemas(args: []str) i32 in region {
 }
 
 fn cmd_init(args: []str) i32 in region {
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("usage: dam init [infra.dcf] [--cloud podman|aws|gcp]")
+    return 0
+  }
   out_path := first_positional(args)
   if out_path.len == 0 { out_path = "infra.dcf" }
   if fs.exists(out_path) {

@@ -10,7 +10,7 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (Di
 
 ## Highlights
 
-- **Typed Per-Kind DCF Stacks + `dcf lsp`:** Discriminated table union schemas across 8 providers (34+ typed resource kinds + `GenericResource` fallback), dynamic `dam-provider-* --schema` PATH discovery via `dam schemas`, `locals`, rich `for_each`, wildcard `${ref.x[*].attr}` splats, parameterized `modules { ... }` (local, or from git and sha256-pinned archives via `dam modules get` and `dam.lock`), and static `${ref.<res>.<attr>}` output validation.
+- **Typed Per-Kind DCF Stacks + `dcf lsp`:** Discriminated table union schemas across 11 providers (60+ typed resource kinds + `GenericResource` fallback), dynamic `dam-provider-* --schema` PATH discovery via `dam schemas`, `locals`, rich `for_each`, wildcard `${ref.x[*].attr}` splats, parameterized `modules { ... }` (local, or from git and sha256-pinned archives via `dam modules get` and `dam.lock`), and static `${ref.<res>.<attr>}` output validation.
 - **Auto-Launched Provider Plugins:** Any `dam-provider-<name>` binary on `PATH` is auto-discovered and managed cleanly (or explicitly pinned in `providers { ... }`).
 - **Parallel DAG Engine & CI Drift Detection:** Level-by-level Kahn topological waves execute independent creates/updates/destroys concurrently with property-level `+`/`~`/`-` plan diffs, saved verified plans (`--out plan.json`), and read-only `dam drift --json` (exit `2` on drift).
 - **Real Cloud, Image & Workload Providers (Pure Dyn):**

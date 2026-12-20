@@ -26,10 +26,14 @@ from typing import (
     Tuple,
 )
 
+from .errors import DamError
 from .events import EVENT_SCHEMA, Event, parse_event
 
 RESULT_SCHEMA = "dam.result/v1"
 STDERR_TAIL_BYTES = 64 * 1024
+_STRAY_MAX_LINES = 1000
+_STRAY_MAX_BYTES = 256 * 1024
+_QUEUE_MAXSIZE = 4096
 # How long to keep reading after dam exited when something it started still holds
 # its stdout or stderr open.
 _DRAIN_AFTER_EXIT = 2.0
@@ -73,14 +77,44 @@ def find_dam(explicit: Optional[str] = None) -> str:
     return path
 
 
-def _pump(stream: IO[bytes], kind: str, q: "queue.Queue[Tuple[str, Optional[bytes]]]") -> None:
+def _pump(
+    stream: IO[bytes],
+    kind: str,
+    q: "queue.Queue[Tuple[str, Optional[bytes]]]",
+    stop: threading.Event,
+) -> None:
     try:
         for line in iter(stream.readline, b""):
-            q.put((kind, line))
+            while not stop.is_set():
+                try:
+                    q.put((kind, line), timeout=_POLL)
+                    break
+                except queue.Full:
+                    continue
+            if stop.is_set():
+                return
     except (OSError, ValueError):
         pass
     finally:
-        q.put((kind, None))
+        while not stop.is_set():
+            try:
+                q.put((kind, None), timeout=_POLL)
+                break
+            except queue.Full:
+                continue
+
+
+def _feed_stdin(stream: IO[bytes], data: bytes) -> None:
+    try:
+        stream.write(data)
+        stream.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def _interrupt(proc: "subprocess.Popen[bytes]") -> None:
@@ -135,6 +169,8 @@ def run(
     timeout: Optional[float] = None,
     cancel: Optional[CancelToken] = None,
     grace_period: float = 10.0,
+    stdin_data: Optional[bytes] = None,
+    command: str = "",
 ) -> Outcome:
     """Run dam (``argv`` already has ``--output json --events jsonl``), stream its
     events to ``on_event`` and its stderr lines to ``on_stderr`` (both called on this
@@ -150,19 +186,42 @@ def run(
     secs = str(max(0, math.floor(grace_period - INTERRUPT_GRACE_MARGIN)))
     child_env.setdefault("DAM_INTERRUPT_GRACE", secs)
     child_env.setdefault("DAM_INTERRUPT_CLEANUP_GRACE", secs)
-    proc = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env=child_env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    q: "queue.Queue[Tuple[str, Optional[bytes]]]" = queue.Queue()
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=child_env,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError as e:
+        if cwd is not None and not os.path.isdir(cwd):
+            msg = "cannot run dam: working directory does not exist: %s" % cwd
+        else:
+            msg = "cannot run dam (%s): binary not found" % (argv[0] if argv else "")
+        raise DamError(msg, command=command, argv=argv, exit_code=None) from e
+    except OSError as e:
+        raise DamError(
+            "cannot run dam (%s): %s" % (argv[0] if argv else "", e),
+            command=command,
+            argv=argv,
+            exit_code=None,
+        ) from e
+
+    stdin_thread: Optional[threading.Thread] = None
+    if stdin_data is not None and proc.stdin is not None:
+        stdin_thread = threading.Thread(
+            target=_feed_stdin, args=(proc.stdin, stdin_data), daemon=True
+        )
+        stdin_thread.start()
+
+    q: "queue.Queue[Tuple[str, Optional[bytes]]]" = queue.Queue(maxsize=_QUEUE_MAXSIZE)
+    stop_pumps = threading.Event()
     assert proc.stdout is not None and proc.stderr is not None
     readers = [
-        threading.Thread(target=_pump, args=(proc.stdout, "out", q), daemon=True),
-        threading.Thread(target=_pump, args=(proc.stderr, "err", q), daemon=True),
+        threading.Thread(target=_pump, args=(proc.stdout, "out", q, stop_pumps), daemon=True),
+        threading.Thread(target=_pump, args=(proc.stderr, "err", q, stop_pumps), daemon=True),
     ]
     for t in readers:
         t.start()
@@ -171,11 +230,18 @@ def run(
     result: Optional[Dict[str, Any]] = None
     unknown: Optional[str] = None
     stray: List[str] = []
+    stray_bytes = 0
     stopped: Optional[str] = None
     deadline = time.monotonic() + timeout if timeout is not None else None
     kill_at: Optional[float] = None
     exited_at: Optional[float] = None
     open_streams = 2
+
+    def add_stray(line: str, raw_len: int) -> None:
+        nonlocal stray_bytes
+        if len(stray) < _STRAY_MAX_LINES and stray_bytes + raw_len <= _STRAY_MAX_BYTES:
+            stray.append(line)
+            stray_bytes += raw_len
 
     def handle(kind: str, raw: bytes) -> None:
         nonlocal result, unknown
@@ -190,10 +256,10 @@ def run(
         try:
             obj = json.loads(line)
         except ValueError:
-            stray.append(line)
+            add_stray(line, len(raw))
             return
         if not isinstance(obj, dict):
-            stray.append(line)
+            add_stray(line, len(raw))
             return
         schema = obj.get("schema")
         if schema == EVENT_SCHEMA:
@@ -208,7 +274,7 @@ def run(
             if unknown is None:
                 unknown = schema
         else:
-            stray.append(line)
+            add_stray(line, len(raw))
 
     try:
         while open_streams:
@@ -224,33 +290,50 @@ def run(
             if kill_at is not None and now >= kill_at:
                 _kill(proc)
                 kill_at = None
+            if proc.poll() is not None:
+                if exited_at is None:
+                    exited_at = now
+                elif now - exited_at > _DRAIN_AFTER_EXIT:
+                    break
             try:
                 kind, raw = q.get(timeout=_POLL)
             except queue.Empty:
-                if proc.poll() is not None:
-                    if exited_at is None:
-                        exited_at = now
-                    elif now - exited_at > _DRAIN_AFTER_EXIT:
-                        break
                 continue
             if raw is None:
                 open_streams -= 1
                 continue
             handle(kind, raw)
-        # Lines still queued (when we stopped draining early).
-        while True:
+        # Lines still queued (bounded so a noisy grandchild cannot spin forever).
+        for _ in range(_QUEUE_MAXSIZE):
             try:
                 kind, raw = q.get_nowait()
             except queue.Empty:
                 break
             if raw is not None:
                 handle(kind, raw)
-        if kill_at is not None:
-            remaining = max(kill_at - time.monotonic(), 0.0)
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
+        while proc.poll() is None:
+            now = time.monotonic()
+            if stopped is None:
+                if cancel is not None and cancel.is_set():
+                    stopped = "cancel"
+                elif deadline is not None and now >= deadline:
+                    stopped = "timeout"
+                if stopped is not None:
+                    _interrupt(proc)
+                    kill_at = now + max(grace_period, 0.0)
+            if kill_at is not None and now >= kill_at:
                 _kill(proc)
+                kill_at = None
+                break
+            wait_for = _POLL
+            if kill_at is not None:
+                wait_for = min(wait_for, max(kill_at - now, 0.0))
+            elif deadline is not None and stopped is None:
+                wait_for = min(wait_for, max(deadline - now, 0.0))
+            try:
+                proc.wait(timeout=wait_for)
+            except subprocess.TimeoutExpired:
+                pass
         exit_code = proc.wait()
     except BaseException:
         _interrupt(proc)
@@ -262,6 +345,9 @@ def run(
         proc.wait()
         raise
     finally:
+        stop_pumps.set()
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=0.2)
         # A reader still blocked (something dam started holds the pipe) keeps its
         # stream: closing it under the reader would wait for the reader's lock.
         for stream, reader in zip((proc.stdout, proc.stderr), readers):

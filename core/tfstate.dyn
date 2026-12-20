@@ -27,6 +27,10 @@ pub struct TfStateEntry {
   index: str,
   has_index: bool,
   provider: str,
+  // Non-empty when this instance is deposed in tfstate.
+  deposed: str,
+  // Optional tfstate instance status (e.g. "tainted").
+  status: str,
   instance: *const json.Value,
 }
 
@@ -109,6 +113,8 @@ pub fn parse_tfstate(text: str) TfStateParse in region {
           base = strings.format("{}[{}]", base, idx)
         }
       }
+      deposed := json.get<str>(it, "deposed") catch ""
+      istatus := json.get<str>(it, "status") catch ""
       #push(&out, .{
         tf_addr: base,
         module: mod_name,
@@ -119,6 +125,8 @@ pub fn parse_tfstate(text: str) TfStateParse in region {
         index: idx,
         has_index: has,
         provider: provider,
+        deposed: deposed,
+        status: istatus,
         instance: it,
       })
       it = it.next
@@ -227,9 +235,13 @@ pub fn import_tfstate(
 
   in_res := resolve_inputs(stack_in, cli_vars, vars_file)
   if !in_res.ok { return .{ ok: false, error: in_res.error } }
-  ds_res := evaluate_data_sources(stack_in, in_res.inputs, store)
-  if !ds_res.ok { return .{ ok: false, error: ds_res.error } }
-  exp := expand_stack_dynamic(stack_in, in_res.inputs, ds_res.entries, store)
+  ds_entries: []ResourceOutputsEntry
+  if !dry_run {
+    ds_res := evaluate_data_sources(stack_in, in_res.inputs, store)
+    if !ds_res.ok { return .{ ok: false, error: ds_res.error } }
+    ds_entries = ds_res.entries
+  }
+  exp := expand_stack_dynamic(stack_in, in_res.inputs, ds_entries, store)
   if !exp.ok { return .{ ok: false, error: exp.error } }
   stack := #alloc(StackSpec)
   stack.* = exp.stack
@@ -237,7 +249,28 @@ pub fn import_tfstate(
   if !graph.ok { return .{ ok: false, error: graph.error } }
 
   items: [..]TfImportItem
-  // The entry of each stack address, by index into st.entries.
+  // First pass: map entries to stack addresses, preferring live (non-deposed)
+  // instances when both a live and deposed instance share the same index_key.
+  raw_addr: [..]str
+  #reserve(&raw_addr, st.entries.len)
+  has_live_addr: map[str]bool
+  defer #clear(&has_live_addr)
+  for i in 0..st.entries.len {
+    e := &st.entries[i]
+    if e.is_data || e.module_unsupported {
+      #push(&raw_addr, "")
+      continue
+    }
+    spec := tfs_match(stack, e)
+    if spec == nil {
+      #push(&raw_addr, "")
+      continue
+    }
+    #push(&raw_addr, spec.address)
+    if e.deposed.len == 0 { has_live_addr[spec.address] = true }
+  }
+
+  // The chosen entry of each stack address, by index into st.entries.
   addr_of: [..]str
   #reserve(&addr_of, st.entries.len)
   for i in 0..st.entries.len {
@@ -252,20 +285,25 @@ pub fn import_tfstate(
       #push(&addr_of, "")
       continue
     }
-    spec := tfs_match(stack, e)
-    if spec == nil {
+    matched := raw_addr[i]
+    if matched.len == 0 {
       cands := tfstate_dam_candidates(e)
       tfs_item(&items, e.tf_addr, "", "skipped", strings.format("the stack has no resource {} of kind tf.{} (or its native kind)", cands[0], e.tf_type))
       #push(&addr_of, "")
       continue
     }
-    #push(&addr_of, spec.address)
+    if e.deposed.len > 0 && (matched in has_live_addr) {
+      tfs_item(&items, e.tf_addr, matched, "skipped", strings.format("deposed instance ({}) superseded by live instance", e.deposed))
+      #push(&addr_of, "")
+      continue
+    }
+    #push(&addr_of, matched)
   }
 
   existing := list_resources(store) catch []
   tracked := split_by_stack(existing, stack_in.name, false).owned
   live_outs := build_live_outputs_map(store, tracked)
-  for de in ds_res.entries { #push(&live_outs, de) }
+  for de in ds_entries { #push(&live_outs, de) }
 
   adopted: usize = 0
   failed: usize = 0
@@ -304,7 +342,10 @@ pub fn import_tfstate(
       }
       if idx < 0 { continue }
       if dry_run {
-        tfs_item(&items, e.tf_addr, addr, "would adopt", spec.kind)
+        dry_detail := spec.kind
+        if e.deposed.len > 0 { dry_detail = strings.format("{} (deposed: {})", dry_detail, e.deposed) }
+        if e.status == "tainted" { dry_detail = strings.format("{} (tainted)", dry_detail) }
+        tfs_item(&items, e.tf_addr, addr, "would adopt", dry_detail)
         continue
       }
       region scratch {
@@ -352,6 +393,8 @@ pub fn import_tfstate(
           continue
         }
         detail := live.provider_id
+        if e.deposed.len > 0 { detail = strings.format("{}; deposed ({}) in tfstate", detail, e.deposed) }
+        if e.status == "tainted" { detail = strings.format("{}; tainted in tfstate", detail) }
         if live.drifted && live.drifted_keys.len > 0 {
           detail = strings.format("{}; differs from the stack in {}: dam plan shows the update", detail, tfs_join(live.drifted_keys))
         } else if live.drifted {

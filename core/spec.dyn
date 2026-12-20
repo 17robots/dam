@@ -189,15 +189,7 @@ fn join_path(base_dir: str, rel: str) str in region {
 }
 
 fn fs_loader_fn(_user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
-  resolved := join_path(dir_of(base_path), import_path)
-  data := fs.read_text(resolved) catch {
-    return .{
-      ok: false,
-      resolved_path: resolved,
-      error_message: strings.format("cannot read imported file '{}'", resolved),
-    }
-  }
-  return .{ ok: true, source: data, resolved_path: resolved }
+  return confined_dcf_load(nil, base_path, import_path)
 }
 
 const ProvMaskAws: u32 = 1 << 0
@@ -399,6 +391,59 @@ fn embedded_schema_loader_fn(user: rawptr, _base_path: str, import_path: str) dc
   }
 }
 
+const MaxModuleDepth: usize = 16
+
+struct CachedEmbeddedSchema {
+  mask: u32,
+  schema_ptr: rawptr,
+}
+
+nocopy struct EmbeddedSchemaCache {
+  mem: region,
+  entries: [..]CachedEmbeddedSchema,
+}
+
+g_embedded_schema_cache: sync.Locked<EmbeddedSchemaCache>
+
+fn load_embedded_stack_schema_cached(mask: u32, problem: *dcf.Problem) *const dcf.Schema!dcf.Err in region {
+  cache := sync.acquire(&g_embedded_schema_cache)
+  for e in cache.entries[..] {
+    if e.mask == mask {
+      ptr := e.schema_ptr
+      sync.release(&g_embedded_schema_cache)
+      return #cast(*const dcf.Schema, ptr)
+    }
+  }
+  if cache.entries.len < 64 {
+    parse_err: dcf.Err = .Schema
+    had_err := false
+    in cache.mem {
+      parsed := load_embedded_stack_schema_mask(mask, problem) catch e {
+        parse_err = e
+        had_err = true
+        break nil
+      }
+      if !had_err && parsed != nil {
+        #push(&cache.entries, .{ mask: mask, schema_ptr: #cast(rawptr, parsed) })
+      }
+    }
+    if !had_err {
+      for e in cache.entries[..] {
+        if e.mask == mask {
+          ptr := e.schema_ptr
+          sync.release(&g_embedded_schema_cache)
+          return #cast(*const dcf.Schema, ptr)
+        }
+      }
+    }
+    sync.release(&g_embedded_schema_cache)
+    if had_err { fail parse_err }
+  } else {
+    sync.release(&g_embedded_schema_cache)
+  }
+  return try load_embedded_stack_schema_mask(mask, problem)
+}
+
 fn load_embedded_stack_schema_mask(mask: u32, problem: *dcf.Problem) *const dcf.Schema!dcf.Err in region {
   ctx := EmbeddedSchemaCtx{ resource_src: filtered_resource_schema_src(mask) }
   loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: #cast(rawptr, &ctx) }
@@ -406,7 +451,7 @@ fn load_embedded_stack_schema_mask(mask: u32, problem: *dcf.Problem) *const dcf.
 }
 
 fn load_embedded_stack_schema(problem: *dcf.Problem) *const dcf.Schema!dcf.Err in region {
-  return try load_embedded_stack_schema_mask(ProvMaskAll, problem)
+  return try load_embedded_stack_schema_cached(ProvMaskAll, problem)
 }
 
 /// Loads a stack on its own: no project types or state (load_stack_file_in).
@@ -424,10 +469,15 @@ pub fn load_stack_file_in(path: str, proj: *const StackProject) StackLoadResult 
 // `mod_root`: the directory whose dam.lock and .dam/modules hold remote modules
 // (modules.dyn); "" is the stack's own directory.
 fn load_stack_file_root(path: str, proj: *const StackProject, mod_root: str) StackLoadResult in region {
+  empty_stack: []str
+  return load_stack_file_chain(path, proj, mod_root, empty_stack)
+}
+
+fn load_stack_file_chain(path: str, proj: *const StackProject, mod_root: str, mod_stack: []const str) StackLoadResult in region {
   source := fs.read_text(path) catch {
     return .{ ok: false, error: strings.format("cannot read stack '{}'", path) }
   }
-  return parse_stack_source_root(source, path, proj, mod_root)
+  return parse_stack_source_chain(source, path, proj, mod_root, mod_stack)
 }
 
 pub fn parse_stack_source(source: str, base_path: str) StackLoadResult in region {
@@ -438,7 +488,12 @@ pub fn parse_stack_source_in(source: str, base_path: str, proj: *const StackProj
   return parse_stack_source_root(source, base_path, proj, "")
 }
 
-fn parse_stack_source_root(source: str, base_path: str, proj: *const StackProject, mod_root: str) StackLoadResult in region keep {
+fn parse_stack_source_root(source: str, base_path: str, proj: *const StackProject, mod_root: str) StackLoadResult in region {
+  empty_stack: []str
+  return parse_stack_source_chain(source, base_path, proj, mod_root, empty_stack)
+}
+
+fn parse_stack_source_chain(source: str, base_path: str, proj: *const StackProject, mod_root: str, mod_stack: []const str) StackLoadResult in region keep {
   problem: dcf.Problem
   // file(), template() and ${locals.NAME} are replaced once the stack and
   // the files it `use`s are parsed (include.dyn).
@@ -475,7 +530,7 @@ fn parse_stack_source_root(source: str, base_path: str, proj: *const StackProjec
   schema_err: str = ""
   region schema_scratch {
     sprob: dcf.Problem
-    sch := load_embedded_stack_schema_mask(prov_mask, &sprob) catch {
+    sch := load_embedded_stack_schema_cached(prov_mask, &sprob) catch {
       in keep { schema_err = strings.format("internal schema error: {}", dcf.describe(&sprob)) }
       break nil
     }
@@ -519,12 +574,29 @@ fn parse_stack_source_root(source: str, base_path: str, proj: *const StackProjec
   // The named types have done their work: they are not part of the stack.
   root_dir := mod_root
   if root_dir.len == 0 { root_dir = base_dir }
-  res := decode_stack_value(table_without(resolved, "types"), base_dir, proj, root_dir)
+  next_stack := #alloc([]str, mod_stack.len + 1)
+  for mi in 0..mod_stack.len { next_stack[mi] = mod_stack[mi] }
+  next_stack[mod_stack.len] = ps_abs(base_path)
+  mod_stack_refs: [..]str
+  res := decode_stack_value(table_without(resolved, "types"), base_dir, proj, root_dir, next_stack, &mod_stack_refs)
   res.stack.base_dir = base_dir
   res.stack.state_project = state_project
-  if res.ok && srw.names.len > 0 {
+  if res.ok && (srw.names.len > 0 || mod_stack_refs.len > 0) {
+    all_srefs: [..]str
+    #reserve(&all_srefs, srw.names.len + mod_stack_refs.len)
+    for n in srw.names { #push(&all_srefs, n) }
+    for n in mod_stack_refs[..] {
+      dup := false
+      for e in all_srefs[..] {
+        if e == n {
+          dup = true
+          break
+        }
+      }
+      if !dup { #push(&all_srefs, n) }
+    }
     serr: str = ""
-    res.stack.inputs = add_stack_ref_inputs(res.stack.inputs, srw.names, &serr)
+    res.stack.inputs = add_stack_ref_inputs(res.stack.inputs, all_srefs[..], &serr)
     if serr.len > 0 { return .{ ok: false, error: serr } }
   }
   if res.ok {
@@ -534,7 +606,7 @@ fn parse_stack_source_root(source: str, base_path: str, proj: *const StackProjec
     stack_schema: *const dcf.Schema = nil
     if deferred_names.len > 0 {
       sprob2: dcf.Problem
-      stack_schema = load_embedded_stack_schema_mask(prov_mask, &sprob2) catch {
+      stack_schema = load_embedded_stack_schema_cached(prov_mask, &sprob2) catch {
         return .{ ok: false, error: strings.format("internal schema error: {}", dcf.describe(&sprob2)) }
       }
     }
@@ -575,14 +647,31 @@ fn parse_stack_source_root(source: str, base_path: str, proj: *const StackProjec
   return res
 }
 
-// Loads a `--vars-file` DCF file into a root DCF Value table (supports `use`/`extend`).
-pub fn load_vars_dcf_file(path: str) *const dcf.Value!io.IoErr in region {
-  source := try fs.read_text(path)
+// Loads a `--vars-file` DCF file into a root DCF Value table (supports `use`/`extend`),
+// populating `err` with parse/read details on failure.
+pub fn load_vars_dcf_file_err(path: str, err: *str) *const dcf.Value!io.IoErr in region {
+  err.* = ""
+  source := fs.read_text(path) catch e {
+    err.* = strings.format("cannot read vars file '{}'", path)
+    fail e
+  }
   problem: dcf.Problem
-  _ = problem
   loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
   val := dcf.parse_tree_with_loader(source, path, &loader, &problem) catch {
+    err.* = strings.format("invalid DCF in vars file '{}': {}", path, dcf.describe(&problem))
     fail .InvalidInput
+  }
+  return val
+}
+
+// Loads a `--vars-file` DCF file into a root DCF Value table (supports `use`/`extend`).
+pub fn load_vars_dcf_file(path: str) *const dcf.Value!io.IoErr in region {
+  err: str = ""
+  val := load_vars_dcf_file_err(path, &err) catch e {
+    if err.len > 0 && strings.starts_with(err, "invalid DCF") {
+      errln("error: {}", err)
+    }
+    fail e
   }
   return val
 }
@@ -650,7 +739,8 @@ fn build_resource_props(res_node: *const dcf.Value) *const dcf.Value in region {
   tbl.line = res_node.line
   tbl.column = res_node.column
   explicit := dcf.get(res_node, "props")
-  if dcf.kind(explicit) == .Table {
+  has_explicit := dcf.kind(explicit) == .Table
+  if has_explicit {
     m := explicit.first
     for m != nil {
       copy := clone_shallow_member(m)
@@ -663,10 +753,12 @@ fn build_resource_props(res_node: *const dcf.Value) *const dcf.Value in region {
   c := res_node.first
   for c != nil {
     if c.key.len > 0 && !is_reserved_resource_key(c.key) {
-      copy := clone_shallow_member(c)
-      if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
-      tbl.last = copy
-      tbl.count += 1
+      if !has_explicit || dcf.is_missing(dcf.get(explicit, c.key)) {
+        copy := clone_shallow_member(c)
+        if tbl.last == nil { tbl.first = copy } else { tbl.last.next = copy }
+        tbl.last = copy
+        tbl.count += 1
+      }
     }
     c = c.next
   }
@@ -753,8 +845,18 @@ fn rewrite_module_chain(expr: str, mod_name: str, input_kvs: []const KvPair) str
     if op.len == 0 { break }
     strings.push(&b, expr[last..at])
     last = pos
-    if strings.starts_with(op, "ref.") && !strings.contains(op, "/") {
-      strings.push_format(&b, "ref.{}/{}", mod_name, op[4..])
+    if strings.starts_with(op, "ref.") {
+      rest := op[4..]
+      if strings.contains(rest, "${") {
+        rest = rewrite_module_str(rest, mod_name, input_kvs)
+      }
+      dot := find_dot(rest)
+      head := if dot < rest.len { rest[..dot] } else { rest }
+      if !strings.contains(head, "/") {
+        strings.push_format(&b, "ref.{}/{}", mod_name, rest)
+      } else {
+        strings.push_format(&b, "ref.{}", rest)
+      }
     } else if strings.starts_with(op, "input.") && mod_has_kv(input_kvs, trim_ascii(op[6..])) {
       bound := trim_ascii(mod_find_kv(input_kvs, trim_ascii(op[6..])))
       body := whole_token_body(bound)
@@ -770,6 +872,8 @@ fn rewrite_module_chain(expr: str, mod_name: str, input_kvs: []const KvPair) str
       } else {
         strings.push(&b, op)
       }
+    } else if strings.contains(op, "${") {
+      strings.push(&b, rewrite_module_str(op, mod_name, input_kvs))
     } else {
       strings.push(&b, op)
     }
@@ -790,7 +894,6 @@ fn rewrite_module_str(text: str, mod_name: str, input_kvs: []const KvPair) str i
       continue
     }
     if i + 2 < text.len && text[i] == '$' && text[i + 1] == '{' {
-      // A token expression (`??`, a conditional, a literal): every operand.
       full_close := find_close_brace(text, i + 2)
       if full_close < text.len {
         fexpr := trim_ascii(text[i + 2..full_close])
@@ -803,30 +906,45 @@ fn rewrite_module_str(text: str, mod_name: str, input_kvs: []const KvPair) str i
           seg_start = i
           continue
         }
-      }
-      close := i + 2
-      for close < text.len && text[close] != '}' { close += 1 }
-      if close < text.len {
-        expr := trim_ascii(text[i + 2..close])
-        if strings.starts_with(expr, "input.") {
-          k := trim_ascii(expr[6..])
+        if strings.starts_with(fexpr, "input.") {
+          k := trim_ascii(fexpr[6..])
           if mod_has_kv(input_kvs, k) {
             if i > seg_start { strings.push(&out, text[seg_start..i]) }
             strings.push(&out, mod_find_kv(input_kvs, k))
-            i = close + 1
+            i = full_close + 1
             seg_start = i
             continue
           }
-        } else if strings.starts_with(expr, "ref.") {
-          rest := trim_ascii(expr[4..])
-          if !strings.contains(rest, "/") {
+        } else if strings.starts_with(fexpr, "ref.") {
+          rest := trim_ascii(fexpr[4..])
+          rewritten_rest := if strings.contains(rest, "${") { rewrite_module_str(rest, mod_name, input_kvs) } else { rest }
+          dot := find_dot(rewritten_rest)
+          head := if dot < rewritten_rest.len { rewritten_rest[..dot] } else { rewritten_rest }
+          if !strings.contains(head, "/") {
             if i > seg_start { strings.push(&out, text[seg_start..i]) }
-            strings.push_format(&out, "${{ref.{}/{}}}", mod_name, rest)
-            i = close + 1
+            strings.push_format(&out, "${{ref.{}/{}}}", mod_name, rewritten_rest)
+            i = full_close + 1
+            seg_start = i
+            continue
+          } else if rewritten_rest != rest {
+            if i > seg_start { strings.push(&out, text[seg_start..i]) }
+            strings.push_format(&out, "${{ref.{}}}", rewritten_rest)
+            i = full_close + 1
+            seg_start = i
+            continue
+          }
+        } else if strings.contains(fexpr, "${") {
+          rewritten := rewrite_module_str(fexpr, mod_name, input_kvs)
+          if rewritten != fexpr {
+            if i > seg_start { strings.push(&out, text[seg_start..i]) }
+            strings.push_format(&out, "${{{}}}", rewritten)
+            i = full_close + 1
             seg_start = i
             continue
           }
         }
+        i = full_close + 1
+        continue
       }
     }
     i += 1
@@ -882,8 +1000,65 @@ fn rewrite_module_dcf(
   }
 }
 
+fn find_mod_output(mod_outs: []const ModOutputBinding, inner: str) *const ModOutputBinding {
+  dot := inner.len
+  for j in 0..inner.len {
+    if inner[j] == '.' {
+      dot = j
+      break
+    }
+  }
+  if dot == 0 || dot + 1 >= inner.len { return nil }
+  mn := trim_ascii(inner[..dot])
+  on := trim_ascii(inner[dot + 1..])
+  for i in 0..mod_outs.len {
+    if mod_outs[i].mod_name == mn && mod_outs[i].out_name == on { return &mod_outs[i] }
+  }
+  return nil
+}
+
+fn rewrite_parent_module_chain(expr: str, mod_outs: []const ModOutputBinding) str in region {
+  b := strings.Builder{}
+  pos: usize = 0
+  at: usize = 0
+  last: usize = 0
+  for pos < expr.len {
+    op := next_leaf_atom(expr, &pos, &at)
+    if op.len == 0 { break }
+    strings.push(&b, expr[last..at])
+    last = pos
+    if strings.starts_with(op, "module.") {
+      mo := find_mod_output(mod_outs, op[7..])
+      if mo != nil {
+        bound := trim_ascii(value_to_interp_text(mo.value))
+        body := whole_token_body(bound)
+        lk := operand_kind(bound)
+        if body.len > 0 && !is_extended_expr(body) {
+          strings.push(&b, body)
+        } else if dcf.kind(mo.value) == .Integer || dcf.kind(mo.value) == .Float || dcf.kind(mo.value) == .Bool || lk == FallbackNumber || lk == FallbackBool {
+          strings.push(&b, bound)
+        } else if !strings.contains(bound, "'") {
+          strings.push_format(&b, "'{}'", bound)
+        } else if !strings.contains(bound, "\"") {
+          strings.push_format(&b, "\"{}\"", bound)
+        } else {
+          strings.push(&b, op)
+        }
+        continue
+      }
+    }
+    if strings.contains(op, "${") {
+      strings.push(&b, rewrite_parent_module_refs_str(op, mod_outs))
+    } else {
+      strings.push(&b, op)
+    }
+  }
+  strings.push(&b, expr[last..])
+  return strings.text(&b)
+}
+
 fn rewrite_parent_module_refs_str(text: str, mod_outs: []const ModOutputBinding) str in region {
-  if !strings.contains(text, "${module.") { return text }
+  if !strings.contains(text, "module.") || !strings.contains(text, "${") { return text }
   out := strings.Builder{}
   seg_start: usize = 0
   i: usize = 0
@@ -892,36 +1067,42 @@ fn rewrite_parent_module_refs_str(text: str, mod_outs: []const ModOutputBinding)
       i += 3
       continue
     }
-    if i + 9 < text.len && strings.starts_with(text[i..], "${module.") {
-      close := i + 9
-      for close < text.len && text[close] != '}' { close += 1 }
+    if i + 2 < text.len && text[i] == '$' && text[i + 1] == '{' {
+      close := find_close_brace(text, i + 2)
       if close < text.len {
-        inner := trim_ascii(text[i + 9..close])
-        dot := inner.len
-        for j in 0..inner.len {
-          if inner[j] == '.' {
-            dot = j
-            break
+        body := trim_ascii(text[i + 2..close])
+        if is_extended_expr(body) && strings.contains(body, "module.") {
+          nb := rewrite_parent_module_chain(body, mod_outs)
+          if nb != body {
+            if i > seg_start { strings.push(&out, text[seg_start..i]) }
+            strings.push(&out, "${")
+            strings.push(&out, nb)
+            strings.push(&out, "}")
+            i = close + 1
+            seg_start = i
+            continue
           }
-        }
-        if dot > 0 && dot + 1 < inner.len {
-          mn := trim_ascii(inner[..dot])
-          on := trim_ascii(inner[dot + 1..])
-          matched := false
-          for mo in mod_outs {
-            if mo.mod_name == mn && mo.out_name == on {
-              if i > seg_start { strings.push(&out, text[seg_start..i]) }
-              strings.push(&out, value_to_interp_text(mo.value))
-              matched = true
-              break
-            }
+        } else if strings.starts_with(body, "module.") {
+          mo := find_mod_output(mod_outs, body[7..])
+          if mo != nil {
+            if i > seg_start { strings.push(&out, text[seg_start..i]) }
+            strings.push(&out, value_to_interp_text(mo.value))
+            i = close + 1
+            seg_start = i
+            continue
           }
-          if matched {
+        } else if strings.contains(body, "${") && strings.contains(body, "module.") {
+          nb := rewrite_parent_module_refs_str(body, mod_outs)
+          if nb != body {
+            if i > seg_start { strings.push(&out, text[seg_start..i]) }
+            strings.push_format(&out, "${{{}}}", nb)
             i = close + 1
             seg_start = i
             continue
           }
         }
+        i = close + 1
+        continue
       }
     }
     i += 1
@@ -936,23 +1117,11 @@ fn rewrite_parent_module_refs_dcf(val: *const dcf.Value, mod_outs: []const ModOu
   case dcf.kind(val) {
     .String => {
       trimmed := trim_ascii(val.text)
-      if strings.starts_with(trimmed, "${module.") && strings.ends_with(trimmed, "}") {
-        inner := trim_ascii(trimmed[9..trimmed.len - 1])
-        if !strings.contains(inner, "}") {
-          dot := inner.len
-          for j in 0..inner.len {
-            if inner[j] == '.' {
-              dot = j
-              break
-            }
-          }
-          if dot > 0 && dot + 1 < inner.len {
-            mn := trim_ascii(inner[..dot])
-            on := trim_ascii(inner[dot + 1..])
-            for mo in mod_outs {
-              if mo.mod_name == mn && mo.out_name == on { return clone_dcf_node(mo.value) }
-            }
-          }
+      if strings.starts_with(trimmed, "${") && strings.ends_with(trimmed, "}") && find_close_brace(trimmed, 2) == trimmed.len - 1 {
+        body := trim_ascii(trimmed[2..trimmed.len - 1])
+        if strings.starts_with(body, "module.") && !is_extended_expr(body) {
+          mo := find_mod_output(mod_outs, body[7..])
+          if mo != nil { return clone_dcf_node(mo.value) }
         }
       }
       n := clone_dcf_node(val)
@@ -983,7 +1152,7 @@ fn rewrite_parent_module_refs_dcf(val: *const dcf.Value, mod_outs: []const ModOu
   }
 }
 
-fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackProject, mod_root: str) StackLoadResult in region {
+fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackProject, mod_root: str, mod_stack: []const str, mod_stack_refs: *[..]str) StackLoadResult in region {
   canonical := dcf.format_value(root)
   stack := StackSpec{
     name: val_str(dcf.get(root, "name"), "default"),
@@ -1209,9 +1378,31 @@ fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackP
           mp_val.give_state = false
           mod_proj = &mp_val
         }
-        mloaded := load_stack_file_root(mod_path, mod_proj, mod_root)
+        if mod_stack.len >= MaxModuleDepth {
+          return .{ ok: false, error: strings.format("module '{}' exceeds maximum module nesting depth ({})", mname, MaxModuleDepth) }
+        }
+        mod_abs := ps_abs(mod_path)
+        for prev_mod in mod_stack {
+          if prev_mod == mod_abs {
+            return .{ ok: false, error: strings.format("module '{}' ({}) creates a module cycle", mname, mod_path) }
+          }
+        }
+        mloaded := load_stack_file_chain(mod_path, mod_proj, mod_root, mod_stack)
         if !mloaded.ok {
           return .{ ok: false, error: strings.format("module '{}' ({}): {}", mname, mod_path, mloaded.error) }
+        }
+        // Collect hidden cross-stack reference inputs (`stack.K.O`) used inside the module.
+        for minp in mloaded.stack.inputs {
+          if is_stack_ref_input(minp.name) {
+            seen_sr := false
+            for e in mod_stack_refs.*[..] {
+              if e == minp.name {
+                seen_sr = true
+                break
+              }
+            }
+            if !seen_sr { #push(mod_stack_refs, minp.name) }
+          }
         }
         // Its third-party providers' schemas check its deferred resources.
         for d in mloaded.stack.deferred_schemas {
@@ -1270,6 +1461,14 @@ fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackP
               #push(&pref_deps, strings.format("{}/{}", mname, dep))
             }
           }
+          rew_triggers := mr.triggers
+          if mr.triggers.len > 0 {
+            tr := #alloc([]KvPair, mr.triggers.len)
+            for kv, ti in mr.triggers {
+              tr[ti] = .{ key: kv.key, value: rewrite_module_str(kv.value, mname, ikvs[..]) }
+            }
+            rew_triggers = tr
+          }
           #push(&mod_resources, .{
             address: strings.format("{}/{}", mname, mr.address),
             kind: mr.kind,
@@ -1280,7 +1479,7 @@ fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackP
             when_val: rewrite_module_dcf(mr.when_val, mname, ik[..], inodes[..], ikvs[..]),
             depends_on: pref_deps[..],
             props: rewrite_module_dcf(mr.props, mname, ik[..], inodes[..], ikvs[..]),
-            triggers: mr.triggers,
+            triggers: rew_triggers,
             lifecycle: mr.lifecycle,
             sensitive: mr.sensitive,
             conditions: rewrite_module_dcf(mr.conditions, mname, ik[..], inodes[..], ikvs[..]),
@@ -1296,6 +1495,14 @@ fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackP
       mchild = mchild.next
     }
     stack.providers = provs[..]
+    if mod_outs.len > 0 && stack.data_sources.len > 0 {
+      for di in 0..stack.data_sources.len {
+        ds := &stack.data_sources[di]
+        ds.props = rewrite_parent_module_refs_dcf(ds.props, mod_outs[..])
+        if ds.when_val != nil { ds.when_val = rewrite_parent_module_refs_dcf(ds.when_val, mod_outs[..]) }
+        if ds.conditions != nil { ds.conditions = rewrite_parent_module_refs_dcf(ds.conditions, mod_outs[..]) }
+      }
+    }
   }
 
   // Resources (flat properties merged with explicit `props` if present)
@@ -1334,8 +1541,19 @@ fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackP
       if dcf.is_missing(wh_n) { wh_n = nil }
       raw_props := build_resource_props(child)
       final_props: *const dcf.Value = raw_props
+      r_triggers := decode_kv_map(dcf.get(child, "triggers"))
       if mod_outs.len > 0 {
         final_props = rewrite_parent_module_refs_dcf(raw_props, mod_outs[..])
+        if cnt_n != nil { cnt_n = rewrite_parent_module_refs_dcf(cnt_n, mod_outs[..]) }
+        if fe_n != nil { fe_n = rewrite_parent_module_refs_dcf(fe_n, mod_outs[..]) }
+        if wh_n != nil { wh_n = rewrite_parent_module_refs_dcf(wh_n, mod_outs[..]) }
+        if r_triggers.len > 0 {
+          tr := #alloc([]KvPair, r_triggers.len)
+          for kv, ti in r_triggers {
+            tr[ti] = .{ key: kv.key, value: rewrite_parent_module_refs_str(kv.value, mod_outs[..]) }
+          }
+          r_triggers = tr
+        }
       }
       #push(&res_list, .{
         address: child.key,
@@ -1347,7 +1565,7 @@ fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackP
         when_val: wh_n,
         depends_on: decode_string_list(dcf.get(child, "depends_on")),
         props: final_props,
-        triggers: decode_kv_map(dcf.get(child, "triggers")),
+        triggers: r_triggers,
         lifecycle: lc,
         sensitive: decode_string_list(dcf.get(child, "sensitive")),
         conditions: rconds,

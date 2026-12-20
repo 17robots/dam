@@ -113,6 +113,16 @@ pub fn open_sqlite_store(db_path: str) StateStore!io.IoErr in region {
   if state_dir != ":memory:" && state_dir != "." {
     try fs.make_directory_all(state_dir)
   }
+  // Pre-create brand-new state DB files with private 0600 permissions so they
+  // are never world-readable even briefly.
+  if db_path != ":memory:" && db_path.len > 0 && !fs.exists(db_path) {
+    pf_ok := true
+    pf := fs.create_private(db_path) catch {
+      pf_ok = false
+      break fs.File{}
+    }
+    if pf_ok { fs.close(&pf) }
+  }
   db := try sq.open_str(db_path)
   sq.busy_timeout(db, 5000) catch {}
   try sq.execute(db, InitSql)
@@ -159,7 +169,7 @@ fn migrate_schema(db: sq.Database) !io.IoErr in region {
       try add_column_if_missing(db, "state_lock", col.name, col.decl)
     }
   }
-  idx_sql := "CREATE INDEX IF NOT EXISTS idx_runs_stack_name ON runs(stack_name); CREATE INDEX IF NOT EXISTS idx_resources_stack ON resources(stack);"
+  idx_sql := "CREATE INDEX IF NOT EXISTS idx_runs_stack_name ON runs(stack_name); CREATE INDEX IF NOT EXISTS idx_resources_stack ON resources(stack); CREATE TABLE IF NOT EXISTS snapshot_internal_secrets (snapshot_id INTEGER NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (snapshot_id, name));"
   sq.execute_str(db, idx_sql) catch {}
   try migrate_outputs(db)
 }
@@ -195,12 +205,24 @@ pub fn close_store(store: *StateStore) {
   }
 }
 
+pub fn store_begin_checked(store: *const StateStore) !io.IoErr {
+  try sq.execute_str(store.db, "BEGIN IMMEDIATE;")
+}
+
+pub fn store_commit_checked(store: *const StateStore) !io.IoErr {
+  try sq.execute_str(store.db, "COMMIT;")
+}
+
 pub fn store_begin(store: *const StateStore) {
-  sq.execute_str(store.db, "BEGIN IMMEDIATE;") catch {}
+  sq.execute_str(store.db, "BEGIN IMMEDIATE;") catch {
+    errln("warning: failed to begin SQLite transaction on '{}'", store.db_path)
+  }
 }
 
 pub fn store_commit(store: *const StateStore) {
-  sq.execute_str(store.db, "COMMIT;") catch {}
+  sq.execute_str(store.db, "COMMIT;") catch {
+    errln("warning: failed to commit SQLite transaction on '{}'", store.db_path)
+  }
 }
 
 pub fn store_rollback(store: *const StateStore) {
@@ -309,6 +331,13 @@ fn format_internal_secret_buf(buf: []u8, kind: str, address: str) str {
 }
 
 pub fn delete_resource(store: *const StateStore, address: str) !io.IoErr {
+  try sq.execute_str(store.db, "SAVEPOINT dam_delete_res;")
+  ok := false
+  defer {
+    if !ok {
+      sq.execute_str(store.db, "ROLLBACK TO SAVEPOINT dam_delete_res; RELEASE SAVEPOINT dam_delete_res;") catch {}
+    }
+  }
   prep := try sq.prepare_str(store.db, "DELETE FROM resources WHERE address = ?")
   defer sq.finalize(&prep.statement)
   try sq.bind_str(&prep.statement, 1, address)
@@ -320,17 +349,21 @@ pub fn delete_resource(store: *const StateStore, address: str) !io.IoErr {
   n2 := format_internal_secret_buf(b2[..], "props", address)
   n3 := format_internal_secret_buf(b3[..], "private", address)
   if n1.len > 0 && n2.len > 0 && n3.len > 0 {
-    sp := sq.prepare_str(store.db, "DELETE FROM secrets WHERE name IN (?, ?, ?)") catch { return }
+    sp := try sq.prepare_str(store.db, "DELETE FROM secrets WHERE name IN (?, ?, ?)")
     defer sq.finalize(&sp.statement)
-    sq.bind_str(&sp.statement, 1, n1) catch { return }
-    sq.bind_str(&sp.statement, 2, n2) catch { return }
-    sq.bind_str(&sp.statement, 3, n3) catch { return }
-    _ = sq.step(&sp.statement) catch { return }
-    return
+    try sq.bind_str(&sp.statement, 1, n1)
+    try sq.bind_str(&sp.statement, 2, n2)
+    try sq.bind_str(&sp.statement, 3, n3)
+    _ = try sq.step(&sp.statement)
+  } else {
+    region {
+      try delete_secret(store, internal_secret_name("ephemeral", address))
+      try delete_secret(store, internal_secret_name("props", address))
+      try delete_secret(store, internal_secret_name("private", address))
+    }
   }
-  delete_internal_secret(store, "ephemeral", address)
-  delete_internal_secret(store, "props", address)
-  delete_internal_secret(store, "private", address)
+  try sq.execute_str(store.db, "RELEASE SAVEPOINT dam_delete_res;")
+  ok = true
 }
 
 /// Secret-table prefix for dam-managed per-resource secrets, kept
@@ -372,12 +405,12 @@ pub fn delete_internal_secret(store: *const StateStore, kind: str, address: str)
   }
 }
 
-// Loads and decrypts all `dam-internal:*` secrets in a single SQLite query,
-// eliminating N+1 queries during plan/apply/refresh/destroy.
+// Loads and decrypts all `dam-internal:*` secrets in a single index-friendly,
+// case-sensitive SQLite range query, eliminating N+1 queries during plan/apply/refresh/destroy.
 pub fn list_internal_secrets(store: *const StateStore) map[str]str in region keep {
   out: map[str]str
   if store == nil || !store.open { return #take(&out) }
-  prep := sq.prepare_str(store.db, "SELECT name, ciphertext FROM secrets WHERE name LIKE 'dam-internal:%'") catch {
+  prep := sq.prepare_str(store.db, "SELECT name, ciphertext FROM secrets WHERE name >= 'dam-internal:' AND name < 'dam-internal;'") catch {
     return #take(&out)
   }
   defer sq.finalize(&prep.statement)
@@ -395,6 +428,8 @@ pub fn list_internal_secrets(store: *const StateStore) map[str]str in region kee
         in keep {
           out[#clone(name)] = #clone(plain)
         }
+      } else {
+        errln("warning: failed to decrypt internal secret '{}' (wrong master key or corrupted state)", name)
       }
     }
   }
@@ -413,6 +448,13 @@ pub fn lookup_internal_secret(secrets: *const map[str]str, kind: str, address: s
 
 pub fn move_resource(store: *const StateStore, old_addr: str, new_addr: str) !io.IoErr in region {
   if old_addr.len == 0 || new_addr.len == 0 || old_addr == new_addr { fail .InvalidInput }
+  try sq.execute_str(store.db, "SAVEPOINT dam_move_res;")
+  ok := false
+  defer {
+    if !ok {
+      sq.execute_str(store.db, "ROLLBACK TO SAVEPOINT dam_move_res; RELEASE SAVEPOINT dam_move_res;") catch {}
+    }
+  }
   _ = try get_resource(store, old_addr)
   exists_new := true
   empty_rs := ResourceState{}
@@ -431,13 +473,23 @@ pub fn move_resource(store: *const StateStore, old_addr: str, new_addr: str) !io
   try move_internal_secret(store, "ephemeral", old_addr, new_addr)
   try move_internal_secret(store, "props", old_addr, new_addr)
   try move_internal_secret(store, "private", old_addr, new_addr)
+  try sq.execute_str(store.db, "RELEASE SAVEPOINT dam_move_res;")
+  ok = true
 }
 
 fn move_internal_secret(store: *const StateStore, kind: str, old_addr: str, new_addr: str) !io.IoErr in region {
-  v := get_internal_secret(store, kind, old_addr)
-  if v.len == 0 { return }
+  old_name := internal_secret_name(kind, old_addr)
+  found := true
+  v := get_secret(store, old_name) catch err {
+    if err == .NotFound {
+      found = false
+      break ""
+    }
+    fail err
+  }
+  if !found { return }
   try put_internal_secret(store, kind, new_addr, v)
-  delete_internal_secret(store, kind, old_addr)
+  try delete_secret(store, old_name)
 }
 
 pub fn list_resources(store: *const StateStore) []ResourceState!io.IoErr in region {
@@ -616,42 +668,74 @@ pub fn list_secrets(store: *const StateStore) []SecretMeta!io.IoErr in region {
   return rows[..]
 }
 
+fn count_stack_resources(store: *const StateStore, stack_name: str) i64!io.IoErr {
+  if stack_name.len == 0 {
+    p := try sq.prepare_str(store.db, "SELECT COUNT(*) FROM resources")
+    defer sq.finalize(&p.statement)
+    if try sq.next(&p.statement) { return sq.integer(&p.statement, 0) }
+    return 0
+  }
+  legacy := !state_used_by_other_stacks(store, stack_name)
+  sql := if legacy {
+    "SELECT COUNT(*) FROM resources WHERE stack = ? OR stack = ''"
+  } else {
+    "SELECT COUNT(*) FROM resources WHERE stack = ?"
+  }
+  p := try sq.prepare_str(store.db, sql)
+  defer sq.finalize(&p.statement)
+  try sq.bind_str(&p.statement, 1, stack_name)
+  if try sq.next(&p.statement) { return sq.integer(&p.statement, 0) }
+  return 0
+}
+
+fn exec_snap_copy_i64(store: *const StateStore, sql: str, snap_id: i64) !io.IoErr {
+  p := try sq.prepare_str(store.db, sql)
+  defer sq.finalize(&p.statement)
+  try sq.bind_i64(&p.statement, 1, snap_id)
+  _ = try sq.step(&p.statement)
+}
+
 pub fn create_state_snapshot(store: *const StateStore, stack_name: str, reason: str) i64!io.IoErr {
-  store_begin(store)
-  cnt_prep := try sq.prepare_str(store.db, "SELECT COUNT(*) FROM resources")
-  cnt: i64 = 0
-  if try sq.next(&cnt_prep.statement) { cnt = sq.integer(&cnt_prep.statement, 0) }
-  sq.finalize(&cnt_prep.statement)
+  try store_begin_checked(store)
+  ok := false
+  defer {
+    if !ok { store_rollback(store) }
+  }
+  cnt := try count_stack_resources(store, stack_name)
 
-  ins := try sq.prepare_str(
-    store.db,
-    "INSERT INTO state_snapshots (stack_name, reason, resource_count, created_at) VALUES (?, ?, ?, ?)",
-  )
-  try sq.bind_str(&ins.statement, 1, stack_name)
-  try sq.bind_str(&ins.statement, 2, reason)
-  try sq.bind_i64(&ins.statement, 3, cnt)
-  try sq.bind_i64(&ins.statement, 4, now_unix_secs())
-  _ = try sq.step(&ins.statement)
-  sq.finalize(&ins.statement)
-  snap_id := sq.last_insert_rowid(store.db)
+  snap_id: i64 = 0
+  {
+    ins := try sq.prepare_str(
+      store.db,
+      "INSERT INTO state_snapshots (stack_name, reason, resource_count, created_at) VALUES (?, ?, ?, ?)",
+    )
+    defer sq.finalize(&ins.statement)
+    try sq.bind_str(&ins.statement, 1, stack_name)
+    try sq.bind_str(&ins.statement, 2, reason)
+    try sq.bind_i64(&ins.statement, 3, cnt)
+    try sq.bind_i64(&ins.statement, 4, now_unix_secs())
+    _ = try sq.step(&ins.statement)
+    snap_id = sq.last_insert_rowid(store.db)
+  }
 
-  cp_res := try sq.prepare_str(
-    store.db,
+  try exec_snap_copy_i64(
+    store,
     "INSERT INTO snapshot_resources (snapshot_id, address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack) SELECT ?, address, kind, provider, provider_id, props_dcf, props_hash, outputs_dcf, status, updated_at, depends_on, stack FROM resources",
+    snap_id,
   )
-  try sq.bind_i64(&cp_res.statement, 1, snap_id)
-  _ = try sq.step(&cp_res.statement)
-  sq.finalize(&cp_res.statement)
-
-  cp_out := try sq.prepare_str(
-    store.db,
+  try exec_snap_copy_i64(
+    store,
     "INSERT INTO snapshot_stack_outputs (snapshot_id, stack, name, value_dcf, sensitive, updated_at) SELECT ?, stack, name, value_dcf, sensitive, updated_at FROM stack_outputs",
+    snap_id,
   )
-  try sq.bind_i64(&cp_out.statement, 1, snap_id)
-  _ = try sq.step(&cp_out.statement)
-  sq.finalize(&cp_out.statement)
+  try exec_snap_copy_i64(
+    store,
+    "INSERT INTO snapshot_internal_secrets (snapshot_id, name, ciphertext, updated_at) SELECT ?, name, ciphertext, updated_at FROM secrets WHERE name >= 'dam-internal:' AND name < 'dam-internal;'",
+    snap_id,
+  )
 
-  store_commit(store)
+  try store_commit_checked(store)
+  ok = true
   return snap_id
 }
 
@@ -702,16 +786,25 @@ pub fn restore_state_snapshot(store: *const StateStore, target_id: i64) StateSna
     }
   }
 
-  // Only the snapshot's stack is rolled back: its resources and outputs are
-  // replaced, other stacks sharing the file keep theirs. Rows from before dam
-  // recorded the owning stack count as this stack's unless other stacks use the file.
+  // Only the snapshot's stack is rolled back: its resources, outputs, and
+  // dam-internal:* secrets are replaced; other stacks sharing the file keep theirs.
   legacy := !state_used_by_other_stacks(store, snap.stack_name)
   mine := if legacy { "(stack = ?1 OR stack = '')" } else { "stack = ?1" }
-  store_begin(store)
+  try store_begin_checked(store)
   ok := false
   defer {
     if !ok { store_rollback(store) }
   }
+  try exec_snapshot_sql(
+    store,
+    strings.format("DELETE FROM secrets WHERE name >= 'dam-internal:' AND name < 'dam-internal;' AND (substr(name, 14) IN (SELECT 'ephemeral:' || address FROM resources WHERE {}) OR substr(name, 14) IN (SELECT 'props:' || address FROM resources WHERE {}) OR substr(name, 14) IN (SELECT 'private:' || address FROM resources WHERE {}))",
+      mine,
+      mine,
+      mine,
+    ),
+    snap.stack_name,
+    0,
+  )
   try exec_snapshot_sql(store, strings.format("DELETE FROM resources WHERE {}", mine), snap.stack_name, 0)
   try exec_snapshot_sql(store, strings.format("DELETE FROM stack_outputs WHERE {}", mine), snap.stack_name, 0)
   // A resource another stack holds now is left to it.
@@ -731,8 +824,18 @@ pub fn restore_state_snapshot(store: *const StateStore, target_id: i64) StateSna
     snap.stack_name,
     snap.id,
   )
+  try exec_snapshot_sql(
+    store,
+    strings.format("INSERT OR REPLACE INTO secrets (name, ciphertext, updated_at) SELECT s.name, s.ciphertext, s.updated_at FROM snapshot_internal_secrets s WHERE s.snapshot_id = ?2 AND (substr(s.name, 14) IN (SELECT 'ephemeral:' || address FROM resources WHERE {}) OR substr(s.name, 14) IN (SELECT 'props:' || address FROM resources WHERE {}) OR substr(s.name, 14) IN (SELECT 'private:' || address FROM resources WHERE {}))",
+      mine,
+      mine,
+      mine,
+    ),
+    snap.stack_name,
+    snap.id,
+  )
+  try store_commit_checked(store)
   ok = true
-  store_commit(store)
   _ = record_run(store, snap.stack_name, "rollback", strings.format("restored snapshot {} ({} resources)", snap.id, snap.resource_count)) catch 0
   return snap
 }

@@ -271,7 +271,14 @@ fn cv_file_call(cv: *Cv, e: *const HclExpr) str in region {
 fn cv_token(cv: *Cv, e0: *const HclExpr, in_branch: bool) str in region {
   e := cv_strip_parens(e0)
   case e.kind {
-    .Traversal => { return cv_traversal_token(cv, e) }
+    .Traversal => {
+      tok := cv_traversal_token(cv, e)
+      if in_branch && strings.starts_with(tok, "locals.") {
+        cv.why = "local.* inside a conditional or list expression"
+        return ""
+      }
+      return tok
+    }
     .Literal => {
       if e.lit == .Str { return cv_token_string(cv, e.text) }
       if e.lit == .Null {
@@ -281,8 +288,14 @@ fn cv_token(cv: *Cv, e0: *const HclExpr, in_branch: bool) str in region {
       return e.text
     }
     .Call => {
-      if e.text == "file" { return cv_file_call(cv, e) }
-      if (e.text == "toset" || e.text == "tolist" || e.text == "tomap" || e.text == "tostring" || e.text == "tonumber" || e.text == "tobool") && e.items.len == 1 && !e.expand_final {
+      if e.text == "file" {
+        if in_branch {
+          cv.why = "file() inside a conditional or list expression"
+          return ""
+        }
+        return cv_file_call(cv, e)
+      }
+      if (e.text == "toset" || e.text == "tolist" || e.text == "tomap") && e.items.len == 1 && !e.expand_final {
         return cv_token(cv, e.items[0], in_branch)
       }
       cv.why = strings.format("the function {}() (dam's expressions have file() and template() only)", e.text)
@@ -665,10 +678,57 @@ fn cv_input_type(cv: *Cv, e: *const HclExpr, dflt: *const HclExpr) str {
   return ""
 }
 
-// can(regex("^re$", var.x)) / contains([...], var.x) as a dam condition, nil when there is none.
-fn cv_validation_condition(cv: *Cv, e0: *const HclExpr) *dcf.Value in region {
+fn cv_ends_unescaped_dollar(pat: str) bool {
+  if pat.len == 0 || pat[pat.len - 1] != '$' { return false }
+  bs: usize = 0
+  i := pat.len - 1
+  for i > 0 && pat[i - 1] == '\\' {
+    bs += 1
+    i -= 1
+  }
+  return (bs % 2) == 0
+}
+
+fn cv_has_top_level_alt(pat: str) bool {
+  depth: usize = 0
+  in_class := false
+  i: usize = 0
+  for i < pat.len {
+    c := pat[i]
+    if c == '\\' && i + 1 < pat.len {
+      i += 2
+      continue
+    }
+    if in_class {
+      if c == ']' { in_class = false }
+      i += 1
+      continue
+    }
+    if c == '[' {
+      in_class = true
+    } else if c == '(' {
+      depth += 1
+    } else if c == ')' && depth > 0 {
+      depth -= 1
+    } else if c == '|' && depth == 0 {
+      return true
+    }
+    i += 1
+  }
+  return false
+}
+
+// can(regex("^re$", var.<var_name>)) / contains([...], var.<var_name>) as a dam
+// condition, nil when there is none or when the validation checks another subject.
+fn cv_validation_condition(cv: *Cv, e0: *const HclExpr, var_name: str) *dcf.Value in region {
   subject: *const HclExpr = nil
-  return cv_predicate(cv, e0, &subject)
+  cond := cv_predicate(cv, e0, &subject)
+  if cond == nil || subject == nil { return nil }
+  s := cv_strip_parens(subject)
+  if s.kind != .Traversal || s.a != nil || s.text != "var" || s.steps.len != 1 || s.steps[0].kind != .Attr || s.steps[0].name != var_name {
+    return nil
+  }
+  return cond
 }
 
 // The predicate of can(regex("re", X)) / contains([...], X) as a dam condition, and
@@ -686,15 +746,23 @@ fn cv_predicate(cv: *Cv, e0: *const HclExpr, subject: **const HclExpr) *dcf.Valu
       }
     }
     // tf's regex() finds a match anywhere; dam's regex matches the whole value.
-    if strings.starts_with(pat, "^") {
-      pat = pat[1..]
+    has_start := strings.starts_with(pat, "^")
+    has_end := cv_ends_unescaped_dollar(pat)
+    has_alt := cv_has_top_level_alt(pat)
+    if has_alt {
+      if has_start || has_end { return nil }
+      pat = strings.format(".*({}).*", pat)
     } else {
-      pat = strings.format(".*{}", pat)
-    }
-    if strings.ends_with(pat, "$") && !strings.ends_with(pat, "\\$") {
-      pat = pat[..pat.len - 1]
-    } else {
-      pat = strings.format("{}.*", pat)
+      if has_start {
+        pat = pat[1..]
+      } else {
+        pat = strings.format(".*{}", pat)
+      }
+      if has_end {
+        pat = pat[..pat.len - 1]
+      } else {
+        pat = strings.format("{}.*", pat)
+      }
     }
     t := make_table_val()
     table_add(t, "regex", make_string_val(pat))

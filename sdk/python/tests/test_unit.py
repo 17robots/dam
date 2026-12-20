@@ -84,6 +84,7 @@ class FakeDamTest(TempDirCase):
             """
             import json, os, sys
             sys.stderr.write("args=" + json.dumps(sys.argv[1:]) + "\\n")
+            sys.stderr.write("stdin=" + sys.stdin.read() + "\\n")
             sys.stderr.write("cwd=" + os.getcwd() + "\\n")
             sys.stderr.write("ws=" + os.environ.get("DAM_WORKSPACE", "") + "\\n")
             sys.stderr.write("foo=" + os.environ.get("FOO", "") + "\\n")
@@ -105,14 +106,14 @@ class FakeDamTest(TempDirCase):
         self.assertEqual(args[-4:], ["--output", "json", "--events", "jsonl"])
         pairs = [args[i:i + 2] for i in range(len(args) - 1)]
         for pair in (["--out", "p.json"], ["--target", "a"], ["--target", "b"],
-                     ["--state", "st.db"], ["--lock-timeout", "5"]):
+                     ["--state", "st.db"], ["--vars-json", "-"], ["--lock-timeout", "5"]):
             self.assertIn(pair, pairs)
         self.assertIn("--refresh=false", args)
-        vj = json.loads(args[args.index("--vars-json") + 1])
+        vj = json.loads(lines[1][len("stdin="):])
         self.assertEqual(vj, {"msg": "hi", "n": 2, "tags": ["x"]})
-        self.assertEqual(lines[1], "cwd=" + os.path.realpath(self.tmp))
-        self.assertEqual(lines[2], "ws=w1")
-        self.assertEqual(lines[3], "foo=bar")
+        self.assertEqual(lines[2], "cwd=" + os.path.realpath(self.tmp))
+        self.assertEqual(lines[3], "ws=w1")
+        self.assertEqual(lines[4], "foo=bar")
 
     def test_saved_plan_gets_no_vars(self) -> None:
         s = self.stack(
@@ -182,8 +183,153 @@ class FakeDamTest(TempDirCase):
 
     def test_missing_binary(self) -> None:
         s = Stack("s.dcf", dir=self.tmp, dam_bin=os.path.join(self.tmp, "nope"))
-        with self.assertRaises(OSError):
+        with self.assertRaises(DamError) as cm:
             s.plan()
+        self.assertIn("binary not found", str(cm.exception))
+        self.assertIsInstance(cm.exception.__cause__, FileNotFoundError)
+
+    def test_missing_cwd(self) -> None:
+        fake = self.fake_dam("print('%s')\n" % RESULT)
+        s = Stack("s.dcf", dir=os.path.join(self.tmp, "no-such-dir"), dam_bin=fake)
+        with self.assertRaises(DamError) as cm:
+            s.plan()
+        self.assertIn("working directory does not exist", str(cm.exception))
+        self.assertIsInstance(cm.exception.__cause__, FileNotFoundError)
+
+    def test_vars_stdin_not_in_error_argv(self) -> None:
+        s = self.stack(
+            """
+            import sys
+            _ = sys.stdin.read()
+            print('{"schema":"dam.result/v1","command":"plan","ok":false,"exit_code":1,"dam_version":"x","duration_ms":0,"diagnostics":[{"severity":"error","message":"boom"}]}')
+            sys.exit(1)
+            """
+        )
+        s.vars = {"secret": "top-secret-pw"}
+        with self.assertRaises(DamError) as cm:
+            s.plan()
+        argv_str = " ".join(cm.exception.argv)
+        self.assertIn("--vars-json -", argv_str)
+        self.assertNotIn("top-secret-pw", argv_str)
+        self.assertNotIn("top-secret-pw", str(cm.exception))
+
+    def test_flag_injection_rejected(self) -> None:
+        s = Stack("s.dcf", dir=self.tmp, dam_bin=os.path.join(self.tmp, "nope"))
+        bad_calls = [
+            lambda: Stack("--evil.dcf", dir=self.tmp).plan(),
+            lambda: Stack("s.dcf", dir=self.tmp, state="--evil").plan(),
+            lambda: s.plan(out="--evil"),
+            lambda: s.plan(targets=["--evil"]),
+            lambda: s.plan(replace=["-r"]),
+            lambda: s.plan(policy=["--events-file=/tmp/x"]),
+            lambda: s.apply(plan_file="--evil"),
+            lambda: s.destroy(targets=["--evil"]),
+            lambda: s.output(stack_name="--evil"),
+            lambda: s.policy_check(["--evil"]),
+            lambda: s.policy_check([]),
+            lambda: s.policy_check(["p.dcf"], plan_file="--evil"),
+            lambda: s.cost("--evil"),
+            lambda: s.cost(""),
+            lambda: s.cost("p.dcf", ceiling="-5"),
+            lambda: s.cost("p.dcf", ceiling=-5),
+            lambda: s.cost("p.dcf", ceiling={"--evil": 10}),
+            lambda: s.cost("p.dcf", ceiling={"aws": -1}),
+            lambda: s.cost("p.dcf", approved="--evil"),
+            lambda: s.cost("p.dcf", phase="--evil"),
+            lambda: s.cost("p.dcf", max_ceiling="-1"),
+            lambda: s.cost("p.dcf", plan_file="--evil"),
+            lambda: s.test(["--allow-real"]),
+            lambda: s.test(filter="--allow-real"),
+        ]
+        for fn in bad_calls:
+            with self.assertRaises(ValueError):
+                fn()
+
+    def test_cost_max_ceiling_and_plan_file(self) -> None:
+        s = self.stack(
+            """
+            import json, sys
+            sys.stderr.write(json.dumps(sys.argv[1:]) + "\\n")
+            print('{"schema":"dam.result/v1","command":"cost","ok":true,"exit_code":0,"dam_version":"x","duration_ms":0,"diagnostics":[],"currency":"USD","limit_source":"flag","problems":["p1"]}')
+            """
+        )
+        lines = []
+        r = s.cost("prices.dcf", ceiling=["aws=10", "gcp=20"], max_ceiling=50,
+                   plan_file="saved.plan", on_stderr=lines.append)
+        import json
+        args = json.loads(lines[0])
+        pairs = [args[i:i + 2] for i in range(len(args) - 1)]
+        self.assertIn(["--ceiling", "aws=10"], pairs)
+        self.assertIn(["--ceiling", "gcp=20"], pairs)
+        self.assertIn(["--max-ceiling", "50"], pairs)
+        self.assertIn(["--plan", "saved.plan"], pairs)
+        self.assertEqual(r.limit_source, "flag")
+        self.assertEqual(r.problems, ["p1"])
+
+    def test_result_extra_fields(self) -> None:
+        p = PlanResult.from_dict({
+            "schema": "dam.result/v1", "command": "plan", "ok": True, "exit_code": 2,
+            "destroy_plan": True, "snapshot": True, "snapshot_serial": 4, "snapshot_digest": "abc",
+        })
+        self.assertTrue(p.destroy_plan)
+        self.assertTrue(p.snapshot)
+        self.assertEqual(p.snapshot_serial, 4)
+        self.assertEqual(p.snapshot_digest, "abc")
+
+        pol = dam.PolicyCheckResult.from_dict({
+            "schema": "dam.result/v1", "command": "policy check", "ok": True, "exit_code": 0,
+            "checked_resources": 3, "checked_rules": 2, "plan_checked": True,
+            "checked_changes": 1, "change_rules_skipped": 0,
+        })
+        self.assertEqual(pol.checked_resources, 3)
+        self.assertEqual(pol.checked_rules, 2)
+        self.assertTrue(pol.plan_checked)
+        self.assertEqual(pol.checked_changes, 1)
+        self.assertEqual(pol.change_rules_skipped, 0)
+
+    def test_early_stdio_close_respects_timeout(self) -> None:
+        s = self.stack(
+            """
+            import os, sys, time
+            sys.stdout.close()
+            sys.stderr.close()
+            os.close(1)
+            os.close(2)
+            time.sleep(30)
+            """
+        )
+        t0 = time.monotonic()
+        with self.assertRaises(DamTimeoutError):
+            s.plan(timeout=0.3, grace_period=0.2)
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_noisy_grandchild_does_not_hang(self) -> None:
+        s = self.stack(
+            """
+            import subprocess, sys
+            subprocess.Popen(
+                [sys.executable, "-c", "import time, sys\\nfor _ in range(400):\\n  sys.stdout.write('noise\\\\n')\\n  sys.stdout.flush()\\n  time.sleep(0.01)"],
+                close_fds=False,
+            )
+            print('%s', flush=True)
+            """ % RESULT
+        )
+        t0 = time.monotonic()
+        r = s.plan()
+        self.assertTrue(r.ok)
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_stray_stdout_is_bounded(self) -> None:
+        from dam_automation import _process
+        fake = self.fake_dam(
+            """
+            for i in range(1500):
+                print("stray line %%d" %% i)
+            print('%s')
+            """ % RESULT
+        )
+        out = _process.run([fake])
+        self.assertLessEqual(len(out.stray_stdout), _process._STRAY_MAX_LINES)
 
     def test_sigint_ignored_then_killed(self) -> None:
         s = self.stack(

@@ -24,6 +24,7 @@
 
 use "core/archive/tar"
 use "core/crypto/sha256"
+use "core/io"
 use "core/sort"
 use "heap/compress/gzip"
 use "heap/strings"
@@ -151,6 +152,9 @@ fn finish_remote(s: ModSource) ModSource in region {
       out.key = strings.format("git::{}", out.url)
     }
   } else {
+    if !strings.starts_with(out.url, "https://") && !strings.starts_with(out.url, "http://") {
+      return mod_src_error(strings.format("an HTTP module source URL must start with https:// or http://, not '{}'", out.url))
+    }
     if !is_archive_url(out.url) {
       return mod_src_error(strings.format("an HTTP module source must be a .tar.gz, .tgz or .tar archive, not '{}'", out.url))
     }
@@ -247,8 +251,18 @@ fn quote(s: str) str in region {
   b := strings.Builder{}
   strings.push_byte(&b, '"')
   for c in s {
-    if c == '"' || c == '\\' { strings.push_byte(&b, '\\') }
-    strings.push_byte(&b, c)
+    if c == '"' || c == '\\' {
+      strings.push_byte(&b, '\\')
+      strings.push_byte(&b, c)
+    } else if c == '\n' {
+      strings.push(&b, "\\n")
+    } else if c == '\r' {
+      strings.push(&b, "\\r")
+    } else if c == '\t' {
+      strings.push(&b, "\\t")
+    } else {
+      strings.push_byte(&b, c)
+    }
   }
   strings.push_byte(&b, '"')
   return strings.text(&b)
@@ -282,6 +296,16 @@ pub fn format_module_lock(entries: []ModLockEntry) str in region {
   return strings.text(&b)
 }
 
+fn valid_lock_commit(commit: str) bool {
+  if commit.len == 0 || commit.len > 64 { return false }
+  if commit[0] == '-' { return false }
+  for c in commit {
+    ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+    if !ok { return false }
+  }
+  return true
+}
+
 // The entries of a dam.lock; `err` says why the text is not one.
 pub fn parse_module_lock(text: str, err: *str) []ModLockEntry in region {
   err.* = ""
@@ -302,6 +326,8 @@ pub fn parse_module_lock(text: str, err: *str) []ModLockEntry in region {
     err.* = "modules must be a list"
     return list[..]
   }
+  seen_sources: map[str]bool
+  defer #clear(&seen_sources)
   it := mods.first
   for it != nil {
     e := ModLockEntry{
@@ -314,6 +340,15 @@ pub fn parse_module_lock(text: str, err: *str) []ModLockEntry in region {
       err.* = "each entry needs a source and a sha256: hash"
       return list[..]
     }
+    if e.commit.len > 0 && !valid_lock_commit(e.commit) {
+      err.* = strings.format("invalid commit '{}' for module '{}'", e.commit, e.source)
+      return list[..]
+    }
+    if e.source in seen_sources {
+      err.* = strings.format("duplicate module entry '{}'", e.source)
+      return list[..]
+    }
+    seen_sources[e.source] = true
     #push(&list, e)
     it = it.next
   }
@@ -365,7 +400,7 @@ fn collect_tree(dir: str, rel: str, out: *[..]str, err: *str) in region keep {
 // "sha256:<hex>" over the tree's files: for each, in byte order of its relative path,
 // the path, a NUL, the sha256 of its content in hex and a newline. Directories count
 // only through their files; a link or special file is an error.
-pub fn module_tree_hash(dir: str, err: *str) str in region {
+pub fn module_tree_hash(dir: str, err: *str) str in region keep {
   err.* = ""
   files: [..]str
   collect_tree(dir, "", &files, err)
@@ -373,13 +408,23 @@ pub fn module_tree_hash(dir: str, err: *str) str in region {
   sort.sort_by(files[..], str_less)
   b := strings.Builder{}
   for f in files[..] {
-    data := fs.read_all(strings.format("{}/{}", dir, f), ModuleMaxBytes) catch {
-      err.* = strings.format("cannot read '{}/{}'", dir, f)
-      return ""
+    file_ok := true
+    digest: str = ""
+    region scratch {
+      data := fs.read_all(strings.format("{}/{}", dir, f), ModuleMaxBytes) catch {
+        file_ok = false
+        in keep { err.* = strings.format("cannot read '{}/{}'", dir, f) }
+        break []
+      }
+      if file_ok {
+        h := sha256_hex(data)
+        in keep { digest = #clone(h) }
+      }
     }
+    if !file_ok { return "" }
     strings.push(&b, f)
     strings.push_byte(&b, 0)
-    strings.push(&b, sha256_hex(data))
+    strings.push(&b, digest)
     strings.push_byte(&b, '\n')
   }
   return strings.format("sha256:{}", sha256_hex(strings.bytes(&b)))
@@ -399,8 +444,26 @@ fn mod_join(dir: str, rel: str) str in region {
 }
 
 fn is_dir(path: str) bool {
-  md := fs.metadata(path) catch { return false }
-  return fs.is_directory(md)
+  md := fs.link_metadata(path) catch { return false }
+  return !fs.is_symbolic_link(md) && fs.is_directory(md)
+}
+
+fn cache_root_is_symlink(root: str) bool in region {
+  dam_dir := mod_join(root, ".dam")
+  dmd_ok := true
+  dmd := fs.link_metadata(dam_dir) catch {
+    dmd_ok = false
+    break fs.Metadata{}
+  }
+  if dmd_ok && fs.is_symbolic_link(dmd) { return true }
+  mod_dir := mod_join(root, ModuleCacheDir)
+  mmd_ok := true
+  mmd := fs.link_metadata(mod_dir) catch {
+    mmd_ok = false
+    break fs.Metadata{}
+  }
+  if mmd_ok && fs.is_symbolic_link(mmd) { return true }
+  return false
 }
 
 // The module file `path` names in tree `dir`: the file, or a directory's main.dcf, else
@@ -450,6 +513,10 @@ pub fn resolve_module_path(src: *const ModSource, base_dir: str, root: str, err:
   }
   if src.kind == .Http && e.sha256 != src.sha256 {
     err.* = strings.format("the archive '{}' is pinned to sha256 {} but {} has {}; {}", src.url, src.sha256, lock_path, e.sha256, hint)
+    return ""
+  }
+  if cache_root_is_symlink(root) {
+    err.* = strings.format("refusing symlinked module cache directory under '{}'", root)
     return ""
   }
   cache := module_cache_dir(root, src.key)
@@ -709,6 +776,33 @@ fn fetch_git(c: *FetchCtx, src: *const ModSource, old: *const ModLockEntry, out:
   return true
 }
 
+// Decompresses a gzip stream incrementally, aborting before exceeding `max_bytes`
+// so a gzip bomb cannot exhaust memory before the size check runs.
+pub fn decompress_gzip_bounded(source: []const u8, max_bytes: usize, too_large: *bool) []u8!io.IoErr in region keep {
+  too_large.* = false
+  out: [..]u8
+  region scratch {
+    cur := io.cursor(source)
+    in_buf := #alloc([]u8, 4096)
+    hist := #alloc([]u8, 33026)
+    dec := gzip.decoder(io.cursor_reader(&cur), in_buf, hist)
+    reader := gzip.decoder_reader(&dec)
+    chunk := #alloc([]u8, 65536)
+    for {
+      n := try io.read(reader, chunk)
+      if n == 0 { break }
+      if out.len + n > max_bytes {
+        too_large.* = true
+        fail .InvalidInput
+      }
+      in keep {
+        for i in 0..n { #push(&out, chunk[i]) }
+      }
+    }
+  }
+  return out[..]
+}
+
 fn fetch_http(c: *FetchCtx, src: *const ModSource, old: *const ModLockEntry, out: *ModLockEntry) bool in region {
   resp := native_http_do("GET", src.url, [], "", true, 300) catch {
     c.error = strings.format("'{}': the download failed", src.url)
@@ -729,15 +823,16 @@ fn fetch_http(c: *FetchCtx, src: *const ModSource, old: *const ModLockEntry, out
   }
   data: []const u8 = resp.body
   if !strings.ends_with(src.url, ".tar") {
-    inf := gzip.decompress(resp.body) catch {
-      c.error = strings.format("'{}': not a gzip archive", src.url)
+    too_large := false
+    unpacked := decompress_gzip_bounded(resp.body, ModuleMaxBytes, &too_large) catch {
+      if too_large {
+        c.error = strings.format("'{}': over {} MiB unpacked", src.url, ModuleMaxBytes / (1024 * 1024))
+      } else {
+        c.error = strings.format("'{}': not a valid gzip archive", src.url)
+      }
       return false
     }
-    if inf.value.len > ModuleMaxBytes {
-      c.error = strings.format("'{}': over {} MiB unpacked", src.url, ModuleMaxBytes / (1024 * 1024))
-      return false
-    }
-    data = inf.value
+    data = unpacked
   }
   tmp := fetch_tmp(c, src.key)
   defer fs.remove_tree_in(tmp) catch {}
@@ -751,6 +846,7 @@ fn fetch_http(c: *FetchCtx, src: *const ModSource, old: *const ModLockEntry, out
   if !install_tree(c, tmp, src.key, &h) { return false }
   if old != nil && old.sha256 == src.sha256 && h != old.hash {
     c.error = strings.format("'{}': the tree hashes to {}, not the locked {}", src.url, h, old.hash)
+    fs.remove_tree_in(module_cache_dir(c.root, src.key)) catch {}
     return false
   }
   out.* = .{ source: src.key, sha256: src.sha256, hash: h }
@@ -905,6 +1001,9 @@ pub fn modules_get(stack_path: str, update: bool) ModulesGetResult in region {
     git: git,
     env: envl[..],
     archive_env: archive_environment(envl[..]),
+  }
+  if cache_root_is_symlink(root) {
+    return .{ ok: false, error: strings.format("refusing symlinked module cache directory under '{}'", root) }
   }
   fs.make_directory_all(mod_join(root, ModuleCacheDir)) catch {}
   walk_modules(&c, stack_path, 0)

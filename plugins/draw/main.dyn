@@ -19,6 +19,7 @@ use "std/net/socket"
 use "std/process"
 use "std/thread/posix"
 use "std/time"
+use curlcfg "../curlcfg"
 use schemas "../../schemas"
 use svc "../service_host"
 
@@ -44,16 +45,26 @@ fn request_app(base: *const DrawApp, props: *const json.Value, strict: bool) Dra
 }
 
 const ProviderSchema: []const u8 = schemas.DrawProviderSchemaSrc
+const ProviderInfo: str = "{\"provider\":\"draw\",\"credentials\":{},\"replace_on\":{}}"
 const HexChars: str = "0123456789abcdef"
 
-draw_routes: [6]http.Route<DrawApp> = [
+draw_middlewares: [1]fn(*http.Response, *const http.Request, *DrawApp, *http.Chain<DrawApp, io.IoErr>) !io.IoErr = [
+  curlcfg.plugin_auth_middleware<DrawApp>,
+]
+
+draw_routes: [7]http.Route<DrawApp> = [
   http.get("/health", handle_health),
+  http.get("/info", handle_info),
   http.get("/schema", handle_schema),
   http.post("/read", handle_read),
   http.post("/create", handle_create),
   http.post("/update", handle_update),
   http.post("/delete", handle_delete),
 ]
+
+fn handle_info(res: *http.Response, _req: *const http.Request, _app: *DrawApp) !io.IoErr {
+  try send_json(res, 200, ProviderInfo)
+}
 
 fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *DrawApp) !io.IoErr {
   try http.respond(res, ProviderSchema, .{ status: 200, content_type: "text/plain; charset=utf-8" })
@@ -131,10 +142,36 @@ fn append_multi_prop(args: *[..]str, props: *const json.Value, key: str, flag: s
   }
 }
 
+fn append_csv_multi_prop(args: *[..]str, props: *const json.Value, key: str, flag: str) in region {
+  v := json.object_get(props, key)
+  if v == nil { return }
+  if json.is_string(v) && v.text.len > 0 {
+    sp := strings.splitter(v.text, ",")
+    for strings.next(&sp) {
+      item := trim_ascii(sp.item)
+      if item.len > 0 {
+        #push(args, flag)
+        #push(args, item)
+      }
+    }
+    return
+  }
+  if json.is_array(v) {
+    it := v.first
+    for it != nil {
+      if json.is_string(it) && it.text.len > 0 {
+        #push(args, flag)
+        #push(args, it.text)
+      }
+      it = it.next
+    }
+  }
+}
+
 // Flags that change what `draw build` produces, and so what `draw inspect` must hash to report the
 // same cache status: platforms, cache sources/targets, emitted DCF, build args and secrets.
 fn append_build_input_flags(args: *[..]str, props: *const json.Value, base_dir: str, with_cache: bool) in region {
-  append_multi_prop(args, props, "platforms", "--platform")
+  append_csv_multi_prop(args, props, "platforms", "--platform")
   if with_cache {
     append_multi_prop(args, props, "cache_from", "--cache-from")
     append_multi_prop(args, props, "cache_to", "--cache-to")
@@ -148,11 +185,37 @@ fn append_build_input_flags(args: *[..]str, props: *const json.Value, base_dir: 
   if json.is_object(bargs) {
     it := bargs.first
     for it != nil {
-      if it.key.len > 0 && json.is_string(it) {
+      if it.key.len > 0 && (json.is_string(it) || json.is_number(it) || json.is_bool(it)) {
+        val := if json.is_bool(it) { if it.boolean { "true" } else { "false" } } else { it.text }
         #push(args, "--arg")
-        #push(args, strings.format("{}={}", it.key, it.text))
+        #push(args, strings.format("{}={}", it.key, val))
       }
       it = it.next
+    }
+  } else if json.is_string(bargs) && bargs.text.len > 0 {
+    raw_a := trim_ascii(bargs.text)
+    if strings.starts_with(raw_a, "{") {
+      pa := json.parse_borrowed(raw_a) catch nil
+      if pa != nil && json.is_object(pa) {
+        it := pa.first
+        for it != nil {
+          if it.key.len > 0 && (json.is_string(it) || json.is_number(it) || json.is_bool(it)) {
+            val := if json.is_bool(it) { if it.boolean { "true" } else { "false" } } else { it.text }
+            #push(args, "--arg")
+            #push(args, strings.format("{}={}", it.key, val))
+          }
+          it = it.next
+        }
+      }
+    } else {
+      sp := strings.splitter(raw_a, ",")
+      for strings.next(&sp) {
+        pair := trim_ascii(sp.item)
+        if pair.len > 0 {
+          #push(args, "--arg")
+          #push(args, pair)
+        }
+      }
     }
   }
   append_multi_prop(args, props, "secrets", "--secret")
@@ -236,8 +299,8 @@ fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DrawAp
   }
 }
 
-fn handle_health(res: *http.Response, _req: *const http.Request, _app: *DrawApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"draw\",\"resources\":[\"draw.image\",\"draw.bake\",\"draw.sbom\",\"draw.verify\"]}")
+fn handle_health(res: *http.Response, req: *const http.Request, _app: *DrawApp) !io.IoErr {
+  try curlcfg.respond_health(res, req, "{\"status\":\"ok\",\"provider\":\"draw\",\"resources\":[\"draw.image\",\"draw.bake\",\"draw.sbom\",\"draw.verify\"]}")
 }
 
 fn resolve_rel(base_dir: str, p: str) str in region {
@@ -348,9 +411,27 @@ fn parse_sbom_line(output: str) SbomInfo {
   return info
 }
 
+fn is_digits(s: str) bool {
+  if s.len == 0 || s.len > 12 { return false }
+  for ch in s {
+    if ch < '0' || ch > '9' { return false }
+  }
+  return true
+}
+
+fn sbom_file_component_count(path: str) str in region {
+  raw := fs.read_text(path) catch { return "0" }
+  doc := json.parse_borrowed(raw) catch { return "0" }
+  comps := json.object_get(doc, "components")
+  if comps != nil && json.is_array(comps) {
+    return strings.format("{}", json.count(comps))
+  }
+  return "0"
+}
+
 fn sbom_outputs_json(path: str, components: str, sha: str, recipe_sha: str) str in region {
-  comps := components
-  if comps.len == 0 { comps = "0" }
+  comps := trim_ascii(components)
+  if !is_digits(comps) { comps = "0" }
   return strings.format(
     "{{\"path\":{},\"components\":{},\"sha256\":{},\"recipe_hash\":{}}}",
     json.write_string(path),
@@ -364,6 +445,10 @@ fn draw_sbom_apply(res: *http.Response, app: *const DrawApp, base_dir: str, prop
   recipe := resolve_rel(base_dir, prop_text(props, "recipe"))
   if recipe.len == 0 || !fs.exists(recipe) {
     try send_json(res, 400, json_err(strings.format("draw.sbom recipe '{}' not found", recipe)))
+    return
+  }
+  if recipe[0] == '-' {
+    try send_json(res, 400, json_err("draw.sbom: props.recipe must not start with '-'"))
     return
   }
   args: [..]str
@@ -399,14 +484,16 @@ fn draw_sbom_apply(res: *http.Response, app: *const DrawApp, base_dir: str, prop
   sha := info.sha256
   if sha.len == 0 { sha = file_sha256(path) }
   recipe_sha := file_sha256(recipe)
-  pid := strings.format("draw-sbom|{}|{}|{}", path, sha, recipe_sha)
+  comps := trim_ascii(info.components)
+  if !is_digits(comps) { comps = sbom_file_component_count(path) }
+  pid := strings.format("draw-sbom|{}|{}|{}|{}", path, sha, recipe_sha, comps)
   try send_json(
     res,
     200,
     strings.format(
       "{{\"exists\":true,\"provider_id\":{},\"outputs\":{}}}",
       json.write_string(pid),
-      sbom_outputs_json(path, info.components, sha, recipe_sha),
+      sbom_outputs_json(path, comps, sha, recipe_sha),
     ),
   )
 }
@@ -423,6 +510,10 @@ fn draw_sbom_read(res: *http.Response, base_dir: str, pid: str, props: *const js
   cur_sha := file_sha256(path)
   recipe_sha := file_sha256(resolve_rel(base_dir, prop_text(props, "recipe")))
   drifted_s := if cur_sha != want_sha || recipe_sha != want_recipe { "true" } else { "false" }
+  comps := pid_field(pid, 4)
+  if !is_digits(comps) || cur_sha != want_sha {
+    comps = sbom_file_component_count(path)
+  }
   try send_json(
     res,
     200,
@@ -430,7 +521,7 @@ fn draw_sbom_read(res: *http.Response, base_dir: str, pid: str, props: *const js
       "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{}}}",
       drifted_s,
       json.write_string(pid),
-      sbom_outputs_json(path, "0", cur_sha, recipe_sha),
+      sbom_outputs_json(path, comps, cur_sha, recipe_sha),
     ),
   )
 }
@@ -450,6 +541,7 @@ fn run_draw_verify(app: *const DrawApp, base_dir: str, props: *const json.Value)
   if artifact.len == 0 { return .{ ok: false, error: "draw.verify requires props.artifact" } }
   local := resolve_rel(base_dir, artifact)
   if fs.exists(local) { artifact = local }
+  if artifact[0] == '-' { return .{ ok: false, error: "draw.verify: props.artifact must not start with '-'" } }
   args: [..]str
   #push(&args, app.draw_bin)
   #push(&args, "verify")
@@ -513,10 +605,14 @@ fn draw_verify_apply(res: *http.Response, app: *const DrawApp, base_dir: str, pr
   )
 }
 
-// Re-verifies on every plan: a failed check or a changed digest (e.g. a re-pointed tag) is drift.
+// Re-verifies on every plan: a failed verification surfaces the error details; a changed digest is drift.
 fn draw_verify_read(res: *http.Response, app: *const DrawApp, base_dir: str, pid: str, props: *const json.Value) !io.IoErr in region {
   v := run_draw_verify(app, base_dir, props)
-  drifted_s := if !v.ok || v.digest != pid_field(pid, 2) { "true" } else { "false" }
+  if !v.ok {
+    try send_json(res, 502, json_err(strings.format("draw verify failed: {}", v.error)))
+    return
+  }
+  drifted_s := if v.digest != pid_field(pid, 2) { "true" } else { "false" }
   try send_json(
     res,
     200,
@@ -590,6 +686,10 @@ fn handle_read(res: *http.Response, req: *const http.Request, base_app: *DrawApp
     recipe := resolve_rel(base_dir, json.get<str>(props, "recipe") catch "")
     if recipe.len == 0 || !fs.exists(recipe) {
       try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
+      return
+    }
+    if recipe[0] == '-' {
+      try send_json(res, 400, json_err("draw.image: props.recipe must not start with '-'"))
       return
     }
 
@@ -688,6 +788,10 @@ fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, base_app: *
       raw_file := json.get<str>(props, "file") catch "bake.dcf"
       if raw_file.len == 0 { raw_file = "bake.dcf" }
       bake_file := resolve_rel(base_dir, raw_file)
+      if bake_file.len > 0 && bake_file[0] == '-' {
+        try send_json(res, 400, json_err("draw.bake: props.file must not start with '-'"))
+        return
+      }
       if !fs.exists(bake_file) {
         try send_json(res, 400, json_err(strings.format("draw bake file '{}' not found", bake_file)))
         return
@@ -701,15 +805,15 @@ fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, base_app: *
       #push(&args, "bake")
       #push(&args, bake_file)
       append_multi_prop(&args, props, "targets", "--target")
-      push_on := json.get<bool>(props, "push") catch false
+      push_on := prop_bool(props, "push", false)
       if push_on { #push(&args, "--push") }
-      if json.get<bool>(props, "sign") catch false { #push(&args, "--sign") }
+      if prop_bool(props, "sign", false) { #push(&args, "--sign") }
       skey := json.get<str>(props, "sign_key") catch ""
       if skey.len > 0 {
         #push(&args, "--key")
         #push(&args, resolve_rel(base_dir, skey))
       }
-      if json.get<bool>(props, "no_cache") catch false { #push(&args, "--no-cache") }
+      if prop_bool(props, "no_cache", false) { #push(&args, "--no-cache") }
       if prop_bool(props, "allow_unenforced_policy", false) { #push(&args, "--allow-unenforced-policy") }
       append_build_input_flags(&args, props, base_dir, false)
 
@@ -755,15 +859,19 @@ fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, base_app: *
       try send_json(res, 400, json_err("draw.image requires props.recipe"))
       return
     }
+    if recipe[0] == '-' {
+      try send_json(res, 400, json_err("draw.image: props.recipe must not start with '-'"))
+      return
+    }
 
     args: [..]str
     #push(&args, app.draw_bin)
     #push(&args, "build")
     #push(&args, recipe)
-    if json.get<bool>(props, "push") catch false {
+    if prop_bool(props, "push", false) {
       #push(&args, "--push")
     }
-    if json.get<bool>(props, "sign") catch false {
+    if prop_bool(props, "sign", false) {
       #push(&args, "--sign")
     }
     skey := json.get<str>(props, "sign_key") catch ""
@@ -771,7 +879,7 @@ fn run_draw_build_rpc(res: *http.Response, req: *const http.Request, base_app: *
       #push(&args, "--key")
       #push(&args, resolve_rel(base_dir, skey))
     }
-    if json.get<bool>(props, "no_cache") catch false {
+    if prop_bool(props, "no_cache", false) {
       #push(&args, "--no-cache")
     }
     if prop_bool(props, "allow_unenforced_policy", false) { #push(&args, "--allow-unenforced-policy") }
@@ -877,27 +985,44 @@ fn handle_update(res: *http.Response, req: *const http.Request, app: *DrawApp) !
 fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DrawApp) !io.IoErr {
   region {
     parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+      try send_json(res, 400, json_err("invalid JSON"))
       return
     }
     kind := json.get<str>(parsed, "kind") catch ""
     pid := json.get<str>(parsed, "provider_id") catch ""
     props := json.object_get(parsed, "props")
     if kind == "draw.image" {
-      remove_img := json.get<bool>(props, "remove_on_destroy") catch false
+      remove_img := prop_bool(props, "remove_on_destroy", false)
       if remove_img {
         prev := parse_provider_id(pid)
         if prev.ok && prev.target == "oci" && prev.image.len > 0 {
+          if prev.image[0] == '-' {
+            try send_json(res, 400, json_err("draw.image: image reference must not start with '-'"))
+            return
+          }
           cli := process.find_executable("podman") catch ""
           if cli.len == 0 { cli = process.find_executable("docker") catch "" }
-          if cli.len > 0 {
-            no_cap := process.Captured{}
-            _ = process.capture(
-              cli,
-              [cli, "rmi", "-f", prev.image],
-              .{ environment: inherit_env(), group: true },
-              .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
-            ) catch no_cap
+          if cli.len == 0 {
+            try send_json(res, 502, json_err("draw.image remove_on_destroy failed: neither podman nor docker found on PATH"))
+            return
+          }
+          cap := process.capture_text(
+            cli,
+            [cli, "rmi", "-f", "--", prev.image],
+            .{ environment: inherit_env(), group: true },
+            .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+          ) catch {
+            try send_json(res, 502, json_err(strings.format("draw.image remove_on_destroy failed: could not invoke `{}`", cli)))
+            return
+          }
+          if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+            err := trim_ascii(cap.errors)
+            if err.len == 0 { err = trim_ascii(cap.output) }
+            low := strings.ascii_lower(err)
+            if !strings.contains(low, "not known") && !strings.contains(low, "no such image") && !strings.contains(low, "not found") {
+              try send_json(res, 502, json_err(strings.format("draw.image remove_on_destroy failed: {}", err)))
+              return
+            }
           }
         }
       }
@@ -945,6 +1070,7 @@ fn main() i32 {
     spawner := posix.spawner()
     router := http.router(draw_routes[..], &app)
     router.fallback = handle_fallback
+    router.middlewares = draw_middlewares[..]
 
     config := evented.default_config()
     config.spawner = &spawner

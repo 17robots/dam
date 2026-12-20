@@ -34,6 +34,9 @@ use dcf "../deps/dcf"
 
 // The largest file file() or template() reads.
 const MaxIncludeBytes: usize = 4 * (1024 * 1024)
+// Cumulative byte cap across load-time includes and `${locals.*}` expansions
+// (prevents Billion Laughs amplification).
+const MaxTotalIncludeBytes: usize = 32 * (1024 * 1024)
 // How deep templates may read templates, and locals name locals.
 const MaxIncludeDepth: usize = 8
 
@@ -48,6 +51,8 @@ pub nocopy struct IncludeCtx {
   root_shown: str,
   // Why that directory is the root, for errors.
   root_why: str,
+  // Cumulative bytes produced across include/local expansions.
+  total_bytes: usize,
 }
 
 pub fn make_include_ctx(stack_path: str) IncludeCtx {
@@ -59,10 +64,11 @@ fn include_register(ctx: *IncludeCtx, file: str) usize in region {
   return ctx.files.len - 1
 }
 
-// `source` with each `${file(` and `${template(` (not escaped as `$${`)
+// `source` with each `${file(` and `${template(` (not escaped as `$${`,
+// allowing optional ASCII whitespace inside `${ ... }` and before `(`)
 // tagged with file index `idx`.
 pub fn anchor_include_tokens(source: str, idx: usize) str in region {
-  if !strings.contains(source, "${file(") && !strings.contains(source, "${template(") { return source }
+  if !strings.contains(source, "${") || (!strings.contains(source, "file") && !strings.contains(source, "template")) { return source }
   b := strings.Builder{}
   i: usize = 0
   seg_start: usize = 0
@@ -71,20 +77,26 @@ pub fn anchor_include_tokens(source: str, idx: usize) str in region {
       i += 3
       continue
     }
-    rest := source[i..]
-    if strings.starts_with(rest, "${file(") {
-      if i > seg_start { strings.push(&b, source[seg_start..i]) }
-      strings.push_format(&b, "${{file@{}(", idx)
-      i += 7
-      seg_start = i
-      continue
-    }
-    if strings.starts_with(rest, "${template(") {
-      if i > seg_start { strings.push(&b, source[seg_start..i]) }
-      strings.push_format(&b, "${{template@{}(", idx)
-      i += 11
-      seg_start = i
-      continue
+    if i + 2 < source.len && source[i] == '$' && source[i + 1] == '{' {
+      j := i + 2
+      for j < source.len && (source[j] == ' ' || source[j] == '\t') { j += 1 }
+      name: str = ""
+      if strings.starts_with(source[j..], "file") {
+        name = "file"
+      } else if strings.starts_with(source[j..], "template") {
+        name = "template"
+      }
+      if name.len > 0 {
+        k := j + name.len
+        for k < source.len && (source[k] == ' ' || source[k] == '\t') { k += 1 }
+        if k < source.len && source[k] == '(' {
+          if i > seg_start { strings.push(&b, source[seg_start..i]) }
+          strings.push_format(&b, "${{{}@{}(", name, idx)
+          i = k + 1
+          seg_start = i
+          continue
+        }
+      }
     }
     i += 1
   }
@@ -105,11 +117,156 @@ fn include_dir_of(p: str) str {
   return "."
 }
 
-/// The DCF loader for stacks: reads a `use`d file like fs_loader_fn and tags
-/// its file() and template() tokens with the file's index.
+// If `abs_path` is inside `<...>.dam/modules/<hash>/...`, returns
+// `<...>.dam/modules/<hash>`; else "".
+fn module_cache_root_of(abs_path: str) str {
+  needle := "/.dam/modules/"
+  at := strings.find(abs_path, needle) catch { return "" }
+  hash_start := at + needle.len
+  if hash_start >= abs_path.len { return "" }
+  hash_end := hash_start
+  for hash_end < abs_path.len && abs_path[hash_end] != '/' { hash_end += 1 }
+  if hash_end == hash_start { return "" }
+  return abs_path[..hash_end]
+}
+
+// Reads a DCF `use`/`extend` file relative to `base_path`, confined to the
+// project root (or module cache root when `base_path` is inside `.dam/modules/<hash>/`),
+// rejecting symlinks, non-regular files, and files > MaxIncludeBytes.
+pub fn confined_dcf_load(ctx: *IncludeCtx, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
+  if import_path.len == 0 {
+    return .{ ok: false, resolved_path: import_path, error_message: "imported path is empty" }
+  }
+  if import_path[0] == '/' || import_path[0] == '~' || strings.contains(import_path, "\\") || strings.contains(import_path, "\x00") {
+    return .{
+      ok: false,
+      resolved_path: import_path,
+      error_message: strings.format("imported path '{}' must be relative, with `/` separators", import_path),
+    }
+  }
+  cwd := include_cwd()
+  if cwd.len == 0 {
+    return .{ ok: false, resolved_path: import_path, error_message: "cannot determine working directory" }
+  }
+  cwd_clean := incpath.clean(cwd)
+  base_dir := include_dir_of(base_path)
+  abs_base_dir := base_dir
+  if !incpath.is_absolute(abs_base_dir) { abs_base_dir = incpath.join(cwd_clean, abs_base_dir) }
+  abs_base_dir = incpath.clean(abs_base_dir)
+
+  joined := incpath.clean(join_path(base_dir, import_path))
+  abs := joined
+  if !incpath.is_absolute(abs) { abs = incpath.clean(incpath.join(cwd_clean, joined)) }
+
+  // Determine confinement root: module cache root takes priority if inside `.dam/modules/<hash>/`.
+  root := module_cache_root_of(abs_base_dir)
+  root_why := "the fetched module cache directory"
+  root_shown := root
+  if root.len == 0 {
+    if ctx != nil {
+      include_root(ctx)
+      if ctx.root.len == 0 {
+        return .{ ok: false, resolved_path: joined, error_message: "cannot determine project root" }
+      }
+      root = ctx.root
+      root_shown = ctx.root_shown
+      root_why = ctx.root_why
+    } else {
+      d := abs_base_dir
+      for {
+        if has_vcs_dir(d) {
+          root = d
+          root_why = "the nearest directory above the file with .git or .jj"
+          break
+        }
+        if d == "/" || d == "." || d.len == 0 { break }
+        d = incpath.dirname(d)
+      }
+      if root.len == 0 {
+        if path_within(abs_base_dir, cwd_clean) {
+          root = cwd_clean
+          root_why = "the working directory"
+        } else {
+          root = abs_base_dir
+          root_why = "the file's own directory"
+        }
+      }
+      root_shown = root
+      if path_within(root, cwd_clean) {
+        root_shown = incpath.relative(cwd_clean, root) catch root
+      }
+    }
+  } else {
+    if path_within(root, cwd_clean) {
+      root_shown = incpath.relative(cwd_clean, root) catch root
+    }
+  }
+
+  if !path_within(abs, root) {
+    return .{
+      ok: false,
+      resolved_path: joined,
+      error_message: strings.format("imported file '{}' is outside the allowed root ({}: {})", joined, root_shown, root_why),
+    }
+  }
+  // Reject symlinks on any path component below `root` (and the file itself).
+  at: usize = if root == "/" { 0 } else { root.len }
+  for at < abs.len {
+    next := at + 1
+    for next < abs.len && abs[next] != '/' { next += 1 }
+    prefix := abs[..next]
+    md := fs.link_metadata(prefix) catch {
+      return .{
+        ok: false,
+        resolved_path: joined,
+        error_message: strings.format("cannot read imported file '{}'", joined),
+      }
+    }
+    if fs.is_symbolic_link(md) {
+      return .{
+        ok: false,
+        resolved_path: joined,
+        error_message: strings.format("imported file '{}' is reached through a symbolic link ({})", joined, prefix),
+      }
+    }
+    at = next
+  }
+  md := fs.metadata(abs) catch {
+    return .{
+      ok: false,
+      resolved_path: joined,
+      error_message: strings.format("cannot read imported file '{}'", joined),
+    }
+  }
+  if !fs.is_file(md) {
+    return .{
+      ok: false,
+      resolved_path: joined,
+      error_message: strings.format("imported file '{}' is not a regular file", joined),
+    }
+  }
+  data := fs.read_all(abs, MaxIncludeBytes) catch {
+    return .{
+      ok: false,
+      resolved_path: joined,
+      error_message: strings.format("cannot read imported file '{}' (at most {} bytes)", joined, MaxIncludeBytes),
+    }
+  }
+  if !utf8.valid(data) || strings.contains(#cast(str, data), "\x00") {
+    return .{
+      ok: false,
+      resolved_path: joined,
+      error_message: strings.format("imported file '{}' is not UTF-8 text", joined),
+    }
+  }
+  return .{ ok: true, source: #cast(str, data), resolved_path: joined }
+}
+
+/// The DCF loader for stacks: reads a `use`d file confined to the project/module
+/// root and tags its file() and template() tokens with the file's index.
 pub fn include_loader_fn(user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
   ctx := #cast(*IncludeCtx, user)
-  res := fs_loader_fn(nil, base_path, import_path)
+  res := confined_dcf_load(ctx, base_path, import_path)
   if !res.ok { return res }
   idx := include_register(ctx, res.resolved_path)
   res.source = anchor_include_tokens(res.source, idx)
@@ -133,7 +290,7 @@ fn has_vcs_dir(dir: str) bool in region {
 }
 
 fn include_cwd() str in region {
-  d := process.current_directory() catch { return "/" }
+  d := process.current_directory() catch { return "" }
   return d
 }
 
@@ -141,27 +298,34 @@ fn include_cwd() str in region {
 fn include_root(ctx: *IncludeCtx) in region {
   if ctx.root.len > 0 { return }
   cwd := include_cwd()
+  if cwd.len == 0 { return }
   ctx.cwd = incpath.clean(cwd)
   sdir := include_dir_of(ctx.stack_path)
   if !incpath.is_absolute(sdir) { sdir = incpath.join(ctx.cwd, sdir) }
   sdir = incpath.clean(sdir)
-  d := sdir
-  for {
-    if has_vcs_dir(d) {
-      ctx.root = d
-      ctx.root_why = "the nearest directory above the stack with .git or .jj"
-      break
+  mod_root := module_cache_root_of(sdir)
+  if mod_root.len > 0 {
+    ctx.root = mod_root
+    ctx.root_why = "the fetched module cache directory"
+  } else {
+    d := sdir
+    for {
+      if has_vcs_dir(d) {
+        ctx.root = d
+        ctx.root_why = "the nearest directory above the stack with .git or .jj"
+        break
+      }
+      if d == "/" || d == "." || d.len == 0 { break }
+      d = incpath.dirname(d)
     }
-    if d == "/" || d == "." || d.len == 0 { break }
-    d = incpath.dirname(d)
-  }
-  if ctx.root.len == 0 {
-    if path_within(sdir, ctx.cwd) {
-      ctx.root = ctx.cwd
-      ctx.root_why = "no directory above the stack has .git or .jj, so the working directory"
-    } else {
-      ctx.root = sdir
-      ctx.root_why = "no directory above the stack has .git or .jj, and it is outside the working directory, so its own directory"
+    if ctx.root.len == 0 {
+      if path_within(sdir, ctx.cwd) {
+        ctx.root = ctx.cwd
+        ctx.root_why = "no directory above the stack has .git or .jj, so the working directory"
+      } else {
+        ctx.root = sdir
+        ctx.root_why = "no directory above the stack has .git or .jj, and it is outside the working directory, so its own directory"
+      }
     }
   }
   ctx.root_shown = ctx.root
@@ -182,6 +346,10 @@ fn include_read(ctx: *IncludeCtx, from_dir: str, rel: str, shown: *str, err: *st
     return ""
   }
   include_root(ctx)
+  if ctx.root.len == 0 || ctx.cwd.len == 0 {
+    err.* = "cannot determine working directory or project root"
+    return ""
+  }
   joined := incpath.clean(join_path(from_dir, rel))
   shown.* = joined
   abs := joined
@@ -191,7 +359,7 @@ fn include_read(ctx: *IncludeCtx, from_dir: str, rel: str, shown: *str, err: *st
     return ""
   }
   // No symbolic link on the way down from the root, nor the file itself.
-  at := ctx.root.len
+  at: usize = if ctx.root == "/" { 0 } else { ctx.root.len }
   for at < abs.len {
     next := at + 1
     for next < abs.len && abs[next] != '/' { next += 1 }
@@ -256,7 +424,7 @@ fn parse_include_call(body: str) IncludeCall {
     return .{ idx: -1 }
   }
   i := name.len
-  if i >= body.len || (body[i] != '(' && body[i] != '@' && body[i] != ' ') { return .{ idx: -1 } }
+  if i >= body.len || (body[i] != '(' && body[i] != '@' && body[i] != ' ' && body[i] != '\t') { return .{ idx: -1 } }
   call := IncludeCall{ name: name, idx: -1, bad: true }
   if body[i] == '@' {
     i += 1
@@ -292,10 +460,37 @@ fn parse_include_call(body: str) IncludeCall {
   return call
 }
 
+fn include_account_bytes(total: *usize, added: usize, err: *str) bool in region {
+  if added > MaxTotalIncludeBytes || total.* > MaxTotalIncludeBytes - added {
+    err.* = strings.format("load-time expansion exceeds maximum total size ({} bytes)", MaxTotalIncludeBytes)
+    return false
+  }
+  total.* += added
+  return true
+}
+
+fn dcf_approx_bytes(v: *const dcf.Value) usize {
+  if v == nil { return 0 }
+  case dcf.kind(v) {
+    .String => return v.text.len + 16
+    .List, .Table => {
+      n: usize = 32
+      c := v.first
+      for c != nil {
+        n += c.key.len + dcf_approx_bytes(c)
+        if n > MaxTotalIncludeBytes { return n }
+        c = c.next
+      }
+      return n
+    }
+    _ => return 16
+  }
+}
+
 // `text` with its file() and template() tokens replaced. `dir` is the
 // directory untagged tokens are relative to (a template's own).
 fn expand_include_text(ctx: *IncludeCtx, text: str, dir: str, depth: usize, err: *str) str in region {
-  if !strings.contains(text, "${file") && !strings.contains(text, "${template") { return text }
+  if !strings.contains(text, "${") || (!strings.contains(text, "file") && !strings.contains(text, "template")) { return text }
   b := strings.Builder{}
   i: usize = 0
   for i < text.len {
@@ -330,7 +525,9 @@ fn expand_include_text(ctx: *IncludeCtx, text: str, dir: str, depth: usize, err:
             return ""
           }
           if call.name == "file" {
-            strings.push(&b, escape_dam_tokens(content))
+            esc := escape_dam_tokens(content)
+            if !include_account_bytes(&ctx.total_bytes, esc.len, err) { return "" }
+            strings.push(&b, esc)
           } else {
             if depth >= MaxIncludeDepth {
               err.* = strings.format("template('{}'): templates nest more than {} deep", call.path, MaxIncludeDepth)
@@ -341,6 +538,7 @@ fn expand_include_text(ctx: *IncludeCtx, text: str, dir: str, depth: usize, err:
               err.* = strings.format("in template {}: {}", shown, err.*)
               return ""
             }
+            if !include_account_bytes(&ctx.total_bytes, inner.len, err) { return "" }
             strings.push(&b, inner)
           }
           i = close + 1
@@ -421,7 +619,12 @@ fn local_token_name(body: str) str {
 
 // `text` with its `${locals.NAME}` tokens replaced by the locals' text.
 fn expand_locals_text(locals: *const dcf.Value, text: str, depth: usize, err: *str) str in region {
-  if !strings.contains(text, "${locals.") { return text }
+  total: usize = 0
+  return expand_locals_text_budget(locals, text, depth, &total, err)
+}
+
+fn expand_locals_text_budget(locals: *const dcf.Value, text: str, depth: usize, total: *usize, err: *str) str in region {
+  if !strings.contains(text, "${") || !strings.contains(text, "locals.") { return text }
   if depth >= MaxIncludeDepth {
     err.* = strings.format("${{locals.*}} nest more than {} deep (does a local name itself?)", MaxIncludeDepth)
     return ""
@@ -450,9 +653,10 @@ fn expand_locals_text(locals: *const dcf.Value, text: str, depth: usize, err: *s
           }
           inner := value_to_interp_text(lv)
           if dcf.kind(lv) == .String {
-            inner = expand_locals_text(locals, inner, depth + 1, err)
+            inner = expand_locals_text_budget(locals, inner, depth + 1, total, err)
             if err.len > 0 { return "" }
           }
+          if !include_account_bytes(total, inner.len, err) { return "" }
           strings.push(&b, inner)
           i = close + 1
           continue
@@ -465,21 +669,26 @@ fn expand_locals_text(locals: *const dcf.Value, text: str, depth: usize, err: *s
   return strings.text(&b)
 }
 
-fn expand_locals_walk(locals: *const dcf.Value, v: *dcf.Value, where: str, depth: usize, err: *str) in region {
+fn expand_locals_walk(locals: *const dcf.Value, v: *dcf.Value, where: str, depth: usize, total: *usize, err: *str) in region {
   if dcf.kind(v) == .String {
     t := trim_ascii(v.text)
     if strings.starts_with(t, "${") && find_close_brace(t, 2) == t.len - 1 {
       name := local_token_name(trim_ascii(t[2..t.len - 1]))
       if name.len > 0 {
         lv := lookup_local(locals, name)
-        if lv != nil && (dcf.kind(lv) == .Table || dcf.kind(lv) == .List) {
+        if lv != nil && !dcf.is_missing(lv) {
           if depth >= MaxIncludeDepth {
             err.* = strings.format("{}: ${{locals.*}} nest more than {} deep (does a local name itself?)", where, MaxIncludeDepth)
             return
           }
-          // A whole value: the local itself, whatever its type.
+          if !include_account_bytes(total, dcf_approx_bytes(lv), err) {
+            err.* = strings.format("{}: {}", where, err.*)
+            return
+          }
+          // A whole value: the local itself, preserving its exact DCF type
+          // (.Integer, .Float, .Bool, .Duration, .Size, .Table, .List, .String).
           repl := clone_dcf_node(lv)
-          expand_locals_walk(locals, repl, where, depth + 1, err)
+          expand_locals_walk(locals, repl, where, depth + 1, total, err)
           if err.len > 0 { return }
           saved_key := v.key
           saved_next := v.next
@@ -494,7 +703,7 @@ fn expand_locals_walk(locals: *const dcf.Value, v: *dcf.Value, where: str, depth
         }
       }
     }
-    out := expand_locals_text(locals, v.text, depth, err)
+    out := expand_locals_text_budget(locals, v.text, depth, total, err)
     if err.len > 0 {
       err.* = strings.format("{}: {}", where, err.*)
       return
@@ -506,27 +715,51 @@ fn expand_locals_walk(locals: *const dcf.Value, v: *dcf.Value, where: str, depth
   c := v.first
   n: usize = 0
   for c != nil {
-    expand_locals_walk(locals, c, tree_path(where, c, n), depth, err)
+    expand_locals_walk(locals, c, tree_path(where, c, n), depth, total, err)
     if err.len > 0 { return }
     n += 1
     c = c.next
   }
 }
 
+fn tree_has_include_hint(v: *const dcf.Value) bool {
+  if dcf.kind(v) == .String {
+    return strings.contains(v.text, "${") && (strings.contains(v.text, "file") || strings.contains(v.text, "template"))
+  }
+  c: *const dcf.Value = if dcf.kind(v) == .Table || dcf.kind(v) == .List { v.first } else { nil }
+  for c != nil {
+    if tree_has_include_hint(c) { return true }
+    c = c.next
+  }
+  return false
+}
+
+fn tree_has_locals_hint(v: *const dcf.Value) bool {
+  if dcf.kind(v) == .String {
+    return strings.contains(v.text, "${") && strings.contains(v.text, "locals.")
+  }
+  c: *const dcf.Value = if dcf.kind(v) == .Table || dcf.kind(v) == .List { v.first } else { nil }
+  for c != nil {
+    if tree_has_locals_hint(c) { return true }
+    c = c.next
+  }
+  return false
+}
+
 /// The parsed stack `root` with its load-time tokens replaced: file() and
 /// template() first, then `${locals.NAME}`. Problems go to `err`.
 pub fn expand_load_time_tokens(ctx: *IncludeCtx, root: *const dcf.Value, err: *str) *const dcf.Value in region {
-  has_inc := tree_has_text(root, "${file") || tree_has_text(root, "${template")
-  has_loc := tree_has_text(root, "${locals.")
+  has_inc := tree_has_include_hint(root)
+  has_loc := tree_has_locals_hint(root)
   if !has_inc && !has_loc { return root }
   out := clone_dcf_node(root)
   if has_inc {
     expand_includes_walk(ctx, out, "", err)
     if err.len > 0 { return root }
   }
-  if has_loc || tree_has_text(out, "${locals.") {
+  if has_loc || tree_has_locals_hint(out) {
     locals := clone_dcf_node(dcf.get(out, "locals"))
-    expand_locals_walk(locals, out, "", 0, err)
+    expand_locals_walk(locals, out, "", 0, &ctx.total_bytes, err)
     if err.len > 0 { return root }
   }
   return out

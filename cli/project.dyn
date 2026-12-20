@@ -67,7 +67,81 @@ const RefsMock: u8 = 0
 const RefsState: u8 = 1
 const RefsSnapshot: u8 = 2
 
-struct ProjCtx {
+struct CachedOutput {
+  stack_idx: usize,
+  stack: str,
+  name: str,
+  value_dcf: str,
+  sensitive: bool,
+  updated_at: i64,
+}
+
+nocopy struct OutputCache {
+  mem: region,
+  cached: []bool,
+  ok: []bool,
+  why: []str,
+  entries: [..]CachedOutput,
+}
+
+fn output_cache_init(c: *OutputCache, n: usize) {
+  #clear(&c.entries)
+  #clear(&c.mem)
+  in c.mem {
+    c.cached = #alloc([]bool, n)
+    c.ok = #alloc([]bool, n)
+    c.why = #alloc([]str, n)
+  }
+}
+
+fn output_cache_put(c: *OutputCache, idx: usize, ok: bool, outs: []const core.OutputState, why: str) {
+  if idx >= c.cached.len { return }
+  for k in 0..c.entries.len {
+    if c.entries[k].stack_idx == idx { c.entries[k].stack_idx = #max(usize) }
+  }
+  in c.mem {
+    for k in 0..outs.len {
+      st_s := #clone(outs[k].stack)
+      nm_s := #clone(outs[k].name)
+      vd_s := #clone(outs[k].value_dcf)
+      #push(&c.entries, .{
+        stack_idx: idx,
+        stack: st_s,
+        name: nm_s,
+        value_dcf: vd_s,
+        sensitive: outs[k].sensitive,
+        updated_at: outs[k].updated_at,
+      })
+    }
+    c.why[idx] = #clone(why)
+  }
+  c.ok[idx] = ok
+  c.cached[idx] = true
+}
+
+fn output_cache_get(c: *const OutputCache, idx: usize, out: *[]core.OutputState, why: *str) bool in region {
+  list: [..]core.OutputState
+  #reserve(&list, c.entries.len)
+  for k in 0..c.entries.len {
+    if c.entries[k].stack_idx != idx { continue }
+    #push(&list, .{
+      stack: #clone(c.entries[k].stack),
+      name: #clone(c.entries[k].name),
+      value_dcf: #clone(c.entries[k].value_dcf),
+      sensitive: c.entries[k].sensitive,
+      updated_at: c.entries[k].updated_at,
+    })
+  }
+  out.* = list[..]
+  why.* = #clone(c.why[idx])
+  return c.ok[idx]
+}
+
+fn output_cache_invalidate(c: *OutputCache, idx: usize) {
+  if idx < c.cached.len { c.cached[idx] = false }
+}
+
+nocopy struct ProjCtx {
   args: []str,
   project: core.ProjectSpec,
   specs: []core.StackSpec,
@@ -80,10 +154,11 @@ struct ProjCtx {
   vars_files: []str,
   vars: *const dcf.Value,
   snap_dir: str,
+  cache: OutputCache,
 }
 
 fn cmd_project(args: []str) i32 in region {
-  if args.len == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+  if args.len == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" || has_flag(args, "--help") || has_flag(args, "-h") {
     core.outln("{}", ProjectUsage)
     if args.len == 0 { return 2 }
     return 0
@@ -139,7 +214,11 @@ fn project_load(args: []str, snap_dir: str, ctx: *ProjCtx) i32 in region keep {
     sp := core.project_stack_context(p, si)
     loaded := core.load_stack_file_in(s.file, &sp)
     if loaded.ok && loaded.stack.state_driver == "s3" && snap_dir.len == 0 {
-      loaded = load_stack_cli(s.file, args)
+      berr := apply_cli_backend_config(&loaded.stack, args)
+      if berr.len > 0 {
+        loaded.ok = false
+        loaded.error = berr
+      }
     }
     if !loaded.ok {
       core.errln("error: stack '{}' ({}):\n{}", s.key, s.path, loaded.error)
@@ -281,6 +360,7 @@ fn project_load(args: []str, snap_dir: str, ctx: *ProjCtx) i32 in region keep {
     #push(&en, on)
   }
   ctx.enabled = en[..]
+  output_cache_init(&ctx.cache, n)
   return 0
 }
 
@@ -352,32 +432,43 @@ fn project_stack_args(ctx: *const ProjCtx, i: usize, with_policy: bool, extra: [
 // ---- reading the stack references ----
 
 // The outputs of stack `j` from its state (or snapshot); false with `why`
-// when there is no state to read.
-fn project_read_outputs(ctx: *const ProjCtx, j: usize, out: *[]core.OutputState, why: *str) bool in region {
+// when there is no state to read. Results are cached per stack in `ctx.cache`
+// so multi-stack projects don't re-download upstream state O(N^2) times.
+fn project_read_outputs(ctx: *ProjCtx, j: usize, out: *[]core.OutputState, why: *str) bool in region {
+  if j < ctx.cache.cached.len && ctx.cache.cached[j] {
+    return output_cache_get(&ctx.cache, j, out, why)
+  }
   spec := &ctx.specs[j]
   key := ctx.project.stacks[j].key
   empty_o: []core.OutputState
   if ctx.snap_dir.len > 0 {
     path := strings.format("{}/{}.snapshot.json", ctx.snap_dir, key)
     if !fs.exists(path) {
-      why.* = strings.format("stack '{}' has no snapshot in {} (never applied)", key, ctx.snap_dir)
+      w := strings.format("stack '{}' has no snapshot in {} (never applied)", key, ctx.snap_dir)
+      output_cache_put(&ctx.cache, j, false, empty_o, w)
+      why.* = w
       return false
     }
     snap := core.load_redacted_snapshot(path)
     if !snap.ok {
+      output_cache_put(&ctx.cache, j, false, empty_o, snap.error)
       why.* = snap.error
       return false
     }
     store := core.open_snapshot_store(&snap) catch {
-      why.* = strings.format("cannot load the snapshot '{}'", path)
+      w := strings.format("cannot load the snapshot '{}'", path)
+      output_cache_put(&ctx.cache, j, false, empty_o, w)
+      why.* = w
       return false
     }
-    out.* = core.list_outputs(&store, spec.name) catch empty_o
+    fetched := core.list_outputs(&store, spec.name) catch empty_o
     core.close_store(&store)
+    output_cache_put(&ctx.cache, j, true, fetched, "")
+    out.* = fetched
     return true
   }
   db_path := resolve_state_path(ctx.args, spec.state_path)
-  pg_url := find_flag(ctx.args, "--pg-url", "")
+  pg_url := resolve_pg_url(ctx.args)
   remote := remote_state_name(spec, pg_url)
   src := db_path
   x := RemoteXfer{}
@@ -385,27 +476,37 @@ fn project_read_outputs(ctx: *const ProjCtx, j: usize, out: *[]core.OutputState,
     err := remote_fetch(spec, db_path, pg_url, false, &x)
     if err.len > 0 {
       remote_release(&x)
-      why.* = strings.format("cannot read the state of stack '{}': {}", key, err)
+      w := strings.format("cannot read the state of stack '{}': {}", key, err)
+      output_cache_put(&ctx.cache, j, false, empty_o, w)
+      why.* = w
       return false
     }
     if !x.found {
       remote_release(&x)
-      why.* = strings.format("stack '{}' has no state yet ({}); apply it first (dam project apply {})", key, remote, key)
+      w := strings.format("stack '{}' has no state yet ({}); apply it first (dam project apply {})", key, remote, key)
+      output_cache_put(&ctx.cache, j, false, empty_o, w)
+      why.* = w
       return false
     }
     src = x.tmp
   } else if !fs.exists(db_path) {
-    why.* = strings.format("stack '{}' has no state yet ({}); apply it first (dam project apply {})", key, db_path, key)
+    w := strings.format("stack '{}' has no state yet ({}); apply it first (dam project apply {})", key, db_path, key)
+    output_cache_put(&ctx.cache, j, false, empty_o, w)
+    why.* = w
     return false
   }
   store := core.open_sqlite_store(src) catch {
     if remote.len > 0 { remote_release(&x) }
-    why.* = strings.format("cannot open the state of stack '{}'", key)
+    w := strings.format("cannot open the state of stack '{}'", key)
+    output_cache_put(&ctx.cache, j, false, empty_o, w)
+    why.* = w
     return false
   }
-  out.* = core.list_outputs(&store, spec.name) catch empty_o
+  fetched := core.list_outputs(&store, spec.name) catch empty_o
   core.close_store(&store)
   if remote.len > 0 { remote_release(&x) }
+  output_cache_put(&ctx.cache, j, true, fetched, "")
+  out.* = fetched
   return true
 }
 
@@ -425,7 +526,7 @@ struct ProjRefs {
 }
 
 // The stack references stack `i` makes, read from the upstream stacks.
-fn project_refs(ctx: *const ProjCtx, i: usize, mode: u8) ProjRefs in region {
+fn project_refs(ctx: *ProjCtx, i: usize, mode: u8) ProjRefs in region {
   notes: [..]core.StackRefNote
   if mode == RefsMock {
     mocks := core.project_mock_table(&ctx.project)

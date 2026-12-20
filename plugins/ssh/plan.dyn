@@ -20,6 +20,16 @@ pub fn check_conn(host: str, user: str, port: str, key: str) str in region {
   return svc.check_ssh_target(host, user, port, key, "port")
 }
 
+pub fn check_ssh_opts(opts: *const svc.SshOpts) str in region {
+  if opts.host_key.len > 0 && svc.has_control(opts.host_key) {
+    return svc.invalid("props.host_key", "must be a single-line SSH host key without control characters")
+  }
+  if opts.known_hosts.len > 0 && (svc.has_control(opts.known_hosts) || opts.known_hosts[0] == '-') {
+    return svc.invalid("props.known_hosts", "must be a file path without control characters, not starting with '-'")
+  }
+  return ""
+}
+
 pub struct FilePlan {
   /// The `path` prop as given (outputs, provider_id).
   path: str,
@@ -55,7 +65,22 @@ pub fn file_write_script(p: *const FilePlan, content: str, reload_cmd: str) str 
 
 /// Prints the file's SHA-256 (read from stdin, so no file name is ever echoed or escaped).
 pub fn file_hash_script(p: *const FilePlan) str in region {
-  return strings.format("P={}\n[ -f \"$P\" ] || exit 1\nsha256sum < \"$P\" | awk '{{print $1}}'\n", p.q_path)
+  return strings.format("P={}\n[ -f \"$P\" ] || exit 44\nsha256sum < \"$P\" | awk '{{print $1}}'\n", p.q_path)
+}
+
+/// Prints line 1: SHA-256, line 2: octal mode (for /read content + mode drift detection).
+/// Exits 44 when the file does not exist.
+pub fn file_read_script(p: *const FilePlan) str in region {
+  return strings.format(
+    "P={}\n[ -f \"$P\" ] || exit 44\nsha256sum < \"$P\" | awk '{{print $1}}'\nstat -c '%a' -- \"$P\" 2>/dev/null || stat -f '%Lp' -- \"$P\" 2>/dev/null || echo ''\n",
+    p.q_path,
+  )
+}
+
+pub fn normalize_octal_mode(m: str) str {
+  s := trim_ascii(m)
+  if s.len == 4 && s[0] == '0' { return s[1..] }
+  return s
 }
 
 pub fn file_delete_script(p: *const FilePlan) str in region {
@@ -103,15 +128,26 @@ pub fn plan_systemd_unit(props: *const json.Value, fallback_name: str) UnitPlan 
   gh := json_str_or_int(props, "install_github", "")
   iv := json_str_or_int(props, "install_version", "")
   ib := json_str_or_int(props, "install_bin", "")
+  has_any_install := gh.len > 0 || iv.len > 0 || ib.len > 0
+  has_all_install := gh.len > 0 && iv.len > 0 && ib.len > 0
+  if has_any_install && !has_all_install {
+    return .{ error: "props.install_github, props.install_version, and props.install_bin must all be set together" }
+  }
   if gh.len > 0 && !svc.valid_repo(gh) { return .{ error: svc.invalid("props.install_github", "must be a GitHub \"owner/repo\"") } }
   if iv.len > 0 && !svc.valid_version(iv) { return .{ error: svc.invalid("props.install_version", "must be a release version matching ^v?[0-9A-Za-z.+-]+$") } }
   if ib.len > 0 && !svc.valid_bin_name(ib) { return .{ error: svc.invalid("props.install_bin", "must match [A-Za-z0-9][A-Za-z0-9._-]*") } }
-  install_sn := if gh.len > 0 && iv.len > 0 && ib.len > 0 { svc.build_install_snippet(gh, iv, ib) } else { "" }
+  install_sn := if has_all_install { svc.build_install_snippet(gh, iv, ib) } else { "" }
   env_src := ""
   env_file := ""
   if envs.len > 0 {
     env_src = svc.render_env_file(envs)
-    env_file = strings.format("/etc/dam/env/{}.env", name)
+    root := wants_root("ssh.systemd_unit", json_str_or_int(props, "sudo", ""))
+    ssh_user := json_str_or_int(props, "user", "")
+    if !root && ssh_user.len > 0 && ssh_user != "root" {
+      env_file = strings.format("/home/{}/.dam/env/{}.env", ssh_user, name)
+    } else {
+      env_file = strings.format("/etc/dam/env/{}.env", name)
+    }
   }
   unit_src := render_systemd_unit(name, desc, exec_start, working_dir, service_user, env_file, restart, after)
   return .{ name: name, unit_src: unit_src, env_src: env_src, install_sn: install_sn }
@@ -130,7 +166,7 @@ pub fn unit_install_script(name: str, unit_src: str, env_src: str, install_sn: s
   q_name := svc.sh_quote(name)
   envf := strings.format("\"$ED\"/{}", svc.sh_quote(strings.format("{}.env", name)))
   return strings.format(
-    "set -e\n{}{}dam_dirs\n{}printf '%s' '{}' | base64 -d > {}.tmp\nchmod 644 {}.tmp\nmv -f {}.tmp {}\nsystemctl daemon-reload\nsystemctl enable -- {}\nsystemctl restart -- {}\n",
+    "set -e\n{}{}dam_dirs\n{}printf '%s' '{}' | base64 -d > {}.tmp.$$\nchmod 644 {}.tmp.$$\nmv -f {}.tmp.$$ {}\nsystemctl daemon-reload\nsystemctl enable -- {}\nsystemctl restart -- {}\n",
     svc.RemoteHelpersSh,
     install_sn,
     svc.write_private_file_sh(envf, env_src),
@@ -146,7 +182,7 @@ pub fn unit_install_script(name: str, unit_src: str, env_src: str, install_sn: s
 
 pub fn unit_hash_script(name: str) str in region {
   return strings.format(
-    "set -e\n{}dam_paths\nU={}\n[ -f \"$U\" ]\nsystemctl is-active --quiet -- {}\nsha256sum < \"$U\" | awk '{{print $1}}'\nE=\"$ED\"/{}\nif [ -f \"$E\" ]; then sha256sum < \"$E\" | awk '{{print $1}}'; else echo none; fi\n",
+    "set -e\n{}dam_paths\nU={}\n[ -f \"$U\" ] || exit 44\nsystemctl is-active --quiet -- {} || exit 44\nsha256sum < \"$U\" | awk '{{print $1}}'\nE=\"$ED\"/{}\nif [ -f \"$E\" ]; then sha256sum < \"$E\" | awk '{{print $1}}'; else echo none; fi\n",
     svc.RemoteHelpersSh,
     svc.sh_quote(strings.format("/etc/systemd/system/{}.service", name)),
     svc.sh_quote(name),
@@ -197,7 +233,7 @@ fn nfs_file(name: str) str in region {
 pub fn nfs_apply_script(p: *const NfsPlan) str in region {
   ef := nfs_file(p.name)
   return strings.format(
-    "set -e\nmkdir -p -- {} /etc/exports.d\nprintf '%s' '{}' | base64 -d > {}.tmp\nmv -f {}.tmp {}\nexportfs -ra\n",
+    "set -e\nmkdir -p -- {} /etc/exports.d\nprintf '%s' '{}' | base64 -d > {}.tmp.$$\nmv -f {}.tmp.$$ {}\nexportfs -ra\n",
     svc.sh_quote(p.path),
     base64.encode_str(p.src),
     ef,
@@ -207,7 +243,7 @@ pub fn nfs_apply_script(p: *const NfsPlan) str in region {
 }
 
 pub fn nfs_hash_script(name: str) str in region {
-  return strings.format("E={}\n[ -f \"$E\" ] || exit 1\nsha256sum < \"$E\" | awk '{{print $1}}'\n", nfs_file(name))
+  return strings.format("E={}\n[ -f \"$E\" ] || exit 44\nsha256sum < \"$E\" | awk '{{print $1}}'\n", nfs_file(name))
 }
 
 /// Checks every value ssh.nftables_edge writes into the ruleset.
@@ -276,9 +312,13 @@ pub fn plan_nftables(props: *const json.Value, house_default: str, lab_default: 
   egress := json_str_list(props, "allow_egress_ports")
   vpn_if := json_str_or_int(props, "vpn_iface", "")
   vpn_ports := json_str_list(props, "vpn_ports")
+  ssh_port := json_str_or_int(props, "ssh_port", "")
+  if ssh_port.len > 0 && !svc.valid_port(ssh_port) {
+    return .{ error: svc.invalid("props.ssh_port", "must be a port number 1-65535") }
+  }
   e := check_nftables(house_if, lab_if, house_cidr, lab_cidr, clients, forwards, egress, vpn_if, vpn_ports)
   if e.len > 0 { return .{ error: e } }
-  return .{ src: render_nftables_edge_with_vpn(house_if, lab_if, house_cidr, lab_cidr, clients, forwards, egress, vpn_if, vpn_ports) }
+  return .{ src: render_nftables_edge_full(house_if, lab_if, house_cidr, lab_cidr, clients, forwards, egress, vpn_if, vpn_ports, ssh_port) }
 }
 
 pub struct AgentPlan {
@@ -393,7 +433,13 @@ pub fn plan_desk_agent(props: *const json.Value, host: str) AgentPlan in region 
   ex := svc.plan_exec(desk_bin, args[..], envs[..], "props")
   if ex.error.len > 0 { return .{ error: ex.error } }
   env_src := svc.render_env_file(ex.env_entries)
-  env_file := strings.format("/etc/dam/env/{}.env", unit)
+  root := wants_root("ssh.desk_agent", json_str_or_int(props, "sudo", ""))
+  ssh_user := json_str_or_int(props, "user", "")
+  env_file := if !root && ssh_user.len > 0 && ssh_user != "root" {
+    strings.format("/home/{}/.dam/env/{}.env", ssh_user, unit)
+  } else {
+    strings.format("/etc/dam/env/{}.env", unit)
+  }
   unit_src := render_systemd_unit(unit, strings.format("Desk worker agent ({})", name), ex.systemd_line, "", "", env_file, "always", "network-online.target")
   install_sn := if desk_ver.len > 0 { svc.build_install_snippet("17robots/desk", desk_ver, "desk") } else { "" }
   return .{ name: name, unit: unit, unit_src: unit_src, env_src: env_src, shell_line: ex.shell_line, install_sn: install_sn, secrets_env: via_env }
@@ -408,7 +454,7 @@ pub fn agent_apply_script(p: *const AgentPlan) str in region {
   pidf := strings.format("\"$RD\"/{}", svc.sh_quote(strings.format("{}.pid", p.unit)))
   logf := strings.format("\"$RD\"/{}", svc.sh_quote(strings.format("{}.log", p.unit)))
   return strings.format(
-    "set -e\n{}{}dam_dirs\n{}if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '%s' '{}' | base64 -d > {}.tmp && chmod 644 {}.tmp && mv -f {}.tmp {} && systemctl daemon-reload && systemctl enable -- {} && systemctl restart -- {}; else dam_kill_pidfile {}; ( if [ -f {} ]; then set -a; . {}; set +a; fi; exec nohup {} ) >{} 2>&1 </dev/null & echo $! > {}; fi\n",
+    "set -e\n{}{}dam_dirs\n{}if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '%s' '{}' | base64 -d > {}.tmp.$$ && chmod 644 {}.tmp.$$ && mv -f {}.tmp.$$ {} && systemctl daemon-reload && systemctl enable -- {} && systemctl restart -- {}; else dam_kill_pidfile {}; ( if [ -f {} ]; then set -a; . {}; set +a; fi; exec nohup {} ) >{} 2>&1 </dev/null & echo $! > {}; sleep 0.3; dam_pid_alive {} || {{ cat {} >&2 2>/dev/null || true; exit 1; }}; fi\n",
     svc.RemoteHelpersSh,
     p.install_sn,
     svc.write_private_file_sh(envf, p.env_src),
@@ -425,6 +471,8 @@ pub fn agent_apply_script(p: *const AgentPlan) str in region {
     p.shell_line,
     logf,
     pidf,
+    pidf,
+    logf,
   )
 }
 
@@ -449,12 +497,54 @@ pub fn agent_check_script_in(unit: str, unit_dir: str) str in region {
   )
 }
 
+/// Like `agent_check_script`, used by `/read`: exits 44 when not running (distinguishing
+/// missing from SSH/sudo failure), and also prints `unit_sha=` and `env_sha=` so out-of-band
+/// unit/env edits are detected as drift.
+pub fn agent_read_script(unit: str) str in region {
+  return strings.format(
+    "{}dam_paths\nU={}\nE=\"$ED\"/{}\nif systemctl is-active --quiet -- {} 2>/dev/null || dam_pid_alive \"$RD\"/{}; then if [ ! -f \"$E\" ]; then echo secrets=legacy; elif [ -f \"$U\" ] && ! grep -q '^EnvironmentFile=' \"$U\" 2>/dev/null; then echo secrets=legacy; elif [ -f \"$U\" ] && grep -qF -- \"--token '\" \"$U\" 2>/dev/null; then echo secrets=legacy; elif grep -q '^DESK_TOKEN=' \"$E\" 2>/dev/null; then echo secrets=env; else echo secrets=flags; fi; if [ -f \"$U\" ]; then printf 'unit_sha=%s\\n' \"$(sha256sum < \"$U\" | awk '{{print $1}}')\"; else echo unit_sha=none; fi; if [ -f \"$E\" ]; then printf 'env_sha=%s\\n' \"$(sha256sum < \"$E\" | awk '{{print $1}}')\"; else echo env_sha=none; fi; else exit 44; fi\n",
+    svc.RemoteHelpersSh,
+    svc.sh_quote(strings.format("/etc/systemd/system/{}.service", unit)),
+    svc.sh_quote(strings.format("{}.env", unit)),
+    svc.sh_quote(unit),
+    svc.sh_quote(strings.format("{}.pid", unit)),
+  )
+}
+
+fn extract_kv_line(text: str, key_eq: str) str {
+  pos: usize = 0
+  for pos < text.len {
+    end := pos
+    for end < text.len && text[end] != '\n' { end += 1 }
+    line := trim_ascii(text[pos..end])
+    if strings.starts_with(line, key_eq) {
+      return line[key_eq.len..]
+    }
+    pos = end + 1
+  }
+  return ""
+}
+
 /// Whether a running agent's check output (agent_check_script) means its unit must be
 /// rewritten: a legacy unit with the token in it, or the token passed as a flag where
 /// `want_env` says DESK_TOKEN (or the reverse).
 pub fn agent_drifted(check_output: str, want_env: bool) bool {
   if strings.contains(check_output, "secrets=legacy") { return true }
   return strings.contains(check_output, "secrets=env") != want_env
+}
+
+/// Full drift check for `agent_read_script`: secret mode plus unit/env SHA-256 hashes.
+pub fn agent_read_drifted(read_output: str, want_env: bool, want_unit_sha: str, want_env_sha: str) bool {
+  if agent_drifted(read_output, want_env) { return true }
+  got_unit := extract_kv_line(read_output, "unit_sha=")
+  if got_unit.len > 0 && got_unit != "none" && want_unit_sha.len > 0 && got_unit != want_unit_sha {
+    return true
+  }
+  got_env := extract_kv_line(read_output, "env_sha=")
+  if want_env_sha.len > 0 && got_env.len > 0 && got_env != want_env_sha {
+    return true
+  }
+  return false
 }
 
 pub fn agent_delete_script(unit: str) str in region {

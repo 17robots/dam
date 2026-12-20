@@ -1,0 +1,354 @@
+// Regression tests for audited security, correctness, performance, and usability
+// fixes across engine, graph, provider, plugin_host, plugin_schema, modules,
+// replace, policy, cost, and testrun.
+
+use "heap/compress/gzip"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+
+fn eat_env_has(list: []const str, name: str) bool {
+  for e in list {
+    if env_entry_name(e) == name { return true }
+  }
+  return false
+}
+
+fn test_audit_plugin_env_isolation_auth_and_endpoints() {
+  region {
+    environ: [12]str = [
+      "PATH=/usr/bin",
+      "HOME=/home/u",
+      "SSH_AUTH_SOCK=/tmp/agent.sock",
+      "DIAL_ADDR=https://dial.local",
+      "DIAL_TOKEN=dtok",
+      "DIAL_NAMESPACE=prod",
+      "DESK_ADDR=https://desk.local",
+      "DESK_TOKEN=ktok",
+      "DOOR_ADDR=https://door.local",
+      "DOOR_TOKEN=rtok",
+      "AWS_SECRET_ACCESS_KEY=awskey",
+      "DIGITALOCEAN_TOKEN=dotok",
+    ]
+    no_extra: []str
+
+    // Cloud and third-party plugins must NEVER receive SSH_AUTH_SOCK, DIAL_*, DESK_*, DOOR_*.
+    aws_env := select_plugin_env("aws", "dam-provider-aws", no_extra, environ[..])
+    testing.expect(eat_env_has(aws_env, "AWS_SECRET_ACCESS_KEY"), "aws gets AWS_*")
+    testing.expect(!eat_env_has(aws_env, "SSH_AUTH_SOCK"), "aws must not get SSH_AUTH_SOCK")
+    testing.expect(!eat_env_has(aws_env, "DIAL_TOKEN"), "aws must not get DIAL_TOKEN")
+    testing.expect(!eat_env_has(aws_env, "DESK_TOKEN"), "aws must not get DESK_TOKEN")
+    testing.expect(!eat_env_has(aws_env, "DOOR_TOKEN"), "aws must not get DOOR_TOKEN")
+
+    do_env := select_plugin_env("do", "dam-provider-do", no_extra, environ[..])
+    testing.expect(eat_env_has(do_env, "DIGITALOCEAN_TOKEN"), "do gets DIGITALOCEAN_*")
+    testing.expect(!eat_env_has(do_env, "SSH_AUTH_SOCK") && !eat_env_has(do_env, "DOOR_TOKEN") && !eat_env_has(do_env, "DIAL_TOKEN") && !eat_env_has(do_env, "DESK_TOKEN"), "do gets no unrelated service tokens")
+
+    // Service plugins receive only their scoped secrets.
+    ssh_env := select_plugin_env("ssh", "dam-provider-ssh", no_extra, environ[..])
+    testing.expect(eat_env_has(ssh_env, "SSH_AUTH_SOCK") && eat_env_has(ssh_env, "DESK_TOKEN"), "ssh gets SSH_AUTH_SOCK and DESK_*")
+    testing.expect(!eat_env_has(ssh_env, "DOOR_TOKEN") && !eat_env_has(ssh_env, "DIAL_TOKEN") && !eat_env_has(ssh_env, "AWS_SECRET_ACCESS_KEY"), "ssh excludes door/dial/aws")
+
+    door_env := select_plugin_env("door", "dam-provider-door", no_extra, environ[..])
+    testing.expect(eat_env_has(door_env, "DOOR_TOKEN") && eat_env_has(door_env, "DIAL_TOKEN") && eat_env_has(door_env, "SSH_AUTH_SOCK"), "door gets door/dial/ssh")
+    testing.expect(!eat_env_has(door_env, "DESK_TOKEN") && !eat_env_has(door_env, "AWS_SECRET_ACCESS_KEY"), "door excludes desk/aws")
+
+    // Challenge-response /health proof verification.
+    tok := "0123456789abcdef0123456789abcdef"
+    nonce := "deadbeef1234"
+    want_proof := sha256_hex(strings.format("{}:{}", tok, nonce))
+    good_body := strings.format("{{\"status\":\"ok\",\"proof\":\"{}\"}}", want_proof)
+    testing.expect(plugin_health_proof_ok(good_body, tok, nonce), "valid proof accepted")
+    testing.expect(!plugin_health_proof_ok("{\"status\":\"ok\"}", tok, nonce), "missing proof rejected")
+    testing.expect(!plugin_health_proof_ok("{\"status\":\"ok\",\"proof\":\"0000\"}", tok, nonce), "wrong proof rejected")
+
+    // HTTP endpoint parsing and loopback restriction.
+    ep_loc := parse_http_endpoint("http://localhost:8080/api/")
+    testing.expect(ep_loc.ok && ep_loc.host == "localhost" && ep_loc.port == 8080 && ep_loc.prefix == "/api", "localhost accepted")
+    ep_v6 := parse_http_endpoint("http://[::1]:9000")
+    testing.expect(ep_v6.ok && ep_v6.host == "[::1]" && ep_v6.port == 9000, "ipv6 loopback accepted")
+    testing.expect(!parse_http_endpoint("http://127.0.0.1:").ok, "empty trailing port rejected")
+    testing.expect(!parse_http_endpoint("http://:8080").ok, "empty host rejected")
+    testing.expect(is_loopback_provider_host("127.0.0.1") && is_loopback_provider_host("localhost") && is_loopback_provider_host("[::1]"), "loopback hosts allowed")
+    testing.expect(!is_loopback_provider_host("127.evil.com") && !is_loopback_provider_host("10.0.0.1"), "remote hosts rejected")
+
+    // Non-loopback HTTP provider call fails closed without DAM_ALLOW_REMOTE_HTTP_PROVIDER=1.
+    remote_prov := ProviderSpec{ kind: "http", name: "rem", endpoint: "http://10.0.0.99:8080" }
+    r_rem := http_provider_call(&remote_prov, "/read", ".", "a", "rem.x", "id1", make_table_val())
+    testing.expect(!r_rem.ok && strings.contains(r_rem.error, "non-loopback"), r_rem.error)
+  }
+}
+
+fn test_audit_plugin_schema_braces_and_per_type_meta() {
+  region {
+    // Type A already uses resource_meta; Type B does not, and contains braces inside strings and comments.
+    src := "type TypeA = {\n  use ../resource_meta.schema.dcf\n  kind: \"x.a\"\n}\ntype TypeB = {\n  // comment with } brace\n  note?: string // another } }\n  tmpl?: \"literal } brace\"\n  kind: \"x.b\"\n}\n"
+    norm := normalize_provider_schema(src)
+    // TypeB must get `use ../resource_meta.schema.dcf` even though TypeA already had it.
+    first := strings.find(norm, "resource_meta.schema.dcf") catch norm.len
+    testing.expect(first < norm.len, "first resource_meta found")
+    second := strings.find(norm[first + 1..], "resource_meta.schema.dcf") catch norm.len
+    testing.expect(second < norm.len, "TypeB also receives resource_meta.schema.dcf")
+
+    names: [..]str
+    extract_resource_type_names(norm, &names)
+    testing.expect(names.len == 2 && names[0] == "TypeA" && names[1] == "TypeB", "both types extracted despite string/comment braces")
+  }
+}
+
+fn test_audit_engine_plan_upstream_invalidation_and_sensitive_diffs() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+
+    src := tmp_path("name = inv\ninputs {\n  secret_tok { type = string, sensitive = true }\n}\nresources {\n  a {\n    kind = local.file\n    path = \"/tmp/dam-audit-inv/a.txt\"\n    content = \"v1\"\n  }\n  b {\n    kind = local.file\n    path = \"/tmp/dam-audit-inv/b.txt\"\n    content = \"from=${ref.a.sha256} tok=${input.secret_tok}\"\n  }\n}\n")
+    l1 := parse_stack_source(src, "inv.dcf")
+    testing.expect(l1.ok, l1.error)
+    v1: [1]KvPair = [.{ key: "secret_tok", value: "alpha-secret" }]
+    ap := apply_stack(&store, &l1.stack, v1[..], nil)
+    testing.expect(ap.ok && ap.created == 2, ap.error)
+
+    // 1. Replacing `a` must invalidate `a`'s live outputs so `b` sees unknown/update (not unchanged).
+    rep_a: [1]str = ["a"]
+    rep_opts := EngineOptions{ replace: rep_a[..] }
+    p_rep := plan_stack_opts(&store, &l1.stack, v1[..], nil, &rep_opts)
+    testing.expect(p_rep.ok, p_rep.error)
+    b_updated := false
+    for it in p_rep.items {
+      if it.address == "b" && it.kind == .Update && it.has_unknown { b_updated = true }
+    }
+    testing.expect(b_updated, "replacing upstream a must mark downstream b as update with unknown ref")
+
+    // 2. Changing only the sensitive input must emit a `<sensitive> (changed)` diff (not empty, no leak).
+    v2: [1]KvPair = [.{ key: "secret_tok", value: "beta-secret" }]
+    p_sec := plan_stack(&store, &l1.stack, v2[..], nil)
+    testing.expect(p_sec.ok && p_sec.updates == 1, p_sec.error)
+    found_sens_diff := false
+    for it in p_sec.items {
+      if it.address == "b" {
+        for d in it.diffs {
+          testing.expect(!strings.contains(d, "alpha-secret") && !strings.contains(d, "beta-secret"), "diff must never leak secret")
+          if strings.contains(d, "<sensitive> (changed)") { found_sens_diff = true }
+        }
+      }
+    }
+    testing.expect(found_sens_diff, "changed sensitive prop produces <sensitive> (changed) diff line")
+
+    // 3. Multiline diff for trailing-newline-only change must not say "0 removed, 0 added".
+    nl_diffs: [..]str
+    push_text_diff("body", make_string_val("line1\nline2"), make_string_val("line1\nline2\n"), &nl_diffs)
+    testing.expect(nl_diffs.len == 1 && strings.contains(nl_diffs[0], "trailing newline added"), "trailing newline diff clear")
+  }
+}
+
+fn test_audit_engine_moved_secrets_sensitive_state_and_destroy_dependents() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+
+    // Literal prop listed in resource `sensitive = ["custom_secret"]` must be masked in SQLite props_dcf.
+    src1 := tmp_path("name = ms\nresources {\n  d {\n    kind = local.dir\n    path = \"/tmp/dam-audit-ms\"\n  }\n  f {\n    kind = local.file\n    sensitive = [content]\n    path = \"${ref.d.path}/f.txt\"\n    content = \"plain-literal-secret\"\n  }\n}\n")
+    l1 := parse_stack_source(src1, "ms.dcf")
+    testing.expect(l1.ok, l1.error)
+    ap := apply_stack(&store, &l1.stack, [], nil)
+    testing.expect(ap.ok && ap.created == 2, ap.error)
+    st_f := get_resource(&store, "f") catch {
+      testing.expect(false, "f missing")
+      return
+    }
+    testing.expect(!strings.contains(st_f.props_dcf, "plain-literal-secret"), "sensitive=[] prop masked in SQLite props_dcf")
+    testing.expect(strings.contains(get_internal_secret(&store, "props", "f"), "plain-literal-secret"), "real prop kept in encrypted internal secret")
+
+    // Move `f` -> `f2`: plan must remap internal secrets so f2 is unchanged (no spurious diff/update).
+    src2 := tmp_path("name = ms\nmoved = [ { from = f, to = f2 } ]\nresources {\n  d {\n    kind = local.dir\n    path = \"/tmp/dam-audit-ms\"\n  }\n  f2 {\n    kind = local.file\n    sensitive = [content]\n    path = \"${ref.d.path}/f.txt\"\n    content = \"plain-literal-secret\"\n  }\n}\n")
+    l2 := parse_stack_source(src2, "ms.dcf")
+    testing.expect(l2.ok, l2.error)
+    pm := plan_stack(&store, &l2.stack, [], nil)
+    testing.expect(pm.ok && pm.moves == 1 && pm.updates == 0, pm.error)
+
+    // prepare_destroy --target d must include dependent f (transitive dependents)!
+    t_d: [1]str = ["d"]
+    t_opts := EngineOptions{ targets: t_d[..], destroy: true }
+    dp := plan_stack_opts(&store, &l1.stack, [], nil, &t_opts)
+    testing.expect(dp.ok && dp.destroys == 2, strings.format("expected 2 destroys (f then d), got {} err={}", dp.destroys, dp.error))
+    testing.expect(dp.items.len == 2 && dp.items[0].address == "f" && dp.items[1].address == "d", "dependent destroyed before target")
+
+    // Cleanup
+    ds := destroy_stack(&store, &l1.stack)
+    testing.expect(ds.ok, ds.error)
+  }
+}
+
+fn test_audit_local_provider_drift_keys_symlink_and_dir_check() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+    store := open_sqlite_store(":memory:") catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+
+    // 1. local.file drifted_keys is ["content"] so ignore_changes = [content] actually ignores drift!
+    src := tmp_path("name = lp\nresources {\n  f {\n    kind = local.file\n    lifecycle { ignore_changes = [content] }\n    path = \"/tmp/dam-audit-lp/f.txt\"\n    content = \"v1\"\n  }\n}\n")
+    l := parse_stack_source(src, "lp.dcf")
+    testing.expect(l.ok, l.error)
+    ap := apply_stack(&store, &l.stack, [], nil)
+    testing.expect(ap.ok, ap.error)
+    fs.write_text(tmp_path("/tmp/dam-audit-lp/f.txt"), "edited-externally") catch {}
+    p := plan_stack(&store, &l.stack, [], nil)
+    testing.expect(p.ok && p.drifts == 0 && !p.has_changes, "local.file ignore_changes=[content] ignores external content drift")
+
+    // 2. local.file refuses symlink overwrite.
+    fs.write_text(tmp_path("/tmp/dam-audit-lp/target.txt"), "untouched") catch {}
+    fs.symbolic_link(tmp_path("/tmp/dam-audit-lp/target.txt"), tmp_path("/tmp/dam-audit-lp/link.txt")) catch {}
+    src_sym := tmp_path("name = sym\nresources {\n  s {\n    kind = local.file\n    path = \"/tmp/dam-audit-lp/link.txt\"\n    content = \"pwned\"\n  }\n}\n")
+    ls := parse_stack_source(src_sym, "sym.dcf")
+    testing.expect(ls.ok, ls.error)
+    ap_sym := apply_stack(&store, &ls.stack, [], nil)
+    testing.expect(!ap_sym.ok && strings.contains(ap_sym.error, "symbolic link"), ap_sym.error)
+    testing.expect((fs.read_text(tmp_path("/tmp/dam-audit-lp/target.txt")) catch "") == "untouched", "symlink target untouched")
+
+    // 3. local.dir checks is_directory (regular file at path -> exists: false).
+    reg_path := tmp_path("/tmp/dam-audit-lp/not_a_dir")
+    fs.write_text(reg_path, "hi") catch {}
+    dir_st := ResourceState{ address: "d", kind: "local.dir", provider: "local", provider_id: reg_path, status: "ready" }
+    rd := local_read(".", &dir_st, nil)
+    testing.expect(rd.ok && !rd.exists, "regular file does not satisfy local.dir")
+  }
+}
+
+fn test_audit_modules_bounded_gzip_lock_and_scheme() {
+  region {
+    // 1. Bounded gzip decompression accepts small payload and rejects oversized stream.
+    small := gzip.compress("hello world", 6)
+    too_large := false
+    out := decompress_gzip_bounded(small, 1024, &too_large) catch {
+      testing.expect(false, "bounded decompress small failed")
+      return
+    }
+    testing.expect(!too_large && #cast(str, out) == "hello world", "small gzip roundtrip")
+
+    // Compress 8 KiB of zeros and bound output at 1024 bytes.
+    zeros := #alloc([]u8, 8192)
+    bomb := gzip.compress(zeros, 9)
+    too_large2 := false
+    ok_bomb := true
+    _ = decompress_gzip_bounded(bomb, 1024, &too_large2) catch {
+      ok_bomb = false
+      break []
+    }
+    testing.expect(!ok_bomb && too_large2, "oversized gzip stream rejected by byte bound")
+
+    // 2. dam.lock quote escapes newlines; parse_module_lock rejects bad commits and duplicate sources.
+    q := quote("a\nb\rc")
+    testing.expect(!strings.contains(q, "\n") && !strings.contains(q, "\r"), q)
+
+    err: str = ""
+    _ = parse_module_lock("version = 1\nmodules = [\n  { source = \"git::https://x/a.git\", commit = \"-oProxyCommand=x\", hash = \"sha256:aa\" }\n]\n", &err)
+    testing.expect(err.len > 0, "leading-dash commit rejected")
+    _ = parse_module_lock("version = 1\nmodules = [\n  { source = \"git::https://x/a.git\", commit = \"deadbeef\", hash = \"sha256:aa\" },\n  { source = \"git::https://x/a.git\", commit = \"deadbeef\", hash = \"sha256:bb\" }\n]\n", &err)
+    testing.expect(strings.contains(err, "duplicate"), err)
+
+    // 3. Table HTTP source must use https:// or http://.
+    problem: dcf.Problem
+    _ = problem
+    tv := dcf.parse_tree("url = \"file:///etc/passwd.tar\"\nsha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n", &problem) catch nil
+    ms := parse_module_source(tv)
+    testing.expect(ms.error.len > 0 && strings.contains(ms.error, "https://"), ms.error)
+  }
+}
+
+fn test_audit_policy_unknown_list_cidr_and_expansion_fail_closed() {
+  region {
+    // 1. each.<prop> { forbid ... } must NOT fail open on unknown scalar item in list.
+    pol := "rules {\n  w {\n    kinds = [cloud.firewall]\n    each.inbound_rules {\n      forbid { source_addresses = [\"0.0.0.0/0\"] }\n    }\n  }\n}\n"
+    st := "name = s\nresources {\n  peer { kind = cloud.vm }\n  fw {\n    kind = cloud.firewall\n    inbound_rules = [\"${ref.peer.rule}\"]\n  }\n}\n"
+    ps := parse_policy_source(pol, "p.dcf")
+    ls := parse_stack_source(st, "s.dcf")
+    testing.expect(ps.ok && ls.ok, "parse ok")
+    rep := evaluate_policy_for_stack(&ls.stack, [], nil, &ps)
+    testing.expect(!rep.ok && rep.denies == 1, "unknown scalar item in each list fails closed")
+
+    // 2. CIDR whitespace, leading-zero prefix, and IPv4-mapped IPv6 normalization.
+    testing.expect(pol_wider_than(" 0.0.0.0/0 ", "/16"), "trimmed whitespace matches")
+    testing.expect(pol_wider_than("0.0.0.0/00", "/16"), "leading-zero prefix matches")
+    testing.expect(pol_wider_than("::ffff:0.0.0.0/96", "/16"), "IPv4-mapped ::ffff:0.0.0.0/96 matches wider_than:/16")
+    testing.expect(pol_cidr_in("::ffff:10.1.2.3/128", "10.0.0.0/8"), "IPv4-mapped IPv6 inside IPv4 CIDR")
+
+    // 3. pol_address_matches scans `[` left-to-right.
+    testing.expect(pol_address_matches("web", "web[\"a[b]\"]"), "left-to-right bracket scan")
+
+    // 4. Ancestor sensitive path masking in pol_display_value / pol_compact.
+    sens: [1]str = ["creds"]
+    testing.expect(pol_display_value(sens[..], nil, "creds.key", "secret123") == "<sensitive>", "ancestor path masked")
+
+    // 5. Expansion failure fails closed instead of falling back to unexpanded stack.
+    bad_exp := "name = s\ninputs { n = notanumber }\nresources {\n  w {\n    kind = cloud.vm\n    count = \"${input.n}\"\n  }\n}\n"
+    lb := parse_stack_source(bad_exp, "bad.dcf")
+    testing.expect(lb.ok, lb.error)
+    rep_b := evaluate_policy_for_stack(&lb.stack, [], nil, &ps)
+    testing.expect(!rep_b.ok && rep_b.denies == 1, "expansion error fails closed")
+  }
+}
+
+fn test_audit_graph_replace_cost_and_testrun_fixes() {
+  region {
+    // 1. Graph: local.dir.exists, local.file.size, triggers/conditions edges, DOT escaping.
+    gsrc := "name = \"s\\\"1\"\nresources {\n  d { kind = local.dir, path = \"/tmp/x\" }\n  f { kind = local.file, path = \"/tmp/x/a\", content = \"${ref.d.exists}\" }\n  g {\n    kind = local.file\n    path = \"/tmp/x/b\"\n    content = \"hi\"\n    triggers { sz = \"${ref.f.size}\" }\n  }\n}\n"
+    lg := parse_stack_source(gsrc, "g.dcf")
+    testing.expect(lg.ok, lg.error)
+    gr := build_graph(&lg.stack)
+    testing.expect(gr.ok, gr.error)
+    testing.expect(gr.apply_order.len == 3 && gr.apply_order[0] == "d" && gr.apply_order[1] == "f" && gr.apply_order[2] == "g", "triggers ref edge orders g after f")
+    dot := format_graph_dot(&lg.stack, &gr)
+    testing.expect(strings.contains(dot, "digraph \"s\\\"1\""), dot)
+
+    // 2. Replace: deterministic table key ordering & "" vs UnsetText.
+    problem: dcf.Problem
+    _ = problem
+    t1 := dcf.parse_tree("a = 1\nb = 2\n", &problem) catch nil
+    t2 := dcf.parse_tree("b = 2\na = 1\n", &problem) catch nil
+    testing.expect(rule_value_text(t1, false) == rule_value_text(t2, false), "table keys sorted deterministically")
+    testing.expect(!rule_unset("") && rule_unset(UnsetText), "empty string distinct from UnsetText")
+
+    // 3. Cost: ceiling dedup, overflow check, unknown prop error, no double-count on moved.
+    lim := parse_ceiling_flags(["do=10", "do=20"])
+    testing.expect(lim.ok && lim.clouds.len == 1 && lim.clouds[0].cents == 2000, "duplicate --ceiling cloud deduplicated")
+    testing.expect(cost_check_max_ceiling(&lim, "25", "--max-ceiling").len == 0, "max ceiling checks deduplicated 20 <= 25")
+
+    book := parse_prices_source("prices {\n  \"cloud.vm\" {\n    by = size\n    table { s1 = 10 }\n    default = 5\n  }\n  \"cloud.huge\" {\n    flat = 1000000000000\n    quantity = count\n  }\n}\n", "p.dcf")
+    testing.expect(book.ok, book.error)
+    unk_props := dcf.parse_tree("size = \"<known after apply: ref.x.sz>\"\n", &problem) catch nil
+    pr_unk := cost_price(&book, "cloud.vm", unk_props)
+    testing.expect(pr_unk.status == "error", "unknown pricing prop errors instead of falling back to default")
+
+    ov_props := dcf.parse_tree("count = 100000\n", &problem) catch nil
+    pr_ov := cost_price(&book, "cloud.huge", ov_props)
+    testing.expect(pr_ov.status == "error" && strings.contains(pr_ov.error, "overflow"), pr_ov.error)
+
+    // 4. Testrun: dt_real_guard checks data_sources.
+    ds_stack := parse_stack_source("name = ds\ndata {\n  ami { kind = aws.ami, name = ubuntu }\n}\nresources {}\n", "ds.dcf")
+    testing.expect(ds_stack.ok, ds_stack.error)
+    truns: [1]TestRunSpec = [.{ name: "p", command: TestCommandPlan }]
+    tf := TestFileSpec{
+      path: "a.test.dcf",
+      stack_path: "ds.dcf",
+      runs: truns[..],
+    }
+    topts := TestOptions{}
+    guard := dt_real_guard(&ds_stack.stack, &tf, &topts)
+    testing.expect(strings.contains(guard, "data aws.ami 'ami'"), guard)
+  }
+}

@@ -88,7 +88,8 @@ pub fn provider_create(
   if mock_resource_call(stack, "/create", spec.address, spec.provider_name, spec.resource_type, "", "", props, &mr) { return mr }
   binary := compressed_props(spec.props)
   if spec.provider_name == "local" {
-    return local_apply(stack.base_dir, spec.resource_type, wire_props(props, binary, false), false)
+    priv := spec_has_sensitive_props(stack, spec, props)
+    return local_apply(stack.base_dir, spec.resource_type, wire_props(props, binary, false), false, priv)
   }
   prov := find_provider_spec(stack, spec.provider_name)
   if prov == nil || prov.kind != "http" {
@@ -109,7 +110,8 @@ pub fn provider_update(
   if mock_resource_call(stack, "/update", spec.address, spec.provider_name, spec.resource_type, provider_id, private, props, &mr) { return mr }
   binary := compressed_props(spec.props)
   if spec.provider_name == "local" {
-    return local_apply(stack.base_dir, spec.resource_type, wire_props(props, binary, false), true)
+    priv := spec_has_sensitive_props(stack, spec, props)
+    return local_apply(stack.base_dir, spec.resource_type, wire_props(props, binary, false), true, priv)
   }
   prov := find_provider_spec(stack, spec.provider_name)
   if prov == nil || prov.kind != "http" {
@@ -164,7 +166,107 @@ fn prop_str_list(props: *const dcf.Value, key: str) []str in region {
   return list[..]
 }
 
-fn local_apply(base_dir: str, rtype: str, props: *const dcf.Value, _is_update: bool) ProviderResult in region {
+fn stack_input_is_sensitive(stack: *const StackSpec, name: str) bool {
+  if stack == nil { return false }
+  for inp in stack.inputs {
+    if inp.name == name { return inp.sensitive }
+  }
+  return false
+}
+
+fn raw_val_uses_secret_or_sensitive_input(stack: *const StackSpec, val: *const dcf.Value) bool {
+  if val == nil || dcf.is_missing(val) { return false }
+  k := dcf.kind(val)
+  if k == .String {
+    t := val.text
+    if strings.contains(t, "${secret.") { return true }
+    i: usize = 0
+    for i + 8 < t.len {
+      if t[i] == '$' && t[i + 1] == '{' && strings.starts_with(t[i + 2..], "input.") {
+        start := i + 8
+        end := start
+        for end < t.len && t[end] != '}' && t[end] != ' ' && t[end] != '?' && t[end] != '.' { end += 1 }
+        if end > start && stack_input_is_sensitive(stack, t[start..end]) { return true }
+        i = end
+        continue
+      }
+      i += 1
+    }
+    return false
+  }
+  if k == .List || k == .Table {
+    c := val.first
+    for c != nil {
+      if raw_val_uses_secret_or_sensitive_input(stack, c) { return true }
+      c = c.next
+    }
+  }
+  return false
+}
+
+fn props_have_sensitive_key(val: *const dcf.Value, extra: []const str) bool {
+  if val == nil || dcf.is_missing(val) { return false }
+  k := dcf.kind(val)
+  if k == .Table {
+    c := val.first
+    for c != nil {
+      if is_sensitive_key(c.key, extra) { return true }
+      if props_have_sensitive_key(c, extra) { return true }
+      c = c.next
+    }
+  } else if k == .List {
+    c := val.first
+    for c != nil {
+      if props_have_sensitive_key(c, extra) { return true }
+      c = c.next
+    }
+  }
+  return false
+}
+
+fn spec_has_sensitive_props(stack: *const StackSpec, spec: *const ResourceSpec, props: *const dcf.Value) bool {
+  if spec == nil { return false }
+  if spec.sensitive.len > 0 { return true }
+  if props_have_sensitive_key(props, spec.sensitive) { return true }
+  return raw_val_uses_secret_or_sensitive_input(stack, spec.props)
+}
+
+fn local_write_file_safe(path: str, content: str, is_private: bool, rtype: str) str in region {
+  lm_ok := true
+  lm := fs.link_metadata(path) catch {
+    lm_ok = false
+    break fs.Metadata{}
+  }
+  if lm_ok && fs.is_symbolic_link(lm) {
+    return strings.format("local.{}: refusing to overwrite symbolic link '{}'", rtype, path)
+  }
+  if is_private {
+    // Write atomically via a fresh 0600 temporary file so both creates and
+    // updates of existing files succeed with strict 0600 permissions.
+    tmp_path := strings.format("{}.dam-tmp-{}-{}", path, process.process_id(), time.monotonic_ns())
+    f := fs.create_private(tmp_path) catch {
+      return strings.format("local.{}: failed to create '{}'", rtype, path)
+    }
+    fs.set_permissions(&f, 384) catch {}
+    io.write_str(fs.writer(&f), content) catch {
+      fs.close(&f)
+      fs.remove(tmp_path) catch {}
+      return strings.format("local.{}: failed to write '{}'", rtype, path)
+    }
+    fs.close(&f)
+    fs.rename(tmp_path, path) catch {
+      fs.remove(tmp_path) catch {}
+      return strings.format("local.{}: failed to commit '{}'", rtype, path)
+    }
+    return ""
+  }
+  fs.write_text(path, content) catch {
+    return strings.format("local.{}: failed to write '{}'", rtype, path)
+  }
+  return ""
+}
+
+fn local_apply(base_dir: str, rtype: str, props: *const dcf.Value, _is_update: bool, is_private: bool) ProviderResult in region {
   if rtype == "dir" {
     path := resolve_stack_path(base_dir, prop_str(props, "path"))
     if path.len == 0 { return .{ ok: false, error: "local.dir requires props.path" } }
@@ -187,9 +289,8 @@ fn local_apply(base_dir: str, rtype: str, props: *const dcf.Value, _is_update: b
     if dir.len > 0 && dir != "." {
       fs.make_directory_all(dir) catch {}
     }
-    fs.write_text(path, content) catch {
-      return .{ ok: false, error: strings.format("local.file: failed to write '{}'", path) }
-    }
+    werr := local_write_file_safe(path, content, is_private, "file")
+    if werr.len > 0 { return .{ ok: false, error: werr } }
     digest := sha256_hex(content)
     out := make_table_val()
     table_add(out, "path", make_string_val(path))
@@ -211,9 +312,8 @@ fn local_apply(base_dir: str, rtype: str, props: *const dcf.Value, _is_update: b
       fs.make_directory_all(dir) catch {}
     }
     rendered := dcf.format_value(data)
-    fs.write_text(path, rendered) catch {
-      return .{ ok: false, error: strings.format("local.template_dcf: failed to write '{}'", path) }
-    }
+    werr := local_write_file_safe(path, rendered, is_private, "template_dcf")
+    if werr.len > 0 { return .{ ok: false, error: werr } }
     digest := sha256_hex(rendered)
     out := make_table_val()
     table_add(out, "path", make_string_val(path))
@@ -259,7 +359,13 @@ fn local_read(base_dir: str, state: *const ResourceState, _desired_props: *const
   if rtype == "dir" {
     path := state.provider_id
     if path.len == 0 { path = resolve_stack_path(base_dir, prop_str(stored_props, "path")) }
-    if !fs.exists(path) {
+    md := fs.metadata(path) catch err {
+      if err == .NotFound {
+        return .{ exists: false, drifted: true, provider_id: path, outputs: make_table_val(), ok: true }
+      }
+      return .{ ok: false, error: strings.format("local.dir: failed to stat '{}'", path) }
+    }
+    if !fs.is_directory(md) {
       return .{ exists: false, drifted: true, provider_id: path, outputs: make_table_val(), ok: true }
     }
     out := make_table_val()
@@ -273,11 +379,11 @@ fn local_read(base_dir: str, state: *const ResourceState, _desired_props: *const
   if rtype == "file" || rtype == "template_dcf" {
     path := state.provider_id
     if path.len == 0 { path = resolve_stack_path(base_dir, prop_str(stored_props, "path")) }
-    if !fs.exists(path) {
-      return .{ exists: false, drifted: true, provider_id: path, outputs: make_table_val(), ok: true }
-    }
-    live_bytes := fs.read_all(path, 16 * (1024 * 1024)) catch {
-      return .{ exists: false, drifted: true, provider_id: path, outputs: make_table_val(), ok: true }
+    live_bytes := fs.read_all(path, 16 * (1024 * 1024)) catch err {
+      if err == .NotFound {
+        return .{ exists: false, drifted: true, provider_id: path, outputs: make_table_val(), ok: true }
+      }
+      return .{ ok: false, error: strings.format("local.{}: failed to read '{}'", rtype, path) }
     }
     live_sha := sha256_hex(live_bytes)
     prev_sha := prop_str(stored_outs, "sha256")
@@ -296,10 +402,9 @@ fn local_read(base_dir: str, state: *const ResourceState, _desired_props: *const
     table_add(out, "size", sz)
     dkeys: []str
     if drifted {
-      // Only the file body is compared, so drift is always in the rendered content.
-      dkeys = #alloc([]str, 2)
-      dkeys[0] = "content"
-      dkeys[1] = "data"
+      // Only the file body is compared, so drift is in the resource's body prop.
+      dkeys = #alloc([]str, 1)
+      dkeys[0] = if rtype == "template_dcf" { "data" } else { "content" }
     }
     return .{ exists: true, drifted: drifted, provider_id: path, outputs: out, drifted_keys: dkeys, ok: true }
   }
@@ -362,7 +467,7 @@ fn local_delete(base_dir: str, state: *const ResourceState) ProviderResult in re
       if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
         return .{
           ok: false,
-          error: strings.format("local.exec destroy_cmd exited with code {}", cap.exit.code),
+          error: strings.format("local.exec destroy_cmd exited with code {}: {}", cap.exit.code, trim_ascii(cap.errors)),
         }
       }
     }
@@ -430,6 +535,7 @@ fn parse_http_endpoint(url: str) ParsedHttpEndpoint {
     }
   }
   authority := rest[..slash]
+  if authority.len == 0 { return .{ ok: false } }
   prefix: str = ""
   if slash < rest.len {
     prefix = rest[slash..]
@@ -437,21 +543,63 @@ fn parse_http_endpoint(url: str) ParsedHttpEndpoint {
       prefix = prefix[..prefix.len - 1]
     }
   }
-  colon := authority.len
-  for i in 0..authority.len {
-    if authority[i] == ':' {
-      colon = i
-      break
-    }
-  }
-  host := authority[..colon]
+  host: str = ""
   port: u16 = 80
-  if colon + 1 < authority.len {
-    port = parse.value<u16>(authority[colon + 1..]) catch {
-      return .{ ok: false }
+  if authority[0] == '[' {
+    rb := strings.find_byte(authority, ']') catch { return .{ ok: false } }
+    if rb <= 1 { return .{ ok: false } }
+    host = authority[..rb + 1]
+    if rb + 1 < authority.len {
+      if authority[rb + 1] != ':' || rb + 2 >= authority.len { return .{ ok: false } }
+      port = parse.value<u16>(authority[rb + 2..]) catch { return .{ ok: false } }
+    }
+  } else {
+    colon := authority.len
+    for i in 0..authority.len {
+      if authority[i] == ':' {
+        colon = i
+        break
+      }
+    }
+    host = authority[..colon]
+    if host.len == 0 { return .{ ok: false } }
+    if colon < authority.len {
+      if colon + 1 >= authority.len { return .{ ok: false } }
+      port = parse.value<u16>(authority[colon + 1..]) catch { return .{ ok: false } }
     }
   }
   return .{ host: host, port: port, prefix: prefix, ok: true }
+}
+
+fn is_loopback_provider_host(host: str) bool {
+  if host == "127.0.0.1" || host == "[::1]" || host == "::1" { return true }
+  if strings.equal_ascii_fold(host, "localhost") { return true }
+  // Strict 127.x.y.z dotted quad.
+  if strings.starts_with(host, "127.") {
+    parts: usize = 0
+    start: usize = 0
+    for i in 0..host.len + 1 {
+      if i == host.len || host[i] == '.' {
+        seg := host[start..i]
+        if seg.len == 0 || seg.len > 3 { return false }
+        val: u32 = 0
+        for c in seg {
+          if c < '0' || c > '9' { return false }
+          val = val * 10 + #cast(u32, c - '0')
+        }
+        if val > 255 { return false }
+        parts += 1
+        start = i + 1
+      }
+    }
+    return parts == 4
+  }
+  return false
+}
+
+fn allow_http_provider_host(host: str) bool in region {
+  if is_loopback_provider_host(host) { return true }
+  return process.environment_or("DAM_ALLOW_REMOTE_HTTP_PROVIDER", "") == "1"
 }
 
 fn json_to_dcf(jv: *const json.Value) *dcf.Value in region {
@@ -601,11 +749,10 @@ fn http_provider_call_binary(
       error: strings.format("provider '{}': unsupported endpoint '{}' (expected http://host:port)", prov.name, prov.endpoint),
     }
   }
-  addr_str := strings.format("{}:{}", ep.host, ep.port)
-  sock_addr := socket.parse_ipv4(addr_str) catch {
+  if !allow_http_provider_host(ep.host) {
     return .{
       ok: false,
-      error: strings.format("provider '{}': cannot parse IPv4/localhost address '{}'", prov.name, addr_str),
+      error: strings.format("provider '{}': refusing plaintext HTTP endpoint '{}' for non-loopback host '{}' (set DAM_ALLOW_REMOTE_HTTP_PROVIDER=1 to allow)", prov.name, prov.endpoint, ep.host),
     }
   }
   body := provider_request_body_binary(base_dir, address, kind, provider_id, props, applied, binary)
@@ -624,14 +771,21 @@ fn http_provider_call_binary(
     }
   }
 
-  _ = sock_addr
   url := strings.format("http://{}:{}{}", ep.host, ep.port, target)
-  no_headers: []const http.Header
+  hdr_buf: [2]http.Header
+  nhdrs: usize = 0
+  hdr_buf[nhdrs] = .{ name: "Content-Type", value: "application/json" }
+  nhdrs += 1
+  if prov.auth_header.len > 0 {
+    hdr_buf[nhdrs] = .{ name: "Authorization", value: prov.auth_header }
+    nhdrs += 1
+  }
+  headers := hdr_buf[..nhdrs]
   pool := checkout_local_http_pool(0)
   resp: http.ClientResponse
   if pool != nil {
     defer checkin_local_http_pool(pool)
-    resp = http.client_fetch(pool, url, "POST", no_headers, body, 0) catch {
+    resp = http.client_fetch(pool, url, "POST", headers, body, 0) catch {
       return .{
         ok: false,
         error: strings.format("provider '{}': failed to connect to {} (HTTP POST {})", prov.name, prov.endpoint, target),
@@ -640,7 +794,7 @@ fn http_provider_call_binary(
   } else {
     local_pool := http.ClientPool{}
     defer http.pool_close(&local_pool)
-    resp = http.client_fetch(&local_pool, url, "POST", no_headers, body, 0) catch {
+    resp = http.client_fetch(&local_pool, url, "POST", headers, body, 0) catch {
       return .{
         ok: false,
         error: strings.format("provider '{}': failed to connect to {} (HTTP POST {})", prov.name, prov.endpoint, target),

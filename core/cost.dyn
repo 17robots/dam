@@ -414,7 +414,19 @@ pub fn parse_ceiling_flags(flags: []const str) CostLimits in region {
       if eq == 0 || !parse_money_text(f[eq + 1..], &cents) {
         return .{ ok: false, error: strings.format("--ceiling '{}' must be N or <cloud>=N (e.g. do=30)", f) }
       }
-      #push(&clouds, .{ cloud: f[..eq], cents: cents, active: true })
+      cname := f[..eq]
+      replaced := false
+      for ci in 0..clouds.len {
+        if clouds[ci].cloud == cname {
+          clouds[ci].cents = cents
+          clouds[ci].active = true
+          replaced = true
+          break
+        }
+      }
+      if !replaced {
+        #push(&clouds, .{ cloud: cname, cents: cents, active: true })
+      }
     }
   }
   out.clouds = clouds[..]
@@ -450,6 +462,9 @@ fn cost_price(book: *const PriceBook, kind: str, props: *const dcf.Value) PriceR
     basis = "flat"
   } else if pe.mode == "assigned" {
     v := pol_lookup_prop(props, pe.by)
+    if pol_has_unknown(v) {
+      return .{ status: "error", error: strings.format("'{}' is unknown at cost time ({})", pe.by, pol_unknown_refs(v)) }
+    }
     if pol_is_empty(v) {
       base = pe.unassigned
       basis = strings.format("{} unset (unassigned)", pe.by)
@@ -459,6 +474,9 @@ fn cost_price(book: *const PriceBook, kind: str, props: *const dcf.Value) PriceR
     }
   } else {
     v := pol_lookup_prop(props, pe.by)
+    if pol_has_unknown(v) {
+      return .{ status: "error", error: strings.format("'{}' is unknown at cost time ({})", pe.by, pol_unknown_refs(v)) }
+    }
     if pol_is_empty(v) || dcf.kind(v) == .List || dcf.kind(v) == .Table {
       if !pe.has_default {
         return .{ status: "error", error: strings.format("'{}' is unset or not a plain value, so it cannot be priced (add it, or a default to the price table)", pe.by) }
@@ -486,20 +504,19 @@ fn cost_price(book: *const PriceBook, kind: str, props: *const dcf.Value) PriceR
   }
   if pe.quantity.len > 0 {
     qv := pol_lookup_prop(props, pe.quantity)
+    if pol_has_unknown(qv) {
+      return .{ status: "error", error: strings.format("quantity prop '{}' is unknown at cost time ({})", pe.quantity, pol_unknown_refs(qv)) }
+    }
     if qv == nil || dcf.kind(qv) != .Integer || qv.negative || qv.magnitude > 100000 {
       return .{ status: "error", error: strings.format("quantity prop '{}' must be a non-negative integer", pe.quantity) }
     }
     q := #cast(i64, qv.magnitude)
+    if q > 0 && base > #max(i64) / q {
+      return .{ status: "error", error: strings.format("cost overflow for '{}' (quantity {} exceeds maximum)", kind, q) }
+    }
     return .{ status: "priced", cents: base * q, basis: strings.format("{} x {} {}", basis, q, pe.quantity) }
   }
   return .{ status: "priced", cents: base, basis: basis }
-}
-
-fn cost_find_line(lines: *[..]CostLine, stack: str, address: str) isize {
-  for i in 0..lines.len {
-    if lines[i].stack == stack && lines[i].address == address { return #cast(isize, i) }
-  }
-  return -1
 }
 
 fn cost_apply_price(line: *CostLine, pr: *const PriceResult, planned: bool) in region {
@@ -509,7 +526,12 @@ fn cost_apply_price(line: *CostLine, pr: *const PriceResult, planned: bool) in r
     return
   }
   if pr.status == "unpriced" {
-    if line.status != "error" { line.status = "unpriced" }
+    if planned {
+      line.status = "unpriced"
+      line.error = ""
+    } else if line.status != "error" {
+      line.status = "unpriced"
+    }
     if line.basis.len == 0 { line.basis = #clone(pr.basis) }
     return
   }
@@ -517,19 +539,14 @@ fn cost_apply_price(line: *CostLine, pr: *const PriceResult, planned: bool) in r
     line.has_planned = true
     line.planned = pr.cents
     line.basis = #clone(pr.basis)
+    line.status = "priced"
+    line.error = ""
   } else {
     line.has_current = true
     line.current = pr.cents
     if line.basis.len == 0 { line.basis = #clone(pr.basis) }
+    if line.status.len == 0 { line.status = "priced" }
   }
-  if line.status.len == 0 { line.status = "priced" }
-}
-
-fn cost_change_for(changes: []const PolicyChange, addr: str) str {
-  for ch in changes {
-    if ch.address == addr && ch.action != "move" { return ch.action }
-  }
-  return ""
 }
 
 // Adds the cost lines of one stack to `lines`: current from `state_rows` (the
@@ -553,22 +570,68 @@ pub fn cost_stack_lines(
   exp := expand_stack_dynamic(stack, in_res.inputs, no_live, nil)
   if !exp.ok { return strings.format("stack '{}': {}", stack.name, exp.error) }
 
+  // O(1) maps for changes, lines in this stack, and moved address remapping.
+  change_map: map[str]str
+  defer #clear(&change_map)
+  if has_plan && changes.len > 0 {
+    #reserve(&change_map, changes.len)
+    for ch in changes {
+      if ch.action != "move" { change_map[ch.address] = ch.action }
+    }
+  }
+  line_idx: map[str]usize
+  defer #clear(&line_idx)
+  #reserve(&line_idx, lines.len + state_rows.len + exp.stack.resources.len)
+  for i in 0..lines.len {
+    if lines[i].stack == stack.name { line_idx[lines[i].address] = i }
+  }
+  owned_addrs: map[str]bool
+  defer #clear(&owned_addrs)
+  #reserve(&owned_addrs, state_rows.len)
+  for st in state_rows {
+    if owned_by(&st, stack.name) { owned_addrs[st.address] = true }
+  }
+  moved_to: map[str]str
+  defer #clear(&moved_to)
+  for m in exp.stack.moved {
+    if (m.from_addr in owned_addrs) && !(m.to_addr in owned_addrs) {
+      moved_to[m.from_addr] = m.to_addr
+    }
+  }
+
   for st in state_rows {
     if !owned_by(&st, stack.name) { continue }
+    eff_addr := moved_to[st.address] catch st.address
     region scratch {
       props := parse_stored_dcf(st.props_dcf)
       pr := cost_price(book, st.kind, props)
       in keep {
-        line := CostLine{ stack: stack.name, address: st.address, kind: st.kind, cloud: cost_cloud_of(st.kind) }
-        cost_apply_price(&line, &pr, false)
-        #push(lines, line)
+        act: str = ""
         if has_plan {
-          // Not touched by the plan: stays as it is.
-          act := cost_change_for(changes, st.address)
-          if act.len == 0 {
-            idx := cost_find_line(lines, stack.name, st.address)
-            cost_apply_price(&lines[#cast(usize, idx)], &pr, true)
+          act = change_map[eff_addr] catch ""
+          if act.len == 0 && eff_addr != st.address {
+            act = change_map[st.address] catch ""
           }
+        }
+        line := CostLine{ stack: stack.name, address: eff_addr, kind: st.kind, cloud: cost_cloud_of(st.kind) }
+        cost_apply_price(&line, &pr, false)
+        // A resource the plan is destroying must not block the planned cost gate
+        // due to an error pricing its old state props.
+        if has_plan && act == "destroy" && line.status == "error" {
+          line.status = "unpriced"
+          line.error = ""
+        }
+        pos := line_idx[eff_addr] catch lines.len
+        if pos < lines.len {
+          lines[pos] = line
+        } else {
+          pos = lines.len
+          #push(lines, line)
+          line_idx[eff_addr] = pos
+        }
+        if has_plan && act.len == 0 {
+          // Not touched by the plan (or pure move with no prop change): stays as it is.
+          cost_apply_price(&lines[pos], &pr, true)
         }
       }
     }
@@ -576,7 +639,7 @@ pub fn cost_stack_lines(
 
   for r in exp.stack.resources {
     if has_plan {
-      act := cost_change_for(changes, r.address)
+      act := change_map[r.address] catch ""
       if act == "destroy" { continue }
       if act.len == 0 { continue }
     }
@@ -595,12 +658,13 @@ pub fn cost_stack_lines(
       if err_msg.len == 0 {
         pr := cost_price(book, r.kind, props)
         in keep {
-          idx := cost_find_line(lines, stack.name, r.address)
-          if idx < 0 {
+          pos := line_idx[r.address] catch lines.len
+          if pos >= lines.len {
+            pos = lines.len
             #push(lines, .{ stack: stack.name, address: r.address, kind: r.kind, cloud: cost_cloud_of(r.kind) })
-            idx = #cast(isize, lines.len - 1)
+            line_idx[r.address] = pos
           }
-          line := &lines[#cast(usize, idx)]
+          line := &lines[pos]
           line.kind = r.kind
           line.cloud = cost_cloud_of(r.kind)
           cost_apply_price(line, &pr, true)
@@ -612,41 +676,57 @@ pub fn cost_stack_lines(
   return ""
 }
 
-fn cost_cloud_index(clouds: []CloudCost, nclouds: *usize, cloud: str) usize {
-  for i in 0..nclouds.* {
-    if clouds[i].cloud == cloud { return i }
-  }
+fn cost_cloud_index_map(clouds: []CloudCost, nclouds: *usize, idx_map: *map[str]usize, cloud: str) usize in region {
+  found := idx_map.*[cloud] catch clouds.len
+  if found < nclouds.* { return found }
   idx := nclouds.*
   clouds[idx] = .{ cloud: cloud, active: true, ok: true }
+  idx_map.*[cloud] = idx
   nclouds.* = idx + 1
   return idx
+}
+
+fn cost_add_checked(acc: *i64, delta: i64, overflowed: *bool) {
+  if delta > 0 && acc.* > #max(i64) - delta {
+    acc.* = #max(i64)
+    overflowed.* = true
+    return
+  }
+  acc.* += delta
 }
 
 // Totals `lines` per cloud and checks them against `limits`.
 pub fn cost_report(currency: str, stacks: []str, lines: []CostLine, limits: *const CostLimits) CostReport in region {
   clouds_buf := #alloc([]CloudCost, lines.len + limits.clouds.len)
   nclouds: usize = 0
+  cloud_idx: map[str]usize
+  defer #clear(&cloud_idx)
+  #reserve(&cloud_idx, lines.len + limits.clouds.len)
   problems: [..]str
   cur_total: i64 = 0
   plan_total: i64 = 0
+  overflowed := false
   for l in lines {
     if l.status == "error" {
       #push(&problems, strings.format("{} ({}): {}", l.address, l.kind, l.error))
     }
     if !l.has_current && !l.has_planned { continue }
-    ci := cost_cloud_index(clouds_buf, &nclouds, l.cloud)
+    ci := cost_cloud_index_map(clouds_buf, &nclouds, &cloud_idx, l.cloud)
     if l.has_current {
-      clouds_buf[ci].current += l.current
-      cur_total += l.current
+      cost_add_checked(&clouds_buf[ci].current, l.current, &overflowed)
+      cost_add_checked(&cur_total, l.current, &overflowed)
     }
     if l.has_planned {
-      clouds_buf[ci].planned += l.planned
-      plan_total += l.planned
+      cost_add_checked(&clouds_buf[ci].planned, l.planned, &overflowed)
+      cost_add_checked(&plan_total, l.planned, &overflowed)
     }
+  }
+  if overflowed {
+    #push(&problems, "monthly cost total overflowed i64 cents")
   }
   // Clouds with an approval or ceiling are listed even at $0.
   for cl in limits.clouds {
-    ci := cost_cloud_index(clouds_buf, &nclouds, cl.cloud)
+    ci := cost_cloud_index_map(clouds_buf, &nclouds, &cloud_idx, cl.cloud)
     clouds_buf[ci].has_limit = true
     clouds_buf[ci].limit = cl.cents
     clouds_buf[ci].active = cl.active

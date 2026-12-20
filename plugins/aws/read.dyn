@@ -20,14 +20,27 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
   kind := json.get<str>(parsed, "kind") catch ""
   pid := json.get<str>(parsed, "provider_id") catch ""
   props := json.object_get(parsed, "props")
-  creds := resolve_creds(props)
-  ep := json.get<str>(props, "endpoint") catch ""
+  ep: str = ""
+  creds := AwsCreds{}
+  cerr := resolve_creds_and_ep(props, &ep, &creds)
+  if cerr.len > 0 {
+    try send_json(res, 400, json_err(cerr))
+    return
+  }
 
   if kind == "aws.s3_bucket" {
     bucket := pid
     if bucket.len == 0 { bucket = json.get<str>(props, "bucket") catch "" }
-    url := strings.format("https://{}.s3.{}.amazonaws.com/", bucket, creds.region)
-    if ep.len > 0 { url = strings.format("{}/{}", ep, bucket) }
+    if bucket.len == 0 {
+      try send_json(res, 400, json_err("aws.s3_bucket requires provider_id or props.bucket"))
+      return
+    }
+    uerr: str = ""
+    url := s3_bucket_url(&creds, ep, bucket, &uerr)
+    if uerr.len > 0 {
+      try send_json(res, 400, json_err(uerr))
+      return
+    }
     r := aws_signed_request(&creds, "s3", "HEAD", url, "", "")
     if r.ok {
       try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"region\":{}}}}}", json.write_string(bucket), json.write_string(bucket), json.write_string(creds.region)))
@@ -38,14 +51,18 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
   }
 
   if kind == "aws.ec2_instance" {
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(&creds, ep)
     form := strings.format("Action=DescribeInstances&InstanceId.1={}&Version=2016-11-15", url_encode(pid))
     r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
-    if r.ok && strings.contains(r.body, pid) && !strings.contains(r.body, "<name>terminated</name>") {
-      addrs := ec2_addrs(r.body)
-      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},{}}}}}", json.write_string(pid), json.write_string(pid), ec2_addr_outputs(&addrs)))
-      return
+    if r.ok {
+      iid := extract_xml_tag(r.body, "<instanceId>", "</instanceId>")
+      istate := xml_text(xml_section(r.body, "instanceState"), "name")
+      gone := istate == "terminated" || istate == "shutting-down"
+      if iid.len > 0 && (pid.len == 0 || iid == pid) && !gone {
+        addrs := ec2_addrs(r.body)
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},{}}}}}", json.write_string(iid), json.write_string(iid), ec2_addr_outputs(&addrs)))
+        return
+      }
     }
     try send_read_missing(res, &r, kind, pid)
     return
@@ -56,23 +73,57 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
     if ep.len > 0 { url = ep }
     form := strings.format("Action=DescribeDBInstances&DBInstanceIdentifier={}&Version=2014-10-31", url_encode(pid))
     r := aws_signed_request(&creds, "rds", "POST", url, "application/x-www-form-urlencoded", form)
-    if r.ok && strings.contains(r.body, pid) {
-      addr := extract_xml_tag(r.body, "<Address>", "</Address>")
-      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"endpoint\":{}}}}}", json.write_string(pid), json.write_string(pid), json.write_string(addr)))
-      return
+    if r.ok {
+      dbid := extract_xml_tag(r.body, "<DBInstanceIdentifier>", "</DBInstanceIdentifier>")
+      dbst := extract_xml_tag(r.body, "<DBInstanceStatus>", "</DBInstanceStatus>")
+      gone := dbst == "deleting" || dbst == "failed"
+      if dbid.len > 0 && (pid.len == 0 || dbid == pid) && !gone {
+        addr := extract_xml_tag(r.body, "<Address>", "</Address>")
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"endpoint\":{}}}}}", json.write_string(dbid), json.write_string(dbid), json.write_string(addr)))
+        return
+      }
     }
     try send_read_missing(res, &r, kind, pid)
     return
   }
 
   if kind == "aws.route53_record" {
-    try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{}}}}}", json.write_string(pid), json.write_string(pid)))
+    zone: str = ""
+    rname: str = ""
+    rtype: str = ""
+    route53_parse_id(pid, props, &zone, &rname, &rtype)
+    if zone.len == 0 || rname.len == 0 || rtype.len == 0 {
+      try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
+      return
+    }
+    base := "https://route53.amazonaws.com"
+    if ep.len > 0 { base = ep }
+    failed := AwsHttpResp{}
+    block := route53_find_rrset(&creds, base, zone, rname, rtype, &failed)
+    if block.len == 0 {
+      if failed.status != 0 || failed.body.len > 0 {
+        try send_read_missing(res, &failed, kind, pid)
+        return
+      }
+      try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":true,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
+      return
+    }
+    live_val := extract_xml_tag(block, "<Value>", "</Value>")
+    live_ttl := extract_xml_tag(block, "<TTL>", "</TTL>")
+    decl := props
+    applied := json.object_get(parsed, "applied_props")
+    if json.is_object(applied) { decl = applied }
+    want_val := json.get<str>(decl, "value") catch ""
+    want_ttl := trim_ascii(aws_prop(decl, "ttl"))
+    drifted := (want_val.len > 0 && live_val != want_val) || (want_ttl.len > 0 && live_ttl != want_ttl)
+    out_id := pid
+    if out_id.len == 0 { out_id = strings.format("{}:{}:{}", zone, rname, rtype) }
+    try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"value\":{},\"ttl\":{}}}}}", drifted, json.write_string(out_id), json.write_string(out_id), json.write_string(rname), json.write_string(live_val), json.write_string(live_ttl)))
     return
   }
 
   if kind == "aws.vpc" {
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(&creds, ep)
     form: str = "Action=DescribeVpcs&Version=2016-11-15"
     if pid.len > 0 {
       form = strings.format("Action=DescribeVpcs&VpcId.1={}&Version=2016-11-15", url_encode(pid))
@@ -80,10 +131,9 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
     r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     if r.ok {
       vid := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
-      if vid.len == 0 { vid = pid }
       cidr := extract_xml_tag(r.body, "<cidrBlock>", "</cidrBlock>")
       v6 := extract_xml_tag(r.body, "<ipv6CidrBlock>", "</ipv6CidrBlock>")
-      if vid.len > 0 {
+      if vid.len > 0 && (pid.len == 0 || vid == pid) {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"vpc_id\":{},\"cidr_block\":{},\"ipv6_cidr_block\":{}}}}}", json.write_string(vid), json.write_string(vid), json.write_string(vid), json.write_string(cidr), json.write_string(v6)))
         return
       }
@@ -93,8 +143,7 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
   }
 
   if kind == "aws.subnet" {
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(&creds, ep)
     form: str = "Action=DescribeSubnets&Version=2016-11-15"
     if pid.len > 0 {
       form = strings.format("Action=DescribeSubnets&SubnetId.1={}&Version=2016-11-15", url_encode(pid))
@@ -102,10 +151,9 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
     r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     if r.ok {
       sid := extract_xml_tag(r.body, "<subnetId>", "</subnetId>")
-      if sid.len == 0 { sid = pid }
       vid := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
       cidr := extract_xml_tag(r.body, "<cidrBlock>", "</cidrBlock>")
-      if sid.len > 0 {
+      if sid.len > 0 && (pid.len == 0 || sid == pid) {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"subnet_id\":{},\"vpc_id\":{},\"cidr_block\":{}}}}}", json.write_string(sid), json.write_string(sid), json.write_string(sid), json.write_string(vid), json.write_string(cidr)))
         return
       }
@@ -153,18 +201,19 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
     form := strings.format("Action=GetRole&RoleName={}&Version=2010-05-08", url_encode(rname))
     r := aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
     if r.ok && rname.len > 0 {
+      live_name := extract_xml_tag(r.body, "<RoleName>", "</RoleName>")
       arn := extract_xml_tag(r.body, "<Arn>", "</Arn>")
-      if arn.len == 0 { arn = strings.format("arn:aws:iam::000000000000:role/{}", rname) }
-      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"arn\":{}}}}}", json.write_string(rname), json.write_string(rname), json.write_string(rname), json.write_string(arn)))
-      return
+      if live_name == rname || arn.len > 0 {
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"arn\":{}}}}}", json.write_string(rname), json.write_string(rname), json.write_string(rname), json.write_string(arn)))
+        return
+      }
     }
     try send_read_missing(res, &r, kind, rname)
     return
   }
 
   if kind == "aws.internet_gateway" {
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(&creds, ep)
     form := "Action=DescribeInternetGateways&Version=2016-11-15"
     if pid.len > 0 {
       form = strings.format("Action=DescribeInternetGateways&InternetGatewayId.1={}&Version=2016-11-15", url_encode(pid))
@@ -172,9 +221,8 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
     r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     if r.ok {
       igw := extract_xml_tag(r.body, "<internetGatewayId>", "</internetGatewayId>")
-      if igw.len == 0 { igw = pid }
       vpc_id := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
-      if igw.len > 0 {
+      if igw.len > 0 && (pid.len == 0 || igw == pid) {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"igw_id\":{},\"vpc_id\":{}}}}}", json.write_string(igw), json.write_string(igw), json.write_string(igw), json.write_string(vpc_id)))
         return
       }
@@ -184,8 +232,7 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
   }
 
   if kind == "aws.route_table" {
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(&creds, ep)
     form := "Action=DescribeRouteTables&Version=2016-11-15"
     if pid.len > 0 {
       form = strings.format("Action=DescribeRouteTables&RouteTableId.1={}&Version=2016-11-15", url_encode(pid))
@@ -193,9 +240,8 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
     r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     if r.ok {
       rtb := extract_xml_tag(r.body, "<routeTableId>", "</routeTableId>")
-      if rtb.len == 0 { rtb = pid }
       vpc_id := extract_xml_tag(r.body, "<vpcId>", "</vpcId>")
-      if rtb.len > 0 {
+      if rtb.len > 0 && (pid.len == 0 || rtb == pid) {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"route_table_id\":{},\"vpc_id\":{}}}}}", json.write_string(rtb), json.write_string(rtb), json.write_string(rtb), json.write_string(vpc_id)))
         return
       }
@@ -213,28 +259,31 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
     r := aws_signed_request(&creds, "iam", "POST", url, "application/x-www-form-urlencoded", form)
     id := strings.format("{}:{}", rname, pname)
     if r.ok && rname.len > 0 && pname.len > 0 {
-      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"role_name\":{},\"policy_name\":{}}}}}", json.write_string(id), json.write_string(id), json.write_string(rname), json.write_string(pname)))
-      return
+      live_p := extract_xml_tag(r.body, "<PolicyName>", "</PolicyName>")
+      if live_p.len == 0 || live_p == pname {
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"role_name\":{},\"policy_name\":{}}}}}", json.write_string(id), json.write_string(id), json.write_string(rname), json.write_string(pname)))
+        return
+      }
     }
     try send_read_missing(res, &r, kind, id)
     return
   }
 
   if kind == "aws.nat_gateway" {
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(&creds, ep)
     form := "Action=DescribeNatGateways&Version=2016-11-15"
     if pid.len > 0 {
       form = strings.format("Action=DescribeNatGateways&NatGatewayId.1={}&Version=2016-11-15", url_encode(pid))
     }
     r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
-    if r.ok && !strings.contains(r.body, "<state>deleted</state>") {
+    if r.ok {
       ngw := extract_xml_tag(r.body, "<natGatewayId>", "</natGatewayId>")
-      if ngw.len == 0 { ngw = pid }
+      state := extract_xml_tag(r.body, "<state>", "</state>")
+      gone := state == "deleted" || state == "deleting" || state == "failed"
       sid := extract_xml_tag(r.body, "<subnetId>", "</subnetId>")
       alloc := extract_xml_tag(r.body, "<allocationId>", "</allocationId>")
       pub_ip := extract_xml_tag(r.body, "<publicIp>", "</publicIp>")
-      if ngw.len > 0 {
+      if ngw.len > 0 && (pid.len == 0 || ngw == pid) && !gone {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"nat_gateway_id\":{},\"subnet_id\":{},\"allocation_id\":{},\"public_ip\":{}}}}}", json.write_string(ngw), json.write_string(ngw), json.write_string(ngw), json.write_string(sid), json.write_string(alloc), json.write_string(pub_ip)))
         return
       }
@@ -251,20 +300,19 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
     body := strings.format("{{\"repositoryNames\":[{}]}}", json.write_string(rname))
     r := aws_signed_request_target(&creds, "ecr", "POST", url, "application/x-amz-json-1.1", "AmazonEC2ContainerRegistry_V20150921.DescribeRepositories", body)
     if r.ok && rname.len > 0 {
-      uri := ""
-      arn := ""
       parsed_ecr := json.parse_borrowed(r.body) catch nil
       if parsed_ecr != nil {
         repos := json.object_get(parsed_ecr, "repositories")
         if repos != nil && json.is_array(repos) && repos.first != nil {
-          uri = json.get<str>(repos.first, "repositoryUri") catch ""
-          arn = json.get<str>(repos.first, "repositoryArn") catch ""
+          live_name := json.get<str>(repos.first, "repositoryName") catch ""
+          uri := json.get<str>(repos.first, "repositoryUri") catch ""
+          arn := json.get<str>(repos.first, "repositoryArn") catch ""
+          if live_name.len == 0 || live_name == rname {
+            try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"repository_uri\":{},\"arn\":{}}}}}", json.write_string(rname), json.write_string(rname), json.write_string(rname), json.write_string(uri), json.write_string(arn)))
+            return
+          }
         }
       }
-      if uri.len == 0 { uri = strings.format("000000000000.dkr.ecr.{}.amazonaws.com/{}", creds.region, rname) }
-      if arn.len == 0 { arn = strings.format("arn:aws:ecr:{}:000000000000:repository/{}", creds.region, rname) }
-      try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"repository_uri\":{},\"arn\":{}}}}}", json.write_string(rname), json.write_string(rname), json.write_string(rname), json.write_string(uri), json.write_string(arn)))
-      return
     }
     try send_read_missing(res, &r, kind, rname)
     return
@@ -283,10 +331,9 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
     r := aws_signed_request(&creds, "elasticloadbalancing", "POST", url, "application/x-www-form-urlencoded", form)
     if r.ok {
       arn := extract_xml_tag(r.body, "<LoadBalancerArn>", "</LoadBalancerArn>")
-      if arn.len == 0 { arn = pid }
       dns := extract_xml_tag(r.body, "<DNSName>", "</DNSName>")
       scheme := extract_xml_tag(r.body, "<Scheme>", "</Scheme>")
-      if arn.len > 0 {
+      if arn.len > 0 && (pid.len == 0 || arn == pid) {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"arn\":{},\"dns_name\":{},\"name\":{},\"scheme\":{}}}}}", json.write_string(arn), json.write_string(arn), json.write_string(arn), json.write_string(dns), json.write_string(lname), json.write_string(scheme)))
         return
       }
@@ -323,16 +370,15 @@ fn read_aws(res: *http.Response, req: *const http.Request) !io.IoErr in region {
   }
 
   if kind == "aws.ami" {
-    url: str = strings.format("https://ec2.{}.amazonaws.com/", creds.region)
-    if ep.len > 0 { url = ep }
+    url := ec2_endpoint(&creds, ep)
     name_f := json.get<str>(props, "name_filter") catch "*"
     owner := json.get<str>(props, "owner") catch "self"
     form := strings.format("Action=DescribeImages&Owner.1={}&Filter.1.Name=name&Filter.1.Value.1={}&Version=2016-11-15", url_encode(owner), url_encode(name_f))
     r := aws_signed_request(&creds, "ec2", "POST", url, "application/x-www-form-urlencoded", form)
     if r.ok {
-      aid := extract_xml_tag(r.body, "<imageId>", "</imageId>")
-      aname := extract_xml_tag(r.body, "<name>", "</name>")
-      if aid.len > 0 {
+      aid: str = ""
+      aname: str = ""
+      if ec2_latest_ami(r.body, &aid, &aname) {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"image_id\":{},\"name\":{}}}}}", json.write_string(aid), json.write_string(aid), json.write_string(aid), json.write_string(aname)))
         return
       }

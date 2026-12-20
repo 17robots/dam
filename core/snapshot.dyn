@@ -430,8 +430,16 @@ fn stack_data_uses(stack: *const StackSpec) []DataAttrUse in region {
     note_data_uses_value(r.for_each_val, "", [], false, &uses)
   }
   for ds in stack.data_sources {
-    note_data_uses_value(ds.props, "", [], false, &uses)
+    ds_extra: [..]str
+    for rule in provider_replace_rules(stack, ds.provider_name) {
+      if rule.credential && (rule.kind == ds.kind || rule.kind == "*") { #push(&ds_extra, rule.key) }
+    }
+    note_data_uses_value(ds.props, "", ds_extra[..], false, &uses)
     note_data_uses_value(ds.when_val, "", [], false, &uses)
+  }
+  for o in stack.outputs {
+    note_data_uses_value(o.value, o.name, [], is_sensitive_key(o.name, []), &uses)
+    note_data_uses_value(o.preconditions, "", [], false, &uses)
   }
   return uses[..]
 }
@@ -457,6 +465,23 @@ fn data_attr_sensitive(uses: []const DataAttrUse, name: str, attr: str) bool {
 /// started, their credential props.
 /// `data` holds the data sources the pull read, with their full outputs:
 /// only the attributes the stack reads are kept, redacted.
+const MaxSnapshotRuns: i64 = 200
+
+fn oldest_run_record(store: *const StateStore, out: *RunRecord) bool in region {
+  prep := sq.prepare_str(store.db, "SELECT id, stack_name, action, summary, created_at FROM runs ORDER BY id ASC LIMIT 1") catch { return false }
+  defer sq.finalize(&prep.statement)
+  has := sq.next(&prep.statement) catch false
+  if !has { return false }
+  out.* = .{
+    id: sq.integer(&prep.statement, 0),
+    stack_name: sq.text_str(&prep.statement, 1),
+    action: sq.text_str(&prep.statement, 2),
+    summary: sq.text_str(&prep.statement, 3),
+    created_at: sq.integer(&prep.statement, 4),
+  }
+  return true
+}
+
 pub fn build_redacted_snapshot(store: *const StateStore, stack: *const StackSpec, workspace: str, source: str, data: []const SnapshotData) RedactedSnapshot in region keep {
   rows := list_resources(store) catch {
     return .{ ok: false, error: "cannot read the state's resources" }
@@ -464,7 +489,7 @@ pub fn build_redacted_snapshot(store: *const StateStore, stack: *const StackSpec
   outs := list_outputs(store, "") catch {
     return .{ ok: false, error: "cannot read the state's outputs" }
   }
-  runs := list_runs(store, 1000000000) catch {
+  runs := list_runs(store, MaxSnapshotRuns) catch {
     return .{ ok: false, error: "cannot read the state's run history" }
   }
   ctx := RedactCtx{ }
@@ -475,11 +500,16 @@ pub fn build_redacted_snapshot(store: *const StateStore, stack: *const StackSpec
   eph: [..]EphemeralKeys
   metas := list_secrets(store) catch []
   for m in metas {
-    plain := get_secret(store, m.name) catch ""
-    if plain.len == 0 {
+    plain_ok := true
+    plain := get_secret(store, m.name) catch {
+      plain_ok = false
+      break ""
+    }
+    if !plain_ok {
       unreadable += 1
       continue
     }
+    if plain.len == 0 { continue }
     if !is_internal_secret_name(m.name) {
       add_taint(&ctx, plain)
       continue
@@ -538,6 +568,14 @@ pub fn build_redacted_snapshot(store: *const StateStore, stack: *const StackSpec
   #reserve(&out_rows, rows.len)
   for r in rows {
     nr := r
+    if is_tainted(&ctx, r.provider_id) {
+      nr.provider_id = RedactedMarker
+      ctx.count += 1
+    }
+    if is_tainted(&ctx, r.address) {
+      nr.address = RedactedMarker
+      ctx.count += 1
+    }
     region scratch {
       extra := row_sensitive_keys(stack, &r)
       changed := false
@@ -613,18 +651,27 @@ pub fn build_redacted_snapshot(store: *const StateStore, stack: *const StackSpec
   for p in stack.providers {
     if p.replace_rules.len > 0 { #push(&provs, .{ name: p.name, rules: p.replace_rules }) }
   }
-  // Runs oldest first, as `dam history` numbers them.
+  // Runs oldest first (capped at MaxSnapshotRuns), with taint-checked summaries.
   asc: [..]RunRecord
   #reserve(&asc, runs.len)
   ri := runs.len
   for ri > 0 {
     ri -= 1
-    #push(&asc, runs[ri])
+    rr := runs[ri]
+    if is_tainted(&ctx, rr.summary) {
+      rr.summary = RedactedMarker
+      ctx.count += 1
+    }
+    #push(&asc, rr)
   }
   serial: i64 = 0
   lineage: str = ""
   if asc.len > 0 {
     first := asc[0]
+    oldest := RunRecord{}
+    if runs.len >= #cast(usize, MaxSnapshotRuns) && oldest_run_record(store, &oldest) {
+      first = oldest
+    }
     serial = asc[asc.len - 1].id
     lineage = short_hash(strings.format("{}|{}|{}|{}", first.id, first.stack_name, first.action, first.created_at))
   }
@@ -748,9 +795,9 @@ fn snapshot_body_json(snap: *const RedactedSnapshot) str in region {
   return strings.text(&b)
 }
 
-// The digest binds the identifying header fields to the body.
+// The digest binds the identifying header fields (including dam_version) to the body.
 fn snapshot_digest(h: *const SnapshotHeader, body: str) str in region {
-  input := strings.format("{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+  input := strings.format("{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
     h.format,
     h.stack,
     h.workspace,
@@ -758,6 +805,7 @@ fn snapshot_digest(h: *const SnapshotHeader, body: str) str in region {
     h.serial,
     h.lineage,
     h.taken_at,
+    h.dam_version,
     h.redactions,
     h.unreadable_secrets,
     body,
@@ -988,6 +1036,11 @@ fn exec_text(store: *const StateStore, sql: str, args: []const str, ints: []cons
 }
 
 fn fill_snapshot_store(store: *const StateStore, snap: *const RedactedSnapshot) !io.IoErr {
+  try store_begin_checked(store)
+  ok := false
+  defer {
+    if !ok { store_rollback(store) }
+  }
   for r in snap.resources { try put_resource(store, &r) }
   for o in snap.outputs {
     sens: i64 = if o.sensitive { 1 } else { 0 }
@@ -1000,6 +1053,8 @@ fn fill_snapshot_store(store: *const StateStore, snap: *const RedactedSnapshot) 
     nums: [2]i64 = [r.created_at, r.id]
     try exec_text(store, "INSERT OR REPLACE INTO runs (stack_name, action, summary, created_at, id) VALUES (?, ?, ?, ?, ?)", t[..], nums[..])
   }
+  try store_commit_checked(store)
+  ok = true
 }
 
 /// An in-memory state store holding the snapshot's rows, outputs and runs

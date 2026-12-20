@@ -15,6 +15,7 @@ use "std/net/http/evented"
 use "std/net/socket"
 use "std/process"
 use "std/thread/posix"
+use "std/time"
 use curlcfg "../curlcfg"
 use schemas "../../schemas"
 
@@ -30,7 +31,11 @@ const ProviderSchema: []const u8 = schemas.GcpProviderSchemaSrc
 // Props whose change cannot be applied in place (`GET /info`): /update of a
 // renamed bucket or network would create a second one and leave the old one
 // behind, so dam plans these changes as replacements instead.
-const ProviderInfo: str = "{\"provider\":\"gcp\",\"credentials\":{\"*\":[\"access_token\"]},\"replace_on\":{\"gcp.storage_bucket\":[\"bucket\"],\"gcp.network\":[\"name\"]}}"
+const ProviderInfo: str = "{\"provider\":\"gcp\",\"credentials\":{\"*\":[\"access_token\"],\"gcp.compute_instance\":[\"desk_token\"]},\"replace_on\":{\"gcp.storage_bucket\":[\"project\",\"bucket\",\"location\"],\"gcp.network\":[\"project\",\"name\",\"auto_create_subnetworks\"],\"gcp.compute_instance\":[\"project\",\"zone\",\"name\",\"machine_type\",\"image\",\"network\",\"startup_script\",\"desk_server\",\"desk_token\",\"desk_labels\"],\"gcp.sql_instance\":[\"project\",\"name\",\"region\"],\"gcp.firewall\":[\"project\",\"name\",\"network\"]}}"
+
+gcp_middlewares: [1]fn(*http.Response, *const http.Request, *GcpApp, *http.Chain<GcpApp, io.IoErr>) !io.IoErr = [
+  curlcfg.plugin_auth_middleware<GcpApp>,
+]
 
 gcp_routes: [7]http.Route<GcpApp> = [
   http.get("/health", handle_health),
@@ -61,12 +66,117 @@ fn json_err(msg: str) str in region {
   return strings.format("{{\"error\":{}}}", json.write_string(msg))
 }
 
-fn resolve_gcp_token(props: *const json.Value) str in region {
+fn shell_single_quote(s: str) str in region {
+  b: strings.Builder
+  strings.push_byte(&b, '\'')
+  for ch in s {
+    if ch == 0 { continue }
+    if ch == '\'' {
+      strings.push(&b, "'\\''")
+    } else {
+      strings.push_byte(&b, ch)
+    }
+  }
+  strings.push_byte(&b, '\'')
+  return strings.text(&b)
+}
+
+fn is_loopback_endpoint(ep: str) bool {
+  if ep.len == 0 { return false }
+  parsed := http.parse_url(ep) catch { return false }
+  return parsed.host == "127.0.0.1" || parsed.host == "::1" || parsed.host == "[::1]" || strings.equal_ascii_fold(parsed.host, "localhost")
+}
+
+fn prop_scalar(props: *const json.Value, key: str) str {
+  v := json.object_get(props, key)
+  if v == nil || v.kind == .Missing || v.kind == .Null { return "" }
+  if v.kind == .String || v.kind == .Number { return v.text }
+  if v.kind == .Bool {
+    if v.boolean { return "true" }
+    return "false"
+  }
+  return ""
+}
+
+fn prop_bool(props: *const json.Value, key: str, fallback: bool, bad: *bool) bool {
+  v := json.object_get(props, key)
+  if v == nil || v.kind == .Missing || v.kind == .Null { return fallback }
+  if v.kind == .Bool { return v.boolean }
+  if v.kind == .String {
+    if v.text == "true" { return true }
+    if v.text == "false" { return false }
+  }
+  bad.* = true
+  return fallback
+}
+
+fn prop_list(props: *const json.Value, key: str) []str in region {
+  out: [..]str
+  v := json.object_get(props, key)
+  if v == nil || v.kind == .Missing || v.kind == .Null { return out[..] }
+  if v.kind == .Array {
+    it := v.first
+    for it != nil {
+      t := trim_ascii(if it.kind == .String || it.kind == .Number { it.text } else { "" })
+      if t.len > 0 { #push(&out, t) }
+      it = it.next
+    }
+    return out[..]
+  }
+  s := if v.kind == .String || v.kind == .Number { v.text } else { "" }
+  sp := strings.splitter(s, ",")
+  for strings.next(&sp) {
+    t := trim_ascii(sp.item)
+    if t.len > 0 { #push(&out, t) }
+  }
+  return out[..]
+}
+
+fn is_digits(s: str) bool {
+  if s.len == 0 || s.len > 9 { return false }
+  for ch in s {
+    if ch < '0' || ch > '9' { return false }
+  }
+  return true
+}
+
+fn parse_u32_str(s: str) i64 {
+  n: i64 = 0
+  for ch in s { n = n * 10 + (ch - '0') }
+  return n
+}
+
+fn json_str_array(items: []const str) str in region {
+  b: strings.Builder
+  strings.push(&b, "[")
+  for i in 0..items.len {
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, json.write_string(items[i]))
+  }
+  strings.push(&b, "]")
+  return strings.text(&b)
+}
+
+fn resolve_gcp_conn(props: *const json.Value, base_out: *str, tok_out: *str) str in region {
+  raw_base := trim_ascii(json.get<str>(props, "api_base") catch "")
+  if raw_base.len > 0 {
+    ep_err := curlcfg.validate_endpoint_url(raw_base)
+    if ep_err.len > 0 { return ep_err }
+    raw_base = curlcfg.trim_trailing_slash(raw_base)
+  }
+  base_out.* = raw_base
+
   tok := json.get<str>(props, "access_token") catch ""
-  if tok.len > 0 { return tok }
-  ev := process.environment("GOOGLE_OAUTH_ACCESS_TOKEN") catch ""
-  if ev.len > 0 { return ev }
-  return "test-gcp-token"
+  if tok.len == 0 { tok = process.environment("GOOGLE_OAUTH_ACCESS_TOKEN") catch "" }
+  if tok.len == 0 {
+    if is_loopback_endpoint(raw_base) {
+      tok = "test-gcp-token"
+    } else {
+      return "GCP credentials missing: set GOOGLE_OAUTH_ACCESS_TOKEN or props.access_token"
+    }
+  }
+  tok_out.* = tok
+  return ""
 }
 
 struct GcpResp {
@@ -75,15 +185,35 @@ struct GcpResp {
   ok: bool,
 }
 
+fn gcp_retry_wait_ms(resp: *const curlcfg.HttpResp, attempt: usize) i64 {
+  ra := trim_ascii(curlcfg.resp_header(resp, "Retry-After"))
+  if ra.len > 0 && is_digits(ra) {
+    secs := parse_u32_str(ra)
+    if secs > 0 && secs <= 5 { return secs * 1000 }
+    if secs > 5 { return 5000 }
+  }
+  if attempt == 0 { return 150 }
+  return 300
+}
+
 fn gcp_call(method: str, url: str, token: str, body: str) GcpResp in region {
   hdrs: [2]http.Header = [
     .{ name: "Authorization", value: strings.format("Bearer {}", token) },
     .{ name: "Content-Type", value: "application/json" },
   ]
-  resp := curlcfg.request(method, url, hdrs[..], body, curlcfg.default_options()) catch err {
-    return .{ ok: false, status: 0, body: io.text(err) }
+  attempt: usize = 0
+  for attempt < 3 {
+    resp := curlcfg.request(method, url, hdrs[..], body, curlcfg.default_options()) catch err {
+      return .{ ok: false, status: 0, body: io.text(err) }
+    }
+    if (resp.status == 429 || resp.status == 503) && attempt < 2 {
+      time.sleep(gcp_retry_wait_ms(&resp, attempt) * time.Millisecond)
+      attempt += 1
+      continue
+    }
+    return .{ ok: resp.ok, status: resp.status, body: #cast(str, resp.body) }
   }
-  return .{ ok: resp.ok, status: resp.status, body: #cast(str, resp.body) }
+  return .{ ok: false, status: 503, body: "GCP request retry budget exhausted" }
 }
 
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *GcpApp) !io.IoErr {
@@ -96,12 +226,26 @@ fn handle_info(res: *http.Response, _req: *const http.Request, _app: *GcpApp) !i
   try http.respond_str(res, ProviderInfo, .{ status: 200, content_type: "application/json" })
 }
 
-fn handle_health(res: *http.Response, _req: *const http.Request, _app: *GcpApp) !io.IoErr {
-  try send_json(res, 200, "{\"status\":\"ok\",\"provider\":\"gcp\",\"resources\":[\"gcp.storage_bucket\",\"gcp.compute_instance\",\"gcp.sql_instance\",\"gcp.network\",\"gcp.firewall\"]}")
+fn handle_health(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io.IoErr {
+  try curlcfg.respond_health(res, req, "{\"status\":\"ok\",\"provider\":\"gcp\",\"resources\":[\"gcp.storage_bucket\",\"gcp.compute_instance\",\"gcp.sql_instance\",\"gcp.network\",\"gcp.firewall\"]}")
 }
 
 fn gcp_failure_detail(r: *const GcpResp) str in region {
   if r.status == 0 { return strings.format("GCP API unreachable: {}", trim_ascii(r.body)) }
+  doc := json.parse_borrowed(r.body) catch nil
+  if doc != nil && json.is_object(doc) {
+    err_obj := json.object_get(doc, "error")
+    if err_obj != nil && json.is_object(err_obj) {
+      msg := json.get<str>(err_obj, "message") catch ""
+      st := json.get<str>(err_obj, "status") catch ""
+      if msg.len > 0 && st.len > 0 {
+        return strings.format("GCP returned HTTP {} ({}): {}", r.status, st, msg)
+      }
+      if msg.len > 0 {
+        return strings.format("GCP returned HTTP {}: {}", r.status, msg)
+      }
+    }
+  }
   body := trim_ascii(r.body)
   if body.len > 512 { body = body[..512] }
   return strings.format("GCP returned HTTP {}: {}", r.status, body)
@@ -127,14 +271,20 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io
     kind := json.get<str>(parsed, "kind") catch ""
     pid := json.get<str>(parsed, "provider_id") catch ""
     props := json.object_get(parsed, "props")
-    tok := resolve_gcp_token(props)
-    base := json.get<str>(props, "api_base") catch ""
+    base: str = ""
+    tok: str = ""
+    cerr := resolve_gcp_conn(props, &base, &tok)
+    if cerr.len > 0 {
+      try send_json(res, 400, json_err(cerr))
+      return
+    }
 
     if kind == "gcp.storage_bucket" {
       bname := pid
       if bname.len == 0 { bname = json.get<str>(props, "bucket") catch "" }
-      url := strings.format("https://storage.googleapis.com/storage/v1/b/{}", bname)
-      if base.len > 0 { url = strings.format("{}/storage/v1/b/{}", base, bname) }
+      eb := curlcfg.url_encode_component(bname)
+      url := strings.format("https://storage.googleapis.com/storage/v1/b/{}", eb)
+      if base.len > 0 { url = strings.format("{}/storage/v1/b/{}", base, eb) }
       r := gcp_call("GET", url, tok, "")
       if r.ok {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"bucket\":{}}}}}", json.write_string(bname), json.write_string(bname)))
@@ -149,8 +299,11 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io
       zone := json.get<str>(props, "zone") catch "us-central1-a"
       name := pid
       if name.len == 0 { name = json.get<str>(props, "name") catch "" }
-      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", proj, zone, name)
-      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", base, proj, zone, name) }
+      ep := curlcfg.url_encode_component(proj)
+      ez := curlcfg.url_encode_component(zone)
+      en := curlcfg.url_encode_component(name)
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", ep, ez, en)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", base, ep, ez, en) }
       r := gcp_call("GET", url, tok, "")
       if r.ok {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(zone)))
@@ -164,8 +317,10 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io
       proj := json.get<str>(props, "project") catch ""
       name := pid
       if name.len == 0 { name = json.get<str>(props, "name") catch "" }
-      url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", proj, name)
-      if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances/{}", base, proj, name) }
+      ep := curlcfg.url_encode_component(proj)
+      en := curlcfg.url_encode_component(name)
+      url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", ep, en)
+      if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances/{}", base, ep, en) }
       r := gcp_call("GET", url, tok, "")
       if r.ok {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"name\":{}}}}}", json.write_string(name), json.write_string(name)))
@@ -179,8 +334,10 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io
       proj := json.get<str>(props, "project") catch ""
       name := pid
       if name.len == 0 { name = json.get<str>(props, "name") catch "" }
-      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", proj, name)
-      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/networks/{}", base, proj, name) }
+      ep := curlcfg.url_encode_component(proj)
+      en := curlcfg.url_encode_component(name)
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", ep, en)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/networks/{}", base, ep, en) }
       r := gcp_call("GET", url, tok, "")
       if r.ok && name.len > 0 {
         sl := strings.format("projects/{}/global/networks/{}", proj, name)
@@ -195,8 +352,10 @@ fn handle_read(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io
       proj := json.get<str>(props, "project") catch ""
       name := pid
       if name.len == 0 { name = json.get<str>(props, "name") catch "" }
-      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, name)
-      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, name) }
+      ep := curlcfg.url_encode_component(proj)
+      en := curlcfg.url_encode_component(name)
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", ep, en)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls/{}", base, ep, en) }
       r := gcp_call("GET", url, tok, "")
       if r.ok && name.len > 0 {
         try send_json(res, 200, strings.format("{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(name)))
@@ -227,8 +386,13 @@ fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_up
     kind := json.get<str>(parsed, "kind") catch ""
     prev_id := json.get<str>(parsed, "provider_id") catch ""
     props := json.object_get(parsed, "props")
-    tok := resolve_gcp_token(props)
-    base := json.get<str>(props, "api_base") catch ""
+    base: str = ""
+    tok: str = ""
+    cerr := resolve_gcp_conn(props, &base, &tok)
+    if cerr.len > 0 {
+      try send_json(res, 400, json_err(cerr))
+      return
+    }
 
     if kind == "gcp.storage_bucket" {
       proj := json.get<str>(props, "project") catch ""
@@ -239,15 +403,42 @@ fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_up
         return
       }
       if is_update && prev_id.len > 0 && prev_id == bucket {
+        eb := curlcfg.url_encode_component(prev_id)
+        purl := strings.format("https://storage.googleapis.com/storage/v1/b/{}", eb)
+        if base.len > 0 { purl = strings.format("{}/storage/v1/b/{}", base, eb) }
+        pb: strings.Builder
+        strings.push(&pb, "{")
+        labels := json.object_get(props, "labels")
+        if labels != nil && json.is_object(labels) {
+          strings.push(&pb, "\"labels\":{")
+          first := true
+          it := labels.first
+          for it != nil {
+            if it.key.len > 0 && json.is_string(it) {
+              if !first { strings.push(&pb, ",") }
+              strings.push_format(&pb, "{}:{}", json.write_string(it.key), json.write_string(it.text))
+              first = false
+            }
+            it = it.next
+          }
+          strings.push(&pb, "}")
+        }
+        strings.push(&pb, "}")
+        pr := gcp_call("PATCH", purl, tok, strings.text(&pb))
+        if !pr.ok {
+          try send_json(res, 500, json_err(strings.format("GCS PATCH bucket failed: {}", gcp_failure_detail(&pr))))
+          return
+        }
         try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"location\":{},\"gs_uri\":{}}}}}", json.write_string(bucket), json.write_string(bucket), json.write_string(loc), json.write_string(strings.format("gs://{}", bucket))))
         return
       }
-      url := strings.format("https://storage.googleapis.com/storage/v1/b?project={}", proj)
-      if base.len > 0 { url = strings.format("{}/storage/v1/b?project={}", base, proj) }
+      ep := curlcfg.url_encode_component(proj)
+      url := strings.format("https://storage.googleapis.com/storage/v1/b?project={}", ep)
+      if base.len > 0 { url = strings.format("{}/storage/v1/b?project={}", base, ep) }
       body := strings.format("{{\"name\":{},\"location\":{}}}", json.write_string(bucket), json.write_string(loc))
       r := gcp_call("POST", url, tok, body)
       if !r.ok {
-        try send_json(res, 500, json_err(strings.format("GCS create bucket failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+        try send_json(res, 500, json_err(strings.format("GCS create bucket failed: {}", gcp_failure_detail(&r))))
         return
       }
       try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"bucket\":{},\"location\":{},\"gs_uri\":{}}}}}", json.write_string(bucket), json.write_string(bucket), json.write_string(loc), json.write_string(strings.format("gs://{}", bucket))))
@@ -260,15 +451,36 @@ fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_up
       name := json.get<str>(props, "name") catch ""
       mtype := json.get<str>(props, "machine_type") catch "e2-small"
       img := json.get<str>(props, "image") catch "projects/debian-cloud/global/images/family/debian-12"
+      net := trim_ascii(json.get<str>(props, "network") catch "")
+      if net.len == 0 {
+        net = "global/networks/default"
+      } else if (strings.find_byte(net, '/') catch net.len) == net.len {
+        net = strings.format("global/networks/{}", net)
+      }
       if proj.len == 0 || name.len == 0 {
         try send_json(res, 400, json_err("gcp.compute_instance requires props.project and props.name"))
         return
       }
+      ep := curlcfg.url_encode_component(proj)
+      ez := curlcfg.url_encode_component(zone)
       if is_update && prev_id.len > 0 {
+        en := curlcfg.url_encode_component(prev_id)
         labels := json.object_get(props, "labels")
         if labels != nil && json.is_object(labels) {
-          lurl := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}/setLabels", proj, zone, prev_id)
-          if base.len > 0 { lurl = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}/setLabels", base, proj, zone, prev_id) }
+          gurl := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", ep, ez, en)
+          if base.len > 0 { gurl = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", base, ep, ez, en) }
+          gr := gcp_call("GET", gurl, tok, "")
+          if !gr.ok {
+            try send_json(res, 502, json_err(strings.format("GCE fetch labelFingerprint failed: {}", gcp_failure_detail(&gr))))
+            return
+          }
+          fp := ""
+          gdoc := json.parse_borrowed(gr.body) catch nil
+          if gdoc != nil && json.is_object(gdoc) {
+            fp = json.get<str>(gdoc, "labelFingerprint") catch ""
+          }
+          lurl := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}/setLabels", ep, ez, en)
+          if base.len > 0 { lurl = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}/setLabels", base, ep, ez, en) }
           lb: strings.Builder
           strings.push(&lb, "{\"labels\":{")
           first := true
@@ -281,8 +493,12 @@ fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_up
             }
             it = it.next
           }
-          strings.push(&lb, "}}")
-          _ = gcp_call("POST", lurl, tok, strings.text(&lb))
+          strings.push_format(&lb, "}},\"labelFingerprint\":{}}}", json.write_string(fp))
+          lr := gcp_call("POST", lurl, tok, strings.text(&lb))
+          if !lr.ok {
+            try send_json(res, 500, json_err(strings.format("GCE setLabels failed: {}", gcp_failure_detail(&lr))))
+            return
+          }
         }
         try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{},\"machine_type\":{}}}}}", json.write_string(prev_id), json.write_string(prev_id), json.write_string(zone), json.write_string(mtype)))
         return
@@ -309,21 +525,22 @@ fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_up
         }
       }
       if script.len == 0 && d_srv.len > 0 && d_tok.len > 0 {
-        lbl_flag := if d_lbl.len > 0 { strings.format(" --labels '{}'", d_lbl) } else { "" }
-        script = strings.format("#!/bin/sh\nnohup desk agent --server '{}' --token '{}' --name '{}'{}{} >/var/log/desk-agent.log 2>&1 &\n", d_srv, d_tok, name, lbl_flag, "")
+        lbl_flag := if d_lbl.len > 0 { strings.format(" --labels {}", shell_single_quote(d_lbl)) } else { "" }
+        script = strings.format("#!/bin/sh\nset -e\nDESK_TOKEN={} nohup desk agent --server {} --name {}{} >/var/log/desk-agent.log 2>&1 &\n", shell_single_quote(d_tok), shell_single_quote(d_srv), shell_single_quote(name), lbl_flag)
       }
-      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances", proj, zone)
-      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/zones/{}/instances", base, proj, zone) }
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances", ep, ez)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/zones/{}/instances", base, ep, ez) }
       body := strings.format(
-        "{{\"name\":{},\"machineType\":{},\"disks\":[{{\"boot\":true,\"autoDelete\":true,\"initializeParams\":{{\"sourceImage\":{}}}}}],\"metadata\":{{\"items\":[{{\"key\":\"startup-script\",\"value\":{}}}]}}}}",
+        "{{\"name\":{},\"machineType\":{},\"disks\":[{{\"boot\":true,\"autoDelete\":true,\"initializeParams\":{{\"sourceImage\":{}}}}}],\"networkInterfaces\":[{{\"network\":{},\"accessConfigs\":[{{\"type\":\"ONE_TO_ONE_NAT\",\"name\":\"External NAT\"}}]}}],\"metadata\":{{\"items\":[{{\"key\":\"startup-script\",\"value\":{}}}]}}}}",
         json.write_string(name),
         json.write_string(strings.format("zones/{}/machineTypes/{}", zone, mtype)),
         json.write_string(img),
+        json.write_string(net),
         json.write_string(script),
       )
       r := gcp_call("POST", url, tok, body)
       if !r.ok {
-        try send_json(res, 500, json_err(strings.format("GCE create instance failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+        try send_json(res, 500, json_err(strings.format("GCE create instance failed: {}", gcp_failure_detail(&r))))
         return
       }
       try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"zone\":{},\"machine_type\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(zone), json.write_string(mtype)))
@@ -340,12 +557,27 @@ fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_up
         try send_json(res, 400, json_err("gcp.sql_instance requires props.project and props.name"))
         return
       }
-      url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances", proj)
-      if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances", base, proj) }
+      ep := curlcfg.url_encode_component(proj)
+      if is_update && prev_id.len > 0 {
+        en := curlcfg.url_encode_component(prev_id)
+        url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", ep, en)
+        if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances/{}", base, ep, en) }
+        body := strings.format("{{\"databaseVersion\":{},\"settings\":{{\"tier\":{}}}}}", json.write_string(ver), json.write_string(tier))
+        r := gcp_call("PATCH", url, tok, body)
+        if !r.ok {
+          try send_json(res, 500, json_err(strings.format("Cloud SQL PATCH failed: {}", gcp_failure_detail(&r))))
+          return
+        }
+        conn_name := strings.format("{}:{}:{}", proj, reg, prev_id)
+        try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"name\":{},\"connection_name\":{}}}}}", json.write_string(prev_id), json.write_string(prev_id), json.write_string(conn_name)))
+        return
+      }
+      url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances", ep)
+      if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances", base, ep) }
       body := strings.format("{{\"name\":{},\"region\":{},\"databaseVersion\":{},\"settings\":{{\"tier\":{}}}}}", json.write_string(name), json.write_string(reg), json.write_string(ver), json.write_string(tier))
       r := gcp_call("POST", url, tok, body)
       if !r.ok {
-        try send_json(res, 500, json_err(strings.format("Cloud SQL create failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+        try send_json(res, 500, json_err(strings.format("Cloud SQL create failed: {}", gcp_failure_detail(&r))))
         return
       }
       conn_name := strings.format("{}:{}:{}", proj, reg, name)
@@ -356,23 +588,42 @@ fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_up
     if kind == "gcp.network" {
       proj := json.get<str>(props, "project") catch ""
       name := json.get<str>(props, "name") catch ""
-      auto_sub := json.get<bool>(props, "auto_create_subnetworks") catch true
+      desc := json.get<str>(props, "description") catch ""
+      bad_as := false
+      auto_sub := prop_bool(props, "auto_create_subnetworks", true, &bad_as)
+      if bad_as {
+        try send_json(res, 400, json_err("gcp.network: auto_create_subnetworks must be true or false"))
+        return
+      }
       if proj.len == 0 || name.len == 0 {
         try send_json(res, 400, json_err("gcp.network requires props.project and props.name"))
         return
       }
+      ep := curlcfg.url_encode_component(proj)
       sl := strings.format("projects/{}/global/networks/{}", proj, name)
       if is_update && prev_id.len > 0 && prev_id == name {
+        en := curlcfg.url_encode_component(prev_id)
+        purl := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", ep, en)
+        if base.len > 0 { purl = strings.format("{}/compute/v1/projects/{}/global/networks/{}", base, ep, en) }
+        pbody := strings.format("{{\"description\":{}}}", json.write_string(desc))
+        pr := gcp_call("PATCH", purl, tok, pbody)
+        if !pr.ok {
+          try send_json(res, 500, json_err(strings.format("GCE PATCH network failed: {}", gcp_failure_detail(&pr))))
+          return
+        }
         try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"self_link\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(name), json.write_string(sl)))
         return
       }
-      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks", proj)
-      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/networks", base, proj) }
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks", ep)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/networks", base, ep) }
       as_s := if !auto_sub { "false" } else { "true" }
-      body := strings.format("{{\"name\":{},\"autoCreateSubnetworks\":{}}}", json.write_string(name), as_s)
-      r := gcp_call("POST", url, tok, body)
+      nb: strings.Builder
+      strings.push_format(&nb, "{{\"name\":{},\"autoCreateSubnetworks\":{}", json.write_string(name), as_s)
+      if desc.len > 0 { strings.push_format(&nb, ",\"description\":{}", json.write_string(desc)) }
+      strings.push(&nb, "}")
+      r := gcp_call("POST", url, tok, strings.text(&nb))
       if !r.ok {
-        try send_json(res, 500, json_err(strings.format("GCE create network failed (HTTP {}): {}", r.status, trim_ascii(r.body))))
+        try send_json(res, 500, json_err(strings.format("GCE create network failed: {}", gcp_failure_detail(&r))))
         return
       }
       try send_json(res, 200, strings.format("{{\"exists\":true,\"provider_id\":{},\"outputs\":{{\"id\":{},\"name\":{},\"self_link\":{}}}}}", json.write_string(name), json.write_string(name), json.write_string(name), json.write_string(sl)))
@@ -384,23 +635,44 @@ fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_up
       name := json.get<str>(props, "name") catch ""
       net := json.get<str>(props, "network") catch "global/networks/default"
       proto := json.get<str>(props, "protocol") catch "tcp"
-      port := json.get<str>(props, "port") catch "443"
+      port := trim_ascii(prop_scalar(props, "port"))
+      if port.len == 0 { port = "443" }
+      dir := trim_ascii(json.get<str>(props, "direction") catch "")
+      if dir.len > 0 && dir != "INGRESS" && dir != "EGRESS" {
+        try send_json(res, 400, json_err("gcp.firewall: direction must be INGRESS or EGRESS"))
+        return
+      }
+      prio := trim_ascii(prop_scalar(props, "priority"))
+      if prio.len > 0 && (!is_digits(prio) || parse_u32_str(prio) > 65535) {
+        try send_json(res, 400, json_err("gcp.firewall: priority must be 0-65535"))
+        return
+      }
+      src_ranges := prop_list(props, "source_ranges")
+      tgt_tags := prop_list(props, "target_tags")
       if proj.len == 0 || name.len == 0 {
         try send_json(res, 400, json_err("gcp.firewall requires props.project and props.name"))
         return
       }
+      ep := curlcfg.url_encode_component(proj)
       method: str = "POST"
-      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls", proj)
-      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls", base, proj) }
+      url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls", ep)
+      if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls", base, ep) }
       if is_update && prev_id.len > 0 {
         method = "PATCH"
-        url = strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, prev_id)
-        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, prev_id) }
+        en := curlcfg.url_encode_component(prev_id)
+        url = strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", ep, en)
+        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls/{}", base, ep, en) }
       }
-      body := strings.format("{{\"name\":{},\"network\":{},\"allowed\":[{{\"IPProtocol\":{},\"ports\":[{}]}}]}}", json.write_string(name), json.write_string(net), json.write_string(proto), json.write_string(port))
-      r := gcp_call(method, url, tok, body)
+      fb: strings.Builder
+      strings.push_format(&fb, "{{\"name\":{},\"network\":{},\"allowed\":[{{\"IPProtocol\":{},\"ports\":[{}]}}]", json.write_string(name), json.write_string(net), json.write_string(proto), json.write_string(port))
+      if dir.len > 0 { strings.push_format(&fb, ",\"direction\":{}", json.write_string(dir)) }
+      if prio.len > 0 { strings.push_format(&fb, ",\"priority\":{}", prio) }
+      if src_ranges.len > 0 { strings.push_format(&fb, ",\"sourceRanges\":{}", json_str_array(src_ranges)) }
+      if tgt_tags.len > 0 { strings.push_format(&fb, ",\"targetTags\":{}", json_str_array(tgt_tags)) }
+      strings.push(&fb, "}")
+      r := gcp_call(method, url, tok, strings.text(&fb))
       if !r.ok {
-        try send_json(res, 500, json_err(strings.format("GCE {} firewall failed (HTTP {}): {}", method, r.status, trim_ascii(r.body))))
+        try send_json(res, 500, json_err(strings.format("GCE {} firewall failed: {}", method, gcp_failure_detail(&r))))
         return
       }
       fid := if is_update && prev_id.len > 0 { prev_id } else { name }
@@ -421,8 +693,13 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *GcpApp) !
     kind := json.get<str>(parsed, "kind") catch ""
     pid := json.get<str>(parsed, "provider_id") catch ""
     props := json.object_get(parsed, "props")
-    tok := resolve_gcp_token(props)
-    base := json.get<str>(props, "api_base") catch ""
+    base: str = ""
+    tok: str = ""
+    cerr := resolve_gcp_conn(props, &base, &tok)
+    if cerr.len > 0 {
+      try send_json(res, 400, json_err(cerr))
+      return
+    }
     // A failure other than "already gone" (404) keeps the object in dam's state.
     del := GcpResp{ ok: true, status: 200 }
     if pid.len == 0 {
@@ -430,35 +707,36 @@ fn handle_delete(res: *http.Response, req: *const http.Request, _app: *GcpApp) !
       return
     }
 
+    epid := curlcfg.url_encode_component(pid)
     case kind {
       "gcp.storage_bucket" => {
-        url := strings.format("https://storage.googleapis.com/storage/v1/b/{}", pid)
-        if base.len > 0 { url = strings.format("{}/storage/v1/b/{}", base, pid) }
+        url := strings.format("https://storage.googleapis.com/storage/v1/b/{}", epid)
+        if base.len > 0 { url = strings.format("{}/storage/v1/b/{}", base, epid) }
         del = gcp_call("DELETE", url, tok, "")
       }
       "gcp.compute_instance" => {
-        proj := json.get<str>(props, "project") catch ""
-        zone := json.get<str>(props, "zone") catch "us-central1-a"
-        url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", proj, zone, pid)
-        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", base, proj, zone, pid) }
+        proj := curlcfg.url_encode_component(json.get<str>(props, "project") catch "")
+        zone := curlcfg.url_encode_component(json.get<str>(props, "zone") catch "us-central1-a")
+        url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances/{}", proj, zone, epid)
+        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/zones/{}/instances/{}", base, proj, zone, epid) }
         del = gcp_call("DELETE", url, tok, "")
       }
       "gcp.sql_instance" => {
-        proj := json.get<str>(props, "project") catch ""
-        url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", proj, pid)
-        if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances/{}", base, proj, pid) }
+        proj := curlcfg.url_encode_component(json.get<str>(props, "project") catch "")
+        url := strings.format("https://sqladmin.googleapis.com/v1/projects/{}/instances/{}", proj, epid)
+        if base.len > 0 { url = strings.format("{}/sql/v1/projects/{}/instances/{}", base, proj, epid) }
         del = gcp_call("DELETE", url, tok, "")
       }
       "gcp.network" => {
-        proj := json.get<str>(props, "project") catch ""
-        url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", proj, pid)
-        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/networks/{}", base, proj, pid) }
+        proj := curlcfg.url_encode_component(json.get<str>(props, "project") catch "")
+        url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/networks/{}", proj, epid)
+        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/networks/{}", base, proj, epid) }
         del = gcp_call("DELETE", url, tok, "")
       }
       "gcp.firewall" => {
-        proj := json.get<str>(props, "project") catch ""
-        url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, pid)
-        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, pid) }
+        proj := curlcfg.url_encode_component(json.get<str>(props, "project") catch "")
+        url := strings.format("https://compute.googleapis.com/compute/v1/projects/{}/global/firewalls/{}", proj, epid)
+        if base.len > 0 { url = strings.format("{}/compute/v1/projects/{}/global/firewalls/{}", base, proj, epid) }
         del = gcp_call("DELETE", url, tok, "")
       }
       _ => {
@@ -509,6 +787,7 @@ fn main() i32 {
   spawner := posix.spawner()
   router := http.router(gcp_routes[..], &app)
   router.fallback = handle_fallback
+  router.middlewares = gcp_middlewares[..]
 
   config := evented.default_config()
   config.spawner = &spawner

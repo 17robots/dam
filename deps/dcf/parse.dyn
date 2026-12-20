@@ -52,14 +52,24 @@ pub fn parse_tree(source: str, problem: *Problem) *const Value!Err in region {
 // Low-level parser: parses source into a table, resolving `use <path>` data imports via loader.
 pub fn parse_tree_with_loader(source: str, base_path: str, loader: *const SchemaLoader, problem: *Problem) *const Value!Err in region {
   imp := ImportContext{ loader: loader }
-  root := try parse_data_internal(source, base_path, &imp, problem)
+  root := try parse_data_internal(source, base_path, &imp, 0, problem)
   if imp.has_refs {
     try resolve_all_refs(root, problem)
   }
   return root
 }
 
-fn parse_data_internal(source: str, current_path: str, imp: *ImportContext, problem: *Problem) *Value!Err in region {
+// Low-level parser: parses source into a table without resolving `$ref` / `$"..."` references.
+pub fn parse_tree_unresolved_with_loader(source: str, base_path: str, loader: *const SchemaLoader, problem: *Problem) *const Value!Err in region {
+  imp := ImportContext{ loader: loader }
+  return try parse_data_internal(source, base_path, &imp, 0, problem)
+}
+
+fn parse_data_internal(source: str, current_path: str, imp: *ImportContext, initial_depth: usize, problem: *Problem) *Value!Err in region {
+  if initial_depth > MaxDepth {
+    problem.* = .{ line: 1, column: 1, message: "nesting is too deep" }
+    fail Err.Syntax
+  }
   if current_path.len > 0 {
     if imp.depth >= MaxDepth {
       problem.* = .{ line: 1, column: 1, message: "data imports are nested too deeply" }
@@ -68,7 +78,7 @@ fn parse_data_internal(source: str, current_path: str, imp: *ImportContext, prob
     imp.stack[imp.depth] = current_path
     imp.depth += 1
   }
-  state := Parser{ source: source, line: 1, problem: problem, imp: imp, current_path: current_path }
+  state := Parser{ source: source, line: 1, depth: initial_depth, problem: problem, imp: imp, current_path: current_path }
   begin(&state) catch err {
     if current_path.len > 0 { imp.depth -= 1 }
     fail err
@@ -101,22 +111,85 @@ fn mark_value_imported(v: *Value, overridable: bool) {
   }
 }
 
+fn clone_value_limited(value: *const Value, cur_depth: usize, nodes: *usize, total_bytes: *usize, line: usize, col: usize, problem: *Problem) *Value!Err in region {
+  next_depth := cur_depth
+  if value.kind == Kind.Table || value.kind == Kind.List {
+    next_depth += 1
+    if next_depth > MaxDepth {
+      problem.* = .{ line: line, column: col, message: "nesting is too deep" }
+      fail Err.Syntax
+    }
+  } else if cur_depth > MaxDepth {
+    problem.* = .{ line: line, column: col, message: "nesting is too deep" }
+    fail Err.Syntax
+  }
+  if nodes.* >= MaxExpandedNodes {
+    problem.* = .{ line: line, column: col, message: "value expansion exceeds maximum node limit" }
+    fail Err.Syntax
+  }
+  nodes.* += 1
+  if value.text.len > MaxExpandedBytes || value.text.len > MaxExpandedBytes - total_bytes.* {
+    problem.* = .{ line: line, column: col, message: "value expansion exceeds maximum size limit" }
+    fail Err.Syntax
+  }
+  total_bytes.* += value.text.len
+  copy := #alloc(Value)
+  copy.* = .{
+    text: if value.text.len > 0 { #clone(value.text) } else { "" },
+    magnitude: value.magnitude,
+    float: value.float,
+    line: value.line,
+    column: value.column,
+    key_line: value.key_line,
+    key_column: value.key_column,
+    kind: value.kind,
+    negative: value.negative,
+    boolean: value.boolean,
+    flags: value.flags,
+  }
+  if value.ext != nil && (value.ext.use_path.len > 0 || value.ext.use_resolved.len > 0 || value.ext.source_path.len > 0 || value.ext.uses != nil) {
+    ext := value_ensure_ext(copy)
+    if value.ext.use_path.len > 0 { ext.use_path = #clone(value.ext.use_path) }
+    if value.ext.use_resolved.len > 0 { ext.use_resolved = #clone(value.ext.use_resolved) }
+    if value.ext.source_path.len > 0 { ext.source_path = #clone(value.ext.source_path) }
+    ext.uses = value.ext.uses
+  }
+  child := value.first
+  for child != nil {
+    inner := try clone_value_limited(child, next_depth, nodes, total_bytes, line, col, problem)
+    if child.key.len > 0 {
+      if child.key.len > MaxExpandedBytes || child.key.len > MaxExpandedBytes - total_bytes.* {
+        problem.* = .{ line: line, column: col, message: "value expansion exceeds maximum size limit" }
+        fail Err.Syntax
+      }
+      total_bytes.* += child.key.len
+      inner.key = #clone(child.key)
+    }
+    link_member(copy, inner)
+    child = child.next
+  }
+  return copy
+}
+
 // Strict `use`: inserts members of src into dst; fails on conflicts with non-overridable keys.
-fn merge_use_strict_into(state: *Parser, dst: *Value, src: *const Value, use_line: usize, use_col: usize) !Err in region {
+fn merge_use_strict_into(state: *Parser, dst: *Value, src: *const Value, cur_depth: usize, use_line: usize, use_col: usize) !Err in region {
+  if cur_depth > MaxDepth {
+    try failure_at(state, use_line, use_col, "nesting is too deep")
+  }
   m := src.first
   for m != nil {
     existing := member_named(dst, m.key)
     if existing == nil {
-      added := clone_value(m)
+      added := try clone_value_limited(m, cur_depth, &state.imp.nodes, &state.imp.bytes, use_line, use_col, state.problem)
       added.key = #clone(m.key)
       mark_value_imported(added, false)
       link_member(dst, added)
     } else if value_overridable(existing) {
       if existing.kind == Kind.Table && m.kind == Kind.Table {
-        try merge_use_strict_into(state, existing, m, use_line, use_col)
+        try merge_use_strict_into(state, existing, m, cur_depth + 1, use_line, use_col)
         value_set_flag(existing, ValFlagOverridable, false)
       } else {
-        replaced := clone_value(m)
+        replaced := try clone_value_limited(m, cur_depth, &state.imp.nodes, &state.imp.bytes, use_line, use_col, state.problem)
         replaced.key = #clone(m.key)
         mark_value_imported(replaced, false)
         _ = replace_member(existing, replaced)
@@ -129,19 +202,22 @@ fn merge_use_strict_into(state: *Parser, dst: *Value, src: *const Value, use_lin
 }
 
 // Overlays members of src onto dst via `extend`. Tables merge recursively; scalars and lists replace.
-fn merge_extend_into(dst: *Value, src: *const Value) in region {
+fn merge_extend_into(state: *Parser, dst: *Value, src: *const Value, cur_depth: usize, use_line: usize, use_col: usize) !Err in region {
+  if cur_depth > MaxDepth {
+    try failure_at(state, use_line, use_col, "nesting is too deep")
+  }
   m := src.first
   for m != nil {
     existing := member_named(dst, m.key)
     if existing == nil {
-      added := clone_value(m)
+      added := try clone_value_limited(m, cur_depth, &state.imp.nodes, &state.imp.bytes, use_line, use_col, state.problem)
       added.key = #clone(m.key)
       mark_value_imported(added, true)
       link_member(dst, added)
     } else if existing.kind == Kind.Table && m.kind == Kind.Table {
-      merge_extend_into(existing, m)
+      try merge_extend_into(state, existing, m, cur_depth + 1, use_line, use_col)
     } else {
-      replaced := clone_value(m)
+      replaced := try clone_value_limited(m, cur_depth, &state.imp.nodes, &state.imp.bytes, use_line, use_col, state.problem)
       replaced.key = #clone(m.key)
       mark_value_imported(replaced, true)
       _ = replace_member(existing, replaced)
@@ -240,10 +316,14 @@ fn parse_data_import_path(state: *Parser, kw_len: usize, kw_name: str) str!Err i
   return ""
 }
 
-fn load_data_import(state: *Parser, import_path: str, use_line: usize, use_col: usize, out_resolved: *str) *Value!Err in region {
+fn load_data_import(state: *Parser, import_path: str, use_line: usize, use_col: usize, out_resolved: *str) *const Value!Err in region {
   if state.imp == nil || state.imp.loader == nil {
     try failure_at(state, use_line, use_col, "data imports (use) require a file loader")
   }
+  if state.imp.total_imports >= MaxImports {
+    try failure_at(state, use_line, use_col, "too many data imports")
+  }
+  state.imp.total_imports += 1
   res := state.imp.loader.load(state.imp.loader.user, state.current_path, import_path)
   if !res.ok {
     msg := if res.error_message.len > 0 {
@@ -259,11 +339,21 @@ fn load_data_import(state: *Parser, import_path: str, use_line: usize, use_col: 
       try failure_at(state, use_line, use_col, strings.format("circular import of \"{}\"", import_path))
     }
   }
+  cached := state.imp.data_cache
+  for cached != nil {
+    if cached.resolved_path == res.resolved_path {
+      return cached.value
+    }
+    cached = cached.next
+  }
   sub_prob: Problem
-  imported := parse_data_internal(res.source, res.resolved_path, state.imp, &sub_prob) catch {
+  imported := parse_data_internal(res.source, res.resolved_path, state.imp, state.depth, &sub_prob) catch {
     try failure_at(state, use_line, use_col, strings.format("in \"{}\": {}", import_path, describe(&sub_prob)))
     return nil
   }
+  entry := #alloc(DataImportCache)
+  entry.* = .{ resolved_path: res.resolved_path, value: imported, next: state.imp.data_cache }
+  state.imp.data_cache = entry
   return imported
 }
 
@@ -499,9 +589,9 @@ fn member_import(state: *Parser, table: *Value, is_ext: bool) !Err in region {
     tail.next = decl
   }
   if is_ext {
-    merge_extend_into(table, imported)
+    try merge_extend_into(state, table, imported, state.depth, use_line, use_col)
   } else {
-    try merge_use_strict_into(state, table, imported, use_line, use_col)
+    try merge_use_strict_into(state, table, imported, state.depth, use_line, use_col)
   }
 }
 
@@ -746,7 +836,8 @@ fn read_value(state: *Parser) *Value!Err in region {
     use_col := column_of(state, state.at)
     raw_path := try parse_data_import_path(state, 3, "use")
     resolved: str = ""
-    imported := try load_data_import(state, raw_path, use_line, use_col, &resolved)
+    imported_src := try load_data_import(state, raw_path, use_line, use_col, &resolved)
+    imported := try clone_value_limited(imported_src, state.depth, &state.imp.nodes, &state.imp.bytes, use_line, use_col, state.problem)
     imp_ext := value_ensure_ext(imported)
     imp_ext.use_path = raw_path
     imp_ext.use_resolved = resolved
@@ -1301,6 +1392,8 @@ struct RefResolver {
   problem: *Problem,
   stack: [MaxDepth]*Value,
   depth: usize,
+  nodes: usize,
+  bytes: usize,
 }
 
 fn ref_fail(r: *RefResolver, line: usize, col: usize, msg: str) !Err {
@@ -1350,8 +1443,11 @@ fn scalar_ref_text(v: *const Value) str {
   return v.text
 }
 
-fn resolve_node_refs(r: *RefResolver, v: *Value) !Err in region {
+fn resolve_node_refs(r: *RefResolver, v: *Value, tree_depth: usize) !Err in region {
   if v == nil { return }
+  if tree_depth > MaxDepth {
+    try ref_fail(r, v.line, v.column, "nesting is too deep")
+  }
   if value_is_ref(v) {
     for k in 0..r.depth {
       if r.stack[k] == v {
@@ -1367,12 +1463,12 @@ fn resolve_node_refs(r: *RefResolver, v: *Value) !Err in region {
     }
     r.stack[r.depth] = v
     r.depth += 1
-    resolve_node_refs(r, target) catch err {
+    resolve_node_refs(r, target, 0) catch err {
       r.depth -= 1
       fail err
     }
     r.depth -= 1
-    cloned := clone_value(target)
+    cloned := try clone_value_limited(target, tree_depth, &r.nodes, &r.bytes, v.line, v.column, r.problem)
     saved_key := v.key
     saved_next := v.next
     saved_kl := v.key_line
@@ -1408,14 +1504,35 @@ fn resolve_node_refs(r: *RefResolver, v: *Value) !Err in region {
     run_start: usize = 0
     for i < src.len {
       if src[i] == '$' && i + 1 < src.len && src[i + 1] == '$' {
-        if i > run_start { strings.push(&out, src[run_start..i]) }
+        if i > run_start {
+          lit_len := i - run_start
+          if lit_len > MaxExpandedBytes || lit_len > MaxExpandedBytes - r.bytes {
+            r.depth -= 1
+            try ref_fail(r, v.line, v.column, "reference expansion exceeds maximum size limit")
+          }
+          r.bytes += lit_len
+          strings.push(&out, src[run_start..i])
+        }
+        if 1 > MaxExpandedBytes - r.bytes {
+          r.depth -= 1
+          try ref_fail(r, v.line, v.column, "reference expansion exceeds maximum size limit")
+        }
+        r.bytes += 1
         strings.push(&out, "$")
         i += 2
         run_start = i
         continue
       }
       if src[i] == '$' && i + 1 < src.len && src[i + 1] == '{' {
-        if i > run_start { strings.push(&out, src[run_start..i]) }
+        if i > run_start {
+          lit_len := i - run_start
+          if lit_len > MaxExpandedBytes || lit_len > MaxExpandedBytes - r.bytes {
+            r.depth -= 1
+            try ref_fail(r, v.line, v.column, "reference expansion exceeds maximum size limit")
+          }
+          r.bytes += lit_len
+          strings.push(&out, src[run_start..i])
+        }
         j := i + 2
         for j < src.len && src[j] != '}' { j += 1 }
         if j >= src.len {
@@ -1432,7 +1549,7 @@ fn resolve_node_refs(r: *RefResolver, v: *Value) !Err in region {
           r.depth -= 1
           try ref_fail(r, v.line, v.column, strings.format("unresolved reference \"${}\"", path))
         }
-        resolve_node_refs(r, target) catch err {
+        resolve_node_refs(r, target, 0) catch err {
           r.depth -= 1
           fail err
         }
@@ -1440,14 +1557,28 @@ fn resolve_node_refs(r: *RefResolver, v: *Value) !Err in region {
           r.depth -= 1
           try ref_fail(r, v.line, v.column, strings.format("cannot interpolate non-scalar reference \"${}\"", path))
         }
-        strings.push(&out, scalar_ref_text(target))
+        piece := scalar_ref_text(target)
+        if piece.len > MaxExpandedBytes || piece.len > MaxExpandedBytes - r.bytes {
+          r.depth -= 1
+          try ref_fail(r, v.line, v.column, "reference expansion exceeds maximum size limit")
+        }
+        r.bytes += piece.len
+        strings.push(&out, piece)
         i = j + 1
         run_start = i
         continue
       }
       i += 1
     }
-    if src.len > run_start { strings.push(&out, src[run_start..]) }
+    if src.len > run_start {
+      lit_len := src.len - run_start
+      if lit_len > MaxExpandedBytes || lit_len > MaxExpandedBytes - r.bytes {
+        r.depth -= 1
+        try ref_fail(r, v.line, v.column, "reference expansion exceeds maximum size limit")
+      }
+      r.bytes += lit_len
+      strings.push(&out, src[run_start..])
+    }
     r.depth -= 1
     v.text = strings.text(&out)
     value_set_flag(v, ValFlagInterp, false)
@@ -1457,7 +1588,7 @@ fn resolve_node_refs(r: *RefResolver, v: *Value) !Err in region {
   if v.kind == Kind.Table || v.kind == Kind.List {
     child := v.first
     for child != nil {
-      try resolve_node_refs(r, child)
+      try resolve_node_refs(r, child, tree_depth + 1)
       child = child.next
     }
   }
@@ -1465,5 +1596,11 @@ fn resolve_node_refs(r: *RefResolver, v: *Value) !Err in region {
 
 fn resolve_all_refs(root: *Value, problem: *Problem) !Err in region {
   r := RefResolver{ root: root, problem: problem }
-  try resolve_node_refs(&r, root)
+  if root != nil {
+    child := root.first
+    for child != nil {
+      try resolve_node_refs(&r, child, 0)
+      child = child.next
+    }
+  }
 }

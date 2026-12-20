@@ -454,6 +454,25 @@ fn enc_has_present_fields(info: TypeInfo, address: usize) bool {
   return false
 }
 
+struct EncState {
+  ptr_stack: [MaxDepth]usize,
+  ptr_depth: usize,
+  depth: usize,
+}
+
+fn enc_push_ptr(st: *EncState, ptr: usize) !Error {
+  for i in 0..st.ptr_depth {
+    if st.ptr_stack[i] == ptr {
+      fail Error.Data(.{ message: "cyclic pointer encountered while encoding DCF" })
+    }
+  }
+  if st.ptr_depth >= MaxDepth {
+    fail Error.Data(.{ message: "nesting is too deep while encoding DCF" })
+  }
+  st.ptr_stack[st.ptr_depth] = ptr
+  st.ptr_depth += 1
+}
+
 fn enc_value_is_scalar_info(type_id: u64, info: TypeInfo, address: usize) bool {
   if type_id == #typeof(Duration).id || type_id == #typeof(Size).id { return true }
   if type_id == #typeof(*const Value).id {
@@ -468,13 +487,17 @@ fn enc_value_is_scalar_info(type_id: u64, info: TypeInfo, address: usize) bool {
     TypeKind.Bool, TypeKind.Integer, TypeKind.Float, TypeKind.Enum, TypeKind.String => true
     TypeKind.Slice => {
       el := info_of(info.element_id, 0)
-      break el.kind == TypeKind.Integer && el.size == 1
+      break el.kind == TypeKind.Integer && el.size == 1 && !el.signed
     }
     _ => false
   }
 }
 
-fn enc_struct_members(out: *OutBuf, info: TypeInfo, address: usize, indent: usize) !Error in region {
+fn enc_struct_members(out: *OutBuf, info: TypeInfo, address: usize, indent: usize, st: *EncState) !Error in region {
+  if st.depth >= MaxDepth {
+    fail Error.Data(.{ message: "nesting is too deep while encoding DCF" })
+  }
+  st.depth += 1
   for field in info.fields {
     faddr := address + #cast(usize, field.value)
     if field.type_id == #typeof(*const Value).id {
@@ -498,14 +521,31 @@ fn enc_struct_members(out: *OutBuf, info: TypeInfo, address: usize, indent: usiz
     if finfo.kind == TypeKind.Pointer {
       ptr := #cast(*const usize, faddr).*
       if ptr == 0 { continue }
-      enc_member_entry(out, #cast(str, field.name), finfo.element_id, ptr, indent) catch err { fail err }
+      enc_push_ptr(st, ptr) catch err {
+        st.depth -= 1
+        fail err
+      }
+      enc_member_entry(out, #cast(str, field.name), finfo.element_id, ptr, indent, st) catch err {
+        st.ptr_depth -= 1
+        st.depth -= 1
+        fail err
+      }
+      st.ptr_depth -= 1
       continue
     }
-    try enc_member_entry(out, #cast(str, field.name), field.type_id, faddr, indent)
+    enc_member_entry(out, #cast(str, field.name), field.type_id, faddr, indent, st) catch err {
+      st.depth -= 1
+      fail err
+    }
   }
+  st.depth -= 1
 }
 
-fn enc_map_members(out: *OutBuf, el: TypeInfo, base: usize, count: usize, indent: usize) !Error in region {
+fn enc_map_members(out: *OutBuf, el: TypeInfo, base: usize, count: usize, indent: usize, st: *EncState) !Error in region {
+  if st.depth >= MaxDepth {
+    fail Error.Data(.{ message: "nesting is too deep while encoding DCF" })
+  }
+  st.depth += 1
   key_off := #cast(usize, el.fields[0].value)
   key_is_str := info_of(el.fields[0].type_id, 0).kind == TypeKind.String
   val_off := #cast(usize, el.fields[1].value)
@@ -517,29 +557,45 @@ fn enc_map_members(out: *OutBuf, el: TypeInfo, base: usize, count: usize, indent
     } else {
       #cast(str, #cast(*const []const u8, slot + key_off).*)
     }
-    try enc_member_entry(out, key, val_tid, slot + val_off, indent)
+    if key.len == 0 {
+      st.depth -= 1
+      fail Error.Data(.{ message: "DCF cannot encode an empty map key" })
+    }
+    enc_member_entry(out, key, val_tid, slot + val_off, indent, st) catch err {
+      st.depth -= 1
+      fail err
+    }
   }
+  st.depth -= 1
 }
 
-fn enc_member_entry(out: *OutBuf, key: str, type_id: u64, address: usize, indent: usize) !Error in region {
+fn enc_member_entry(out: *OutBuf, key: str, type_id: u64, address: usize, indent: usize, st: *EncState) !Error in region {
   enc_indent(out, indent)
   enc_key(out, key)
   if type_id != #typeof(*const Value).id && type_id != #typeof(Duration).id && type_id != #typeof(Size).id {
+    saved_ptr_depth := st.ptr_depth
     cur_tid := type_id
     cur_addr := address
     info := info_of(cur_tid, cur_addr)
-    for {
+    hops: usize = 0
+    for hops < MaxDepth {
       if info.underlying_id != 0 {
         cur_tid = info.underlying_id
         info = info_of(cur_tid, cur_addr)
+        hops += 1
         continue
       }
       if info.kind == TypeKind.Pointer {
         ptr := #cast(*const usize, cur_addr).*
         if ptr == 0 { break }
+        enc_push_ptr(st, ptr) catch err {
+          st.ptr_depth = saved_ptr_depth
+          fail err
+        }
         cur_tid = info.element_id
         cur_addr = ptr
         info = info_of(cur_tid, cur_addr)
+        hops += 1
         continue
       }
       break
@@ -550,10 +606,14 @@ fn enc_member_entry(out: *OutBuf, key: str, type_id: u64, address: usize, indent
           outbuf_push(out, " = {}\n")
         } else {
           outbuf_push(out, " {\n")
-          try enc_struct_members(out, info, cur_addr, indent + 2)
+          enc_struct_members(out, info, cur_addr, indent + 2, st) catch err {
+            st.ptr_depth = saved_ptr_depth
+            fail err
+          }
           enc_indent(out, indent)
           outbuf_push(out, "}\n")
         }
+        st.ptr_depth = saved_ptr_depth
         return
       }
       if info.kind == TypeKind.Slice {
@@ -565,21 +625,29 @@ fn enc_member_entry(out: *OutBuf, key: str, type_id: u64, address: usize, indent
             outbuf_push(out, " = {}\n")
           } else {
             outbuf_push(out, " {\n")
-            try enc_map_members(out, el, base, count, indent + 2)
+            enc_map_members(out, el, base, count, indent + 2, st) catch err {
+              st.ptr_depth = saved_ptr_depth
+              fail err
+            }
             enc_indent(out, indent)
             outbuf_push(out, "}\n")
           }
+          st.ptr_depth = saved_ptr_depth
           return
         }
       }
     }
+    st.ptr_depth = saved_ptr_depth
   }
   outbuf_push(out, " = ")
-  try enc_any_value(out, type_id, address, indent)
+  try enc_any_value(out, type_id, address, indent, st)
   outbuf_push_byte(out, '\n')
 }
 
-fn enc_any_value(out: *OutBuf, type_id: u64, address: usize, indent: usize) !Error in region {
+fn enc_any_value(out: *OutBuf, type_id: u64, address: usize, indent: usize, st: *EncState) !Error in region {
+  if st.depth >= MaxDepth {
+    fail Error.Data(.{ message: "nesting is too deep while encoding DCF" })
+  }
   if type_id == #typeof(*const Value).id {
     v := #cast(*const *const Value, address).*
     if v == nil || v.kind == Kind.Missing {
@@ -601,7 +669,7 @@ fn enc_any_value(out: *OutBuf, type_id: u64, address: usize, indent: usize) !Err
   }
   info := info_of(type_id, address)
   if info.underlying_id != 0 {
-    try enc_any_value(out, info.underlying_id, address, indent)
+    try enc_any_value(out, info.underlying_id, address, indent, st)
     return
   }
   case info.kind {
@@ -646,7 +714,12 @@ fn enc_any_value(out: *OutBuf, type_id: u64, address: usize, indent: usize) !Err
       if ptr == 0 {
         fail Error.Data(.{ message: strings.format("cannot encode nil pointer for {}", info.name) })
       }
-      try enc_any_value(out, info.element_id, ptr, indent)
+      try enc_push_ptr(st, ptr)
+      enc_any_value(out, info.element_id, ptr, indent, st) catch err {
+        st.ptr_depth -= 1
+        fail err
+      }
+      st.ptr_depth -= 1
     }
     TypeKind.String => {
       s := #cast(*const str, address).*
@@ -654,7 +727,7 @@ fn enc_any_value(out: *OutBuf, type_id: u64, address: usize, indent: usize) !Err
     }
     TypeKind.Slice => {
       el := info_of(info.element_id, 0)
-      if el.kind == TypeKind.Integer && el.size == 1 {
+      if el.kind == TypeKind.Integer && el.size == 1 && !el.signed {
         s := #cast(*const []const u8, address).*
         enc_string(out, #cast(str, s))
         return
@@ -666,24 +739,24 @@ fn enc_any_value(out: *OutBuf, type_id: u64, address: usize, indent: usize) !Err
           outbuf_push(out, "{}")
         } else {
           outbuf_push(out, "{\n")
-          try enc_map_members(out, el, base, count, indent + 2)
+          try enc_map_members(out, el, base, count, indent + 2, st)
           enc_indent(out, indent)
           outbuf_push_byte(out, '}')
         }
         return
       }
-      try enc_list_items(out, info.element_id, el, base, count, indent)
+      try enc_list_items(out, info.element_id, el, base, count, indent, st)
     }
     TypeKind.Array => {
       el := info_of(info.element_id, 0)
-      try enc_list_items(out, info.element_id, el, address, info.length, indent)
+      try enc_list_items(out, info.element_id, el, address, info.length, indent, st)
     }
     TypeKind.Struct => {
       if !enc_has_present_fields(info, address) {
         outbuf_push(out, "{}")
       } else {
         outbuf_push(out, "{\n")
-        try enc_struct_members(out, info, address, indent + 2)
+        try enc_struct_members(out, info, address, indent + 2, st)
         enc_indent(out, indent)
         outbuf_push_byte(out, '}')
       }
@@ -694,11 +767,15 @@ fn enc_any_value(out: *OutBuf, type_id: u64, address: usize, indent: usize) !Err
   }
 }
 
-fn enc_list_items(out: *OutBuf, el_tid: u64, el: TypeInfo, base: usize, count: usize, indent: usize) !Error in region {
+fn enc_list_items(out: *OutBuf, el_tid: u64, el: TypeInfo, base: usize, count: usize, indent: usize, st: *EncState) !Error in region {
   if count == 0 {
     outbuf_push(out, "[]")
     return
   }
+  if st.depth >= MaxDepth {
+    fail Error.Data(.{ message: "nesting is too deep while encoding DCF" })
+  }
+  st.depth += 1
   el_size := el.size
   inline := count <= 6 && enc_value_is_scalar_info(el_tid, el, base)
   if inline {
@@ -725,19 +802,26 @@ fn enc_list_items(out: *OutBuf, el_tid: u64, el: TypeInfo, base: usize, count: u
     outbuf_push_byte(out, '[')
     for i in 0..count {
       if i > 0 { outbuf_push(out, ", ") }
-      try enc_any_value(out, el_tid, base + i * el_size, indent)
+      enc_any_value(out, el_tid, base + i * el_size, indent, st) catch err {
+        st.depth -= 1
+        fail err
+      }
     }
     outbuf_push_byte(out, ']')
   } else {
     outbuf_push(out, "[\n")
     for i in 0..count {
       enc_indent(out, indent + 2)
-      try enc_any_value(out, el_tid, base + i * el_size, indent + 2)
+      enc_any_value(out, el_tid, base + i * el_size, indent + 2, st) catch err {
+        st.depth -= 1
+        fail err
+      }
       outbuf_push_byte(out, '\n')
     }
     enc_indent(out, indent)
     outbuf_push_byte(out, ']')
   }
+  st.depth -= 1
 }
 
 // Encodes a Dyn struct (or value) into canonical DCF text via #typeof.
@@ -749,10 +833,11 @@ pub fn encode<T>(value: T) str!Error in region {
   info := info_of(#typeof(T).id, #cast(usize, &copy))
   init_cap: usize = if info.kind == TypeKind.Struct { info.fields.len * 64 + 256 } else { 128 }
   out := outbuf_make(init_cap)
+  st: EncState
   if info.kind == TypeKind.Struct {
-    try enc_struct_members(&out, info, #cast(usize, &copy), 0)
+    try enc_struct_members(&out, info, #cast(usize, &copy), 0, &st)
   } else {
-    try enc_any_value(&out, #typeof(T).id, #cast(usize, &copy), 0)
+    try enc_any_value(&out, #typeof(T).id, #cast(usize, &copy), 0, &st)
     outbuf_push_byte(&out, '\n')
   }
   return outbuf_text(&out)
@@ -760,7 +845,29 @@ pub fn encode<T>(value: T) str!Error in region {
 
 // ------------------------------------------------------------ struct-first schema_of<T>
 
-fn schema_emit_type(out: *OutBuf, type_id: u64, indent: usize) !Error in region {
+struct SchemaEmitState {
+  type_stack: [MaxDepth]u64,
+  type_depth: usize,
+  depth: usize,
+}
+
+fn schema_push_type(st: *SchemaEmitState, type_id: u64, name: str) !Error in region {
+  for i in 0..st.type_depth {
+    if st.type_stack[i] == type_id {
+      fail Error.Schema(.{ message: strings.format("cyclic type {} cannot be represented as a DCF schema", name) })
+    }
+  }
+  if st.type_depth >= MaxDepth {
+    fail Error.Schema(.{ message: strings.format("type {} is nested too deeply for a DCF schema", name) })
+  }
+  st.type_stack[st.type_depth] = type_id
+  st.type_depth += 1
+}
+
+fn schema_emit_type(out: *OutBuf, type_id: u64, indent: usize, st: *SchemaEmitState) !Error in region {
+  if st.depth >= MaxDepth {
+    fail Error.Schema(.{ message: "nesting is too deep for a DCF schema" })
+  }
   if type_id == #typeof(*const Value).id {
     outbuf_push(out, "any")
     return
@@ -775,7 +882,7 @@ fn schema_emit_type(out: *OutBuf, type_id: u64, indent: usize) !Error in region 
   }
   info := info_of(type_id, 0)
   if info.underlying_id != 0 {
-    try schema_emit_type(out, info.underlying_id, indent)
+    try schema_emit_type(out, info.underlying_id, indent, st)
     return
   }
   case info.kind {
@@ -831,37 +938,61 @@ fn schema_emit_type(out: *OutBuf, type_id: u64, indent: usize) !Error in region 
     TypeKind.String => { outbuf_push(out, "string") }
     TypeKind.Slice => {
       el := info_of(info.element_id, 0)
-      if el.kind == TypeKind.Integer && el.size == 1 {
+      if el.kind == TypeKind.Integer && el.size == 1 && !el.signed {
         outbuf_push(out, "string")
         return
       }
+      st.depth += 1
       if is_map_entry_struct(el) {
         outbuf_push(out, "map { ")
-        try schema_emit_type(out, el.fields[1].type_id, indent)
+        schema_emit_type(out, el.fields[1].type_id, indent, st) catch err {
+          st.depth -= 1
+          fail err
+        }
         outbuf_push(out, " }")
+        st.depth -= 1
         return
       }
       outbuf_push_byte(out, '[')
-      try schema_emit_type(out, info.element_id, indent)
+      schema_emit_type(out, info.element_id, indent, st) catch err {
+        st.depth -= 1
+        fail err
+      }
       outbuf_push_byte(out, ']')
+      st.depth -= 1
     }
     TypeKind.Array => {
+      st.depth += 1
       outbuf_push_byte(out, '[')
-      try schema_emit_type(out, info.element_id, indent)
+      schema_emit_type(out, info.element_id, indent, st) catch err {
+        st.depth -= 1
+        fail err
+      }
       outbuf_push(out, "] min ")
       enc_u64(out, info.length)
       outbuf_push(out, " max ")
       enc_u64(out, info.length)
+      st.depth -= 1
     }
     TypeKind.Struct => {
+      try schema_push_type(st, type_id, #cast(str, info.name))
+      st.depth += 1
       if info.fields.len == 0 {
         outbuf_push(out, "{}")
+        st.depth -= 1
+        st.type_depth -= 1
         return
       }
       outbuf_push(out, "{\n")
-      try schema_emit_fields(out, info, indent + 2)
+      schema_emit_fields(out, info, indent + 2, st) catch err {
+        st.depth -= 1
+        st.type_depth -= 1
+        fail err
+      }
       enc_indent(out, indent)
       outbuf_push_byte(out, '}')
+      st.depth -= 1
+      st.type_depth -= 1
     }
     _ => {
       fail Error.Schema(.{ message: strings.format("DCF schema cannot represent type {}", info.name) })
@@ -869,7 +1000,7 @@ fn schema_emit_type(out: *OutBuf, type_id: u64, indent: usize) !Error in region 
   }
 }
 
-fn schema_emit_fields(out: *OutBuf, info: TypeInfo, indent: usize) !Error in region {
+fn schema_emit_fields(out: *OutBuf, info: TypeInfo, indent: usize, st: *SchemaEmitState) !Error in region {
   for field in info.fields {
     enc_indent(out, indent)
     enc_key(out, #cast(str, field.name))
@@ -880,11 +1011,11 @@ fn schema_emit_fields(out: *OutBuf, info: TypeInfo, indent: usize) !Error in reg
     finfo := info_of(field.type_id, 0)
     if finfo.kind == TypeKind.Pointer {
       outbuf_push(out, "?: ")
-      try schema_emit_type(out, finfo.element_id, indent)
+      try schema_emit_type(out, finfo.element_id, indent, st)
       outbuf_push_byte(out, '\n')
     } else {
       outbuf_push(out, ": ")
-      try schema_emit_type(out, field.type_id, indent)
+      try schema_emit_type(out, field.type_id, indent, st)
       outbuf_push_byte(out, '\n')
     }
   }
@@ -903,6 +1034,8 @@ pub fn schema_of<T>() str!Error in region {
     fail Error.Schema(.{ message: strings.format("schema_of requires a struct type, got {}", info.name) })
   }
   out := outbuf_make(info.fields.len * 32 + 64)
-  try schema_emit_fields(&out, info, 0)
+  st: SchemaEmitState
+  try schema_push_type(&st, #typeof(T).id, #cast(str, info.name))
+  try schema_emit_fields(&out, info, 0, &st)
   return outbuf_text(&out)
 }

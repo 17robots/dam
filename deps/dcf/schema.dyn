@@ -35,6 +35,8 @@ struct RuleMeta {
   index: *RuleIndex,
   alias_line: u32,
   alias_column: u32,
+  resolved_depth: u32,
+  resolved_nodes: u32,
   shared: bool,
 }
 
@@ -139,11 +141,23 @@ fn rule_ensure_meta(r: *Rule) *RuleMeta in region {
       index: old.index,
       alias_line: old.alias_line,
       alias_column: old.alias_column,
+      resolved_depth: old.resolved_depth,
+      resolved_nodes: old.resolved_nodes,
       shared: false,
     }
     r.meta = m
   }
   return r.meta
+}
+
+fn rule_resolved_depth(r: *const Rule) usize {
+  if r == nil || r.meta == nil { return 0 }
+  return r.meta.resolved_depth
+}
+
+fn rule_resolved_nodes(r: *const Rule) usize {
+  if r == nil || r.meta == nil || r.meta.resolved_nodes == 0 { return 1 }
+  return r.meta.resolved_nodes
 }
 
 fn rule_set_source_path(r: *Rule, path: str) in region {
@@ -294,10 +308,32 @@ pub struct SchemaLoader {
   user: rawptr,
 }
 
+const MaxImports: usize = 256
+const MaxExpandedNodes: usize = 100000
+const MaxExpandedBytes: usize = 16 * 1024 * 1024
+const MaxRuleNodes: usize = 65536
+
+struct DataImportCache {
+  resolved_path: str,
+  value: *const Value,
+  next: *DataImportCache,
+}
+
+struct SchemaImportCache {
+  resolved_path: str,
+  schema: *const Schema,
+  next: *SchemaImportCache,
+}
+
 struct ImportContext {
   loader: *const SchemaLoader,
   stack: [MaxDepth]str,
   depth: usize,
+  total_imports: usize,
+  nodes: usize,
+  bytes: usize,
+  data_cache: *DataImportCache,
+  schema_cache: *SchemaImportCache,
   has_refs: bool,
 }
 
@@ -340,10 +376,14 @@ pub fn schema(source: str, problem: *Problem) *const Schema!Err in region {
 // Reads a DCF schema from source, resolving `use <path>` imports via loader.
 pub fn schema_with_loader(source: str, base_path: str, loader: *const SchemaLoader, problem: *Problem) *const Schema!Err in region {
   imp := ImportContext{ loader: loader }
-  return try parse_schema_internal(source, base_path, &imp, problem)
+  return try parse_schema_internal(source, base_path, &imp, 0, problem)
 }
 
-fn parse_schema_internal(source: str, current_path: str, imp: *ImportContext, problem: *Problem) *const Schema!Err in region {
+fn parse_schema_internal(source: str, current_path: str, imp: *ImportContext, initial_depth: usize, problem: *Problem) *const Schema!Err in region {
+  if initial_depth > MaxDepth {
+    problem.* = .{ line: 1, column: 1, message: "nesting is too deep" }
+    fail Err.Schema
+  }
   if current_path.len > 0 {
     if imp.depth >= MaxDepth {
       problem.* = .{ line: 1, column: 1, message: "schema imports are nested too deeply" }
@@ -357,7 +397,7 @@ fn parse_schema_internal(source: str, current_path: str, imp: *ImportContext, pr
     source_meta = #alloc(RuleMeta)
     source_meta.* = .{ source_path: current_path, shared: true }
   }
-  state := Parser{ source: source, line: 1, problem: problem, rule_source_meta: source_meta }
+  state := Parser{ source: source, line: 1, depth: initial_depth, problem: problem, rule_source_meta: source_meta }
   begin(&state) catch err {
     if current_path.len > 0 { imp.depth -= 1 }
     fail err
@@ -381,6 +421,11 @@ fn parse_schema_internal(source: str, current_path: str, imp: *ImportContext, pr
   if uses_head != nil { rule_ensure_meta(&result.root).uses = uses_head }
   if root_index != nil { rule_ensure_meta(&result.root).index = root_index }
   result.aliases = aliases_head
+  compute_rule_metrics(&result.root)
+  if result.root.meta != nil && result.root.meta.resolved_depth > 0 {
+    rule_ensure_meta(&result.root).resolved_depth -= 1
+  }
+  try check_rule_limits(&state, &checker, &result.root)
   return result
 }
 
@@ -402,6 +447,8 @@ fn clone_rule_node(src: *const Rule) *Rule in region {
         index: src.meta.index,
         alias_line: src.meta.alias_line,
         alias_column: src.meta.alias_column,
+        resolved_depth: src.meta.resolved_depth,
+        resolved_nodes: src.meta.resolved_nodes,
         shared: false,
       }
       meta = m
@@ -834,9 +881,15 @@ fn parse_limit(state: *Parser, checker: *Checker, rule: *Rule, name: str, word_l
     if limit.kind != Kind.Integer || limit.negative {
       try complain(checker, limit.line, limit.column, strings.format("{} on {} takes a non-negative integer", name, type_name(rule.accepts)))
     }
-  } else {
+  } else if rule.accepts == Type.F32 || rule.accepts == Type.F64 {
     if limit.kind != Kind.Integer && limit.kind != Kind.Float {
       try complain(checker, limit.line, limit.column, strings.format("{} on {} takes a number", name, type_name(rule.accepts)))
+    }
+  } else {
+    if limit.kind != Kind.Integer {
+      try complain(checker, limit.line, limit.column, strings.format("{} on {} takes an integer", name, type_name(rule.accepts)))
+    } else if !integer_fits(limit, rule.accepts) {
+      try complain(checker, limit.line, limit.column, strings.format("{} {} is out of range for {}", name, limit.text, type_name(rule.accepts)))
     }
   }
   if is_min { rule.min = limit } else { rule.max = limit }
@@ -915,6 +968,10 @@ fn load_imported_schema(state: *Parser, checker: *Checker, use_line: usize, use_
   if imp == nil || imp.loader == nil || imp.loader.load == nil {
     try complain(checker, use_line, use_column, "schema imports (use) require a schema loader")
   }
+  if imp.total_imports >= MaxImports {
+    try complain(checker, use_line, use_column, "too many schema imports")
+  }
+  imp.total_imports += 1
   res := imp.loader.load(imp.loader.user, current_path, import_path)
   if !res.ok {
     msg := if res.error_message.len > 0 {
@@ -931,12 +988,25 @@ fn load_imported_schema(state: *Parser, checker: *Checker, use_line: usize, use_
     }
   }
   resolved_out.* = resolved
+  cached := imp.schema_cache
+  for cached != nil {
+    if cached.resolved_path == resolved {
+      if state.depth + rule_resolved_depth(&cached.schema.root) > MaxDepth {
+        try complain(checker, use_line, use_column, "nesting is too deep")
+      }
+      return cached.schema
+    }
+    cached = cached.next
+  }
   sub_problem: Problem
-  imported := parse_schema_internal(res.source, resolved, imp, &sub_problem) catch {
+  imported := parse_schema_internal(res.source, resolved, imp, state.depth, &sub_problem) catch {
     msg := strings.format("in imported schema \"{}\": {}", import_path, describe(&sub_problem))
     try complain(checker, use_line, use_column, msg)
     return nil
   }
+  entry := #alloc(SchemaImportCache)
+  entry.* = .{ resolved_path: resolved, schema: imported, next: imp.schema_cache }
+  imp.schema_cache = entry
   return imported
 }
 
@@ -1233,6 +1303,7 @@ fn type_member(state: *Parser, checker: *Checker, siblings: *const RuleFieldList
     state.at += 1
     try schema_space(state)
     rule.default = try read_value(state)
+    try check_no_refs(checker, rule.default, "a schema default")
   }
   for {
     try schema_space(state)
@@ -1410,7 +1481,102 @@ fn find_union_variant_for_kind(rule: *const Rule, vkind: Kind) *const Rule {
   return nil
 }
 
-fn copy_alias_into_rule(rule: *Rule, alias: *const Alias) in region {
+fn add_nodes_capped(a: usize, b: usize) usize {
+  if a > MaxRuleNodes || b > MaxRuleNodes { return MaxRuleNodes + 1 }
+  sum := a + b
+  if sum > MaxRuleNodes { return MaxRuleNodes + 1 }
+  return sum
+}
+
+fn compute_rule_metrics(rule: *Rule) in region {
+  if rule == nil { return }
+  d: usize = 0
+  n: usize = 1
+  case rule.accepts {
+    Type.List => {
+      if rule.item != nil {
+        d = 1 + rule_resolved_depth(rule.item)
+        n = add_nodes_capped(1, rule_resolved_nodes(rule.item))
+      } else {
+        d = 1
+        n = 1
+      }
+    }
+    Type.Map => {
+      if rule.value != nil {
+        d = rule_resolved_depth(rule.value)
+        n = add_nodes_capped(n, rule_resolved_nodes(rule.value))
+      }
+      if rule.key_rule != nil {
+        kd := rule_resolved_depth(rule.key_rule)
+        if kd > d { d = kd }
+        n = add_nodes_capped(n, rule_resolved_nodes(rule.key_rule))
+      }
+      d += 1
+    }
+    Type.Table => {
+      f := rule.fields
+      for f != nil {
+        fd := rule_resolved_depth(f)
+        if fd > d { d = fd }
+        n = add_nodes_capped(n, rule_resolved_nodes(f))
+        f = f.next
+      }
+      if rule.rest != nil {
+        rd := rule_resolved_depth(rule.rest)
+        if rd > d { d = rd }
+        n = add_nodes_capped(n, rule_resolved_nodes(rule.rest))
+      }
+      d += 1
+    }
+    Type.Union => {
+      v := rule.variants
+      for v != nil {
+        vd := rule_resolved_depth(v)
+        if vd > d { d = vd }
+        n = add_nodes_capped(n, rule_resolved_nodes(v))
+        v = v.next
+      }
+    }
+    _ => {
+      if rule.meta != nil && !rule.meta.shared {
+        rule.meta.resolved_depth = 0
+        rule.meta.resolved_nodes = 1
+      }
+      return
+    }
+  }
+  if d > 0 || n > 1 {
+    m := rule_ensure_meta(rule)
+    m.resolved_depth = #cast(u32, d)
+    m.resolved_nodes = #cast(u32, n)
+  }
+}
+
+fn check_rule_limits(state: *Parser, checker: *Checker, rule: *const Rule) !Err in region {
+  if state.depth + rule_resolved_depth(rule) > MaxDepth {
+    try complain(checker, rule.line, rule.column, "nesting is too deep")
+  }
+  if rule_resolved_nodes(rule) > MaxRuleNodes {
+    try complain(checker, rule.line, rule.column, "schema type expansion is too large")
+  }
+}
+
+fn check_no_refs(checker: *Checker, v: *const Value, what: str) !Err in region {
+  if v == nil { return }
+  if value_is_ref(v) || value_is_interp(v) {
+    try complain(checker, v.line, v.column, strings.format("references cannot be used in {}", what))
+  }
+  if v.kind == Kind.Table || v.kind == Kind.List {
+    child := v.first
+    for child != nil {
+      try check_no_refs(checker, child, what)
+      child = child.next
+    }
+  }
+}
+
+fn copy_alias_into_rule(state: *Parser, checker: *Checker, rule: *Rule, alias: *const Alias) !Err in region {
   rule.accepts = alias.rule.accepts
   rule.format = alias.rule.format
   rule.min = alias.rule.min
@@ -1430,6 +1596,9 @@ fn copy_alias_into_rule(rule: *Rule, alias: *const Alias) in region {
   m.alias_name = alias.name
   m.alias_line = alias.line
   m.alias_column = alias.column
+  m.resolved_depth = #cast(u32, rule_resolved_depth(alias.rule))
+  m.resolved_nodes = #cast(u32, rule_resolved_nodes(alias.rule))
+  try check_rule_limits(state, checker, rule)
 }
 
 fn skip_space_pos(source: str, pos: usize) usize {
@@ -1555,6 +1724,8 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
     if uses_head != nil { rule_ensure_meta(v).uses = uses_head }
     if sub_index != nil { rule_ensure_meta(v).index = sub_index }
     state.depth -= 1
+    compute_rule_metrics(v)
+    try check_rule_limits(state, checker, v)
     return v
   }
   if byte == '[' {
@@ -1562,6 +1733,8 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
     v.item = try parse_container(state, checker, aliases, false, imp, current_path)
     try parse_inline_modifiers(state, checker, v)
     try validate(checker, v)
+    compute_rule_metrics(v)
+    try check_rule_limits(state, checker, v)
     return v
   }
   if byte == 'm' && (strings.starts_with(state.source[state.at..], "map{") || strings.starts_with(state.source[state.at..], "map(")) {
@@ -1574,6 +1747,8 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
     v.value = try parse_container(state, checker, aliases, true, imp, current_path)
     try parse_inline_modifiers(state, checker, v)
     try validate(checker, v)
+    compute_rule_metrics(v)
+    try check_rule_limits(state, checker, v)
     return v
   }
   if word_start(state) {
@@ -1591,6 +1766,8 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
         vm.use_path = import_path
         vm.use_resolved = resolved
         if imported.root.meta != nil { vm.index = imported.root.meta.index }
+        compute_rule_metrics(v)
+        try check_rule_limits(state, checker, v)
         return v
       }
     }
@@ -1604,6 +1781,8 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
       v.value = try parse_container(state, checker, aliases, true, imp, current_path)
       try parse_inline_modifiers(state, checker, v)
       try validate(checker, v)
+      compute_rule_metrics(v)
+      try check_rule_limits(state, checker, v)
       return v
     }
     found := false
@@ -1611,11 +1790,12 @@ fn parse_single_union_variant(state: *Parser, checker: *Checker, aliases: *Alias
     if found {
       try parse_inline_modifiers(state, checker, v)
       try validate(checker, v)
+      compute_rule_metrics(v)
       return v
     }
     alias := find_alias(aliases, name)
     if alias != nil {
-      copy_alias_into_rule(v, alias)
+      try copy_alias_into_rule(state, checker, v, alias)
       return v
     }
   }
@@ -1780,6 +1960,8 @@ fn finish_type_union(state: *Parser, checker: *Checker, aliases: *Alias, first_v
     try schema_space(state)
   }
   u.variants = head
+  compute_rule_metrics(u)
+  try check_rule_limits(state, checker, u)
   try finalize_union(checker, u)
   return u
 }
@@ -1805,6 +1987,8 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
     if uses_head != nil { rule_ensure_meta(rule).uses = uses_head }
     if sub_index != nil { rule_ensure_meta(rule).index = sub_index }
     state.depth -= 1
+    compute_rule_metrics(rule)
+    try check_rule_limits(state, checker, rule)
     try schema_space(state)
     if peek(state) == '|' { return try finish_type_union(state, checker, aliases, rule, imp, current_path) }
     return rule
@@ -1812,6 +1996,8 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
   if byte == '[' {
     rule.accepts = Type.List
     rule.item = try parse_container(state, checker, aliases, false, imp, current_path)
+    compute_rule_metrics(rule)
+    try check_rule_limits(state, checker, rule)
     saw_mod := false
     if peek_pipe_after_modifiers(state.source, state.at, &saw_mod) {
       if saw_mod {
@@ -1831,6 +2017,8 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
       try schema_space(state)
     }
     rule.value = try parse_container(state, checker, aliases, true, imp, current_path)
+    compute_rule_metrics(rule)
+    try check_rule_limits(state, checker, rule)
     saw_mod := false
     if peek_pipe_after_modifiers(state.source, state.at, &saw_mod) {
       if saw_mod {
@@ -1862,6 +2050,8 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
         rm.use_path = import_path
         rm.use_resolved = resolved
         if imported.root.meta != nil { rm.index = imported.root.meta.index }
+        compute_rule_metrics(rule)
+        try check_rule_limits(state, checker, rule)
         try schema_space(state)
         if peek(state) == '|' { return try finish_type_union(state, checker, aliases, rule, imp, current_path) }
         return rule
@@ -1873,6 +2063,8 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
           try schema_space(state)
         }
         rule.value = try parse_container(state, checker, aliases, true, imp, current_path)
+        compute_rule_metrics(rule)
+        try check_rule_limits(state, checker, rule)
         saw_mod := false
         if peek_pipe_after_modifiers(state.source, state.at, &saw_mod) {
           if saw_mod {
@@ -1898,7 +2090,7 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
       }
       alias := find_alias(aliases, name)
       if alias != nil {
-        copy_alias_into_rule(rule, alias)
+        try copy_alias_into_rule(state, checker, rule, alias)
         return rule
       }
       try complain(checker, rule.line, rule.column, strings.format("unknown type \"{}\"", name))
@@ -1908,7 +2100,7 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
     // pure bare-word `a | b` (including `string | bool | map`) as a literal choice.
     type_alias := find_alias(aliases, name)
     if type_alias != nil {
-      copy_alias_into_rule(rule, type_alias)
+      try copy_alias_into_rule(state, checker, rule, type_alias)
       return try finish_type_union(state, checker, aliases, rule, imp, current_path)
     }
     found_u := false
@@ -1924,6 +2116,7 @@ fn parse_type(state: *Parser, checker: *Checker, aliases: *Alias, imp: *ImportCo
   choices := node(state, Kind.List)
   for {
     choice := try scalar(state, '|')
+    try check_no_refs(checker, choice, "a schema choice")
     if choices.first != nil && choice.kind != choices.first.kind {
       try complain(checker, choice.line, choice.column,
         "a choice's values must all be strings, all integers, all floats, all bools, all durations or all sizes")
@@ -2001,6 +2194,9 @@ fn same(left: *const Value, right: *const Value) bool {
   }
   if left.kind == Kind.Duration || right.kind == Kind.Duration || left.kind == Kind.Size || right.kind == Kind.Size {
     return left.kind == right.kind && left.magnitude == right.magnitude
+  }
+  if (left.kind != Kind.Integer && left.kind != Kind.Float) || (right.kind != Kind.Integer && right.kind != Kind.Float) {
+    return false
   }
   return compare(left, right) == 0
 }

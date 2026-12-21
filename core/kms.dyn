@@ -154,200 +154,211 @@ pub fn parse_vault_kms_uri(uri: str) VaultKmsSpec in region {
   }
 }
 
-fn aws_kms_signed_post(target_op: str, body: str) str!io.IoErr in region {
-  region := kms_env("AWS_REGION")
-  if region.len == 0 { region = kms_env("AWS_DEFAULT_REGION") }
-  if region.len == 0 { region = "us-east-1" }
-  access_key := kms_env("AWS_ACCESS_KEY_ID")
-  secret_key := kms_env("AWS_SECRET_ACCESS_KEY")
-  session_tok := kms_env("AWS_SESSION_TOKEN")
-  endpoint := kms_env("AWS_KMS_ENDPOINT")
-  url := strings.format("https://kms.{}.amazonaws.com/", region)
-  if endpoint.len > 0 {
-    ep := endpoint
-    for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
-    url = strings.format("{}/", ep)
-  }
-  host := s3_host_of(url)
-  path := s3_path_of(url)
-  dt := time.date_time(time.realtime_now(), 0)
-  date_stamp := strings.format("{:04}{:02}{:02}", dt.year, dt.month, dt.day)
-  amz_date := strings.format("{}T{:02}{:02}{:02}Z", date_stamp, dt.hour, dt.minute, dt.second)
-  payload_hash := kit.sha256_hex(body)
+fn aws_kms_signed_post(target_op: str, body: str) str!io.IoErr in region keep {
+  region sec(label: "dam.kms.aws_sign", limit: 256 * 1024, zero_on_exit: true) {
+    aws_reg := kms_env("AWS_REGION")
+    if aws_reg.len == 0 { aws_reg = kms_env("AWS_DEFAULT_REGION") }
+    if aws_reg.len == 0 { aws_reg = "us-east-1" }
+    access_key := kms_env("AWS_ACCESS_KEY_ID")
+    secret_key := kms_env("AWS_SECRET_ACCESS_KEY")
+    session_tok := kms_env("AWS_SESSION_TOKEN")
+    endpoint := kms_env("AWS_KMS_ENDPOINT")
+    url := strings.format("https://kms.{}.amazonaws.com/", aws_reg)
+    if endpoint.len > 0 {
+      ep := endpoint
+      for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
+      url = strings.format("{}/", ep)
+    }
+    host := s3_host_of(url)
+    path := s3_path_of(url)
+    dt := time.date_time(time.realtime_now(), 0)
+    date_stamp := strings.format("{:04}{:02}{:02}", dt.year, dt.month, dt.day)
+    amz_date := strings.format("{}T{:02}{:02}{:02}Z", date_stamp, dt.hour, dt.minute, dt.second)
+    payload_hash := kit.sha256_hex(body)
 
-  ct := "application/x-amz-json-1.1"
-  canon_headers: str = ""
-  signed_headers: str = ""
-  if session_tok.len > 0 {
-    canon_headers = strings.format("content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-security-token:{}\nx-amz-target:{}\n",
-      ct,
-      host,
-      amz_date,
-      session_tok,
-      target_op,
+    ct := "application/x-amz-json-1.1"
+    canon_headers: str = ""
+    signed_headers: str = ""
+    if session_tok.len > 0 {
+      canon_headers = strings.format("content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-security-token:{}\nx-amz-target:{}\n",
+        ct,
+        host,
+        amz_date,
+        session_tok,
+        target_op,
+      )
+      signed_headers = "content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
+    } else {
+      canon_headers = strings.format("content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-target:{}\n",
+        ct,
+        host,
+        amz_date,
+        target_op,
+      )
+      signed_headers = "content-type;host;x-amz-date;x-amz-target"
+    }
+    canon_req := strings.format("POST\n{}\n\n{}\n{}\n{}", path, canon_headers, signed_headers, payload_hash)
+    scope := strings.format("{}/{}/kms/aws4_request", date_stamp, aws_reg)
+    sts := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, kit.sha256_hex(canon_req))
+
+    k_secret := strings.format("AWS4{}", secret_key)
+    k_date: [32]u8
+    defer ds_wipe_bytes(k_date[..])
+    _ = hmac.sha256(k_date[..], k_secret, date_stamp)
+    k_region: [32]u8
+    defer ds_wipe_bytes(k_region[..])
+    _ = hmac.sha256(k_region[..], k_date[..], aws_reg)
+    k_service: [32]u8
+    defer ds_wipe_bytes(k_service[..])
+    _ = hmac.sha256(k_service[..], k_region[..], "kms")
+    k_signing: [32]u8
+    defer ds_wipe_bytes(k_signing[..])
+    _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
+    sig_raw: [32]u8
+    _ = hmac.sha256(sig_raw[..], k_signing[..], sts)
+    sig_hex := kit.hex_encode(sig_raw[..])
+
+    auth_hdr := strings.format("Authorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+      access_key,
+      scope,
+      signed_headers,
+      sig_hex,
     )
-    signed_headers = "content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
-  } else {
-    canon_headers = strings.format("content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-target:{}\n",
-      ct,
-      host,
-      amz_date,
-      target_op,
-    )
-    signed_headers = "content-type;host;x-amz-date;x-amz-target"
+    hdrs: [..]str
+    #push(&hdrs, strings.format("Content-Type: {}", ct))
+    #push(&hdrs, strings.format("X-Amz-Date: {}", amz_date))
+    #push(&hdrs, strings.format("X-Amz-Target: {}", target_op))
+    if access_key.len > 0 && secret_key.len > 0 {
+      #push(&hdrs, auth_hdr)
+    }
+    if session_tok.len > 0 {
+      #push(&hdrs, strings.format("X-Amz-Security-Token: {}", session_tok))
+    }
+    resp := try kms_http_post(url, hdrs[..], body)
+    in keep { return #clone(resp) }
   }
-  canon_req := strings.format("POST\n{}\n\n{}\n{}\n{}", path, canon_headers, signed_headers, payload_hash)
-  scope := strings.format("{}/{}/kms/aws4_request", date_stamp, region)
-  sts := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, kit.sha256_hex(canon_req))
-
-  k_secret := strings.format("AWS4{}", secret_key)
-  k_date: [32]u8
-  _ = hmac.sha256(k_date[..], k_secret, date_stamp)
-  k_region: [32]u8
-  _ = hmac.sha256(k_region[..], k_date[..], region)
-  k_service: [32]u8
-  _ = hmac.sha256(k_service[..], k_region[..], "kms")
-  k_signing: [32]u8
-  _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
-  sig_raw: [32]u8
-  _ = hmac.sha256(sig_raw[..], k_signing[..], sts)
-  sig_hex := kit.hex_encode(sig_raw[..])
-
-  auth_hdr := strings.format("Authorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-    access_key,
-    scope,
-    signed_headers,
-    sig_hex,
-  )
-  hdrs: [..]str
-  #push(&hdrs, strings.format("Content-Type: {}", ct))
-  #push(&hdrs, strings.format("X-Amz-Date: {}", amz_date))
-  #push(&hdrs, strings.format("X-Amz-Target: {}", target_op))
-  if access_key.len > 0 && secret_key.len > 0 {
-    #push(&hdrs, auth_hdr)
-  }
-  if session_tok.len > 0 {
-    #push(&hdrs, strings.format("X-Amz-Security-Token: {}", session_tok))
-  }
-  return try kms_http_post(url, hdrs[..], body)
 }
 
 // Wraps a 32-byte key using the external KMS identified by `kms_uri` (`vault://`, `aws-kms://`, `gcp-kms://`).
-pub fn kms_wrap_key(kms_uri: str, plaintext_key: *const [32]u8) str!io.IoErr in region {
-  pt_b64 := base64.encode_str(plaintext_key.*[..])
+pub fn kms_wrap_key(kms_uri: str, plaintext_key: *const [32]u8) str!io.IoErr in region keep {
+  region sec(label: "dam.kms.wrap", limit: 256 * 1024, zero_on_exit: true) {
+    pt_b64 := base64.encode_str(plaintext_key.*[..])
 
-  if strings.starts_with(kms_uri, "vault://") || strings.starts_with(kms_uri, "vault+http://") || strings.starts_with(kms_uri, "vault+https://") {
-    vs := parse_vault_kms_uri(kms_uri)
-    if !vs.ok { fail .InvalidInput }
-    tok := kms_env("VAULT_TOKEN")
-    url := strings.format("{}/v1/{}/encrypt/{}", vs.base_url, vs.mount, vs.key_name)
-    hdrs: [..]str
-    #push(&hdrs, "Content-Type: application/json")
-    if tok.len > 0 { #push(&hdrs, strings.format("X-Vault-Token: {}", tok)) }
-    ns := kms_env("VAULT_NAMESPACE")
-    if ns.len > 0 { #push(&hdrs, strings.format("X-Vault-Namespace: {}", ns)) }
-    body := strings.format("{{\"plaintext\":{}}}", json.write_string(pt_b64))
-    resp := try kms_http_post(url, hdrs[..], body)
-    parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
-    data := json.object_get(parsed, "data")
-    if !json.is_object(data) { fail .InvalidInput }
-    ct := json.get<str>(data, "ciphertext") catch ""
-    if ct.len == 0 { fail .InvalidInput }
-    return ct
+    if strings.starts_with(kms_uri, "vault://") || strings.starts_with(kms_uri, "vault+http://") || strings.starts_with(kms_uri, "vault+https://") {
+      vs := parse_vault_kms_uri(kms_uri)
+      if !vs.ok { fail .InvalidInput }
+      tok := kms_env("VAULT_TOKEN")
+      url := strings.format("{}/v1/{}/encrypt/{}", vs.base_url, vs.mount, vs.key_name)
+      hdrs: [..]str
+      #push(&hdrs, "Content-Type: application/json")
+      if tok.len > 0 { #push(&hdrs, strings.format("X-Vault-Token: {}", tok)) }
+      ns := kms_env("VAULT_NAMESPACE")
+      if ns.len > 0 { #push(&hdrs, strings.format("X-Vault-Namespace: {}", ns)) }
+      body := strings.format("{{\"plaintext\":{}}}", json.write_string(pt_b64))
+      resp := try kms_http_post(url, hdrs[..], body)
+      parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
+      data := json.object_get(parsed, "data")
+      if !json.is_object(data) { fail .InvalidInput }
+      ct := json.get<str>(data, "ciphertext") catch ""
+      if ct.len == 0 { fail .InvalidInput }
+      in keep { return #clone(ct) }
+    }
+
+    if strings.starts_with(kms_uri, "aws-kms://") {
+      key_id := kms_uri[10..]
+      if key_id.len == 0 { fail .InvalidInput }
+      body := strings.format("{{\"KeyId\":{},\"Plaintext\":{}}}",
+        json.write_string(key_id),
+        json.write_string(pt_b64),
+      )
+      resp := try aws_kms_signed_post("TrentService.Encrypt", body)
+      parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
+      ct := json.get<str>(parsed, "CiphertextBlob") catch ""
+      if ct.len == 0 { fail .InvalidInput }
+      in keep { return #clone(ct) }
+    }
+
+    if strings.starts_with(kms_uri, "gcp-kms://") {
+      res_name := kms_uri[10..]
+      for res_name.len > 0 && res_name[0] == '/' { res_name = res_name[1..] }
+      if !kms_valid_path_segment(res_name, true) { fail .InvalidInput }
+      ep := kms_env("GCP_KMS_ENDPOINT")
+      if ep.len == 0 { ep = "https://cloudkms.googleapis.com" }
+      for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
+      url := strings.format("{}/v1/{}:encrypt", ep, res_name)
+      tok := kms_env("GCP_ACCESS_TOKEN")
+      if tok.len == 0 { tok = kms_env("GOOGLE_OAUTH_ACCESS_TOKEN") }
+      hdrs: [..]str
+      #push(&hdrs, "Content-Type: application/json")
+      if tok.len > 0 { #push(&hdrs, strings.format("Authorization: Bearer {}", tok)) }
+      body := strings.format("{{\"plaintext\":{}}}", json.write_string(pt_b64))
+      resp := try kms_http_post(url, hdrs[..], body)
+      parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
+      ct := json.get<str>(parsed, "ciphertext") catch ""
+      if ct.len == 0 { fail .InvalidInput }
+      in keep { return #clone(ct) }
+    }
+
+    fail .InvalidInput
   }
-
-  if strings.starts_with(kms_uri, "aws-kms://") {
-    key_id := kms_uri[10..]
-    if key_id.len == 0 { fail .InvalidInput }
-    body := strings.format("{{\"KeyId\":{},\"Plaintext\":{}}}",
-      json.write_string(key_id),
-      json.write_string(pt_b64),
-    )
-    resp := try aws_kms_signed_post("TrentService.Encrypt", body)
-    parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
-    ct := json.get<str>(parsed, "CiphertextBlob") catch ""
-    if ct.len == 0 { fail .InvalidInput }
-    return ct
-  }
-
-  if strings.starts_with(kms_uri, "gcp-kms://") {
-    res_name := kms_uri[10..]
-    for res_name.len > 0 && res_name[0] == '/' { res_name = res_name[1..] }
-    if !kms_valid_path_segment(res_name, true) { fail .InvalidInput }
-    ep := kms_env("GCP_KMS_ENDPOINT")
-    if ep.len == 0 { ep = "https://cloudkms.googleapis.com" }
-    for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
-    url := strings.format("{}/v1/{}:encrypt", ep, res_name)
-    tok := kms_env("GCP_ACCESS_TOKEN")
-    if tok.len == 0 { tok = kms_env("GOOGLE_OAUTH_ACCESS_TOKEN") }
-    hdrs: [..]str
-    #push(&hdrs, "Content-Type: application/json")
-    if tok.len > 0 { #push(&hdrs, strings.format("Authorization: Bearer {}", tok)) }
-    body := strings.format("{{\"plaintext\":{}}}", json.write_string(pt_b64))
-    resp := try kms_http_post(url, hdrs[..], body)
-    parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
-    ct := json.get<str>(parsed, "ciphertext") catch ""
-    if ct.len == 0 { fail .InvalidInput }
-    return ct
-  }
-
-  fail .InvalidInput
 }
 
 // Unwraps a 32-byte key using the external KMS identified by `kms_uri`.
-pub fn kms_unwrap_key(kms_uri: str, ciphertext: str) [32]u8!io.IoErr in region {
-  pt_b64: str = ""
+pub fn kms_unwrap_key(kms_uri: str, ciphertext: str) [32]u8!io.IoErr {
+  region sec(label: "dam.kms.unwrap", limit: 256 * 1024, zero_on_exit: true) {
+    pt_b64: str = ""
 
-  if strings.starts_with(kms_uri, "vault://") || strings.starts_with(kms_uri, "vault+http://") || strings.starts_with(kms_uri, "vault+https://") {
-    vs := parse_vault_kms_uri(kms_uri)
-    if !vs.ok { fail .InvalidInput }
-    tok := kms_env("VAULT_TOKEN")
-    url := strings.format("{}/v1/{}/decrypt/{}", vs.base_url, vs.mount, vs.key_name)
-    hdrs: [..]str
-    #push(&hdrs, "Content-Type: application/json")
-    if tok.len > 0 { #push(&hdrs, strings.format("X-Vault-Token: {}", tok)) }
-    ns := kms_env("VAULT_NAMESPACE")
-    if ns.len > 0 { #push(&hdrs, strings.format("X-Vault-Namespace: {}", ns)) }
-    body := strings.format("{{\"ciphertext\":{}}}", json.write_string(ciphertext))
-    resp := try kms_http_post(url, hdrs[..], body)
-    parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
-    data := json.object_get(parsed, "data")
-    if !json.is_object(data) { fail .InvalidInput }
-    pt_b64 = json.get<str>(data, "plaintext") catch ""
-  } else if strings.starts_with(kms_uri, "aws-kms://") {
-    key_id := kms_uri[10..]
-    if key_id.len == 0 { fail .InvalidInput }
-    body := strings.format("{{\"KeyId\":{},\"CiphertextBlob\":{}}}", json.write_string(key_id), json.write_string(ciphertext))
-    resp := try aws_kms_signed_post("TrentService.Decrypt", body)
-    parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
-    pt_b64 = json.get<str>(parsed, "Plaintext") catch ""
-  } else if strings.starts_with(kms_uri, "gcp-kms://") {
-    res_name := kms_uri[10..]
-    for res_name.len > 0 && res_name[0] == '/' { res_name = res_name[1..] }
-    if !kms_valid_path_segment(res_name, true) { fail .InvalidInput }
-    ep := kms_env("GCP_KMS_ENDPOINT")
-    if ep.len == 0 { ep = "https://cloudkms.googleapis.com" }
-    for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
-    url := strings.format("{}/v1/{}:decrypt", ep, res_name)
-    tok := kms_env("GCP_ACCESS_TOKEN")
-    if tok.len == 0 { tok = kms_env("GOOGLE_OAUTH_ACCESS_TOKEN") }
-    hdrs: [..]str
-    #push(&hdrs, "Content-Type: application/json")
-    if tok.len > 0 { #push(&hdrs, strings.format("Authorization: Bearer {}", tok)) }
-    body := strings.format("{{\"ciphertext\":{}}}", json.write_string(ciphertext))
-    resp := try kms_http_post(url, hdrs[..], body)
-    parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
-    pt_b64 = json.get<str>(parsed, "plaintext") catch ""
-  } else {
-    fail .InvalidInput
+    if strings.starts_with(kms_uri, "vault://") || strings.starts_with(kms_uri, "vault+http://") || strings.starts_with(kms_uri, "vault+https://") {
+      vs := parse_vault_kms_uri(kms_uri)
+      if !vs.ok { fail .InvalidInput }
+      tok := kms_env("VAULT_TOKEN")
+      url := strings.format("{}/v1/{}/decrypt/{}", vs.base_url, vs.mount, vs.key_name)
+      hdrs: [..]str
+      #push(&hdrs, "Content-Type: application/json")
+      if tok.len > 0 { #push(&hdrs, strings.format("X-Vault-Token: {}", tok)) }
+      ns := kms_env("VAULT_NAMESPACE")
+      if ns.len > 0 { #push(&hdrs, strings.format("X-Vault-Namespace: {}", ns)) }
+      body := strings.format("{{\"ciphertext\":{}}}", json.write_string(ciphertext))
+      resp := try kms_http_post(url, hdrs[..], body)
+      parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
+      data := json.object_get(parsed, "data")
+      if !json.is_object(data) { fail .InvalidInput }
+      pt_b64 = json.get<str>(data, "plaintext") catch ""
+    } else if strings.starts_with(kms_uri, "aws-kms://") {
+      key_id := kms_uri[10..]
+      if key_id.len == 0 { fail .InvalidInput }
+      body := strings.format("{{\"KeyId\":{},\"CiphertextBlob\":{}}}", json.write_string(key_id), json.write_string(ciphertext))
+      resp := try aws_kms_signed_post("TrentService.Decrypt", body)
+      parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
+      pt_b64 = json.get<str>(parsed, "Plaintext") catch ""
+    } else if strings.starts_with(kms_uri, "gcp-kms://") {
+      res_name := kms_uri[10..]
+      for res_name.len > 0 && res_name[0] == '/' { res_name = res_name[1..] }
+      if !kms_valid_path_segment(res_name, true) { fail .InvalidInput }
+      ep := kms_env("GCP_KMS_ENDPOINT")
+      if ep.len == 0 { ep = "https://cloudkms.googleapis.com" }
+      for ep.len > 0 && ep[ep.len - 1] == '/' { ep = ep[..ep.len - 1] }
+      url := strings.format("{}/v1/{}:decrypt", ep, res_name)
+      tok := kms_env("GCP_ACCESS_TOKEN")
+      if tok.len == 0 { tok = kms_env("GOOGLE_OAUTH_ACCESS_TOKEN") }
+      hdrs: [..]str
+      #push(&hdrs, "Content-Type: application/json")
+      if tok.len > 0 { #push(&hdrs, strings.format("Authorization: Bearer {}", tok)) }
+      body := strings.format("{{\"ciphertext\":{}}}", json.write_string(ciphertext))
+      resp := try kms_http_post(url, hdrs[..], body)
+      parsed := json.parse_borrowed(resp) catch { fail .InvalidInput }
+      pt_b64 = json.get<str>(parsed, "plaintext") catch ""
+    } else {
+      fail .InvalidInput
+    }
+
+    if pt_b64.len == 0 { fail .PermissionDenied }
+    raw := base64.decode_str(pt_b64) catch { fail .InvalidInput }
+    if raw.len != KeyLen { fail .InvalidInput }
+    key: [32]u8
+    for i in 0..KeyLen { key[i] = raw[i] }
+    return key
   }
-
-  if pt_b64.len == 0 { fail .PermissionDenied }
-  raw := base64.decode_str(pt_b64) catch { fail .InvalidInput }
-  if raw.len != KeyLen { fail .InvalidInput }
-  key: [32]u8
-  for i in 0..KeyLen { key[i] = raw[i] }
-  return key
 }
 
 fn kms_read_and_unwrap(kms_path: str, kms_uri: str) [32]u8!io.IoErr in region {
@@ -362,9 +373,7 @@ fn kms_read_and_unwrap(kms_path: str, kms_uri: str) [32]u8!io.IoErr in region {
 pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in region {
   try fs.make_directory_all(state_dir)
   kms_path := strings.format("{}/master.key.kms", state_dir)
-  if fs.exists(kms_path) {
-    return try kms_read_and_unwrap(kms_path, kms_uri)
-  }
+  if fs.exists(kms_path) { return try kms_read_and_unwrap(kms_path, kms_uri) }
   key := try generate_key()
   ct := try kms_wrap_key(kms_uri, &key)
   envelope := strings.format("{{\"version\":1,\"kms_uri\":{},\"ciphertext\":{}}}\n",
@@ -375,7 +384,9 @@ pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in re
   f := try fs.create_private(tmp_path)
   w_ok := true
   io.write_str(fs.writer(&f), envelope) catch { w_ok = false }
-  if w_ok { fs.sync(&f) catch {} }
+  if w_ok {
+    fs.sync(&f) catch {}
+  }
   fs.close(&f)
   if !w_ok {
     _ = fs.remove(tmp_path) catch {}
@@ -383,9 +394,7 @@ pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in re
   }
   fs.rename_exclusive(tmp_path, kms_path) catch err {
     _ = fs.remove(tmp_path) catch {}
-    if err == .AlreadyExists {
-      return try kms_read_and_unwrap(kms_path, kms_uri)
-    }
+    if err == .AlreadyExists { return try kms_read_and_unwrap(kms_path, kms_uri) }
     fail err
   }
   return key
@@ -410,16 +419,14 @@ pub fn kms_rewrap_master_key(state_dir: str, old_kms_uri: str, new_kms_uri: str)
     key = try kms_unwrap_key(src_uri, ct)
     has_key = true
   } else if fs.exists(plain_path) {
-    raw := try fs.read_text(plain_path)
-    decoded := try hex_decode(strings.trim(raw))
-    if decoded.len != KeyLen { fail .InvalidInput }
-    for i in 0..KeyLen { key[i] = decoded[i] }
+    key = try read_master_key_file(plain_path)
     has_key = true
   }
   if !has_key {
     key = try generate_key()
   }
   new_ct := try kms_wrap_key(new_kms_uri, &key)
+  ds_wipe_bytes(key[..])
   envelope := strings.format("{{\"version\":1,\"kms_uri\":{},\"ciphertext\":{}}}\n",
     json.write_string(new_kms_uri),
     json.write_string(new_ct),

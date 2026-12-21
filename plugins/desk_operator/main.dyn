@@ -37,10 +37,15 @@ struct TrackedCr {
   pid_len: usize,
 }
 
+nocopy struct TrackedTable {
+  mem: region = region(label: "desk_operator.tracked", limit: 16 * 1024 * 1024),
+  slots: []TrackedCr,
+  len: usize,
+}
+
 nocopy struct BridgeApp {
   provider_url: str,
-  state: region,
-  tracked: [..]TrackedCr,
+  table: TrackedTable,
   lock: sync.Mutex,
 }
 
@@ -142,57 +147,99 @@ fn copy_into_buf(dst: []u8, src: str) usize {
 // Acquires exclusive in-flight ownership for `key`, returning false if another
 // worker is already reconciling/deleting it. Copies current provider_id into `pid_out`.
 fn acquire_cr(app: *BridgeApp, key: str, pid_out: *str) bool in region {
-  sync.lock(&app.lock)
-  defer sync.unlock(&app.lock)
-  free_idx: usize = app.tracked.len
-  for i in 0..app.tracked.len {
-    if !app.tracked[i].used {
-      if free_idx == app.tracked.len { free_idx = i }
-      continue
+  for {
+    pid_tmp: [512]u8
+    pid_len: usize = 0
+    need_cap: usize = 0
+    acquired := false
+    busy := false
+
+    sync.lock(&app.lock)
+    free_idx: usize = app.table.len
+    found := false
+    for i in 0..app.table.len {
+      if !app.table.slots[i].used {
+        if free_idx == app.table.len { free_idx = i }
+        continue
+      }
+      if cr_key_str(&app.table.slots[i]) == key {
+        found = true
+        if app.table.slots[i].in_flight {
+          busy = true
+        } else {
+          app.table.slots[i].in_flight = true
+          pid_len = copy_into_buf(pid_tmp[..], cr_pid_str(&app.table.slots[i]))
+          acquired = true
+        }
+        break
+      }
     }
-    if cr_key_str(&app.tracked[i]) == key {
-      if app.tracked[i].in_flight { return false }
-      app.tracked[i].in_flight = true
-      pid_out.* = #clone(cr_pid_str(&app.tracked[i]))
+    if !found {
+      if free_idx < app.table.len {
+        app.table.slots[free_idx].used = true
+        app.table.slots[free_idx].in_flight = true
+        app.table.slots[free_idx].key_len = copy_into_buf(app.table.slots[free_idx].key_buf[..], key)
+        app.table.slots[free_idx].pid_len = 0
+        acquired = true
+      } else if app.table.len < app.table.slots.len {
+        idx := app.table.len
+        app.table.len += 1
+        app.table.slots[idx] = TrackedCr{ used: true, in_flight: true }
+        app.table.slots[idx].key_len = copy_into_buf(app.table.slots[idx].key_buf[..], key)
+        acquired = true
+      } else {
+        need_cap = if app.table.slots.len == 0 { 64 } else { app.table.slots.len * 2 }
+      }
+    }
+    sync.unlock(&app.lock)
+
+    if busy { return false }
+    if acquired {
+      pid_out.* = if pid_len > 0 { #clone(#cast(str, pid_tmp[..pid_len])) } else { "" }
       return true
     }
+
+    // Grow tracking table completely outside the mutex lock, then swap under lock.
+    next := TrackedTable{ mem: region(label: "desk_operator.tracked", limit: 16 * 1024 * 1024) }
+    in next.mem {
+      next.slots = #alloc([]TrackedCr, need_cap)
+    }
+    old: TrackedTable
+    sync.lock(&app.lock)
+    if app.table.slots.len < next.slots.len {
+      for i in 0..app.table.len {
+        next.slots[i] = app.table.slots[i]
+      }
+      next.len = app.table.len
+      old = #take(&app.table)
+      app.table = #take(&next)
+    }
+    sync.unlock(&app.lock)
+    #clear(&old.mem)
+    // `old` (or unused `next`) drops and releases its region outside the lock.
   }
-  pid_out.* = ""
-  if free_idx < app.tracked.len {
-    app.tracked[free_idx].used = true
-    app.tracked[free_idx].in_flight = true
-    app.tracked[free_idx].key_len = copy_into_buf(app.tracked[free_idx].key_buf[..], key)
-    app.tracked[free_idx].pid_len = 0
-    return true
-  }
-  in app.state {
-    slot := TrackedCr{ used: true, in_flight: true }
-    slot.key_len = copy_into_buf(slot.key_buf[..], key)
-    #push(&app.tracked, slot)
-  }
-  return true
 }
 
 // Releases in-flight ownership for `key`. If `update_pid` is true, updates or
-// removes the tracked entry in place (without allocating into app.state).
+// removes the tracked entry in place (without allocating).
 fn release_cr(app: *BridgeApp, key: str, update_pid: bool, new_pid: str, remove_entry: bool) {
   sync.lock(&app.lock)
   defer sync.unlock(&app.lock)
-  for i in 0..app.tracked.len {
-    if app.tracked[i].used && cr_key_str(&app.tracked[i]) == key {
-      app.tracked[i].in_flight = false
+  for i in 0..app.table.len {
+    if app.table.slots[i].used && cr_key_str(&app.table.slots[i]) == key {
+      app.table.slots[i].in_flight = false
       if remove_entry {
-        app.tracked[i].used = false
-        app.tracked[i].key_len = 0
-        app.tracked[i].pid_len = 0
+        app.table.slots[i].used = false
+        app.table.slots[i].key_len = 0
+        app.table.slots[i].pid_len = 0
         return
       }
       if update_pid {
-        app.tracked[i].pid_len = copy_into_buf(app.tracked[i].pid_buf[..], new_pid)
+        app.table.slots[i].pid_len = copy_into_buf(app.table.slots[i].pid_buf[..], new_pid)
       }
-      if app.tracked[i].pid_len == 0 {
-        app.tracked[i].used = false
-        app.tracked[i].key_len = 0
+      if app.table.slots[i].pid_len == 0 {
+        app.table.slots[i].used = false
+        app.table.slots[i].key_len = 0
       }
       return
     }
@@ -200,7 +247,7 @@ fn release_cr(app: *BridgeApp, key: str, update_pid: bool, new_pid: str, remove_
 }
 
 fn handle_reconcile(res: *http.Response, req: *const http.Request, app: *BridgeApp) !io.IoErr {
-  region {
+  region req_reg(label: "desk_operator.reconcile", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, "{\"error\":\"invalid JSON\"}")
       return
@@ -320,7 +367,7 @@ fn handle_reconcile(res: *http.Response, req: *const http.Request, app: *BridgeA
 }
 
 fn handle_delete(res: *http.Response, req: *const http.Request, app: *BridgeApp) !io.IoErr {
-  region {
+  region req_reg(label: "desk_operator.delete", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, "{\"error\":\"invalid JSON\"}")
       return
@@ -387,11 +434,12 @@ fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
 }
 
 fn main() i32 {
-  defer curlcfg.close_pools()
-  region {
+  port: u16 = 18990
+  prov_url_buf: [1024]u8
+  prov_url_len: usize = 0
+  region boot(label: "desk_operator.boot", limit: 256 * 1024) {
     args := process.arguments() catch { return 1 }
 
-    port: u16 = 18990
     prov_url_idx: usize = 0
     i: usize = 1
     for i < args.len {
@@ -414,7 +462,16 @@ fn main() i32 {
       return 1
     }
     prov_url = curlcfg.trim_trailing_slash(prov_url)
+    if prov_url.len > prov_url_buf.len {
+      console.eprintln("error: --provider-url exceeds maximum length")
+      return 1
+    }
+    prov_url_len = copy_into_buf(prov_url_buf[..], prov_url)
+  }
 
+  region app_reg(label: "desk_operator.root") {
+    defer curlcfg.close_pools()
+    prov_url := #clone(#cast(str, prov_url_buf[..prov_url_len]))
     app: BridgeApp
     app.provider_url = prov_url
     spawner := posix.spawner()

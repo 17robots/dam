@@ -216,7 +216,7 @@ fn su_fetch(url: str) Fetched in region {
 /// Newest release of `repo` (e.g. "17robots/desk") without the "v", or "" when the
 /// lookup fails. Follows GitHub's /releases/latest redirect; no API token needed.
 pub fn self_update_latest(repo: str) str in region out {
-  region scratch {
+  region scratch(label: "kit.self_update.latest", limit: 256 * 1024) {
     script := strings.format(
       "command -v curl >/dev/null 2>&1 || exit 1; curl -fsSI --proto '=https' --tlsv1.2 --max-time 10 {} | tr -d '\\r' | sed -n 's#^[Ll]ocation: .*/releases/tag/v\\{{0,1\\}}\\([^/[:space:]]*\\).*#\\1#p' | head -n 1",
       process.shell_quote(strings.format("https://github.com/{}/releases/latest", repo)),
@@ -233,7 +233,7 @@ pub fn self_update_latest(repo: str) str in region out {
 
 /// Absolute path of the running binary with symlinks followed, or "" when unknown.
 pub fn self_executable(bin: str) str in region out {
-  region scratch {
+  region scratch(label: "kit.self_update.exe", limit: 64 * 1024) {
     // Linux knows exactly which file is running; elsewhere fall back to argv[0] / PATH.
     p: str = fs.read_link("/proc/self/exe") catch {
       resolved := su_resolve(su_from_argv(bin))
@@ -293,7 +293,7 @@ fn su_manager_hint(manager: str, repo: str, bin: str) str in region {
 
 // Returns a string literal, so the probe runs in its own scratch region.
 fn su_label() str {
-  region scratch {
+  region scratch(label: "kit.self_update.label", limit: 256 * 1024) {
     cap := su_sh("printf '%s-%s' \"$(uname -s)\" \"$(uname -m)\"", 5) catch { return "" }
     return case strings.trim(cap.output) {
       "Linux-x86_64", "Linux-amd64" => "linux-x86_64"
@@ -308,103 +308,136 @@ fn su_label() str {
 /// `want` is "" / "latest" or a version like "1.2.3"; `check_only` stops after the lookup.
 /// `min_signed` is the tool's first release with a signed SHA256SUMS.txt: that release and
 /// every later one is refused without a valid signature ("" means every release).
-pub fn self_update(repo: str, bin: str, current: str, min_signed: str, want: str, check_only: bool, force: bool) SelfUpdate in region {
-  res := SelfUpdate{ current: current }
-  w := su_strip_v(want)
-  latest := w.len == 0 || w == "latest"
-  if latest {
-    res.target = self_update_latest(repo)
-    if res.target.len == 0 {
-      res.error = strings.format("could not look up the latest {} release (offline, or curl missing?); pass a version to install a specific one", bin)
+pub fn self_update(repo: str, bin: str, current: str, min_signed: str, want: str, check_only: bool, force: bool) SelfUpdate in region out {
+  region scratch(label: "kit.self_update.work", limit: 2 * 1024 * 1024) {
+    res := SelfUpdate{ current: current }
+    w := su_strip_v(want)
+    latest := w.len == 0 || w == "latest"
+    if latest {
+      in out {
+        res.target = self_update_latest(repo)
+      }
+      if res.target.len == 0 {
+        in out {
+          res.error = strings.format("could not look up the latest {} release (offline, or curl missing?); pass a version to install a specific one", bin)
+        }
+        return res
+      }
+    } else {
+      res.target = w
+    }
+    if !self_update_valid_version(res.target) {
+      in out {
+        res.error = strings.format("invalid release version '{}' (expected MAJOR.MINOR.PATCH)", res.target)
+      }
       return res
     }
-  } else {
-    res.target = w
-  }
-  if !self_update_valid_version(res.target) {
-    res.error = strings.format("invalid release version '{}' (expected MAJOR.MINOR.PATCH)", res.target)
-    return res
-  }
-  // Never allow `latest` to downgrade below `min_signed` (an unsigned release).
-  if latest && min_signed.len > 0 && self_update_compare(res.target, min_signed) < 0 {
-    res.error = strings.format("refusing latest release v{}: older than minimum signed release {}", res.target, min_signed)
-    return res
-  }
-  // "latest" never downgrades (a dev build can be ahead of the newest release);
-  // naming an older version explicitly does.
-  cmp := self_update_compare(res.target, current)
-  if !force && (res.target == current || (latest && cmp < 0)) {
+    // Never allow `latest` to downgrade below `min_signed` (an unsigned release).
+    if latest && min_signed.len > 0 && self_update_compare(res.target, min_signed) < 0 {
+      in out {
+        res.error = strings.format("refusing latest release v{}: older than minimum signed release {}", res.target, min_signed)
+      }
+      return res
+    }
+    // "latest" never downgrades (a dev build can be ahead of the newest release);
+    // naming an older version explicitly does.
+    cmp := self_update_compare(res.target, current)
+    if !force && (res.target == current || (latest && cmp < 0)) {
+      res.ok = true
+      res.up_to_date = true
+      return res
+    }
+    if check_only {
+      res.ok = true
+      return res
+    }
+    exe: str = ""
+    in out {
+      exe = self_executable(bin)
+    }
+    if exe.len == 0 || exe[0] != '/' {
+      in out {
+        res.error = strings.format("could not locate the running {} binary", bin)
+      }
+      return res
+    }
+    res.path = exe
+    manager := self_update_manager(exe)
+    if manager.len > 0 && !force {
+      hint := su_manager_hint(manager, repo, bin)
+      in out {
+        res.error = strings.format(
+          "{} is managed by {}; {}, or pass --force to overwrite it anyway",
+          exe,
+          manager,
+          hint,
+        )
+      }
+      return res
+    }
+    label := su_label()
+    if label.len == 0 {
+      res.error = "no release build for this OS/CPU"
+      return res
+    }
+    asset := strings.format("{}-{}-{}", bin, res.target, label)
+    base := strings.format("https://github.com/{}/releases/download/v{}", repo, res.target)
+    sums_url := strings.format("{}/SHA256SUMS.txt", base)
+    sums := su_fetch(sums_url)
+    if !sums.ok {
+      in out {
+        res.error = strings.format("download failed: {}", sums_url)
+      }
+      return res
+    }
+    sig := su_fetch(strings.format("{}/{}", base, SignatureAsset))
+    skip := process.environment_or(SkipSignatureEnv, "") == "1"
+    keys := release_keys()
+    if !keys.ok && !skip {
+      in out {
+        res.error = strings.format("this build's release keys are unusable: {}", keys.error)
+      }
+      return res
+    }
+    // When resolving `latest`, always require a valid Ed25519 signature (pass "" as min_signed).
+    effective_min_signed := if latest { "" } else { min_signed }
+    trust := release_trust(sums.body, sig.ok, sig.body, keys.keys, repo, res.target, effective_min_signed, skip)
+    if trust.warning.len > 0 {
+      in out { res.warning = #clone(trust.warning) }
+    }
+    if !trust.ok {
+      in out { res.error = #clone(trust.error) }
+      return res
+    }
+    if trust.signed_by.len > 0 {
+      in out { res.signed_by = #clone(trust.signed_by) }
+    }
+    digest := release_sums_lookup(sums.body, strings.format("{}.tar.gz", asset))
+    if digest.len == 0 {
+      in out {
+        res.error = strings.format("{}.tar.gz is missing from SHA256SUMS.txt", asset)
+      }
+      return res
+    }
+    cap := su_run_install(exe, bin, res.target, asset, base, digest) catch {
+      res.error = "failed to run the install script"
+      return res
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      raw_msg := strings.trim(cap.errors)
+      msg := if raw_msg.len == 0 { "install failed" } else { raw_msg }
+      in out {
+        res.error = strings.format("{} {}: {}", bin, res.target, msg)
+      }
+      return res
+    }
     res.ok = true
-    res.up_to_date = true
+    installed := strings.trim(cap.output)
+    if installed.len > 0 {
+      in out { res.installed = #clone(installed) }
+    }
     return res
   }
-  if check_only {
-    res.ok = true
-    return res
-  }
-  exe := self_executable(bin)
-  if exe.len == 0 || exe[0] != '/' {
-    res.error = strings.format("could not locate the running {} binary", bin)
-    return res
-  }
-  res.path = exe
-  manager := self_update_manager(exe)
-  if manager.len > 0 && !force {
-    res.error = strings.format(
-      "{} is managed by {}; {}, or pass --force to overwrite it anyway",
-      exe,
-      manager,
-      su_manager_hint(manager, repo, bin),
-    )
-    return res
-  }
-  label := su_label()
-  if label.len == 0 {
-    res.error = "no release build for this OS/CPU"
-    return res
-  }
-  asset := strings.format("{}-{}-{}", bin, res.target, label)
-  base := strings.format("https://github.com/{}/releases/download/v{}", repo, res.target)
-  sums_url := strings.format("{}/SHA256SUMS.txt", base)
-  sums := su_fetch(sums_url)
-  if !sums.ok {
-    res.error = strings.format("download failed: {}", sums_url)
-    return res
-  }
-  sig := su_fetch(strings.format("{}/{}", base, SignatureAsset))
-  skip := process.environment_or(SkipSignatureEnv, "") == "1"
-  keys := release_keys()
-  if !keys.ok && !skip {
-    res.error = strings.format("this build's release keys are unusable: {}", keys.error)
-    return res
-  }
-  // When resolving `latest`, always require a valid Ed25519 signature (pass "" as min_signed).
-  effective_min_signed := if latest { "" } else { min_signed }
-  trust := release_trust(sums.body, sig.ok, sig.body, keys.keys, repo, res.target, effective_min_signed, skip)
-  res.warning = trust.warning
-  if !trust.ok {
-    res.error = trust.error
-    return res
-  }
-  res.signed_by = trust.signed_by
-  digest := release_sums_lookup(sums.body, strings.format("{}.tar.gz", asset))
-  if digest.len == 0 {
-    res.error = strings.format("{}.tar.gz is missing from SHA256SUMS.txt", asset)
-    return res
-  }
-  cap := su_run_install(exe, bin, res.target, asset, base, digest) catch {
-    res.error = "failed to run the install script"
-    return res
-  }
-  if !cap.exit.finished || cap.exit.code != 0 {
-    raw_msg := strings.trim(cap.errors)
-    msg := if raw_msg.len == 0 { "install failed" } else { raw_msg }
-    res.error = strings.format("{} {}: {}", bin, res.target, msg)
-    return res
-  }
-  res.ok = true
-  res.installed = strings.trim(cap.output)
-  return res
 }
 
 /// Implements `<bin> self-update [VERSION | --version VERSION] [--check] [--force]`. `restart_note` is printed
@@ -449,7 +482,7 @@ pub fn run_self_update(repo: str, bin: str, current: str, min_signed: str, args:
     }
     i += 1
   }
-  region scratch {
+  region scratch(label: "kit.self_update.cmd", limit: 512 * 1024) {
     res := self_update(repo, bin, current, min_signed, want, check_only, force)
     if res.warning.len > 0 { console.eprintln("{} self-update: {}", bin, res.warning) }
     if !res.ok {

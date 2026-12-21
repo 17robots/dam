@@ -20,6 +20,8 @@ const CustomCaPathCap: usize = 1024
 
 nocopy struct CustomCaRootsEntry {
   used: bool,
+  retired: bool,
+  readers: usize,
   path: [CustomCaPathCap]u8,
   path_len: usize,
   meta: fs.Metadata,
@@ -46,28 +48,48 @@ fn clone_roots(src: []const []const u8) []const []const u8 in region {
   return dst
 }
 
+fn release_ca_reader(idx: usize) {
+  retired: CustomCaRootsEntry
+  sync.lock(&custom_ca_lock)
+  e := &custom_ca_entries[idx]
+  e.readers -= 1
+  if e.readers == 0 && e.retired {
+    retired = #take(e)
+  }
+  sync.unlock(&custom_ca_lock)
+  if retired.used {
+    retired.roots = []
+  }
+}
+
 fn load_custom_ca_roots(ca: str) []const []const u8!io.IoErr in region out {
   meta := fs.metadata(ca) catch { fail .PermissionDenied }
   ca_bytes := #cast([]const u8, ca)
 
   if ca.len <= CustomCaPathCap {
+    hit_idx: usize = CustomCaCacheCap
     sync.lock(&custom_ca_lock)
-    for *e in custom_ca_entries[..] {
-      if e.used && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) && fs.unchanged(e.meta, meta) {
+    for *e, idx in custom_ca_entries[..] {
+      if e.used && !e.retired && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) && fs.unchanged(e.meta, meta) {
         custom_ca_tick += 1
         e.last_used = custom_ca_tick
-        in out {
-          copied := clone_roots(e.roots)
-          sync.unlock(&custom_ca_lock)
-          return copied
-        }
+        e.readers += 1
+        hit_idx = idx
+        break
       }
     }
     sync.unlock(&custom_ca_lock)
+
+    if hit_idx < CustomCaCacheCap {
+      defer release_ca_reader(hit_idx)
+      in out {
+        return clone_roots(custom_ca_entries[hit_idx].roots)
+      }
+    }
   }
 
-  // Perform file I/O and PEM decoding outside the mutex.
-  region scratch {
+  // Perform file I/O, PEM decoding, and cache-entry cloning outside the mutex.
+  region scratch(label: "kit.pg.ca_load", limit: 4 * 1024 * 1024) {
     ca_pem := fs.read_all(ca, 2 * 1024 * 1024) catch {
       fail .PermissionDenied
     }
@@ -78,50 +100,66 @@ fn load_custom_ca_roots(ca: str) []const []const u8!io.IoErr in region out {
 
     meta_after := fs.metadata(ca) catch fs.Metadata{}
     if ca.len <= CustomCaPathCap && fs.unchanged(meta, meta_after) {
+      staged := CustomCaRootsEntry{
+        used: true,
+        path_len: ca.len,
+        meta: meta,
+        mem: region(label: "kit.pg.custom_ca", limit: 4 * 1024 * 1024),
+      }
+      _ = slice.copy(staged.path[..ca.len], ca_bytes)
+      in staged.mem {
+        staged.roots = clone_roots(decoded)
+      }
+
+      evicted: CustomCaRootsEntry
       sync.lock(&custom_ca_lock)
-      slot_idx: usize = 0
-      found := false
+      same_idx: usize = CustomCaCacheCap
+      already_fresh := false
       for *e, idx in custom_ca_entries[..] {
-        if e.used && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) {
-          slot_idx = idx
-          found = true
+        if e.used && !e.retired && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) {
+          if fs.unchanged(e.meta, meta) {
+            already_fresh = true
+          } else if e.readers == 0 {
+            same_idx = idx
+          } else {
+            e.retired = true
+          }
           break
         }
       }
-      if !found {
-        for *e, idx in custom_ca_entries[..] {
-          if !e.used {
-            slot_idx = idx
-            found = true
-            break
+
+      if !already_fresh {
+        slot_idx := same_idx
+        if slot_idx == CustomCaCacheCap {
+          for *e, idx in custom_ca_entries[..] {
+            if !e.used && e.readers == 0 {
+              slot_idx = idx
+              break
+            }
           }
         }
-      }
-      if !found {
-        oldest := custom_ca_entries[0].last_used
-        slot_idx = 0
-        for *e, idx in custom_ca_entries[..] {
-          if e.last_used < oldest {
-            oldest = e.last_used
-            slot_idx = idx
+        if slot_idx == CustomCaCacheCap {
+          oldest: u64 = #max(u64)
+          for *e, idx in custom_ca_entries[..] {
+            if e.readers == 0 && e.last_used <= oldest {
+              oldest = e.last_used
+              slot_idx = idx
+            }
           }
         }
+        if slot_idx < CustomCaCacheCap {
+          custom_ca_tick += 1
+          staged.last_used = custom_ca_tick
+          slot := &custom_ca_entries[slot_idx]
+          evicted = #take(slot)
+          slot.* = #take(&staged)
+        }
       }
-      slot := &custom_ca_entries[slot_idx]
-      slot.used = false
-      empty_roots: []const []const u8
-      slot.roots = empty_roots
-      #clear(&slot.mem)
-      in slot.mem {
-        slot.roots = clone_roots(decoded)
-      }
-      _ = slice.copy(slot.path[..ca.len], ca_bytes)
-      slot.path_len = ca.len
-      slot.meta = meta
-      custom_ca_tick += 1
-      slot.last_used = custom_ca_tick
-      slot.used = true
       sync.unlock(&custom_ca_lock)
+      if evicted.used {
+        evicted.roots = []
+      }
+      // `evicted.mem` (and unconsumed `staged.mem`) auto-release outside `custom_ca_lock`.
     }
 
     in out {
@@ -134,7 +172,7 @@ fn load_custom_ca_roots(ca: str) []const []const u8!io.IoErr in region out {
 /// Fails with `.Unsupported` when the server declines TLS, and `.PermissionDenied` when
 /// certificate verification fails or no trust anchors are available.
 pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: str) *TlsSession!io.IoErr in region out {
-  region roots_region {
+  region roots_region(label: "kit.pg.tls_roots", limit: 4 * 1024 * 1024) {
     roots: []const []const u8
     hostname := sni_host
     if verify != .None {
@@ -153,9 +191,7 @@ pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: 
         now_unix: time.realtime_now().seconds,
         insecure_skip_verify: verify == .None,
       })
-      s := #alloc(TlsSession)
-      s.* = .{ sess: sess }
-      return s
+      return #alloc(TlsSession{ sess: sess })
     }
   }
 }

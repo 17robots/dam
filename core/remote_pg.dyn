@@ -252,7 +252,7 @@ pub fn pg_is_strict_loopback(host: str) bool {
     for pos < h.len && h[pos] != '.' {
       c := h[pos]
       if c < '0' || c > '9' { return false }
-      val = val * 10 + #cast(i32, c - '0')
+      val = val * 10 + (c - '0')
       digits += 1
       if digits > 3 || val > 255 { return false }
       pos += 1
@@ -335,93 +335,102 @@ pub fn remote_pg_pull(
   local_db_path: str,
   write_lock: bool,
   out_conn: *PgRemoteConn,
-) bool in region {
+) bool in region keep {
   out_conn.* = .{ enabled: false }
   if pg_url.len == 0 { return true }
 
-  parsed := parse_dam_pg_url(pg_url)
-  if !parsed.ok {
-    // Not the URL itself: it holds the password.
-    errln("error: invalid --pg-url: {}; want postgres://[user[:password]@]host[:port][/database][?sslmode=MODE], with reserved characters percent-encoded", parsed.why)
-    return false
-  }
-  mode_why := pg_effective_sslmode_for_host(parsed.sslmode, kit.env_or("PGSSLMODE", ""), parsed.host, &parsed.sslmode)
-  if mode_why.len > 0 {
-    errln("error: {}", mode_why)
-    return false
-  }
-  verify := kitpg.TlsVerify.None
-  env_root := kit.env_or("PGSSLROOTCERT", "")
-  default_root := pg_default_root_cert(kit.env_or("HOME", ""))
-  root_cert := pg_root_cert(env_root, default_root, default_root.len > 0 && fs.exists(default_root))
-  if pg_wants_tls(parsed.sslmode) {
-    why := pg_tls_verify_mode(parsed.sslmode, root_cert, &verify)
-    if why.len > 0 {
-      errln("error: {}", why)
+  // Parse credentials, derive optional state key, and complete startup auth in a tight
+  // zero_on_exit region so the decoded PostgreSQL password and DAM_STATE_KEY are scrubbed on exit.
+  region auth_sec(label: "dam.pg.auth", limit: 256 * 1024, zero_on_exit: true) {
+    parsed := parse_dam_pg_url(pg_url)
+    if !parsed.ok {
+      // Not the URL itself: it holds the password.
+      errln("error: invalid --pg-url: {}; want postgres://[user[:password]@]host[:port][/database][?sslmode=MODE], with reserved characters percent-encoded", parsed.why)
       return false
     }
-    if verify != .None && root_cert.len > 0 && root_cert != "system" {
-      _ = fs.read_all(root_cert, 2 * (1024 * 1024)) catch {
-        if env_root.len > 0 {
-          errln("error: cannot read PGSSLROOTCERT '{}'", root_cert)
-        } else {
-          errln("error: cannot read the root certificate '{}'", root_cert)
-        }
+    mode_why := pg_effective_sslmode_for_host(parsed.sslmode, kit.env_or("PGSSLMODE", ""), parsed.host, &parsed.sslmode)
+    if mode_why.len > 0 {
+      errln("error: {}", mode_why)
+      return false
+    }
+    verify := kitpg.TlsVerify.None
+    env_root := kit.env_or("PGSSLROOTCERT", "")
+    default_root := pg_default_root_cert(kit.env_or("HOME", ""))
+    root_cert := pg_root_cert(env_root, default_root, default_root.len > 0 && fs.exists(default_root))
+    if pg_wants_tls(parsed.sslmode) {
+      why := pg_tls_verify_mode(parsed.sslmode, root_cert, &verify)
+      if why.len > 0 {
+        errln("error: {}", why)
         return false
       }
-    }
-  }
-  env_state_key := kit.trim_ascii(kit.env_or("DAM_STATE_KEY", ""))
-  if env_state_key.len > 0 {
-    out_conn.encrypt = true
-    out_conn.enc_key = s3_derive_key_from_text(env_state_key, &out_conn.legacy_enc_key, &out_conn.has_legacy_key)
-  }
-  conn: net.Connection
-  if !pg_dial(&parsed, &conn) { return false }
-  out_conn.enabled = true
-  out_conn.stack_key = stack_key
-  out_conn.conn = conn
-  out_conn.tls_sess = nil
-  use_tls := pg_wants_tls(parsed.sslmode)
-  if use_tls {
-    sess := kitpg.tls_connect(&out_conn.conn, parsed.sni_host, verify, root_cert) catch err {
-      net.connection_close(&out_conn.conn)
-      if parsed.sslmode == "prefer" && pg_is_strict_loopback(parsed.host) {
-        // Loopback-only plaintext fallback for sslmode=prefer.
-        if !pg_dial(&parsed, &out_conn.conn) { return false }
-        break nil
+      if verify != .None && root_cert.len > 0 && root_cert != "system" {
+        region ca_check(label: "dam.pg.ca_check", limit: 3 * 1024 * 1024) {
+          _ = fs.read_all(root_cert, 2 * (1024 * 1024)) catch {
+            if env_root.len > 0 {
+              errln("error: cannot read PGSSLROOTCERT '{}'", root_cert)
+            } else {
+              errln("error: cannot read the root certificate '{}'", root_cert)
+            }
+            return false
+          }
+        }
       }
-      if err == .Unsupported {
-        errln("error: PostgreSQL TLS (sslmode={}): the server does not offer TLS", parsed.sslmode)
-      } else if err == .PermissionDenied {
-        errln("error: PostgreSQL TLS (sslmode={}): the server certificate did not verify", parsed.sslmode)
+    }
+    env_state_key := kit.trim_ascii(kit.env_or("DAM_STATE_KEY", ""))
+    if env_state_key.len > 0 {
+      out_conn.encrypt = true
+      out_conn.enc_key = s3_derive_key_from_text(env_state_key, &out_conn.legacy_enc_key, &out_conn.has_legacy_key)
+    }
+    conn: net.Connection
+    if !pg_dial(&parsed, &conn) { return false }
+    out_conn.enabled = true
+    out_conn.stack_key = stack_key
+    out_conn.conn = conn
+    out_conn.tls_sess = nil
+    use_tls := pg_wants_tls(parsed.sslmode)
+    if use_tls {
+      sess: *kitpg.TlsSession = nil
+      in keep {
+        sess = kitpg.tls_connect(&out_conn.conn, parsed.sni_host, verify, root_cert) catch err {
+          net.connection_close(&out_conn.conn)
+          if parsed.sslmode == "prefer" && pg_is_strict_loopback(parsed.host) {
+            // Loopback-only plaintext fallback for sslmode=prefer.
+            if !pg_dial(&parsed, &out_conn.conn) { return false }
+            break nil
+          }
+          if err == .Unsupported {
+            errln("error: PostgreSQL TLS (sslmode={}): the server does not offer TLS", parsed.sslmode)
+          } else if err == .PermissionDenied {
+            errln("error: PostgreSQL TLS (sslmode={}): the server certificate did not verify", parsed.sslmode)
+          } else {
+            errln("error: PostgreSQL TLS upgrade (sslmode={}) failed", parsed.sslmode)
+          }
+          return false
+        }
+      }
+      use_tls = sess != nil
+      out_conn.tls_sess = sess
+    }
+    if use_tls {
+      out_conn.client = pgdb.client(kitpg.tls_reader(out_conn.tls_sess), kitpg.tls_writer(out_conn.tls_sess))
+    } else {
+      out_conn.client = pgdb.client(net.connection_reader(&out_conn.conn), net.connection_writer(&out_conn.conn))
+    }
+    pgdb.startup(&out_conn.client, parsed.user, parsed.database, parsed.password) catch err {
+      if out_conn.tls_sess != nil {
+        kitpg.tls_close(out_conn.tls_sess)
+        out_conn.tls_sess = nil
+      }
+      net.connection_close(&out_conn.conn)
+      if err == .PermissionDenied {
+        errln("error: PostgreSQL authentication failed for user '{}' on database '{}' at {}:{} (check credentials, pg_hba.conf, or database name)", parsed.user, parsed.database, parsed.host, parsed.port)
+      } else if err == .Unsupported {
+        errln("error: PostgreSQL startup failed at {}:{}: server requested an unsupported authentication method", parsed.host, parsed.port)
       } else {
-        errln("error: PostgreSQL TLS upgrade (sslmode={}) failed", parsed.sslmode)
+        errln("error: PostgreSQL startup failed at {}:{}: connection or protocol error", parsed.host, parsed.port)
       }
       return false
     }
-    use_tls = sess != nil
-    out_conn.tls_sess = sess
-  }
-  if use_tls {
-    out_conn.client = pgdb.client(kitpg.tls_reader(out_conn.tls_sess), kitpg.tls_writer(out_conn.tls_sess))
-  } else {
-    out_conn.client = pgdb.client(net.connection_reader(&out_conn.conn), net.connection_writer(&out_conn.conn))
-  }
-  pgdb.startup(&out_conn.client, parsed.user, parsed.database, parsed.password) catch err {
-    if out_conn.tls_sess != nil {
-      kitpg.tls_close(out_conn.tls_sess)
-      out_conn.tls_sess = nil
-    }
-    net.connection_close(&out_conn.conn)
-    if err == .PermissionDenied {
-      errln("error: PostgreSQL authentication failed for user '{}' on database '{}' at {}:{} (check credentials, pg_hba.conf, or database name)", parsed.user, parsed.database, parsed.host, parsed.port)
-    } else if err == .Unsupported {
-      errln("error: PostgreSQL startup failed at {}:{}: server requested an unsupported authentication method", parsed.host, parsed.port)
-    } else {
-      errln("error: PostgreSQL startup failed at {}:{}: connection or protocol error", parsed.host, parsed.port)
-    }
-    return false
   }
   out_conn.connected = true
 
@@ -869,7 +878,7 @@ pub fn pg_renew_lock_locked(rconn: *PgRemoteConn, lease_secs: i64) i32 in region
 // advisory lock). Callers hold the connection.
 pub fn pg_release_and_close_locked(rconn: *PgRemoteConn) {
   if rconn.connected && rconn.token.len > 0 {
-    region {
+    region close_scratch(label: "dam.pg.release", limit: 64 * 1024) {
       pg_set_timeout(rconn, 5)
       _ = pg_exec_params(rconn, "DELETE FROM dam_state_locks WHERE stack_key = $1 AND token = $2", [rconn.stack_key, rconn.token])
     }

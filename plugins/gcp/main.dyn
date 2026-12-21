@@ -196,30 +196,39 @@ fn gcp_retry_wait_ms(resp: *const curlcfg.HttpResp, attempt: usize) i64 {
   return 300
 }
 
-fn gcp_call(method: str, url: str, token: str, body: str) GcpResp in region {
-  hdrs: [2]http.Header = [
-    .{ name: "Authorization", value: strings.format("Bearer {}", token) },
-    .{ name: "Content-Type", value: "application/json" },
-  ]
+fn gcp_call(method: str, url: str, token: str, body: str) GcpResp in region keep {
   attempt: usize = 0
   for attempt < 3 {
-    resp := curlcfg.request(method, url, hdrs[..], body, curlcfg.default_options()) catch err {
-      return .{ ok: false, status: 0, body: io.text(err) }
+    retry_ms: i64 = 0
+    should_retry := false
+    region attempt_reg(from: &keep) {
+      hdrs: [2]http.Header = [
+        .{ name: "Authorization", value: strings.format("Bearer {}", token) },
+        .{ name: "Content-Type", value: "application/json" },
+      ]
+      resp := curlcfg.request(method, url, hdrs[..], body, curlcfg.default_options()) catch err {
+        return .{ ok: false, status: 0, body: io.text(err) }
+      }
+      if (resp.status == 429 || resp.status == 503) && attempt < 2 {
+        retry_ms = gcp_retry_wait_ms(&resp, attempt)
+        should_retry = true
+      } else {
+        in keep {
+          return .{ ok: resp.ok, status: resp.status, body: #clone(#cast(str, resp.body)) }
+        }
+      }
     }
-    if (resp.status == 429 || resp.status == 503) && attempt < 2 {
-      time.sleep(gcp_retry_wait_ms(&resp, attempt) * time.Millisecond)
+    if should_retry {
+      time.sleep(retry_ms * time.Millisecond)
       attempt += 1
       continue
     }
-    return .{ ok: resp.ok, status: resp.status, body: #cast(str, resp.body) }
   }
   return .{ ok: false, status: 503, body: "GCP request retry budget exhausted" }
 }
 
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *GcpApp) !io.IoErr {
-  region {
-    try send_json(res, 404, json_err("not found"))
-  }
+  try send_json(res, 404, "{\"error\":\"not found\"}")
 }
 
 fn handle_info(res: *http.Response, _req: *const http.Request, _app: *GcpApp) !io.IoErr {
@@ -241,9 +250,7 @@ fn gcp_failure_detail(r: *const GcpResp) str in region {
       if msg.len > 0 && st.len > 0 {
         return strings.format("GCP returned HTTP {} ({}): {}", r.status, st, msg)
       }
-      if msg.len > 0 {
-        return strings.format("GCP returned HTTP {}: {}", r.status, msg)
-      }
+      if msg.len > 0 { return strings.format("GCP returned HTTP {}: {}", r.status, msg) }
     }
   }
   body := trim_ascii(r.body)
@@ -263,7 +270,7 @@ fn send_read_missing(res: *http.Response, r: *const GcpResp, kind: str, id: str)
 }
 
 fn handle_read(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io.IoErr {
-  region {
+  region req_reg(label: "gcp.read", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -378,7 +385,7 @@ fn handle_update(res: *http.Response, req: *const http.Request, app: *GcpApp) !i
 }
 
 fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_update: bool) !io.IoErr {
-  region {
+  region req_reg(label: "gcp.apply", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -685,7 +692,7 @@ fn apply_gcp(res: *http.Response, req: *const http.Request, _app: *GcpApp, is_up
 }
 
 fn handle_delete(res: *http.Response, req: *const http.Request, _app: *GcpApp) !io.IoErr {
-  region {
+  region req_reg(label: "gcp.delete", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -765,7 +772,7 @@ fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
 
 fn main() i32 {
   port: u16 = 18934
-  region {
+  region boot(label: "gcp.boot", limit: 256 * 1024) {
     args := process.arguments() catch { return 1 }
     i: usize = 1
     for i < args.len {
@@ -782,30 +789,30 @@ fn main() i32 {
     }
   }
 
-  defer curlcfg.close_pools()
-  app := GcpApp{}
-  spawner := posix.spawner()
-  router := http.router(gcp_routes[..], &app)
-  router.fallback = handle_fallback
-  router.middlewares = gcp_middlewares[..]
+  region app_reg(label: "gcp.root") {
+    defer curlcfg.close_pools()
+    app := GcpApp{}
+    spawner := posix.spawner()
+    router := http.router(gcp_routes[..], &app)
+    router.fallback = handle_fallback
+    router.middlewares = gcp_middlewares[..]
 
-  config := evented.default_config()
-  config.spawner = &spawner
-  config.connections_per_worker = 16
-  config.send_size = 16 * KiB
-  config.overflow_send_size = 256 * KiB
-  config.overflow_send_count = 8
-  // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
-  // receive buffer hands bigger ones to an upload block.
-  config.upload_size = 1 * MiB + 64 * KiB
-  config.upload_count = 2
-  config.request_arena_size = 4 * MiB
-  config.on_too_large = handle_too_large
+    config := evented.default_config()
+    config.spawner = &spawner
+    config.connections_per_worker = 16
+    config.send_size = 16 * KiB
+    config.overflow_send_size = 256 * KiB
+    config.overflow_send_count = 8
+    // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
+    // receive buffer hands bigger ones to an upload block.
+    config.upload_size = 1 * MiB + 64 * KiB
+    config.upload_count = 2
+    config.request_arena_size = 4 * MiB
+    config.on_too_large = handle_too_large
 
-  workers: [8]evented.Worker
+    workers: [8]evented.Worker
 
-  console.println("dam-provider-gcp listening on http://127.0.0.1:{}", port)
-  region {
+    console.println("dam-provider-gcp listening on http://127.0.0.1:{}", port)
     evented.serve(workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_gcp, &router) catch {
       console.eprintln("error: dam-provider-gcp server failed")
       return 1

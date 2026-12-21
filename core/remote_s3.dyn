@@ -65,53 +65,59 @@ const S3Pbkdf2Iters: usize = 100000
 const S3Pbkdf2Salt: str = "dam-state-kdf-v1"
 
 // PBKDF2-HMAC-SHA256 (1 block = 32 bytes) for deriving strong AEAD keys from passphrases.
-pub fn s3_pbkdf2_sha256(password: str, salt: str, iterations: usize) [32]u8 in region {
-  salt_blk := #alloc([]u8, salt.len + 4)
-  for i in 0..salt.len { salt_blk[i] = salt[i] }
-  salt_blk[salt.len] = 0
-  salt_blk[salt.len + 1] = 0
-  salt_blk[salt.len + 2] = 0
-  salt_blk[salt.len + 3] = 1
-  u: [32]u8
-  t: [32]u8
-  _ = hmac.sha256(u[..], password, salt_blk)
-  for i in 0..32 { t[i] = u[i] }
-  iters := iterations
-  if iters == 0 { iters = 1 }
-  for _ in 1..iters {
+pub fn s3_pbkdf2_sha256(password: str, salt: str, iterations: usize) [32]u8 {
+  region sec(label: "dam.s3.pbkdf2", limit: 64 * 1024, zero_on_exit: true) {
+    salt_blk := #alloc([]u8, salt.len + 4)
+    for i in 0..salt.len { salt_blk[i] = salt[i] }
+    salt_blk[salt.len] = 0
+    salt_blk[salt.len + 1] = 0
+    salt_blk[salt.len + 2] = 0
+    salt_blk[salt.len + 3] = 1
+    u: [32]u8
+    defer ds_wipe_bytes(u[..])
+    t: [32]u8
+    _ = hmac.sha256(u[..], password, salt_blk)
+    for i in 0..32 { t[i] = u[i] }
+    iters := iterations
+    if iters == 0 { iters = 1 }
     next: [32]u8
-    _ = hmac.sha256(next[..], password, u[..])
-    for j in 0..32 {
-      u[j] = next[j]
-      t[j] = t[j] ^ next[j]
+    defer ds_wipe_bytes(next[..])
+    for _ in 1..iters {
+      _ = hmac.sha256(next[..], password, u[..])
+      for j in 0..32 {
+        u[j] = next[j]
+        t[j] = t[j] ^ next[j]
+      }
     }
+    return t
   }
-  return t
 }
 
 // Resolves a 32-byte client-side AEAD key from raw secret text (64-char hex key,
 // or passphrase strengthened via PBKDF2-HMAC-SHA256). When a passphrase is used,
 // also fills legacy_out (single SHA-256) and sets has_legacy = true so existing
 // dam-s3-v1 states encrypted by older releases decrypt seamlessly.
-pub fn s3_derive_key_from_text(raw: str, legacy_out: *[32]u8, has_legacy: *bool) [32]u8 in region {
-  empty_e: []u8
-  has_legacy.* = false
-  trimmed := kit.trim_ascii(raw)
-  if trimmed.len == 64 {
-    dec_ok := true
-    dec := kit.hex_decode(trimmed) catch {
-      dec_ok = false
-      break empty_e
+pub fn s3_derive_key_from_text(raw: str, legacy_out: *[32]u8, has_legacy: *bool) [32]u8 {
+  region sec(label: "dam.s3.kdf", limit: 64 * 1024, zero_on_exit: true) {
+    empty_e: []u8
+    has_legacy.* = false
+    trimmed := kit.trim_ascii(raw)
+    if trimmed.len == 64 {
+      dec_ok := true
+      dec := kit.hex_decode(trimmed) catch {
+        dec_ok = false
+        break empty_e
+      }
+      if dec_ok && dec.len == 32 {
+        out: [32]u8
+        for i in 0..32 { out[i] = dec[i] }
+        return out
+      }
     }
-    if dec_ok && dec.len == 32 {
-      out: [32]u8
-      for i in 0..32 { out[i] = dec[i] }
-      return out
-    }
+    _ = sha256.sum(legacy_out.*[..], trimmed)
+    has_legacy.* = true
+    return s3_pbkdf2_sha256(trimmed, S3Pbkdf2Salt, S3Pbkdf2Iters)
   }
-  _ = sha256.sum(legacy_out.*[..], trimmed)
-  has_legacy.* = true
-  return s3_pbkdf2_sha256(trimmed, S3Pbkdf2Salt, S3Pbkdf2Iters)
 }
 
 // Resolves the 32-byte client-side AEAD key for S3 remote state encryption: `DAM_STATE_KEY`
@@ -119,10 +125,10 @@ pub fn s3_derive_key_from_text(raw: str, legacy_out: *[32]u8, has_legacy: *bool)
 // resolved `encryption_key` secret of the stack's state block), else the local `.dam/master.key`.
 fn s3_resolve_enc_key_from_ex(local_db_path: str, stack_key: str, legacy_out: *[32]u8, has_legacy: *bool) [32]u8!io.IoErr in region {
   has_legacy.* = false
-  env_k: str = kit.env_or("DAM_STATE_KEY", "")
-  if env_k.len == 0 && stack_key.len > 0 { env_k = stack_key }
-  if env_k.len > 0 {
-    return s3_derive_key_from_text(env_k, legacy_out, has_legacy)
+  region sec(label: "dam.s3.key_env", limit: 64 * 1024, zero_on_exit: true) {
+    env_k: str = kit.env_or("DAM_STATE_KEY", "")
+    if env_k.len == 0 && stack_key.len > 0 { env_k = stack_key }
+    if env_k.len > 0 { return s3_derive_key_from_text(env_k, legacy_out, has_legacy) }
   }
   return try ensure_master_key(parent_dir_of(local_db_path))
 }
@@ -165,17 +171,20 @@ pub fn write_sqlite_file_atomic(db_path: str, raw_db: []const u8) !io.IoErr in r
   }
 }
 
-pub fn s3_encrypt_state_payload(key: *const [32]u8, aad: str, raw: []const u8) str!io.IoErr in region {
+pub fn s3_encrypt_state_payload(key: *const [32]u8, aad: str, raw: []const u8) str!io.IoErr in region keep {
   nonce: [12]u8
   random.fill(nonce[..]) catch { fail .InvalidInput }
   tag: [16]u8
-  cipher := #alloc([]u8, raw.len)
-  aead.seal(cipher, tag[..], raw, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
-  return strings.format("dam-s3-v1:{}:{}:{}",
-    base64.encode_str(nonce[..]),
-    base64.encode_str(tag[..]),
-    base64.encode_str(cipher),
-  )
+  region scratch(from: &keep) {
+    cipher := #alloc([]u8, raw.len)
+    aead.seal(cipher, tag[..], raw, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
+    n_b64 := base64.encode_str(nonce[..])
+    t_b64 := base64.encode_str(tag[..])
+    c_b64 := base64.encode_str(cipher)
+    in keep {
+      return strings.format("dam-s3-v1:{}:{}:{}", n_b64, t_b64, c_b64)
+    }
+  }
 }
 
 fn s3_find_colon(s: str) usize {
@@ -185,7 +194,7 @@ fn s3_find_colon(s: str) usize {
   return s.len
 }
 
-pub fn s3_decrypt_state_payload_ex(key: *const [32]u8, aad: str, body: str, require_encrypted: bool) []u8!io.IoErr in region {
+pub fn s3_decrypt_state_payload_ex(key: *const [32]u8, aad: str, body: str, require_encrypted: bool) []u8!io.IoErr in region keep {
   trimmed := kit.trim_ascii(body)
   prefix := "dam-s3-v1:"
   if !strings.starts_with(trimmed, prefix) {
@@ -203,14 +212,17 @@ pub fn s3_decrypt_state_payload_ex(key: *const [32]u8, aad: str, body: str, requ
   t_b64 := rest2[..c2]
   c_b64 := rest2[c2 + 1..]
 
-  nonce := base64.decode_str(n_b64) catch { fail .InvalidInput }
-  tag := base64.decode_str(t_b64) catch { fail .InvalidInput }
-  cipher := base64.decode_str(c_b64) catch { fail .InvalidInput }
-  if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
+  region scratch(from: &keep) {
+    nonce := base64.decode_str(n_b64) catch { fail .InvalidInput }
+    tag := base64.decode_str(t_b64) catch { fail .InvalidInput }
+    cipher := base64.decode_str(c_b64) catch { fail .InvalidInput }
+    if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
 
-  plain := #alloc([]u8, cipher.len)
-  aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
-  return plain
+    plain: []u8
+    in keep { plain = #alloc([]u8, cipher.len) }
+    aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
+    return plain
+  }
 }
 
 pub fn s3_decrypt_state_payload(key: *const [32]u8, aad: str, body: str) []u8!io.IoErr in region {
@@ -319,9 +331,7 @@ pub fn s3_resolve_session_token(cfg: *const StateS3Config) str in region {
   }
   g_ak := kit.env_or("AWS_ACCESS_KEY_ID", "")
   g_sk := kit.env_or("AWS_SECRET_ACCESS_KEY", "")
-  if g_ak.len > 0 && g_sk.len > 0 {
-    return kit.trim_ascii(kit.env_or("AWS_SESSION_TOKEN", ""))
-  }
+  if g_ak.len > 0 && g_sk.len > 0 { return kit.trim_ascii(kit.env_or("AWS_SESSION_TOKEN", "")) }
   return ""
 }
 

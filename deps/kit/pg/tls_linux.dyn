@@ -30,10 +30,8 @@ fn get_shared_ctx(verify: bool) kittls.Context!io.IoErr {
   slot := if verify { &shared_verify_ctx_ptr } else { &shared_noverify_ctx_ptr }
   cached := atomic.load_usize(slot, atomic.Acquire)
   if cached != 0 { return #cast(kittls.Context, cached) }
-  sync.lock(&shared_ctx_lock)
-  defer sync.unlock(&shared_ctx_lock)
-  cached = atomic.load_usize(slot, atomic.Acquire)
-  if cached != 0 { return #cast(kittls.Context, cached) }
+
+  // Build OpenSSL context (and load OS trust roots) outside the mutex.
   ctx: kittls.Context = nil
   if verify {
     ctx = try kittls.client_config_alloc()
@@ -45,8 +43,20 @@ fn get_shared_ctx(verify: bool) kittls.Context!io.IoErr {
     if ctx == nil { fail .System(0) }
     kittls.ssl_ctx_set_verify(ctx, kittls.SslVerifyNone, nil)
   }
-  atomic.store_usize(slot, #cast(usize, ctx), atomic.Release)
-  return ctx
+
+  winner := ctx
+  loser: kittls.Context = nil
+  sync.lock(&shared_ctx_lock)
+  cached = atomic.load_usize(slot, atomic.Acquire)
+  if cached != 0 {
+    winner = #cast(kittls.Context, cached)
+    loser = ctx
+  } else {
+    atomic.store_usize(slot, #cast(usize, ctx), atomic.Release)
+  }
+  sync.unlock(&shared_ctx_lock)
+  if loser != nil { kittls.config_release(&loser) }
+  return winner
 }
 
 const CustomCaCacheCap: usize = 8
@@ -74,7 +84,7 @@ fn build_custom_ca_ctx(ca: str) kittls.Context!io.IoErr {
   if method == nil { fail .System(0) }
   ctx := kittls.ssl_ctx_new(method)
   if ctx == nil { fail .System(0) }
-  region scratch {
+  region scratch(label: "kit.pg.ca_path", limit: 64 * 1024) {
     if kittls.ssl_ctx_load_verify_locations(ctx, kitpg_c_z(ca), nil) != 1 {
       kittls.config_release(&ctx)
       fail .PermissionDenied
@@ -182,7 +192,7 @@ fn kitpg_c_z(s: str) *const u8 in region {
 }
 
 fn kitpg_is_ip_literal(s: str) bool {
-  if s.len == 0 { return false }
+  if s.len == 0 || s.len > 64 { return false }
   dots: usize = 0
   has_colon := false
   for i in 0..s.len {
@@ -207,53 +217,50 @@ fn kitpg_is_ip_literal(s: str) bool {
 /// Sends PostgreSQL SSLRequest and upgrades `conn` to TLS.
 /// Fails with `.Unsupported` when the server declines TLS (or OpenSSL is unavailable),
 /// and `.PermissionDenied` when certificate verification fails or the CA file cannot be loaded.
-pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: str) *TlsSession!io.IoErr in region out {
+pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: str) *TlsSession!io.IoErr in region {
   host_arg := if sni_host.len == 0 { "localhost" } else { sni_host }
 
-  stack_buf: [2048]u8
-  region scratch(stack_buf[..]) {
-    ctx: kittls.Context = nil
-    owns_ctx := false
-    if verify != .None && ca.len > 0 && ca != "system" {
-      ctx = try get_custom_ca_ctx(ca)
-      owns_ctx = true
-    } else {
-      ctx = try get_shared_ctx(verify != .None)
-    }
-    errdefer if owns_ctx { kittls.config_release(&ctx) }
+  ctx: kittls.Context = nil
+  owns_ctx := false
+  if verify != .None && ca.len > 0 && ca != "system" {
+    ctx = try get_custom_ca_ctx(ca)
+    owns_ctx = true
+  } else {
+    ctx = try get_shared_ctx(verify != .None)
+  }
+  errdefer if owns_ctx { kittls.config_release(&ctx) }
 
-    w := net.connection_writer(conn)
-    r := net.connection_reader(conn)
-    try io.write(w, PgSslRequestMsg)
-    reply: [1]u8
-    n := try io.read(r, reply[..])
-    if n != 1 || reply[0] != 'S' { fail .Unsupported }
+  w := net.connection_writer(conn)
+  r := net.connection_reader(conn)
+  try io.write(w, PgSslRequestMsg)
+  reply: [1]u8
+  n := try io.read(r, reply[..])
+  if n != 1 || reply[0] != 'S' { fail .Unsupported }
 
-    tconn := kittls.client_connection_alloc(ctx, conn.descriptor, host_arg) catch {
-      fail .System(0)
-    }
-    errdefer kittls.connection_release(&tconn)
+  tconn := kittls.client_connection_alloc(ctx, conn.descriptor, host_arg) catch {
+    fail .System(0)
+  }
+  errdefer kittls.connection_release(&tconn)
 
-    if verify != .None {
-      vpm := kittls.ssl_get0_param(tconn)
-      if vpm == nil { fail .System(0) }
-      if verify == .Chain {
-        _ = kittls.x509_verify_param_set1_host(vpm, nil, 0)
-      } else if kitpg_is_ip_literal(host_arg) {
-        _ = kittls.x509_verify_param_set1_host(vpm, nil, 0)
+  if verify != .None {
+    vpm := kittls.ssl_get0_param(tconn)
+    if vpm == nil { fail .System(0) }
+    if verify == .Chain {
+      _ = kittls.x509_verify_param_set1_host(vpm, nil, 0)
+    } else if kitpg_is_ip_literal(host_arg) {
+      _ = kittls.x509_verify_param_set1_host(vpm, nil, 0)
+      // kitpg_is_ip_literal guarantees host_arg.len <= 64, so host_arg.len + 1 <= 65 fits in ip_buf.
+      ip_buf: [256]u8
+      region ip_scratch(ip_buf[..], label: "kit.pg.ip_literal") {
         if kittls.x509_verify_param_set1_ip_asc(vpm, kitpg_c_z(host_arg)) != 1 { fail .System(0) }
       }
-      _ = kittls.handshake(tconn) catch { fail .PermissionDenied }
-    } else {
-      if kittls.ssl_connect(tconn) != 1 { fail .System(0) }
     }
-
-    in out {
-      s := #alloc(TlsSession)
-      s.* = .{ ctx: ctx, tconn: tconn, owns_ctx: owns_ctx }
-      return s
-    }
+    _ = kittls.handshake(tconn) catch { fail .PermissionDenied }
+  } else {
+    if kittls.ssl_connect(tconn) != 1 { fail .System(0) }
   }
+
+  return #alloc(TlsSession{ ctx: ctx, tconn: tconn, owns_ctx: owns_ctx })
 }
 
 pub fn tls_reader(s: *TlsSession) io.Reader {

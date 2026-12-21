@@ -245,53 +245,75 @@ pub fn save_plan_file(
   vars_file_path: str,
   opts: *const EngineOptions,
   plan: *const StackPlan,
-) !io.IoErr in region {
+) !io.IoErr in region keep {
   state_fp := compute_state_fingerprint(store)
-  // Sensitive inputs are sealed with the state master key, so the plan file never holds them in plaintext.
+  // Sensitive inputs are sealed with the state master key inside a tight zero_on_exit
+  // region so plaintext secrets are scrubbed immediately and never stay in the outer region.
   plain_vf := strings.Builder{}
-  secret_vf := strings.Builder{}
-  if vars_file != nil && dcf.kind(vars_file) == .Table {
-    for decl in stack.inputs {
-      if is_stack_ref_input(decl.name) {
-        // `stack.K.O = value`: DCF reads the dotted key back as
-        // `stack { K { O } }`, where resolve_inputs looks it up.
-        rv := vars_stack_ref(vars_file, decl.name)
-        if rv == nil { continue }
-        if decl.sensitive && plan.from_snapshot {
-          strings.push_format(&plain_vf, "{} = {}\n", decl.name, dcf.format_value(make_string_val(RedactedMarker)))
+  vf_secret: str = ""
+  region sec(label: "dam.planfile.secret_vars", limit: 512 * 1024, zero_on_exit: true) {
+    secret_vf := strings.Builder{}
+    if vars_file != nil && dcf.kind(vars_file) == .Table {
+      for decl in stack.inputs {
+        if is_stack_ref_input(decl.name) {
+          // `stack.K.O = value`: DCF reads the dotted key back as
+          // `stack { K { O } }`, where resolve_inputs looks it up.
+          rv := vars_stack_ref(vars_file, decl.name)
+          if rv == nil { continue }
+          region scratch(label: "dam.planfile.var", limit: 256 * 1024, zero_on_exit: true) {
+            if decl.sensitive && plan.from_snapshot {
+              redacted := dcf.format_value(make_string_val(RedactedMarker))
+              in keep {
+                strings.push_format(&plain_vf, "{} = {}\n", decl.name, redacted)
+              }
+            } else {
+              lone := make_table_val()
+              table_add(lone, "v", clone_dcf_node(rv))
+              ftxt := dcf.format_value(lone)
+              if strings.starts_with(ftxt, "v") {
+                if decl.sensitive {
+                  in sec {
+                    strings.push(&secret_vf, decl.name)
+                    strings.push(&secret_vf, ftxt[1..])
+                    if !strings.ends_with(ftxt, "\n") { strings.push(&secret_vf, "\n") }
+                  }
+                } else {
+                  in keep {
+                    strings.push(&plain_vf, decl.name)
+                    strings.push(&plain_vf, ftxt[1..])
+                    if !strings.ends_with(ftxt, "\n") { strings.push(&plain_vf, "\n") }
+                  }
+                }
+              }
+            }
+          }
           continue
         }
-        lone := make_table_val()
-        table_add(lone, "v", clone_dcf_node(rv))
-        ftxt := dcf.format_value(lone)
-        if strings.starts_with(ftxt, "v") {
-          dst := if decl.sensitive { &secret_vf } else { &plain_vf }
-          strings.push(dst, decl.name)
-          strings.push(dst, ftxt[1..])
-          if !strings.ends_with(ftxt, "\n") { strings.push(dst, "\n") }
+        fv := dcf.get(vars_file, decl.name)
+        if dcf.is_missing(fv) { continue }
+        region scratch(label: "dam.planfile.var", limit: 256 * 1024, zero_on_exit: true) {
+          one := make_table_val()
+          if decl.sensitive && plan.from_snapshot {
+            // A snapshot plan's state has no master key of its own to seal with.
+            table_add(one, decl.name, make_string_val(RedactedMarker))
+            formatted := dcf.format_value(one)
+            in keep { strings.push(&plain_vf, formatted) }
+          } else {
+            table_add(one, decl.name, clone_dcf_node(fv))
+            formatted := dcf.format_value(one)
+            if decl.sensitive {
+              in sec { strings.push(&secret_vf, formatted) }
+            } else {
+              in keep { strings.push(&plain_vf, formatted) }
+            }
+          }
         }
-        continue
-      }
-      fv := dcf.get(vars_file, decl.name)
-      if dcf.is_missing(fv) { continue }
-      one := make_table_val()
-      if decl.sensitive && plan.from_snapshot {
-        // A snapshot plan's state has no master key of its own to seal with.
-        table_add(one, decl.name, make_string_val(RedactedMarker))
-        strings.push(&plain_vf, dcf.format_value(one))
-        continue
-      }
-      table_add(one, decl.name, clone_dcf_node(fv))
-      if decl.sensitive {
-        strings.push(&secret_vf, dcf.format_value(one))
-      } else {
-        strings.push(&plain_vf, dcf.format_value(one))
       }
     }
-  }
-  vf_secret: str = ""
-  if strings.text(&secret_vf).len > 0 {
-    vf_secret = try encrypt_secret(&store.master_key, "dam-plan:vars-file", strings.text(&secret_vf))
+    if strings.text(&secret_vf).len > 0 {
+      sealed := try encrypt_secret(&store.master_key, "dam-plan:vars-file", strings.text(&secret_vf))
+      in keep { vf_secret = #clone(sealed) }
+    }
   }
   vf_sha: str = ""
   if vars_file_path.len > 0 {

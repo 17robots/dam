@@ -223,9 +223,7 @@ fn resolve_creds_and_ep(props: *const json.Value, ep_out: *str, creds_out: *AwsC
 }
 
 fn s3_bucket_url(creds: *const AwsCreds, ep: str, bucket: str, err: *str) str in region {
-  if ep.len > 0 {
-    return strings.format("{}/{}", ep, curlcfg.url_encode_component(bucket))
-  }
+  if ep.len > 0 { return strings.format("{}/{}", ep, curlcfg.url_encode_component(bucket)) }
   if !is_valid_s3_bucket_host(bucket) {
     err.* = strings.format("invalid S3 bucket name '{}'", bucket)
     return ""
@@ -357,6 +355,12 @@ fn retry_wait_ms(resp: *const curlcfg.HttpResp, attempt: usize) i64 {
   return 300
 }
 
+fn aws_wipe_bytes(b: []u8) {
+  for i in 0..b.len {
+    #volatile_store(u8, #cast(usize, &b[i]), 0)
+  }
+}
+
 fn aws_signed_request_target(
   creds: *const AwsCreds,
   service: str,
@@ -365,67 +369,88 @@ fn aws_signed_request_target(
   content_type: str,
   amz_target: str,
   body: str,
-) AwsHttpResp in region {
-  host := curlcfg.request_host(url)
-  canon_uri := extract_path_from_url(url)
-  canon_query := sigv4_canonical_query(extract_query_from_url(url))
-  payload_hash := sha256_hex(body)
-  sign_region := sigv4_signing_region(service, creds.region)
+) AwsHttpResp in region keep {
+  region scratch(from: &keep) {
+    host := curlcfg.request_host(url)
+    canon_uri := extract_path_from_url(url)
+    canon_query := sigv4_canonical_query(extract_query_from_url(url))
+    payload_hash := sha256_hex(body)
+    sign_region := sigv4_signing_region(service, creds.region)
 
-  attempt: usize = 0
-  for attempt < 3 {
-    dt := time.date_time(time.realtime_now(), 0)
-    date_stamp := strings.format("{}{}{}", pad4(dt.year), pad2(dt.month), pad2(dt.day))
-    amz_date := strings.format("{}T{}{}{}Z", date_stamp, pad2(dt.hour), pad2(dt.minute), pad2(dt.second))
+    attempt: usize = 0
+    for attempt < 3 {
+      retry_ms: i64 = 0
+      should_retry := false
+      region attempt_reg(from: &scratch) {
+        dt := time.date_time(time.realtime_now(), 0)
+        date_stamp := strings.format("{}{}{}", pad4(dt.year), pad2(dt.month), pad2(dt.day))
+        amz_date := strings.format("{}T{}{}{}Z", date_stamp, pad2(dt.hour), pad2(dt.minute), pad2(dt.second))
 
-    sh := sigv4_build_headers(host, payload_hash, amz_date, creds.session_token, amz_target)
-    canon_req := strings.format("{}\n{}\n{}\n{}\n{}\n{}", method, canon_uri, canon_query, sh.canon_headers, sh.signed_headers, payload_hash)
-    canon_req_hash := sha256_hex(canon_req)
+        sh := sigv4_build_headers(host, payload_hash, amz_date, creds.session_token, amz_target)
+        canon_req := strings.format("{}\n{}\n{}\n{}\n{}\n{}", method, canon_uri, canon_query, sh.canon_headers, sh.signed_headers, payload_hash)
+        canon_req_hash := sha256_hex(canon_req)
 
-    scope := strings.format("{}/{}/{}/aws4_request", date_stamp, sign_region, service)
-    string_to_sign := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, canon_req_hash)
+        scope := strings.format("{}/{}/{}/aws4_request", date_stamp, sign_region, service)
+        string_to_sign := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, canon_req_hash)
 
-    // 4-step AWS SigV4 signing key derivation
-    k_secret := strings.format("AWS4{}", creds.secret_key)
-    k_date: [32]u8
-    k_region: [32]u8
-    k_service: [32]u8
-    k_signing: [32]u8
-    sig_bytes: [32]u8
-    _ = hmac.sha256(k_date[..], k_secret, date_stamp)
-    _ = hmac.sha256(k_region[..], k_date[..], sign_region)
-    _ = hmac.sha256(k_service[..], k_region[..], service)
-    _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
-    _ = hmac.sha256(sig_bytes[..], k_signing[..], string_to_sign)
-    sig_hex := hex_encode(sig_bytes[..])
+        // 4-step AWS SigV4 signing key derivation inside tight zero_on_exit stack scratch.
+        sig_bytes: [32]u8
+        sec_buf: [2048]u8
+        region sec(sec_buf[..], label: "aws.sigv4", zero_on_exit: true) {
+          k_secret := strings.format("AWS4{}", creds.secret_key)
+          k_date: [32]u8
+          defer aws_wipe_bytes(k_date[..])
+          k_region: [32]u8
+          defer aws_wipe_bytes(k_region[..])
+          k_service: [32]u8
+          defer aws_wipe_bytes(k_service[..])
+          k_signing: [32]u8
+          defer aws_wipe_bytes(k_signing[..])
+          _ = hmac.sha256(k_date[..], k_secret, date_stamp)
+          _ = hmac.sha256(k_region[..], k_date[..], sign_region)
+          _ = hmac.sha256(k_service[..], k_region[..], service)
+          _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
+          _ = hmac.sha256(sig_bytes[..], k_signing[..], string_to_sign)
+        }
+        sig_hex := hex_encode(sig_bytes[..])
 
-    auth_val := strings.format(
-      "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-      creds.access_key,
-      scope,
-      sh.signed_headers,
-      sig_hex,
-    )
+        auth_val := strings.format(
+          "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+          creds.access_key,
+          scope,
+          sh.signed_headers,
+          sig_hex,
+        )
 
-    hdrs: [..]http.Header
-    #push(&hdrs, .{ name: "Authorization", value: auth_val })
-    #push(&hdrs, .{ name: "x-amz-date", value: amz_date })
-    #push(&hdrs, .{ name: "x-amz-content-sha256", value: payload_hash })
-    if creds.session_token.len > 0 { #push(&hdrs, .{ name: "x-amz-security-token", value: creds.session_token }) }
-    if amz_target.len > 0 { #push(&hdrs, .{ name: "x-amz-target", value: amz_target }) }
-    if content_type.len > 0 { #push(&hdrs, .{ name: "Content-Type", value: content_type }) }
+        hdrs: [..]http.Header
+        #reserve(&hdrs, 6)
+        #push(&hdrs, .{ name: "Authorization", value: auth_val })
+        #push(&hdrs, .{ name: "x-amz-date", value: amz_date })
+        #push(&hdrs, .{ name: "x-amz-content-sha256", value: payload_hash })
+        if creds.session_token.len > 0 { #push(&hdrs, .{ name: "x-amz-security-token", value: creds.session_token }) }
+        if amz_target.len > 0 { #push(&hdrs, .{ name: "x-amz-target", value: amz_target }) }
+        if content_type.len > 0 { #push(&hdrs, .{ name: "Content-Type", value: content_type }) }
 
-    resp := curlcfg.request(method, url, hdrs[..], body, curlcfg.default_options()) catch err {
-      return .{ ok: false, status: 0, body: io.text(err) }
+        resp := curlcfg.request(method, url, hdrs[..], body, curlcfg.default_options()) catch err {
+          return .{ ok: false, status: 0, body: io.text(err) }
+        }
+        if (resp.status == 429 || resp.status == 503) && attempt < 2 {
+          retry_ms = retry_wait_ms(&resp, attempt)
+          should_retry = true
+        } else {
+          in keep {
+            return .{ ok: resp.ok, status: resp.status, body: #clone(#cast(str, resp.body)) }
+          }
+        }
+      }
+      if should_retry {
+        time.sleep(retry_ms * time.Millisecond)
+        attempt += 1
+        continue
+      }
     }
-    if (resp.status == 429 || resp.status == 503) && attempt < 2 {
-      time.sleep(retry_wait_ms(&resp, attempt) * time.Millisecond)
-      attempt += 1
-      continue
-    }
-    return .{ ok: resp.ok, status: resp.status, body: #cast(str, resp.body) }
+    return .{ ok: false, status: 503, body: "AWS request retry budget exhausted" }
   }
-  return .{ ok: false, status: 503, body: "AWS request retry budget exhausted" }
 }
 
 fn extract_xml_tag(xml: str, open_tag: str, close_tag: str) str {
@@ -447,9 +472,7 @@ pub fn generate_desk_cloud_init(name: str, desk_server: str, desk_token: str, de
 }
 
 fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *AwsApp) !io.IoErr {
-  region {
-    try send_json(res, 404, json_err("not found"))
-  }
+  try send_json(res, 404, "{\"error\":\"not found\"}")
 }
 
 fn handle_info(res: *http.Response, _req: *const http.Request, _app: *AwsApp) !io.IoErr {
@@ -478,9 +501,7 @@ pub fn aws_failure_detail(r: *const AwsHttpResp) str in region {
     if code.len > 0 && msg.len > 0 {
       return strings.format("AWS returned HTTP {} ({}): {}", r.status, code, msg)
     }
-    if code.len > 0 {
-      return strings.format("AWS returned HTTP {} ({})", r.status, code)
-    }
+    if code.len > 0 { return strings.format("AWS returned HTTP {} ({})", r.status, code) }
     return strings.format("AWS returned HTTP {}: {}", r.status, msg)
   }
   doc := json.parse_borrowed(r.body) catch nil
@@ -629,7 +650,7 @@ fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
 
 fn main() i32 {
   port: u16 = 18933
-  region {
+  region boot(label: "aws.boot", limit: 256 * 1024) {
     args := process.arguments() catch { return 1 }
     i: usize = 1
     for i < args.len {
@@ -646,30 +667,30 @@ fn main() i32 {
     }
   }
 
-  defer curlcfg.close_pools()
-  app := AwsApp{}
-  spawner := posix.spawner()
-  router := http.router(aws_routes[..], &app)
-  router.fallback = handle_fallback
-  router.middlewares = aws_middlewares[..]
+  region app_reg(label: "aws.root") {
+    defer curlcfg.close_pools()
+    app := AwsApp{}
+    spawner := posix.spawner()
+    router := http.router(aws_routes[..], &app)
+    router.fallback = handle_fallback
+    router.middlewares = aws_middlewares[..]
 
-  config := evented.default_config()
-  config.spawner = &spawner
-  config.connections_per_worker = 16
-  config.send_size = 16 * KiB
-  config.overflow_send_size = 256 * KiB
-  config.overflow_send_count = 8
-  // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
-  // receive buffer hands bigger ones to an upload block.
-  config.upload_size = 1 * MiB + 64 * KiB
-  config.upload_count = 2
-  config.request_arena_size = 4 * MiB
-  config.on_too_large = handle_too_large
+    config := evented.default_config()
+    config.spawner = &spawner
+    config.connections_per_worker = 16
+    config.send_size = 16 * KiB
+    config.overflow_send_size = 256 * KiB
+    config.overflow_send_count = 8
+    // Request bodies up to 1 MiB (user_data, templates, files): the 16 KiB
+    // receive buffer hands bigger ones to an upload block.
+    config.upload_size = 1 * MiB + 64 * KiB
+    config.upload_count = 2
+    config.request_arena_size = 4 * MiB
+    config.on_too_large = handle_too_large
 
-  workers: [8]evented.Worker
+    workers: [8]evented.Worker
 
-  console.println("dam-provider-aws (SigV4) listening on http://127.0.0.1:{}", port)
-  region {
+    console.println("dam-provider-aws (SigV4) listening on http://127.0.0.1:{}", port)
     evented.serve(workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_aws, &router) catch {
       console.eprintln("error: dam-provider-aws server failed")
       return 1

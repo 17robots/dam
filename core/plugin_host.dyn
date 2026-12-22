@@ -3,8 +3,8 @@
 // rewrites their in-memory ProviderSpec to `kind = "http"`, and cleanly shuts
 // them down when the dam command exits.
 
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net"
 use "std/net/http"
@@ -166,8 +166,14 @@ fn wait_plugin_healthy(port: u16, child_pid: isize, token: str) HealthWaitResult
         continue
       }
       defer net.connection_close(&conn)
-      nonce := if token.len > 0 { generate_plugin_hex(16) } else { "" }
-      target: str = if token.len > 0 && nonce.len > 0 { strings.format("/health?nonce={}", nonce) } else { "/health" }
+      nonce := ""
+      if token.len > 0 {
+        nonce = generate_plugin_hex(16)
+      }
+      target: str = "/health"
+      if token.len > 0 && nonce.len > 0 {
+        target = strings.format("/health?nonce={}", nonce)
+      }
       hdr_buf: [1]http.Header
       hdrs: []const http.Header
       if token.len > 0 {
@@ -460,25 +466,26 @@ pub fn start_stack_plugins(stack: *StackSpec) PluginRuntime in region keep {
             #push(&argv, a)
           }
 
-          dev_ok := true
-          dev_null := fs.open("/dev/null") catch {
-            dev_ok = false
-            break fs.File{}
-          }
-          if !dev_ok {
-            err_msg = "failed to open /dev/null for plugin"
-          } else {
-            err_path := strings.format("{}/dam-plugin-{}-{}-{}.err", tmp_root, process.process_id(), port, i)
-            err_file_ok := true
-            err_file := fs.create_private(err_path) catch {
-              err_file_ok = false
-              break fs.File{}
+          for _ in 0..1 {
+            dev_null := fs.open("/dev/null") catch {
+              err_msg = "failed to open /dev/null for plugin"
+              break
             }
-            err_fd := if err_file_ok { err_file.descriptor } else { dev_null.descriptor }
-            if !err_file_ok { err_path = "" }
+            err_path := strings.format("{}/dam-plugin-{}-{}-{}.err", tmp_root, process.process_id(), port, i)
+            err_file_ok := false
+            err_file := fs.File{}
+            for _ in 0..1 {
+              err_file = fs.create_private(err_path) catch {
+                err_path = ""
+                break
+              }
+              err_file_ok = true
+            }
+            err_fd := dev_null.descriptor
+            if err_file_ok {
+              err_fd = err_file.descriptor
+            }
 
-            spawn_ok := true
-            no_child: *process.Child = nil
             child := process.spawn(exe, argv[..], .{
               input: process.redirect(dev_null.descriptor),
               output: process.redirect(dev_null.descriptor),
@@ -486,57 +493,55 @@ pub fn start_stack_plugins(stack: *StackSpec) PluginRuntime in region keep {
               environment: plugin_env_with_token(p, tok),
               group: true,
             }) catch {
-              spawn_ok = false
-              break no_child
-            }
-            fs.close(&dev_null)
-            if err_file_ok { fs.close(&err_file) }
-            if !spawn_ok {
+              fs.close(&dev_null)
+              if err_file_ok { fs.close(&err_file) }
               if err_path.len > 0 {
                 fs.remove(err_path) catch {}
               }
               in keep { err_msg = strings.format("plugin provider '{}': failed to spawn '{}'", p.name, exe) }
-            } else {
+              break
+            }
+            fs.close(&dev_null)
+            if err_file_ok { fs.close(&err_file) }
+            in keep {
+              #push(&started, .{
+                name: p.name,
+                pid: child.handle,
+                port: port,
+                stderr_path: #clone(err_path),
+              })
+            }
+            hw := wait_plugin_healthy(port, child.handle, tok)
+            if !hw.ok {
+              if hw.child_exited { started[started.len - 1].pid = 0 }
+              tail := read_plugin_stderr_tail(err_path)
               in keep {
-                #push(&started, .{
-                  name: p.name,
-                  pid: child.handle,
-                  port: port,
-                  stderr_path: #clone(err_path),
-                })
+                if tail.len > 0 {
+                  err_msg = strings.format("plugin provider '{}' ({}) did not become healthy on :{}: {}\nstderr:\n{}", p.name, exe, port, hw.error, tail)
+                } else {
+                  err_msg = strings.format("plugin provider '{}' ({}) did not become healthy on :{}: {}", p.name, exe, port, hw.error)
+                }
               }
-              hw := wait_plugin_healthy(port, child.handle, tok)
-              if !hw.ok {
-                if hw.child_exited { started[started.len - 1].pid = 0 }
+            } else {
+              // Healthy, but check once more that the plugin itself is still running.
+              no_wait := unix.Waited{}
+              w := unix.wait(child.handle, true) catch no_wait
+              if w.process == child.handle {
+                started[started.len - 1].pid = 0
                 tail := read_plugin_stderr_tail(err_path)
                 in keep {
                   if tail.len > 0 {
-                    err_msg = strings.format("plugin provider '{}' ({}) did not become healthy on :{}: {}\nstderr:\n{}", p.name, exe, port, hw.error, tail)
+                    err_msg = strings.format("plugin provider '{}' ({}) exited at start: port :{} is taken\nstderr:\n{}", p.name, exe, port, tail)
                   } else {
-                    err_msg = strings.format("plugin provider '{}' ({}) did not become healthy on :{}: {}", p.name, exe, port, hw.error)
+                    err_msg = strings.format("plugin provider '{}' ({}) exited at start: port :{} is taken", p.name, exe, port)
                   }
                 }
               } else {
-                // Healthy, but check once more that the plugin itself is still running.
-                no_wait := unix.Waited{}
-                w := unix.wait(child.handle, true) catch no_wait
-                if w.process == child.handle {
-                  started[started.len - 1].pid = 0
-                  tail := read_plugin_stderr_tail(err_path)
-                  in keep {
-                    if tail.len > 0 {
-                      err_msg = strings.format("plugin provider '{}' ({}) exited at start: port :{} is taken\nstderr:\n{}", p.name, exe, port, tail)
-                    } else {
-                      err_msg = strings.format("plugin provider '{}' ({}) exited at start: port :{} is taken", p.name, exe, port)
-                    }
-                  }
-                } else {
-                  // Rewrite provider spec in memory so engine dispatches over HTTP seamlessly.
-                  in keep {
-                    p.kind = "http"
-                    p.endpoint = strings.format("http://127.0.0.1:{}", port)
-                    p.auth_header = strings.format("Bearer {}", tok)
-                  }
+                // Rewrite provider spec in memory so engine dispatches over HTTP seamlessly.
+                in keep {
+                  p.kind = "http"
+                  p.endpoint = strings.format("http://127.0.0.1:{}", port)
+                  p.auth_header = strings.format("Bearer {}", tok)
                 }
               }
             }

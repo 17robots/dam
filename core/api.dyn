@@ -64,6 +64,112 @@ g_api: sync.Locked<ApiState>
 g_api_on: atomic.AtomicU32
 g_api_json: atomic.AtomicU32
 g_api_events: atomic.AtomicU32
+g_live_progress: atomic.AtomicU32
+g_progress_lock: sync.Locked<u8>
+
+pub fn set_live_progress(enabled: bool) {
+  v: u32 = 0
+  if enabled { v = 1 }
+  atomic.store_u32(&g_live_progress, v, atomic.SeqCst)
+}
+
+pub fn format_duration_human(ms: i64) str in region {
+  d := ms
+  if d < 0 { d = 0 }
+  if d < 1000 { return strings.format("{}ms", d) }
+  if d < 60000 {
+    secs := d / 1000
+    tenths := (d % 1000) / 100
+    return strings.format("{}.{}s", secs, tenths)
+  }
+  mins := d / 60000
+  rem_secs := (d % 60000) / 1000
+  return strings.format("{}m{}s", mins, rem_secs)
+}
+
+fn op_progress_style(op: str, color: bool, sym_out: *str, col_out: *str, start_out: *str, done_out: *str, fail_out: *str) {
+  sym_out.* = "*"
+  col_out.* = ""
+  start_out.* = "Applying..."
+  done_out.* = "Applied"
+  fail_out.* = "Failed"
+  case op {
+    "create" => {
+      sym_out.* = "+"
+      if color { col_out.* = "\x1b[32m" }
+      start_out.* = "Creating..."
+      done_out.* = "Created"
+      fail_out.* = "Create failed"
+    }
+    "update" => {
+      sym_out.* = "~"
+      if color { col_out.* = "\x1b[33m" }
+      start_out.* = "Updating..."
+      done_out.* = "Updated"
+      fail_out.* = "Update failed"
+    }
+    "replace" => {
+      sym_out.* = "-/+"
+      if color { col_out.* = "\x1b[31m" }
+      start_out.* = "Replacing..."
+      done_out.* = "Replaced"
+      fail_out.* = "Replace failed"
+    }
+    "delete" => {
+      sym_out.* = "-"
+      if color { col_out.* = "\x1b[31m" }
+      start_out.* = "Destroying..."
+      done_out.* = "Destroyed"
+      fail_out.* = "Destroy failed"
+    }
+    _ => {
+      if color { col_out.* = "\x1b[2m" }
+    }
+  }
+}
+
+pub fn format_op_progress_start(address: str, op: str, color: bool) str in region {
+  sym: str = ""
+  col: str = ""
+  start_v: str = ""
+  done_v: str = ""
+  fail_v: str = ""
+  op_progress_style(op, color, &sym, &col, &start_v, &done_v, &fail_v)
+  reset: str = ""
+  if color { reset = "\x1b[0m" }
+  return strings.format("  {}{} {}: {}{}\n", col, sym, address, start_v, reset)
+}
+
+pub fn format_op_progress_end(address: str, op: str, duration_ms: i64, ok: bool, err: str, color: bool) str in region {
+  sym: str = ""
+  col: str = ""
+  start_v: str = ""
+  done_v: str = ""
+  fail_v: str = ""
+  op_progress_style(op, color, &sym, &col, &start_v, &done_v, &fail_v)
+  reset: str = ""
+  dim: str = ""
+  red: str = ""
+  if color {
+    reset = "\x1b[0m"
+    dim = "\x1b[2m"
+    red = "\x1b[31m"
+  }
+  dur := format_duration_human(duration_ms)
+  if ok {
+    return strings.format("  {}{}{} {}: {} {}({}){}\n", col, sym, reset, address, done_v, dim, dur, reset)
+  }
+  if err.len > 0 {
+    return strings.format("  {}!{} {}: {} ({}): {}\n", red, reset, address, fail_v, dur, err)
+  }
+  return strings.format("  {}!{} {}: {} ({})\n", red, reset, address, fail_v, dur)
+}
+
+fn emit_progress_line(line: str) {
+  _ = sync.acquire(&g_progress_lock)
+  io.write_str(console.stdout(), line) catch {}
+  sync.release(&g_progress_lock)
+}
 
 fn api_init_state(st: *ApiState, command: str) {
   if !st.ready {
@@ -514,14 +620,21 @@ pub fn api_emit(kind: str, fields: str) {
 // Resource operations (engine workers).
 pub fn api_op_start(stack: str, address: str, kind: str, op: str) time.Instant in region {
   now := time.monotonic_now()
+  if atomic.load_u32(&g_live_progress, atomic.SeqCst) != 0 && atomic.load_u32(&g_api_json, atomic.SeqCst) == 0 {
+    emit_progress_line(format_op_progress_start(address, op, use_ansi_color()))
+  }
   if atomic.load_u32(&g_api_events, atomic.SeqCst) == 0 { return now }
   api_emit("resource_op_start", api_op_fields(stack, address, kind, op))
   return now
 }
 
 pub fn api_op_end(stack: str, address: str, kind: str, op: str, started: time.Instant, ok: bool, err: str, provider_id: str) in region {
+  dur_ms := time.since(started) / time.Millisecond
+  if atomic.load_u32(&g_live_progress, atomic.SeqCst) != 0 && atomic.load_u32(&g_api_json, atomic.SeqCst) == 0 {
+    emit_progress_line(format_op_progress_end(address, op, dur_ms, ok, err, use_ansi_color()))
+  }
   if atomic.load_u32(&g_api_events, atomic.SeqCst) == 0 { return }
-  f := strings.format("{},\"ok\":{},\"duration_ms\":{}", api_op_fields(stack, address, kind, op), ok, time.since(started) / time.Millisecond)
+  f := strings.format("{},\"ok\":{},\"duration_ms\":{}", api_op_fields(stack, address, kind, op), ok, dur_ms)
   if provider_id.len > 0 { f = strings.format("{},\"provider_id\":{}", f, json.write_string(provider_id)) }
   if !ok { f = strings.format("{},\"error\":{}", f, json.write_string(err)) }
   api_emit("resource_op_end", f)

@@ -141,12 +141,54 @@
     syncThemeButtons();
   }
 
+  function initMobileSidebar() {
+    document.querySelectorAll(".sidebar").forEach(function (sb) {
+      if (sb._kitMobileNavBound) return;
+      sb._kitMobileNavBound = true;
+      const checkbox = sb.querySelector(":scope > .sidebar-toggle");
+      if (checkbox) {
+        sb.addEventListener("click", function (ev) {
+          if (checkbox.checked && ev.target.closest(".nav-item")) checkbox.checked = false;
+        });
+        document.addEventListener("keydown", function (ev) {
+          if (ev.key === "Escape" && checkbox.checked) checkbox.checked = false;
+        });
+        return;
+      }
+      if (sb.querySelector("details.sidebar-drawer")) return;
+      const brandRow = sb.querySelector(".brand-row");
+      if (!brandRow) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sidebar-menu-btn";
+      btn.setAttribute("aria-expanded", "false");
+      btn.setAttribute("aria-label", "Toggle navigation menu");
+      btn.innerHTML = '<span class="sidebar-menu-icon" aria-hidden="true"></span><span>Menu</span>';
+      brandRow.appendChild(btn);
+      sb.dataset.mobileNav = "ready";
+      function setOpen(open) {
+        sb.classList.toggle("mobile-open", open);
+        btn.setAttribute("aria-expanded", String(open));
+      }
+      btn.addEventListener("click", function () {
+        setOpen(!sb.classList.contains("mobile-open"));
+      });
+      sb.addEventListener("click", function (ev) {
+        if (sb.classList.contains("mobile-open") && ev.target.closest(".nav-item")) setOpen(false);
+      });
+      document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && sb.classList.contains("mobile-open")) setOpen(false);
+      });
+    });
+  }
+
   function initTheme(storageKey) {
     try {
       const saved = (storageKey && localStorage.getItem(storageKey)) || localStorage.getItem("kit_theme");
       if (THEMES[saved]) document.documentElement.setAttribute("data-theme", saved);
     } catch (_) {}
     syncThemeButtons();
+    initMobileSidebar();
     document.querySelectorAll("[data-theme-pick], [data-theme-set]").forEach(function (btn) {
       if (btn._kitThemeBound) return;
       btn._kitThemeBound = true;
@@ -271,10 +313,17 @@
     syncThemeButtons: syncThemeButtons,
     setTheme: setTheme,
     initTheme: initTheme,
+    initMobileSidebar: initMobileSidebar,
     renderSuiteLinks: renderSuiteLinks,
     openPanel: openPanel,
     closePanel: closePanel,
     confirmInline: confirmInline,
     initShortcuts: initShortcuts,
   };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initMobileSidebar);
+  } else {
+    initMobileSidebar();
+  }
 })(window);

@@ -35,6 +35,7 @@ SMOKE_HOOKS=()
 
 smoke_init() {
   local name="$1" dam="${2:-}"
+  exec </dev/null
   ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   [[ -n "$dam" ]] || dam="$ROOT/build/dam"
   [[ -e "$dam" ]] || fail "no dam binary at $dam (run just build, or pass its path)"

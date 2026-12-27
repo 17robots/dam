@@ -107,8 +107,10 @@ api 1 plan missing.dcf
 [[ "$(field 'r["ok"], r["diagnostics"][0]["severity"]')" == "(False, 'error')" ]] || fail "an error's diagnostic: $RESULT"
 [[ "$(field 'r["diagnostics"][0]["message"]')" == "cannot read stack 'missing.dcf'" ]] || fail "diagnostic message: $RESULT"
 grep -q '"type":"diagnostic"' <<<"$OUT" || fail "no diagnostic event"
-api 2 plan
-[[ "$(field 'r["ok"]')" == False ]] || fail "a usage error is not ok: $RESULT"
+# Default stack discovery finds ./stack.dcf when omitted; in an empty dir, missing stack is a usage error (exit 2, ok=false).
+api 0 plan --var=msg=hi
+mkdir -p empty_dir
+(cd empty_dir && api 2 plan && [[ "$(field 'r["ok"]')" == False ]]) || fail "a usage error is not ok"
 
 echo "== 5. --events-file"
 "$DAM" plan stack.dcf --var msg=hi --output json --events-file "$TMP/ev.jsonl" >"$TMP/out" 2>"$TMP/err"
@@ -206,8 +208,13 @@ for cmd in "plan stack.dcf --no-such-flag" "plan stack.dcf --bogus x" "apply sta
   api 1 $cmd
   [[ "$(field 'r["diagnostics"][0]["message"]')" == "dam "*": unknown flag '--"* ]] || fail "dam $cmd: $RESULT"
 done
-api 1 plan stack.dcf --var=msg=x
-[[ "$(field 'r["diagnostics"][0]["message"]')" == "dam plan: write '--var msg=x', not '--var=msg=x'" ]] || fail "--var=: $RESULT"
+api 0 plan stack.dcf --var=msg=x --out=eq.plan
+[[ "$(field 'r["plan_file"], r["update"]')" == "('eq.plan', 1)" ]] || fail "--var=/--out=: $RESULT"
+rm -f eq.plan
+api 2 plan stack.dcf --var=bad
+[[ "$(field 'r["diagnostics"][0]["message"]')" == "dam plan: --var takes KEY=VALUE, got 'bad'" ]] || fail "--var=bad: $RESULT"
+api 2 plan stack.dcf --destroy=true
+[[ "$(field 'r["diagnostics"][0]["message"]')" == "dam plan: --destroy does not take a value (got '--destroy=true')" ]] || fail "--destroy=true: $RESULT"
 api 1 output --stack nope
 [[ "$(field 'r["diagnostics"][0]["message"]')" == "no stack 'nope' in this state" ]] || fail "output --stack nope: $RESULT"
 api 0 output --stack api

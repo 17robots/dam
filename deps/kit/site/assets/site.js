@@ -96,6 +96,17 @@
     if (doc.body.classList.contains("nav-open") && !event.target.closest(".sidebar, .menu")) drawer(false);
   });
 
+  // Non-sidebar mobile navigation (<details class="mobile-nav">)
+  var mobileNav = doc.querySelector(".mobile-nav");
+  if (mobileNav) {
+    doc.addEventListener("click", function (event) {
+      if (mobileNav.open && !event.target.closest(".mobile-nav")) mobileNav.open = false;
+    });
+    mobileNav.addEventListener("click", function (event) {
+      if (event.target.closest(".mobile-nav-panel a")) mobileNav.open = false;
+    });
+  }
+
   // Reading progress bar
   var progressBar = doc.getElementById("dcf-progress");
   if (progressBar) {
@@ -347,6 +358,12 @@
   doc.addEventListener("click", function (event) { if (!event.target.closest(".search")) panel.hidden = true; });
   doc.addEventListener("keydown", function (event) {
     if (event.key === "Escape" && doc.body.classList.contains("nav-open")) { drawer(false); return; }
+    if (event.key === "Escape" && mobileNav && mobileNav.open) {
+      mobileNav.open = false;
+      var tog = mobileNav.querySelector("summary");
+      if (tog) tog.focus();
+      return;
+    }
     var t = event.target;
     var typing = t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable;
     if ((!typing && !event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "/" || event.key === "s" || event.key === "S")) ||

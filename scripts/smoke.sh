@@ -276,4 +276,114 @@ if "$DAM" validate "$CC/stack.dcf" > "$TMP/cc-escape.log" 2>&1; then
 fi
 grep -q 'outside the project root' "$TMP/cc-escape.log"
 
+echo "==> 10. CLI UX: init --cloud local|do, default stack discovery, --flag=value, --yes, --help, did-you-mean, live progress"
+UX="$TMP/ux"
+mkdir -p "$UX/local_proj" "$UX/do_proj" "$UX/stack_default"
+
+# init --cloud local + default ./infra.dcf discovery + --flag=value + --yes + live progress
+(cd "$UX/local_proj" && "$DAM" init --cloud=local) | grep -q 'cloud=local'
+(cd "$UX/local_proj" && "$DAM" validate) | grep -q "valid: stack 'local-infra'"
+(cd "$UX/local_proj" && "$DAM" plan --var=env=stage --out=local.plan) | grep -q '3 create'
+(cd "$UX/local_proj" && "$DAM" apply --yes --var=env=stage) > "$TMP/ux-apply.log"
+grep -q 'Creating...' "$TMP/ux-apply.log"
+grep -q 'Created (' "$TMP/ux-apply.log"
+grep -q 'applied run' "$TMP/ux-apply.log"
+(cd "$UX/local_proj" && "$DAM" destroy --auto-approve --var=env=stage) > "$TMP/ux-destroy.log"
+grep -q 'Destroying...' "$TMP/ux-destroy.log"
+grep -q 'Destroyed (' "$TMP/ux-destroy.log"
+grep -q 'destroyed 3 resource(s)' "$TMP/ux-destroy.log"
+
+# init --cloud do validates cleanly
+(cd "$UX/do_proj" && "$DAM" init --cloud do) | grep -q 'cloud=do'
+(cd "$UX/do_proj" && "$DAM" validate) | grep -q "valid: stack 'do-infra'"
+if (cd "$UX/do_proj" && "$DAM" init bad.dcf --cloud=bogus > "$TMP/ux-badcloud.log" 2>&1); then
+  echo "invalid --cloud did not fail" >&2; exit 1
+fi
+grep -q "unknown --cloud 'bogus'" "$TMP/ux-badcloud.log"
+
+# default ./stack.dcf discovery when infra.dcf is absent
+cp "$UX/local_proj/infra.dcf" "$UX/stack_default/stack.dcf"
+(cd "$UX/stack_default" && "$DAM" validate) | grep -q "valid: stack 'local-infra'"
+(cd "$UX/stack_default" && "$DAM" graph) | grep -q 'work_dir'
+(cd "$UX/stack_default" && "$DAM" apply -y) >/dev/null
+(cd "$UX/stack_default" && "$DAM" destroy -y) >/dev/null
+
+# rich per-subcommand --help & dam help <cmd>
+"$DAM" plan --help | grep -q -- '--state-file'
+"$DAM" plan --help | grep -q -- '--backend-config'
+"$DAM" plan --help | grep -q -- '--allow-other-stacks'
+"$DAM" plan --help | grep -q -- '--policy-json'
+"$DAM" apply --help | grep -q -- '--auto-approve'
+"$DAM" destroy --help | grep -q -- '--yes'
+"$DAM" init --help | grep -q 'digitalocean'
+"$DAM" help apply | grep -q 'Examples:'
+
+# "did you mean" on unknown command
+if "$DAM" aply > "$TMP/ux-typo.log" 2>&1; then
+  echo "unknown command 'aply' did not fail" >&2; exit 1
+fi
+grep -q "did you mean 'apply'?" "$TMP/ux-typo.log"
+if "$DAM" destory > "$TMP/ux-typo2.log" 2>&1; then
+  echo "unknown command 'destory' did not fail" >&2; exit 1
+fi
+grep -q "did you mean 'destroy'?" "$TMP/ux-typo2.log"
+
+# interactive TTY confirmation prompt (cancel + confirm on apply & destroy, --yes bypass)
+python3 - "$DAM" "$UX/local_proj" <<'PY'
+import os, pty, select, subprocess, sys, time
+
+dam, cwd = sys.argv[1], sys.argv[2]
+
+def run_pty(args, reply=None):
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [dam] + args,
+        cwd=cwd,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+    )
+    os.close(slave)
+    out = bytearray()
+    sent = False
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out.extend(chunk)
+            if reply is not None and not sent and (b"[y/N]: " in out or b"to confirm: " in out):
+                os.write(master, reply.encode())
+                sent = True
+        elif proc.poll() is not None:
+            break
+    os.close(master)
+    rc = proc.wait(timeout=5)
+    return rc, out.decode("utf-8", errors="replace")
+
+rc, out = run_pty(["apply", "--var=env=tty"], reply="n\n")
+assert rc == 1 and "Proceed with apply? [y/N]:" in out and "Apply cancelled." in out, (rc, out)
+
+rc, out = run_pty(["apply", "--var=env=tty"], reply="y\n")
+assert rc == 0 and "Proceed with apply? [y/N]:" in out and "Created" in out and "applied run" in out, (rc, out)
+
+rc, out = run_pty(["destroy", "--var=env=tty"], reply="y\n")
+assert rc == 1 and "Destroy 3 resources? Type 'yes' to confirm:" in out and "Destroy cancelled." in out, (rc, out)
+
+rc, out = run_pty(["destroy", "--var=env=tty"], reply="yes\n")
+assert rc == 0 and "Destroyed" in out and "destroyed 3 resource(s)" in out, (rc, out)
+
+rc, out = run_pty(["apply", "--yes", "--var=env=tty"])
+assert rc == 0 and "Proceed with apply?" not in out and "applied run" in out, (rc, out)
+
+rc, out = run_pty(["destroy", "--auto-approve", "--var=env=tty"])
+assert rc == 0 and "to confirm:" not in out and "destroyed 3 resource(s)" in out, (rc, out)
+PY
+
 echo "DAM SMOKE TEST PASSED!"

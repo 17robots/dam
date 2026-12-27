@@ -3,11 +3,34 @@
 
 use atomic "core/sync/atomic"
 use "core/strings"
+use "std/console"
 use "std/fs"
+use "std/terminal"
 use json "core/encoding/json"
 use core "../core"
 use dcf "../deps/dcf"
 use kit "../deps/kit"
+
+fn is_auto_approved(args: []str) bool {
+  return has_flag(args, "--yes") || has_flag(args, "-y") || has_flag(args, "--auto-approve")
+}
+
+fn is_interactive_tty() bool {
+  return !core.api_json() && terminal.is_attached(0) && terminal.is_attached(1)
+}
+
+fn parse_apply_confirm(raw: str) bool {
+  s := kit.trim_ascii(raw)
+  if s.len == 1 { return s[0] == 'y' || s[0] == 'Y' }
+  if s.len == 3 {
+    return (s[0] == 'y' || s[0] == 'Y') && (s[1] == 'e' || s[1] == 'E') && (s[2] == 's' || s[2] == 'S')
+  }
+  return false
+}
+
+fn parse_destroy_confirm(raw: str) bool {
+  return kit.trim_ascii(raw) == "yes"
+}
 
 fn collect_policy_files(args: []str) []str in region {
   flags := collect_repeated_flag(args, "--policy")
@@ -141,7 +164,7 @@ fn load_plan_for_check(plan_path: str, stack: *const core.StackSpec, args: []str
 }
 
 fn cmd_policy(args: []str) i32 in region {
-  usage: str = "usage: dam policy check <stack.dcf> --policy <policy.dcf> [--plan saved-plan.json] [--var k=v] [--vars-file f.dcf] [--state PATH] [--json]"
+  usage: str = "usage: dam policy check [stack.dcf] --policy <policy.dcf> [--plan saved-plan.json] [--var k=v] [--vars-file f.dcf] [--state PATH] [--json]"
   if args.len == 0 {
     core.errln("{}", usage)
     return 2
@@ -149,6 +172,23 @@ fn cmd_policy(args: []str) i32 in region {
   sub := args[0]
   if sub == "help" || sub == "-h" || sub == "--help" || has_flag(args, "-h") || has_flag(args, "--help") {
     core.outln("{}", usage)
+    core.outln("")
+    core.outln("Evaluate Policy-as-Code rules against a stack and optional saved plan.")
+    core.outln("Defaults to ./infra.dcf or ./stack.dcf when <stack.dcf> is omitted. Exits 3 on denial.")
+    core.outln("")
+    core.outln("Flags:")
+    core.outln("  --policy FILE           Policy file (.dcf) to evaluate (repeatable; or DAM_POLICY_FILE)")
+    core.outln("  --plan FILE             Saved plan JSON to evaluate change rules against")
+    core.outln("  --var KEY=VALUE         Set an input variable (repeatable)")
+    core.outln("  --vars-file FILE        Load input values from a .dcf vars file (repeatable)")
+    core.outln("  --state PATH            Override local SQLite state path")
+    core.outln("  --backend-config K=V    Override S3 state backend fields (repeatable)")
+    core.outln("  --project FILE          Resolve named types and shared state from project.dcf")
+    core.outln("  --output json | --json  Emit structured JSON report on stdout")
+    core.outln("")
+    core.outln("Examples:")
+    core.outln("  dam policy check infra.dcf --policy guardrails.dcf")
+    core.outln("  dam policy check infra.dcf --policy guardrails.dcf --plan plan.json --json")
     return 0
   }
   rest := args[1..]
@@ -156,7 +196,7 @@ fn cmd_policy(args: []str) i32 in region {
     core.errln("{}", usage)
     return 2
   }
-  path := first_positional(rest)
+  path := resolve_default_stack_path(first_positional(rest))
   policy_paths := collect_policy_files(rest)
   if path.len == 0 || policy_paths.len == 0 {
     core.errln("{}", usage)
@@ -219,12 +259,39 @@ fn cmd_policy(args: []str) i32 in region {
 }
 
 fn cmd_plan(args: []str) i32 in region {
-  usage: str = "usage: dam plan <stack.dcf> [--destroy] [--out plan.json] [--detailed-exitcode] [--policy p.dcf] [--target ADDR] [--replace ADDR] [--refresh=false] [--var k=v] [--vars-file f.dcf] [--state PATH] [--json]"
+  usage: str = "usage: dam plan [stack.dcf] [--destroy] [--out plan.json] [--detailed-exitcode] [--policy p.dcf] [--target ADDR] [--replace ADDR] [--refresh=false] [--var k=v] [--vars-file f.dcf] [--state PATH] [--pg-url URL] [--json]"
   if has_flag(args, "-h") || has_flag(args, "--help") {
     core.outln("{}", usage)
+    core.outln("")
+    core.outln("Compute an execution plan by refreshing live provider state and diffing against desired config.")
+    core.outln("Defaults to ./infra.dcf or ./stack.dcf when <stack.dcf> is omitted.")
+    core.outln("")
+    core.outln("Flags:")
+    core.outln("  --out FILE              Save verified plan to FILE for `dam apply FILE`")
+    core.outln("  --destroy               Compute a reverse-DAG destroy plan")
+    core.outln("  --detailed-exitcode     Exit 0 when unchanged, 2 when changes are planned, 1 on error")
+    core.outln("  --refresh=false         Diff against state only without provider reads (cannot be applied)")
+    core.outln("  --target ADDR           Restrict planning to ADDR and its dependencies (repeatable)")
+    core.outln("  --replace ADDR          Force replacement (-/+) of ADDR (repeatable)")
+    core.outln("  --policy FILE           Enforce Policy-as-Code rules before writing a plan (repeatable)")
+    core.outln("  --policy-json           Emit the policy gate report as JSON")
+    core.outln("  --var KEY=VALUE         Set an input variable (repeatable; also --var=KEY=VALUE)")
+    core.outln("  --vars-file FILE        Load input values from a .dcf vars file (repeatable)")
+    core.outln("  --state PATH            Override local SQLite state path")
+    core.outln("  --state-file SNAPSHOT   Plan offline against a redacted snapshot (`dam state pull --redact`)")
+    core.outln("  --pg-url URL            Use PostgreSQL remote state backend (or DAM_PG_URL)")
+    core.outln("  --backend-config K=V    Override S3 state backend fields (repeatable)")
+    core.outln("  --allow-other-stacks    Include state rows owned by other stacks in this state file")
+    core.outln("  --project FILE          Resolve named types and shared state from project.dcf")
+    core.outln("  --output json | --json  Emit structured dam.result/v1 JSON on stdout")
+    core.outln("")
+    core.outln("Examples:")
+    core.outln("  dam plan")
+    core.outln("  dam plan infra.dcf --out=plan.json --var=env=prod")
+    core.outln("  dam plan infra.dcf --state-file snapshot.json --detailed-exitcode")
     return 0
   }
-  path := first_positional(args)
+  path := resolve_default_stack_path(first_positional(args))
   if path.len == 0 {
     core.errln("{}", usage)
     return 2
@@ -457,12 +524,31 @@ fn snapshot_only_json_fields(plan: *const core.StackPlan) str in region {
 }
 
 fn cmd_drift(args: []str) i32 in region {
-  usage: str = "usage: dam drift <stack.dcf> [--json] [--var k=v] [--vars-file f.dcf] [--state PATH] [--pg-url URL]"
+  usage: str = "usage: dam drift [stack.dcf] [--var k=v] [--vars-file f.dcf] [--target ADDR] [--state PATH] [--pg-url URL] [--json]"
   if has_flag(args, "-h") || has_flag(args, "--help") {
     core.outln("{}", usage)
+    core.outln("")
+    core.outln("Read-only CI drift audit: compares live provider objects against stack config and state.")
+    core.outln("Defaults to ./infra.dcf or ./stack.dcf when <stack.dcf> is omitted. Exits 0 if in sync, 2 on drift.")
+    core.outln("")
+    core.outln("Flags:")
+    core.outln("  --var KEY=VALUE         Set an input variable (repeatable)")
+    core.outln("  --vars-file FILE        Load input values from a .dcf vars file (repeatable)")
+    core.outln("  --target ADDR           Restrict drift check to ADDR (repeatable)")
+    core.outln("  --replace ADDR          Mark ADDR for replacement in drift diff (repeatable)")
+    core.outln("  --state PATH            Override local SQLite state path")
+    core.outln("  --pg-url URL            Use PostgreSQL remote state backend (or DAM_PG_URL)")
+    core.outln("  --backend-config K=V    Override S3 state backend fields (repeatable)")
+    core.outln("  --allow-other-stacks    Include state rows owned by other stacks")
+    core.outln("  --project FILE          Resolve named types and shared state from project.dcf")
+    core.outln("  --output json | --json  Emit structured dam.result/v1 JSON on stdout")
+    core.outln("")
+    core.outln("Examples:")
+    core.outln("  dam drift infra.dcf")
+    core.outln("  dam drift --json --vars-file prod.vars.dcf")
     return 0
   }
-  path := first_positional(args)
+  path := resolve_default_stack_path(first_positional(args))
   if path.len == 0 {
     core.errln("{}", usage)
     return 2
@@ -545,12 +631,36 @@ fn cmd_drift(args: []str) i32 in region {
 }
 
 fn cmd_apply(args: []str) i32 in region {
-  usage: str = "usage: dam apply <stack.dcf|plan.json> [--var k=v] [--vars-file f.dcf] [--policy p.dcf] [--target ADDR] [--replace ADDR] [--state PATH] [--pg-url URL]"
+  usage: str = "usage: dam apply [stack.dcf|plan.json] [--yes|--auto-approve] [--var k=v] [--vars-file f.dcf] [--policy p.dcf] [--target ADDR] [--replace ADDR] [--state PATH] [--pg-url URL]"
   if has_flag(args, "-h") || has_flag(args, "--help") {
     core.outln("{}", usage)
+    core.outln("")
+    core.outln("Apply planned infrastructure changes in topological DAG order under an exclusive state lock.")
+    core.outln("Defaults to ./infra.dcf or ./stack.dcf when omitted. Prompts for confirmation on an interactive TTY")
+    core.outln("unless --yes / --auto-approve is passed or applying a saved plan.json.")
+    core.outln("")
+    core.outln("Flags:")
+    core.outln("  -y, --yes, --auto-approve  Skip interactive confirmation prompt")
+    core.outln("  --var KEY=VALUE            Set an input variable (repeatable; also --var=KEY=VALUE)")
+    core.outln("  --vars-file FILE           Load input values from a .dcf vars file (repeatable)")
+    core.outln("  --policy FILE              Enforce Policy-as-Code rules before applying (repeatable)")
+    core.outln("  --policy-json              Emit the policy gate report as JSON")
+    core.outln("  --target ADDR              Restrict apply to ADDR and its dependencies (repeatable)")
+    core.outln("  --replace ADDR             Force replacement (-/+) of ADDR (repeatable)")
+    core.outln("  --state PATH               Override local SQLite state path")
+    core.outln("  --pg-url URL               Use PostgreSQL remote state backend (or DAM_PG_URL)")
+    core.outln("  --backend-config K=V       Override S3 state backend fields (repeatable)")
+    core.outln("  --allow-other-stacks       Allow modifying state rows owned by other stacks")
+    core.outln("  --project FILE             Resolve named types and shared state from project.dcf")
+    core.outln("  --output json | --json     Emit structured dam.result/v1 JSON on stdout")
+    core.outln("")
+    core.outln("Examples:")
+    core.outln("  dam apply")
+    core.outln("  dam apply infra.dcf --yes --var=env=staging")
+    core.outln("  dam apply plan.json")
     return 0
   }
-  path := first_positional(args)
+  path := resolve_default_stack_path(first_positional(args))
   if path.len == 0 {
     core.errln("{}", usage)
     return 2
@@ -695,7 +805,43 @@ fn cmd_apply(args: []str) i32 in region {
   if pol_paths.len > 0 && core.policy_change_rule_count(&pol_set) > 0 {
     eng_opts.change_policy = &pol_set
   }
+
+  printed_plan := false
+  if !has_saved_plan && !is_auto_approved(args) && !pol_json && is_interactive_tty() {
+    preview := core.plan_stack_opts(&store, &loaded.stack, cli_vars, vars_file, &eng_opts)
+    if !preview.ok {
+      core.close_store(&store)
+      core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
+      core.errln("plan failed: {}", preview.error)
+      return 1
+    }
+    if pol_paths.len > 0 && core.policy_change_rule_count(&pol_set) > 0 {
+      ch_rc := run_change_gate(&store, &loaded.stack, cli_vars, vars_file, &preview, &pol_set, &pol_static, pol_json)
+      if ch_rc != 0 {
+        core.out("{}", core.format_plan(&preview))
+        core.close_store(&store)
+        core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
+        core.errln("apply failed: policy denied the planned changes; nothing was applied")
+        return ch_rc
+      }
+    }
+    if preview.has_changes {
+      core.out("{}", core.format_plan(&preview))
+      printed_plan = true
+      core.out("Proceed with apply? [y/N]: ")
+      ans := console.read_line() catch ""
+      if !parse_apply_confirm(ans) {
+        core.outln("Apply cancelled.")
+        core.close_store(&store)
+        core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
+        return 1
+      }
+    }
+  }
+
+  core.set_live_progress(!core.api_json() && !pol_json)
   res := core.apply_stack_opts(&store, &loaded.stack, cli_vars, vars_file, &eng_opts)
+  core.set_live_progress(false)
   outs: []core.OutputState
   if res.ok && (core.api_events() || core.api_json()) {
     empty_outs: []core.OutputState
@@ -754,7 +900,7 @@ fn cmd_apply(args: []str) i32 in region {
     warnings_json_field(&res.plan),
   ))
   if !(pol_json && res.policy_checked && !core.api_json()) {
-    core.out("{}", core.format_plan(&res.plan))
+    if !printed_plan { core.out("{}", core.format_plan(&res.plan)) }
     core.outln(
       "applied run {} (created {}, updated {}, destroyed {})",
       res.run_id,
@@ -767,9 +913,26 @@ fn cmd_apply(args: []str) i32 in region {
 }
 
 fn cmd_import(args: []str) i32 in region {
-  usage: str = "usage: dam import <stack.dcf> <resource_addr> <provider_id> [--generate] [--var k=v] [--vars-file f.dcf] [--state PATH] [--pg-url URL]"
+  usage: str = "usage: dam import <stack.dcf> <resource_addr> <provider_id> [--generate] [--var k=v] [--vars-file f.dcf] [--policy p.dcf] [--state PATH] [--pg-url URL]"
   if has_flag(args, "-h") || has_flag(args, "--help") {
     core.outln("{}", usage)
+    core.outln("")
+    core.outln("Adopt an existing provider-managed resource into dam state without recreating it.")
+    core.outln("")
+    core.outln("Flags:")
+    core.outln("  --generate              Print generated DCF resource block after importing")
+    core.outln("  --var KEY=VALUE         Set an input variable (repeatable)")
+    core.outln("  --vars-file FILE        Load input values from a .dcf vars file (repeatable)")
+    core.outln("  --policy FILE           Enforce Policy-as-Code rules before importing (repeatable)")
+    core.outln("  --policy-json           Emit the policy gate report as JSON")
+    core.outln("  --state PATH            Override local SQLite state path")
+    core.outln("  --pg-url URL            Use PostgreSQL remote state backend (or DAM_PG_URL)")
+    core.outln("  --backend-config K=V    Override S3 state backend fields (repeatable)")
+    core.outln("  --project FILE          Resolve named types and shared state from project.dcf")
+    core.outln("")
+    core.outln("Examples:")
+    core.outln("  dam import infra.dcf uploads my-existing-bucket")
+    core.outln("  dam import infra.dcf web i-0123456789abcdef0 --generate")
     return 0
   }
   pos := all_positionals(args)
@@ -850,12 +1013,26 @@ fn cmd_import(args: []str) i32 in region {
 }
 
 fn cmd_refresh(args: []str) i32 in region {
-  usage: str = "usage: dam refresh <stack.dcf> [--state PATH] [--pg-url URL]"
+  usage: str = "usage: dam refresh [stack.dcf] [--state PATH] [--pg-url URL] [--backend-config K=V]"
   if has_flag(args, "-h") || has_flag(args, "--help") {
     core.outln("{}", usage)
+    core.outln("")
+    core.outln("Query providers for every tracked resource and update observed status and outputs in state.")
+    core.outln("Defaults to ./infra.dcf or ./stack.dcf when <stack.dcf> is omitted.")
+    core.outln("")
+    core.outln("Flags:")
+    core.outln("  --state PATH            Override local SQLite state path")
+    core.outln("  --pg-url URL            Use PostgreSQL remote state backend (or DAM_PG_URL)")
+    core.outln("  --backend-config K=V    Override S3 state backend fields (repeatable)")
+    core.outln("  --project FILE          Resolve named types and shared state from project.dcf")
+    core.outln("  --output json | --json  Emit structured dam.result/v1 JSON on stdout")
+    core.outln("")
+    core.outln("Examples:")
+    core.outln("  dam refresh")
+    core.outln("  dam refresh infra.dcf --pg-url postgres://user:pass@host/dam")
     return 0
   }
-  path := first_positional(args)
+  path := resolve_default_stack_path(first_positional(args))
   if path.len == 0 {
     core.errln("{}", usage)
     return 2
@@ -938,12 +1115,35 @@ fn push_remote_state(rconn: *core.PgRemoteConn, s3conn: *core.S3StateConn, db_pa
 }
 
 fn cmd_destroy(args: []str) i32 in region {
-  usage: str = "usage: dam destroy <stack.dcf> [--policy p.dcf] [--policy-json] [--target ADDR] [--var k=v] [--vars-file f.dcf] [--state PATH] [--pg-url URL]"
+  usage: str = "usage: dam destroy [stack.dcf] [--yes|--auto-approve] [--policy p.dcf] [--policy-json] [--target ADDR] [--var k=v] [--vars-file f.dcf] [--state PATH] [--pg-url URL]"
   if has_flag(args, "-h") || has_flag(args, "--help") {
     core.outln("{}", usage)
+    core.outln("")
+    core.outln("Destroy tracked stack resources in reverse dependency order under an exclusive state lock.")
+    core.outln("Defaults to ./infra.dcf or ./stack.dcf when omitted. Prompts for confirmation on an interactive TTY")
+    core.outln("unless --yes / --auto-approve is passed.")
+    core.outln("")
+    core.outln("Flags:")
+    core.outln("  -y, --yes, --auto-approve  Skip interactive confirmation prompt")
+    core.outln("  --target ADDR              Destroy ADDR and its dependents only (repeatable)")
+    core.outln("  --policy FILE              Enforce policy change rules before destroying (repeatable)")
+    core.outln("  --policy-json              Emit the policy gate report as JSON")
+    core.outln("  --var KEY=VALUE            Set an input variable (repeatable; also --var=KEY=VALUE)")
+    core.outln("  --vars-file FILE           Load input values from a .dcf vars file (repeatable)")
+    core.outln("  --state PATH               Override local SQLite state path")
+    core.outln("  --pg-url URL               Use PostgreSQL remote state backend (or DAM_PG_URL)")
+    core.outln("  --backend-config K=V       Override S3 state backend fields (repeatable)")
+    core.outln("  --allow-other-stacks       Allow destroying state rows owned by other stacks")
+    core.outln("  --project FILE             Resolve named types and shared state from project.dcf")
+    core.outln("  --output json | --json     Emit structured dam.result/v1 JSON on stdout")
+    core.outln("")
+    core.outln("Examples:")
+    core.outln("  dam destroy")
+    core.outln("  dam destroy infra.dcf --yes")
+    core.outln("  dam destroy infra.dcf --target=web --auto-approve")
     return 0
   }
-  path := first_positional(args)
+  path := resolve_default_stack_path(first_positional(args))
   if path.len == 0 {
     core.errln("{}", usage)
     return 2
@@ -1012,7 +1212,42 @@ fn cmd_destroy(args: []str) i32 in region {
   if pol_paths.len > 0 && core.policy_change_rule_count(&pol_set) > 0 {
     eng_opts.change_policy = &pol_set
   }
+
+  if !is_auto_approved(args) && !pol_json && is_interactive_tty() {
+    dopts := eng_opts
+    dopts.destroy = true
+    preview := core.plan_stack_opts(&store, &loaded.stack, cli_vars, vars_file, &dopts)
+    if !preview.ok {
+      core.close_store(&store)
+      core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
+      core.errln("destroy failed: {}", preview.error)
+      return 1
+    }
+    if pol_paths.len > 0 && core.policy_change_rule_count(&pol_set) > 0 {
+      ch_rc := run_destroy_change_gate(&store, &loaded.stack, &preview, &pol_set, pol_json)
+      if ch_rc != 0 {
+        core.close_store(&store)
+        core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
+        core.errln("destroy rejected by policy change rules (nothing destroyed)")
+        return ch_rc
+      }
+    }
+    if preview.destroys > 0 {
+      core.out("{}", core.format_plan(&preview))
+      core.out("Destroy {} resource{}? Type 'yes' to confirm: ", preview.destroys, plural_s(preview.destroys))
+      ans := console.read_line() catch ""
+      if !parse_destroy_confirm(ans) {
+        core.outln("Destroy cancelled.")
+        core.close_store(&store)
+        core.s3_remote_commit_and_unlock(&s3conn, db_path, false) catch {}
+        return 1
+      }
+    }
+  }
+
+  core.set_live_progress(!core.api_json() && !pol_json)
   res := core.destroy_stack_full(&store, &loaded.stack, cli_vars, vars_file, &eng_opts)
+  core.set_live_progress(false)
   core.close_store(&store)
   if res.policy_checked { print_gate_report(&res.policy, pol_json) }
   if res.policy_checked && !res.policy.ok {
@@ -1044,12 +1279,40 @@ fn cmd_destroy(args: []str) i32 in region {
 // dam cost <stack.dcf>... --prices prices.dcf [--plan saved.json] [--ceiling N|cloud=N]... [--approved approved.dcf [--phase NAME]] [--max-ceiling N] [--json]
 // Exit 0 when the gate passes (or no ceiling was given), 1 when it fails, 2 on usage errors.
 fn cmd_cost(args: []str) i32 in region keep {
-  usage: str = "usage: dam cost <stack.dcf>... --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf> [--phase NAME]] [--max-ceiling N] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]"
+  usage: str = "usage: dam cost [stack.dcf...] --prices <prices.dcf> [--plan saved-plan.json] [--ceiling N | --ceiling <cloud>=N ... | --approved <approved.dcf> [--phase NAME]] [--max-ceiling N] [--var [STACK:]k=v] [--vars-file f.dcf]... [--state PATH] [--json]"
   if has_flag(args, "-h") || has_flag(args, "--help") {
     core.outln("{}", usage)
+    core.outln("")
+    core.outln("Estimate monthly infrastructure cost and enforce budget ceilings across one or more stacks.")
+    core.outln("Defaults to ./infra.dcf or ./stack.dcf when no stack path is given.")
+    core.outln("")
+    core.outln("Flags:")
+    core.outln("  --prices FILE           Price book (.dcf) mapping resource kinds to unit prices (required)")
+    core.outln("  --plan FILE             Price changes from a saved plan JSON (single stack only)")
+    core.outln("  --ceiling N|CLOUD=N     Monthly budget limit overall or per cloud (repeatable)")
+    core.outln("  --approved FILE         Approved budget file (.dcf) with optional phased limits")
+    core.outln("  --phase NAME            Select a named phase from --approved")
+    core.outln("  --max-ceiling N         Hard upper bound that --ceiling / --approved cannot exceed")
+    core.outln("  --var [STACK:]K=V       Set an input variable (repeatable)")
+    core.outln("  --vars-file FILE        Load input values from a .dcf vars file (repeatable)")
+    core.outln("  --state PATH            Override local SQLite state path")
+    core.outln("  --project FILE          Resolve named types and shared state from project.dcf")
+    core.outln("  --output json | --json  Emit structured JSON cost report on stdout")
+    core.outln("")
+    core.outln("Examples:")
+    core.outln("  dam cost infra.dcf --prices prices.dcf --ceiling 250")
+    core.outln("  dam cost infra.dcf --prices prices.dcf --approved budget.dcf --phase prod --json")
     return 0
   }
   paths := all_positionals(args)
+  if paths.len == 0 {
+    def_stack := resolve_default_stack_path("")
+    if def_stack.len > 0 {
+      dlist: [..]str
+      #push(&dlist, def_stack)
+      paths = dlist[..]
+    }
+  }
   prices_path := find_flag(args, "--prices", "")
   if paths.len == 0 || prices_path.len == 0 {
     core.errln("{}", usage)

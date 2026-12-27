@@ -1,5 +1,5 @@
 #target(kernel: darwin)
-// macOS PostgreSQL STARTTLS upgrade via pure-Dyn std/db/postgres + std/net/tls13.
+// macOS PostgreSQL STARTTLS upgrade via pure-Dyn std/db/postgres + std/net/tls.
 
 use "core/bytes"
 use "core/io"
@@ -7,12 +7,11 @@ use "core/slice"
 use pgdb "std/db/postgres"
 use "std/fs"
 use "std/net"
-use "std/net/tls13"
-use "std/sync"
+use "std/net/tls"
 use "std/time"
 
 pub struct TlsSession {
-  sess: *tls13.Session,
+  sess: *tls.Session,
 }
 
 const CustomCaCacheCap: usize = 8
@@ -20,8 +19,6 @@ const CustomCaPathCap: usize = 1024
 
 nocopy struct CustomCaRootsEntry {
   used: bool,
-  retired: bool,
-  readers: usize,
   path: [CustomCaPathCap]u8,
   path_len: usize,
   meta: fs.Metadata,
@@ -30,13 +27,16 @@ nocopy struct CustomCaRootsEntry {
   last_used: u64,
 }
 
-// Process-wide LRU cache of decoded DER trust anchors for custom CA bundles
+nocopy struct CustomCaRootsCache {
+  entries: [CustomCaCacheCap]CustomCaRootsEntry,
+  tick: u64,
+}
+
+// Per-thread LRU cache of decoded DER trust anchors for custom CA bundles
 // (PGSSLROOTCERT / ~/.postgresql/root.crt), keyed by path and validated against
 // fs.Metadata so edits or rotations reload automatically while repeated dials
 // avoid re-reading and PEM-decoding the bundle on disk.
-custom_ca_lock: sync.Mutex = .{}
-custom_ca_entries: [CustomCaCacheCap]CustomCaRootsEntry
-custom_ca_tick: u64 = 0
+thread_local custom_ca_cache: CustomCaRootsCache
 
 fn clone_roots(src: []const []const u8) []const []const u8 in region {
   dst := #alloc([][]const u8, src.len)
@@ -48,52 +48,26 @@ fn clone_roots(src: []const []const u8) []const []const u8 in region {
   return dst
 }
 
-fn release_ca_reader(idx: usize) {
-  retired: CustomCaRootsEntry
-  sync.lock(&custom_ca_lock)
-  e := &custom_ca_entries[idx]
-  e.readers -= 1
-  if e.readers == 0 && e.retired {
-    retired = #take(e)
-  }
-  sync.unlock(&custom_ca_lock)
-  if retired.used {
-    retired.roots = []
-  }
-}
-
 fn load_custom_ca_roots(ca: str) []const []const u8!io.IoErr in region out {
   meta := fs.metadata(ca) catch { fail .PermissionDenied }
   ca_bytes := #cast([]const u8, ca)
 
   if ca.len <= CustomCaPathCap {
-    hit_idx: usize = CustomCaCacheCap
-    sync.lock(&custom_ca_lock)
-    for *e, idx in custom_ca_entries[..] {
-      if e.used && !e.retired && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) && fs.unchanged(e.meta, meta) {
-        custom_ca_tick += 1
-        e.last_used = custom_ca_tick
-        e.readers += 1
-        hit_idx = idx
-        break
-      }
-    }
-    sync.unlock(&custom_ca_lock)
-
-    if hit_idx < CustomCaCacheCap {
-      defer release_ca_reader(hit_idx)
-      in out {
-        return clone_roots(custom_ca_entries[hit_idx].roots)
+    for *e in custom_ca_cache.entries[..] {
+      if e.used && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) && fs.unchanged(e.meta, meta) {
+        custom_ca_cache.tick += 1
+        e.last_used = custom_ca_cache.tick
+        in out { return clone_roots(e.roots) }
       }
     }
   }
 
-  // Perform file I/O, PEM decoding, and cache-entry cloning outside the mutex.
+  // Perform file I/O, PEM decoding, and cache-entry cloning.
   region scratch(label: "kit.pg.ca_load", limit: 4 * 1024 * 1024) {
     ca_pem := fs.read_all(ca, 2 * 1024 * 1024) catch {
       fail .PermissionDenied
     }
-    decoded := tls13.load_pem_roots(ca_pem) catch {
+    decoded := tls.load_pem_roots(ca_pem) catch {
       fail .PermissionDenied
     }
     if decoded.len == 0 { fail .PermissionDenied }
@@ -112,17 +86,14 @@ fn load_custom_ca_roots(ca: str) []const []const u8!io.IoErr in region out {
       }
 
       evicted: CustomCaRootsEntry
-      sync.lock(&custom_ca_lock)
       same_idx: usize = CustomCaCacheCap
       already_fresh := false
-      for *e, idx in custom_ca_entries[..] {
-        if e.used && !e.retired && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) {
+      for *e, idx in custom_ca_cache.entries[..] {
+        if e.used && e.path_len == ca.len && bytes.equal(e.path[..e.path_len], ca_bytes) {
           if fs.unchanged(e.meta, meta) {
             already_fresh = true
-          } else if e.readers == 0 {
-            same_idx = idx
           } else {
-            e.retired = true
+            same_idx = idx
           }
           break
         }
@@ -131,8 +102,8 @@ fn load_custom_ca_roots(ca: str) []const []const u8!io.IoErr in region out {
       if !already_fresh {
         slot_idx := same_idx
         if slot_idx == CustomCaCacheCap {
-          for *e, idx in custom_ca_entries[..] {
-            if !e.used && e.readers == 0 {
+          for *e, idx in custom_ca_cache.entries[..] {
+            if !e.used {
               slot_idx = idx
               break
             }
@@ -140,22 +111,21 @@ fn load_custom_ca_roots(ca: str) []const []const u8!io.IoErr in region out {
         }
         if slot_idx == CustomCaCacheCap {
           oldest: u64 = #max(u64)
-          for *e, idx in custom_ca_entries[..] {
-            if e.readers == 0 && e.last_used <= oldest {
+          for *e, idx in custom_ca_cache.entries[..] {
+            if e.last_used <= oldest {
               oldest = e.last_used
               slot_idx = idx
             }
           }
         }
         if slot_idx < CustomCaCacheCap {
-          custom_ca_tick += 1
-          staged.last_used = custom_ca_tick
-          slot := &custom_ca_entries[slot_idx]
+          custom_ca_cache.tick += 1
+          staged.last_used = custom_ca_cache.tick
+          slot := &custom_ca_cache.entries[slot_idx]
           evicted = #take(slot)
           slot.* = #take(&staged)
         }
       }
-      sync.unlock(&custom_ca_lock)
       if evicted.used {
         evicted.roots = []
       }
@@ -179,7 +149,7 @@ pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: 
       if ca.len > 0 && ca != "system" {
         roots = try load_custom_ca_roots(ca)
       } else {
-        roots = tls13.load_system_roots() catch []
+        roots = tls.load_system_roots() catch []
       }
       if roots.len == 0 { fail .PermissionDenied }
       if verify == .Chain { hostname = "" }
@@ -197,16 +167,16 @@ pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: 
 }
 
 pub fn tls_reader(s: *TlsSession) io.Reader {
-  return tls13.reader(s.sess)
+  return tls.reader(s.sess)
 }
 
 pub fn tls_writer(s: *TlsSession) io.Writer {
-  return tls13.writer(s.sess)
+  return tls.writer(s.sess)
 }
 
 pub fn tls_close(s: *TlsSession) {
   if s == nil { return }
   if s.sess != nil {
-    tls13.close_notify(s.sess) catch {}
+    tls.close_notify(s.sess) catch {}
   }
 }

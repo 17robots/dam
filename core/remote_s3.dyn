@@ -131,8 +131,14 @@ fn s3_resolve_enc_key_from_ex(local_db_path: str, stack_key: str, legacy_out: *[
 
 fn s3_resolve_enc_key_from(local_db_path: str, stack_key: str) [32]u8!io.IoErr in region {
   legacy: [32]u8
+  defer ds_wipe_bytes(legacy[..])
   has_legacy := false
   return try s3_resolve_enc_key_from_ex(local_db_path, stack_key, &legacy, &has_legacy)
+}
+
+fn s3_wipe_conn_keys(conn: *S3StateConn) {
+  ds_wipe_bytes(conn.enc_key[..])
+  ds_wipe_bytes(conn.legacy_enc_key[..])
 }
 
 // Removes SQLite WAL/SHM/journal sidecar files so pulling or deleting a remote DB
@@ -216,7 +222,10 @@ pub fn s3_decrypt_state_payload_ex(key: *const [32]u8, aad: str, body: str, requ
 
     plain: []u8
     in keep { plain = #alloc([]u8, cipher.len) }
-    aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
+    aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch {
+      ds_wipe_bytes(plain)
+      fail .PermissionDenied
+    }
     return plain
   }
 }
@@ -348,7 +357,7 @@ fn s3_lock_holder(body: str) str {
 // Acquires lock object `<key>.lock` and downloads the remote S3 state into `local_db_path`.
 // On failure sets `why` to a message for the user (empty when there is nothing more
 // specific than the error).
-pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_db_path: str, why: *str) S3StateConn!io.IoErr in region {
+pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_db_path: str, why: *str) S3StateConn!io.IoErr in region keep {
   why.* = ""
   if cfg.bucket.len == 0 { return .{ enabled: false } }
   ak: str = ""
@@ -367,19 +376,30 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
   reg := cfg.region
   if reg.len == 0 { reg = "us-east-1" }
 
-  env_state_key := kit.env_or("DAM_STATE_KEY", "")
-  stack_state_key: str = ""
-  if env_state_key.len == 0 && cfg.encryption_key_secret.len > 0 {
-    stack_state_key = s3_secret_value(cfg.encryption_key_secret, "encryption_key", why)
-    if stack_state_key.len == 0 { fail .PermissionDenied }
-  }
-  use_enc := cfg.encrypt || env_state_key.len > 0 || stack_state_key.len > 0
+  use_enc := cfg.encrypt
   enc_k: [32]u8
   legacy_k: [32]u8
   has_legacy := false
-  if use_enc {
-    enc_k = try s3_resolve_enc_key_from_ex(local_db_path, stack_state_key, &legacy_k, &has_legacy)
+  region key_sec(label: "dam.s3.connect_key", limit: 64 * 1024, zero_on_exit: true) {
+    env_state_key := kit.env_or("DAM_STATE_KEY", "")
+    stack_state_key: str = ""
+    if env_state_key.len == 0 && cfg.encryption_key_secret.len > 0 {
+      key_why: str = ""
+      stack_state_key = s3_secret_value(cfg.encryption_key_secret, "encryption_key", &key_why)
+      if stack_state_key.len == 0 {
+        if key_why.len > 0 {
+          in keep { why.* = #clone(key_why) }
+        }
+        fail .PermissionDenied
+      }
+    }
+    use_enc = cfg.encrypt || env_state_key.len > 0 || stack_state_key.len > 0
+    if use_enc {
+      enc_k = try s3_resolve_enc_key_from_ex(local_db_path, stack_state_key, &legacy_k, &has_legacy)
+    }
   }
+  defer ds_wipe_bytes(enc_k[..])
+  defer ds_wipe_bytes(legacy_k[..])
 
   conn := S3StateConn{
     enabled: true,
@@ -405,6 +425,7 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
   }
   lerr := s3_take_lock(&conn)
   if lerr.len > 0 {
+    s3_wipe_conn_keys(&conn)
     why.* = lerr
     if strings.contains(lerr, "locked by") { fail .WouldBlock }
     fail .InvalidInput
@@ -417,6 +438,7 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
   got := s3_signed_request(&conn, "GET", conn.key, "")
   if got.status != 200 && got.status != 404 {
     _ = s3_release_own_lock(&conn)
+    s3_wipe_conn_keys(&conn)
     why.* = strings.format("cannot read S3 remote state s3://{}/{}: HTTP {}", conn.bucket, conn.key, got.status)
     if got.status == 403 {
       why.* = strings.format("{} (access denied, or the object does not exist yet and the credentials lack s3:ListBucket; see docs/state.md)", why.*)
@@ -449,6 +471,7 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
     }
     if !dec_ok {
       _ = s3_release_own_lock(&conn)
+      s3_wipe_conn_keys(&conn)
       if conn.encrypt && !strings.starts_with(trimmed_body, "dam-s3-v1:") {
         why.* = strings.format("S3 remote state s3://{}/{} is not encrypted (missing dam-s3-v1 envelope) while encryption is enabled; refusing plaintext downgrade", conn.bucket, conn.key)
         fail .PermissionDenied
@@ -458,6 +481,7 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
     if raw_db.len > 0 {
       write_sqlite_file_atomic(local_db_path, raw_db) catch {
         _ = s3_release_own_lock(&conn)
+        s3_wipe_conn_keys(&conn)
         fail .InvalidInput
       }
       // The S3 lock is what excludes now; a lock row in the copy (pushed by
@@ -803,6 +827,7 @@ pub fn s3_release_own_lock(conn: *S3StateConn) bool in region {
 // PermissionDenied then.
 pub fn s3_remote_commit_and_unlock(conn: *S3StateConn, local_db_path: str, push_changes: bool) !io.IoErr in region {
   if !conn.enabled { return }
+  defer s3_wipe_conn_keys(conn)
   if push_changes && fs.exists(local_db_path) {
     if lock_lost() {
       lease_untrack_s3(conn)
@@ -936,9 +961,10 @@ pub fn s3_lock_test(cfg: *const StateS3Config, workspace: str) S3LockTest in reg
     #push(&steps, strings.format("conditional PUT of a new object: HTTP {} (expected 2xx)", p1.status))
     // Nothing should exist; delete anyway in case the endpoint stored it.
     d := s3_signed_request(&conn, "DELETE", test_key, "")
-    out.cleaned = d.ok || d.status == 404
-    out.steps = steps[..]
-    return out
+    early := out
+    early.cleaned = d.ok || d.status == 404
+    early.steps = steps[..]
+    return early
   }
   #push(&steps, strings.format("conditional PUT of a new object: HTTP {} (created)", p1.status))
   p2 := s3_signed_request_opts(&conn, "PUT", test_key, second, true)

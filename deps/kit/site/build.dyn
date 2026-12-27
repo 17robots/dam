@@ -25,8 +25,8 @@ fn first_line(text: str) str {
   return strings.strip_prefix(line, "# ")
 }
 
-fn read_first_line(file_path: str) str!io.IoErr in region out {
-  f := try fs.open(file_path)
+fn read_first_line(root_dir: fs.Root, rel_path: str) str!io.IoErr in region out {
+  f := try fs.open_in(root_dir, rel_path)
   defer fs.close(&f)
   head_buf: [512]u8
   n := try fs.read(&f, head_buf[..])
@@ -35,7 +35,7 @@ fn read_first_line(file_path: str) str!io.IoErr in region out {
     return #clone(first_line(chunk))
   }
   region scratch(label: "kit.site.first_line", limit: MaxPageBytes + 64 * 1024) {
-    full := try fs.read_all(file_path, MaxPageBytes)
+    full := try fs.read_in(root_dir, rel_path, MaxPageBytes)
     in out {
       return #clone(first_line(#cast(str, full)))
     }
@@ -43,31 +43,22 @@ fn read_first_line(file_path: str) str!io.IoErr in region out {
 }
 
 fn load_version(root: str, fallback: str) str in region out {
-  region scratch(label: "kit.site.version", limit: 64 * 1024) {
-    ver_path := path.join(root, "core/VERSION")
-    f := fs.open(ver_path) catch { return fallback }
-    defer fs.close(&f)
-    buf: [128]u8
-    n := fs.read(&f, buf[..]) catch { return fallback }
-    ver := strings.strip_prefix(strings.trim(#cast(str, buf[..n])), "v")
-    if ver.len == 0 { return fallback }
-    in out {
-      return #clone(ver)
-    }
-  }
+  root_dir := fs.Root{ path: root }
+  f := fs.open_in(root_dir, "core/VERSION") catch { return fallback }
+  defer fs.close(&f)
+  buf: [128]u8
+  n := fs.read(&f, buf[..]) catch { return fallback }
+  ver := strings.strip_prefix(strings.trim(#cast(str, buf[..n])), "v")
+  if ver.len == 0 { return fallback }
+  return #clone(ver)
 }
 
 fn read_pages(cfg: *const Config, root: str) []Page!io.IoErr in region out {
   for rule in cfg.path_overrides {
     if !is_safe_rel_path(rule.source) || !is_safe_rel_path(rule.output) { fail .InvalidInput }
   }
-  listing_bytes: []u8
-  region nav_scratch(label: "kit.site.nav_path", limit: 64 * 1024) {
-    nav_path := path.join(root, "site/nav.txt")
-    in out {
-      listing_bytes = try fs.read_all(nav_path, MaxPageBytes)
-    }
-  }
+  root_dir := fs.Root{ path: root }
+  listing_bytes := try fs.read_in(root_dir, "site/nav.txt", MaxPageBytes)
   listing := #cast(str, listing_bytes)
   count: usize = 0
   count_lines := strings.splitter(listing, "\n")
@@ -94,13 +85,7 @@ fn read_pages(cfg: *const Config, root: str) []Page!io.IoErr in region out {
     raw_label := strings.trim(entry[gap..])
     if !is_safe_rel_path(source) { fail .InvalidInput }
 
-    title: str = ""
-    region scratch(label: "kit.site.page_title", limit: 64 * 1024) {
-      src_path := path.join(root, source)
-      in out {
-        title = try read_first_line(src_path)
-      }
-    }
+    title := try read_first_line(root_dir, source)
 
     out_rel := output_path(cfg, source)
     if !is_safe_rel_path(out_rel) { fail .InvalidInput }
@@ -127,7 +112,7 @@ fn clone_nonempty(s: str) str in region {
 fn build_page(site: *Site, index: usize) !io.IoErr in region keep {
   region scratch(label: "kit.site.page", limit: 32 * 1024 * 1024) {
     page := site.pages[index]
-    source_bytes := try fs.read_all(path.join(site.root, page.source), MaxPageBytes)
+    source_bytes := try fs.read_in(fs.Root{ path: site.root }, page.source, MaxPageBytes)
     source := #cast(str, source_bytes)
     r := Render{
       site: site,
@@ -197,42 +182,56 @@ fn build_search(site: *const Site) !io.IoErr {
   }
 }
 
+fn copy_from_root(root_dir: fs.Root, rel: str, dst_path: str, buffer: []u8) !io.IoErr {
+  src := try fs.open_in(root_dir, rel)
+  defer fs.close(&src)
+  dst := try fs.create(dst_path)
+  defer fs.close(&dst)
+  for {
+    n := try fs.read(&src, buffer)
+    if n == 0 { break }
+    try fs.write(&dst, buffer[..n])
+  }
+}
+
+fn has_root_entry(root_dir: fs.Root, rel: str) bool {
+  _ = fs.metadata_in(root_dir, rel) catch { return false }
+  return true
+}
+
 fn copy_assets(site: *const Site) !io.IoErr {
   region scratch(label: "kit.site.assets", limit: 32 * 1024 * 1024) {
     copy_buf: [8192]u8
     buffer := copy_buf[..]
-    assets_dir := path.join(site.root, "site/assets")
+    root_dir := fs.Root{ path: site.root }
 
     // site.js is embedded in kit/site (override if the repo keeps a custom one).
-    custom_js := path.join(assets_dir, "site.js")
-    if fs.exists(custom_js) {
-      _ = try fs.copy_file(custom_js, path.join(site.output, "site.js"), buffer)
+    if has_root_entry(root_dir, "site/assets/site.js") {
+      try copy_from_root(root_dir, "site/assets/site.js", path.join(site.output, "site.js"), buffer)
     } else {
       try fs.write_text(path.join(site.output, "site.js"), SiteJsSrc)
     }
 
     // favicon.svg
-    _ = try fs.copy_file(path.join(assets_dir, "favicon.svg"), path.join(site.output, "favicon.svg"), buffer)
+    try copy_from_root(root_dir, "site/assets/favicon.svg", path.join(site.output, "favicon.svg"), buffer)
 
     // site.css: full custom file, shared base.css + theme.css override, split css/ parts, or base.css default.
-    single_css := path.join(assets_dir, "site.css")
-    theme_css := path.join(assets_dir, "theme.css")
-    css_dir := path.join(assets_dir, "css")
-    if fs.exists(single_css) {
-      _ = try fs.copy_file(single_css, path.join(site.output, "site.css"), buffer)
-    } else if fs.exists(theme_css) {
-      theme_bytes := try fs.read_all(theme_css, MaxPageBytes)
+    if has_root_entry(root_dir, "site/assets/site.css") {
+      try copy_from_root(root_dir, "site/assets/site.css", path.join(site.output, "site.css"), buffer)
+    } else if has_root_entry(root_dir, "site/assets/theme.css") {
+      theme_bytes := try fs.read_in(root_dir, "site/assets/theme.css", MaxPageBytes)
       merged := strings.make_builder(BaseCssSrc.len + theme_bytes.len + 2)
       strings.push(&merged, BaseCssSrc)
       strings.push_byte(&merged, '\n')
       strings.push_bytes(&merged, theme_bytes)
       strings.push_byte(&merged, '\n')
       try fs.write_all(path.join(site.output, "site.css"), strings.bytes(&merged))
-    } else if fs.exists(css_dir) {
+    } else if has_root_entry(root_dir, "site/assets/css") {
       merged := strings.make_builder(32 * 1024)
       for part in SplitCssParts {
         region part_scratch(label: "kit.site.css_part", limit: MaxPageBytes + 64 * 1024) {
-          chunk := try fs.read_all(path.join(css_dir, part), MaxPageBytes)
+          rel_part := strings.format("site/assets/css/{}", part)
+          chunk := try fs.read_in(root_dir, rel_part, MaxPageBytes)
           in scratch {
             strings.push_bytes(&merged, chunk)
             strings.push_byte(&merged, '\n')

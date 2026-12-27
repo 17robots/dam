@@ -329,7 +329,7 @@ fn filtered_resource_schema_src(mask: u32) str in region {
   return strings.text(&b)
 }
 
-fn embedded_schema_loader_fn(user: rawptr, _base_path: str, import_path: str) dcf.SchemaLoadResult in region {
+fn embedded_schema_loader_fn(ctx: *EmbeddedSchemaCtx, _base_path: str, import_path: str) dcf.SchemaLoadResult in region {
   clean := import_path
   for strings.starts_with(clean, "./") || strings.starts_with(clean, "../") {
     if strings.starts_with(clean, "./") { clean = clean[2..] } else { clean = clean[3..] }
@@ -345,10 +345,7 @@ fn embedded_schema_loader_fn(user: rawptr, _base_path: str, import_path: str) dc
   }
   if strings.ends_with(clean, "resource.schema.dcf") {
     rsrc := schemas.ResourceSchemaSrc
-    if user != nil {
-      ctx := #cast(*const EmbeddedSchemaCtx, user)
-      if ctx.resource_src.len > 0 { rsrc = ctx.resource_src }
-    }
+    if ctx != nil && ctx.resource_src.len > 0 { rsrc = ctx.resource_src }
     return .{ ok: true, source: rsrc, resolved_path: "embedded/resource.schema.dcf" }
   }
   if strings.ends_with(clean, "stack.schema.dcf") {
@@ -393,9 +390,11 @@ fn embedded_schema_loader_fn(user: rawptr, _base_path: str, import_path: str) dc
 
 const MaxModuleDepth: usize = 16
 
+const EmbeddedSchemaCacheCap: usize = 64
+
 struct CachedEmbeddedSchema {
   mask: u32,
-  schema_ptr: rawptr,
+  schema: *const dcf.Schema,
 }
 
 nocopy struct EmbeddedSchemaCache {
@@ -403,52 +402,30 @@ nocopy struct EmbeddedSchemaCache {
   entries: [..]CachedEmbeddedSchema,
 }
 
-g_embedded_schema_cache: sync.Locked<EmbeddedSchemaCache>
+thread_local g_embedded_schema_cache: EmbeddedSchemaCache
 
 fn load_embedded_stack_schema_cached(mask: u32, problem: *dcf.Problem) *const dcf.Schema!dcf.Err in region {
-  cache := sync.acquire(&g_embedded_schema_cache)
+  cache := &g_embedded_schema_cache
   for e in cache.entries[..] {
-    if e.mask == mask {
-      ptr := e.schema_ptr
-      sync.release(&g_embedded_schema_cache)
-      return #cast(*const dcf.Schema, ptr)
-    }
+    if e.mask == mask { return e.schema }
   }
-  if cache.entries.len < 64 {
-    parse_err: dcf.Err = .Schema
-    had_err := false
+  if cache.entries.len < EmbeddedSchemaCacheCap {
     in cache.mem {
-      for _ in 0..1 {
-        parsed := load_embedded_stack_schema_mask(mask, problem) catch e {
-          parse_err = e
-          had_err = true
-          break
-        }
-        if parsed != nil {
-          #push(&cache.entries, .{ mask: mask, schema_ptr: #cast(rawptr, parsed) })
-        }
+      parsed := try load_embedded_stack_schema_mask(mask, problem)
+      if parsed != nil {
+        #push(&cache.entries, .{ mask: mask, schema: parsed })
       }
     }
-    if !had_err {
-      for e in cache.entries[..] {
-        if e.mask == mask {
-          ptr := e.schema_ptr
-          sync.release(&g_embedded_schema_cache)
-          return #cast(*const dcf.Schema, ptr)
-        }
-      }
+    for e in cache.entries[..] {
+      if e.mask == mask { return e.schema }
     }
-    sync.release(&g_embedded_schema_cache)
-    if had_err { fail parse_err }
-  } else {
-    sync.release(&g_embedded_schema_cache)
   }
   return try load_embedded_stack_schema_mask(mask, problem)
 }
 
 fn load_embedded_stack_schema_mask(mask: u32, problem: *dcf.Problem) *const dcf.Schema!dcf.Err in region {
   ctx := EmbeddedSchemaCtx{ resource_src: filtered_resource_schema_src(mask) }
-  loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: #cast(rawptr, &ctx) }
+  loader := dcf.schema_loader(&ctx, embedded_schema_loader_fn, nil)
   return try dcf.schema_with_loader(schemas.StackSchemaSrc, "embedded/stack.schema.dcf", &loader, problem)
 }
 
@@ -501,7 +478,7 @@ fn parse_stack_source_chain(source: str, base_path: str, proj: *const StackProje
   // the files it `use`s are parsed (include.dyn).
   ictx := make_include_ctx(base_path)
   tagged := anchor_stack_source(&ictx, source)
-  loader := dcf.SchemaLoader{ load: include_loader_fn, user: #cast(rawptr, &ictx) }
+  loader := dcf.schema_loader(&ictx, include_loader_fn, nil)
   parsed := dcf.parse_tree_with_loader(tagged, base_path, &loader, &problem) catch {
     return .{ ok: false, error: dcf.describe(&problem) }
   }
@@ -1280,7 +1257,6 @@ fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackP
       child = child.next
     }
   }
-  stack.providers = provs[..]
 
   // Inputs (shorthand scalar defaults or full `InputDecl` tables)
   inputs: [..]InputSpec
@@ -1522,7 +1498,6 @@ fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackP
       }
       mchild = mchild.next
     }
-    stack.providers = provs[..]
     if mod_outs.len > 0 && stack.data_sources.len > 0 {
       for di in 0..stack.data_sources.len {
         ds := &stack.data_sources[di]
@@ -1532,6 +1507,7 @@ fn decode_stack_value(root: *const dcf.Value, base_dir: str, proj: *const StackP
       }
     }
   }
+  stack.providers = provs[..]
 
   // Resources (flat properties merged with explicit `props` if present)
   res_list: [..]ResourceSpec

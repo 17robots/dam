@@ -25,6 +25,7 @@ use atomic "core/sync/atomic"
 use "core/strings"
 use "std/process"
 use "std/process/signal"
+use "std/sync"
 use "std/thread/posix"
 use "std/time"
 use kit "../deps/kit"
@@ -39,18 +40,20 @@ pub const ForcedStopSecs: i64 = 5
 nocopy struct InterruptState {
   mem: region,
   watcher: *posix.Thread,
+}
+
+nocopy struct WatcherJob {
   watch: signal.Watch,
   grace_secs: i64,
   cleanup_secs: i64,
-  forced: bool,
 }
 
-struct ForcedRelease {
-  deadline_ns: i64,
+nocopy struct ForcedRelease {
+  deadline_ns: atomic.AtomicU64,
   done: atomic.AtomicU32,
 }
 
-g_int: InterruptState
+g_int: sync.Locked<InterruptState>
 // 0, or the number of the first signal (2 SIGINT, 15 SIGTERM).
 g_int_signal: atomic.AtomicU32
 // While above zero, run_stopping ignores the signal (dam test's cleanup).
@@ -59,23 +62,24 @@ g_int_forced: atomic.AtomicU32
 // Whether a stop skipped work (run_cut_short).
 g_int_cut: atomic.AtomicU32
 
-fn interrupt_spawn_watcher(st: *InterruptState) {
-  st.mem = region(label: "dam.interrupt", limit: 64 * 1024)
-  in st.mem {
-    no_t: *posix.Thread = nil
-    st.watcher = posix.spawn<InterruptState>(interrupt_watcher, st, .{ stack_size: 512 * 1024 }) catch no_t
-  }
-}
-
 // Watches SIGINT and SIGTERM from now on. Call on the main thread before any
 // other thread starts.
 pub fn interrupt_install() {
   w := signal.watch(.{ interrupt: true, terminate: true }) catch { return }
-  g_int.watch = #take(&w)
-  g_int.grace_secs = interrupt_grace_secs()
-  g_int.cleanup_secs = env_secs("DAM_INTERRUPT_CLEANUP_GRACE", DefaultCleanupGraceSecs)
-  if g_int.cleanup_secs < g_int.grace_secs { g_int.cleanup_secs = g_int.grace_secs }
-  interrupt_spawn_watcher(&g_int)
+  grace := interrupt_grace_secs()
+  cleanup := env_secs("DAM_INTERRUPT_CLEANUP_GRACE", DefaultCleanupGraceSecs)
+  if cleanup < grace { cleanup = grace }
+  mem := region(label: "dam.interrupt", limit: 64 * 1024)
+  job := WatcherJob{ watch: #take(&w), grace_secs: grace, cleanup_secs: cleanup }
+  watcher: *posix.Thread = nil
+  in mem {
+    no_t: *posix.Thread = nil
+    watcher = posix.spawn<WatcherJob>(interrupt_watcher, #take(&job), .{ stack_size: 512 * 1024 }) catch no_t
+  }
+  st := sync.acquire(&g_int)
+  st.mem = #take(&mem)
+  st.watcher = watcher
+  sync.release(&g_int)
 }
 
 // DAM_INTERRUPT_GRACE: whole seconds, 0 to stop at once.
@@ -176,16 +180,17 @@ fn signal_number(kind: signal.Kind) u32 {
   return 2
 }
 
-fn interrupt_watcher(st: *InterruptState) {
+fn interrupt_watcher(job: WatcherJob) {
+  watch := #take(&job.watch)
   region watcher_reg(label: "dam.interrupt.watcher", limit: 256 * 1024) {
     first := signal.Kind.None
     for first != .Interrupt && first != .Terminate {
-      first = signal.wait(&st.watch) catch { return }
+      first = signal.wait(&watch) catch { return }
     }
     sig := signal_number(first)
     atomic.store_u32(&g_int_signal, sig, atomic.SeqCst)
     name := interrupt_signal_name(sig)
-    grace := st.grace_secs
+    grace := job.grace_secs
     if grace > 0 {
       errln("note: {}: stopping; no new resource operations start, and the running ones get up to {}s to finish (send {} again to stop at once)", name, grace, name)
     }
@@ -200,12 +205,12 @@ fn interrupt_watcher(st: *InterruptState) {
         // Cleanup under interrupt_hold may run until the cleanup grace after
         // the signal.
         if atomic.load_u32(&g_int_hold, atomic.SeqCst) == 0 { break }
-        if now >= signalled + st.cleanup_secs * time.Second {
+        if now >= signalled + job.cleanup_secs * time.Second {
           cleanup_expired = true
           break
         }
       }
-      k := signal.poll(&st.watch) catch .None
+      k := signal.poll(&watch) catch .None
       if k == .Interrupt || k == .Terminate {
         second = k
         break
@@ -216,7 +221,7 @@ fn interrupt_watcher(st: *InterruptState) {
     if second != .None {
       why = strings.format("{} again", interrupt_signal_name(signal_number(second)))
     } else if cleanup_expired {
-      why = strings.format("the {}s cleanup grace period ran out", st.cleanup_secs)
+      why = strings.format("the {}s cleanup grace period ran out", job.cleanup_secs)
     } else if grace == 0 {
       why = "DAM_INTERRUPT_GRACE=0"
     }
@@ -229,13 +234,14 @@ fn interrupt_watcher(st: *InterruptState) {
     // The push and the release run on a worker; past ForcedStopSecs dam exits
     // without them (the locks then wait for a takeover).
     fr := #alloc(ForcedRelease)
-    fr.deadline_ns = time.monotonic_ns() + ForcedStopSecs * time.Second
+    forced_deadline := time.monotonic_ns() + ForcedStopSecs * time.Second
+    atomic.store_u64(&fr.deadline_ns, #cast(u64, forced_deadline), atomic.SeqCst)
     no_t: *posix.Thread = nil
-    th := posix.spawn<ForcedRelease>(forced_release, fr, .{ stack_size: 512 * 1024 }) catch no_t
+    th := posix.spawn_shared<ForcedRelease>(forced_release, fr, .{ stack_size: 512 * 1024 }) catch no_t
     if th == nil {
       forced_release(fr)
     }
-    for atomic.load_u32(&fr.done, atomic.SeqCst) == 0 && time.monotonic_ns() < fr.deadline_ns {
+    for atomic.load_u32(&fr.done, atomic.SeqCst) == 0 && time.monotonic_ns() < forced_deadline {
       time.sleep(20 * time.Millisecond)
     }
     if atomic.load_u32(&fr.done, atomic.SeqCst) == 0 {
@@ -247,9 +253,10 @@ fn interrupt_watcher(st: *InterruptState) {
   }
 }
 
-fn forced_release(fr: *ForcedRelease) {
+fn forced_release(fr: *const ForcedRelease) {
+  deadline_ns := #cast(i64, atomic.load_u64(&fr.deadline_ns, atomic.SeqCst))
   region rel_reg(label: "dam.interrupt.release", limit: 1024 * 1024) {
-    lease_release_all_for_exit(fr.deadline_ns - 200 * time.Millisecond)
+    lease_release_all_for_exit(deadline_ns - 200 * time.Millisecond)
   }
   atomic.store_u32(&fr.done, 1, atomic.SeqCst)
 }

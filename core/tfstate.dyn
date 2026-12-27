@@ -162,11 +162,12 @@ pub fn tfstate_dam_candidates(e: *const TfStateEntry) []str in region {
 }
 
 // The resource of `stack` (expanded) that the entry is, or nil.
-fn tfs_match(stack: *const StackSpec, e: *const TfStateEntry) *const ResourceSpec in region {
+fn tfs_match(spec_map: *const map[str]*const ResourceSpec, e: *const TfStateEntry) *const ResourceSpec in region {
   native := tf_native_kind(e.tf_type)
   tf_kind := strings.format("tf.{}", e.tf_type)
+  no_spec: *const ResourceSpec = nil
   for a in tfstate_dam_candidates(e) {
-    spec := find_resource_spec(stack, a)
+    spec := spec_map.*[a] catch no_spec
     if spec == nil { continue }
     if spec.kind == tf_kind || (native.len > 0 && spec.kind == native) { return spec }
   }
@@ -257,6 +258,8 @@ pub fn import_tfstate(
   graph := build_graph(stack)
   if !graph.ok { return .{ ok: false, error: graph.error } }
 
+  spec_map := build_spec_map(stack)
+  defer #clear(&spec_map)
   items: [..]TfImportItem
   // First pass: map entries to stack addresses, preferring live (non-deposed)
   // instances when both a live and deposed instance share the same index_key.
@@ -270,7 +273,7 @@ pub fn import_tfstate(
       #push(&raw_addr, "")
       continue
     }
-    spec := tfs_match(stack, e)
+    spec := tfs_match(&spec_map, e)
     if spec == nil {
       #push(&raw_addr, "")
       continue
@@ -280,40 +283,66 @@ pub fn import_tfstate(
   }
 
   // The chosen entry of each stack address, by index into st.entries.
-  addr_of: [..]str
-  #reserve(&addr_of, st.entries.len)
+  addr_to_idx: map[str]usize
+  defer #clear(&addr_to_idx)
+  #reserve(&addr_to_idx, st.entries.len)
   for i in 0..st.entries.len {
     e := &st.entries[i]
     if e.is_data {
       tfs_item(&items, e.tf_addr, "", "skipped", "a data source: dam reads it on every plan")
-      #push(&addr_of, "")
       continue
     }
     if e.module_unsupported {
       tfs_item(&items, e.tf_addr, "", "skipped", "a module with count, for_each or another module inside it (dam modules are one level, one instance)")
-      #push(&addr_of, "")
       continue
     }
     matched := raw_addr[i]
     if matched.len == 0 {
       cands := tfstate_dam_candidates(e)
       tfs_item(&items, e.tf_addr, "", "skipped", strings.format("the stack has no resource {} of kind tf.{} (or its native kind)", cands[0], e.tf_type))
-      #push(&addr_of, "")
       continue
     }
     if e.deposed.len > 0 && (matched in has_live_addr) {
       tfs_item(&items, e.tf_addr, matched, "skipped", strings.format("deposed instance ({}) superseded by live instance", e.deposed))
-      #push(&addr_of, "")
       continue
     }
-    #push(&addr_of, matched)
+    if !(matched in addr_to_idx) { addr_to_idx[matched] = i }
   }
 
   existing := list_resources(store) catch []
   tracked := split_by_stack(existing, stack_in.name, false).owned
+  existing_map: map[str]*const ResourceState
+  defer #clear(&existing_map)
+  if existing.len > 0 {
+    #reserve(&existing_map, existing.len)
+    for i in 0..existing.len {
+      if !(existing[i].address in existing_map) { existing_map[existing[i].address] = &existing[i] }
+    }
+  }
+  tracked_set: map[str]bool
+  defer #clear(&tracked_set)
+  if tracked.len > 0 {
+    #reserve(&tracked_set, tracked.len)
+    for i in 0..tracked.len { tracked_set[tracked[i].address] = true }
+  }
   live_outs := build_live_outputs_map(store, tracked)
   for de in ds_entries { #push(&live_outs, de) }
+  live_idx: map[str]usize
+  defer #clear(&live_idx)
+  #reserve(&live_idx, live_outs.len + stack.resources.len)
+  for i in 0..live_outs.len { live_idx[live_outs[i].address] = i }
+  in_map: map[str]*const InputValue
+  defer #clear(&in_map)
+  if in_res.inputs.len > 0 {
+    #reserve(&in_map, in_res.inputs.len)
+    for i in 0..in_res.inputs.len { in_map[in_res.inputs[i].name] = &in_res.inputs[i] }
+  }
+  sc: SecretCache
+  defer secret_cache_clear(&sc)
+  eval_idx := EvalIndex{ inputs_map: &in_map, outputs_idx: &live_idx, secrets_cache: &sc }
 
+  no_spec: *const ResourceSpec = nil
+  no_state: *const ResourceState = nil
   adopted: usize = 0
   failed: usize = 0
   if !dry_run && st.entries.len > 0 {
@@ -321,35 +350,26 @@ pub fn import_tfstate(
   }
   for layer in graph.apply_layers {
     for addr in layer {
-      idx: isize = -1
-      for i in 0..addr_of.len {
-        if addr_of[i] == addr {
-          idx = #cast(isize, i)
-          break
-        }
-      }
-      if idx < 0 {
-        if find_state(tracked, addr) == nil {
+      idx := addr_to_idx[addr] catch st.entries.len
+      if idx >= st.entries.len {
+        if !(addr in tracked_set) {
           tfs_item(&items, "", addr, "missing", "not in the tfstate: dam apply creates it")
         }
         continue
       }
-      e := &st.entries[#cast(usize, idx)]
-      spec := find_resource_spec(stack, addr)
+      e := &st.entries[idx]
+      spec := spec_map[addr] catch no_spec
       if spec == nil { continue }
-      for ex in existing {
-        if ex.address == addr {
-          if !owned_by(&ex, stack_in.name) {
-            tfs_item(&items, e.tf_addr, addr, "failed", foreign_collision_error(&ex))
-            failed += 1
-          } else {
-            tfs_item(&items, e.tf_addr, addr, "skipped", "already in dam's state")
-          }
-          idx = -1
-          break
+      ex := existing_map[addr] catch no_state
+      if ex != nil {
+        if !owned_by(ex, stack_in.name) {
+          tfs_item(&items, e.tf_addr, addr, "failed", foreign_collision_error(ex))
+          failed += 1
+        } else {
+          tfs_item(&items, e.tf_addr, addr, "skipped", "already in dam's state")
         }
+        continue
       }
-      if idx < 0 { continue }
       if dry_run {
         dry_detail := spec.kind
         if e.deposed.len > 0 { dry_detail = strings.format("{} (deposed: {})", dry_detail, e.deposed) }
@@ -358,7 +378,7 @@ pub fn import_tfstate(
         continue
       }
       region scratch {
-        ev := eval_value(spec.props, in_res.inputs, live_outs[..], store, false, false)
+        ev := eval_value_mode_indexed(spec.props, in_res.inputs, live_outs[..], &eval_idx, store, false, false, SecretsRequired)
         if !ev.ok {
           in keep { tfs_item(&items, e.tf_addr, addr, "failed", #clone(ev.error)) }
           failed += 1
@@ -367,7 +387,7 @@ pub fn import_tfstate(
         shown := ev.value
         full_props_dcf: str = ""
         if ev.has_sensitive {
-          masked := eval_value(spec.props, in_res.inputs, live_outs[..], store, false, true)
+          masked := eval_value_mode_indexed(spec.props, in_res.inputs, live_outs[..], &eval_idx, store, false, true, SecretsRequired)
           if !masked.ok {
             in keep { tfs_item(&items, e.tf_addr, addr, "failed", #clone(masked.error)) }
             failed += 1
@@ -454,7 +474,7 @@ pub fn import_tfstate(
           if live.outputs != nil { kept_outs = clone_dcf_node(live.outputs) }
           kept_eph: *dcf.Value = nil
           if live.ephemeral_outputs != nil { kept_eph = clone_dcf_node(live.ephemeral_outputs) }
-          upsert_live_output_with_ephemeral(&live_outs, addr, kept_outs, kept_eph)
+          upsert_live_output_with_ephemeral_indexed(&live_outs, &live_idx, addr, kept_outs, kept_eph)
           tfs_item(&items, e.tf_addr, addr, "adopted", #clone(detail))
         }
         adopted += 1

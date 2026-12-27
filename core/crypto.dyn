@@ -3,8 +3,10 @@
 // - ChaCha20-Poly1305 AEAD encryption for stack secrets at rest
 
 use aead "core/crypto/chacha20poly1305"
+use crypto_core "core/crypto/core"
 use "core/crypto/sha256"
 use "core/io"
+use "core/slice"
 use "core/strings"
 use "std/crypto/random"
 use "std/fs"
@@ -40,14 +42,14 @@ pub fn generate_key() [32]u8!io.IoErr {
   return key
 }
 
-fn read_master_key_file(key_path: str) [32]u8!io.IoErr {
+fn read_master_key_file(state_dir: str, file_name: str) [32]u8!io.IoErr {
   region sec(label: "dam.crypto.read_key", limit: 64 * 1024, zero_on_exit: true) {
-    raw := try fs.read_text(key_path)
-    trimmed := strings.trim(raw)
+    raw := try fs.read_in(fs.Root{ path: state_dir }, file_name, 4096)
+    trimmed := strings.trim(#cast(str, raw))
     decoded := try hex_decode(trimmed)
     if decoded.len != KeyLen { fail .InvalidInput }
     key: [32]u8
-    for i in 0..KeyLen { key[i] = decoded[i] }
+    _ = slice.copy(key[..], decoded[..KeyLen])
     return key
   }
 }
@@ -62,12 +64,15 @@ pub fn ensure_master_key(state_dir: str) [32]u8!io.IoErr in region {
   if kms_uri.len > 0 { return try kms_ensure_master_key(state_dir, kms_uri) }
   try fs.make_directory_all(state_dir)
   key_path := strings.format("{}/master.key", state_dir)
-  if fs.exists(key_path) { return try read_master_key_file(key_path) }
+  if fs.exists(key_path) { return try read_master_key_file(state_dir, "master.key") }
   key := try generate_key()
   region sec(label: "dam.crypto.gen_key", limit: 64 * 1024, zero_on_exit: true) {
     encoded := strings.format("{}\n", hex_encode(key[..]))
     tmp_path := strings.format("{}.tmp-{}-{}", key_path, process.process_id(), time.monotonic_ns())
-    f := try fs.create_private(tmp_path)
+    f := fs.create_private(tmp_path) catch err {
+      crypto_core.zeroize(key[..])
+      fail err
+    }
     w_ok := true
     io.write_str(fs.writer(&f), encoded) catch { w_ok = false }
     if w_ok {
@@ -76,11 +81,13 @@ pub fn ensure_master_key(state_dir: str) [32]u8!io.IoErr in region {
     fs.close(&f)
     if !w_ok {
       fs.remove(tmp_path) catch {}
+      crypto_core.zeroize(key[..])
       fail .InvalidInput
     }
     fs.rename_exclusive(tmp_path, key_path) catch err {
       fs.remove(tmp_path) catch {}
-      if err == .AlreadyExists { return try read_master_key_file(key_path) }
+      crypto_core.zeroize(key[..])
+      if err == .AlreadyExists { return try read_master_key_file(state_dir, "master.key") }
       fail err
     }
   }
@@ -121,7 +128,10 @@ pub fn decrypt_secret(key: *const [32]u8, aad: str, encoded: str) str!io.IoErr i
 
     plain: []u8
     in keep { plain = #alloc([]u8, cipher.len) }
-    aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
+    aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch {
+      crypto_core.zeroize(plain)
+      fail .PermissionDenied
+    }
     return #cast(str, plain)
   }
 }

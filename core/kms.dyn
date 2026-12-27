@@ -8,6 +8,7 @@ use "core/crypto/hmac"
 use "core/io"
 use "core/encoding/base64"
 use json "core/encoding/json"
+use "core/slice"
 use "core/strings"
 use "std/fs"
 use "std/net/http"
@@ -356,13 +357,13 @@ pub fn kms_unwrap_key(kms_uri: str, ciphertext: str) [32]u8!io.IoErr {
     raw := base64.decode_str(pt_b64) catch { fail .InvalidInput }
     if raw.len != KeyLen { fail .InvalidInput }
     key: [32]u8
-    for i in 0..KeyLen { key[i] = raw[i] }
+    _ = slice.copy(key[..], raw[..KeyLen])
     return key
   }
 }
 
-fn kms_read_and_unwrap(kms_path: str, kms_uri: str) [32]u8!io.IoErr in region {
-  raw := try fs.read_all(kms_path, 65536)
+fn kms_read_and_unwrap(state_dir: str, kms_uri: str) [32]u8!io.IoErr in region {
+  raw := try fs.read_in(fs.Root{ path: state_dir }, "master.key.kms", 65536)
   doc := json.parse_borrowed_bytes(raw) catch { fail .InvalidInput }
   ct := json.get<str>(doc, "ciphertext") catch ""
   if ct.len == 0 { fail .InvalidInput }
@@ -373,15 +374,21 @@ fn kms_read_and_unwrap(kms_path: str, kms_uri: str) [32]u8!io.IoErr in region {
 pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in region {
   try fs.make_directory_all(state_dir)
   kms_path := strings.format("{}/master.key.kms", state_dir)
-  if fs.exists(kms_path) { return try kms_read_and_unwrap(kms_path, kms_uri) }
+  if fs.exists(kms_path) { return try kms_read_and_unwrap(state_dir, kms_uri) }
   key := try generate_key()
-  ct := try kms_wrap_key(kms_uri, &key)
+  ct := kms_wrap_key(kms_uri, &key) catch err {
+    ds_wipe_bytes(key[..])
+    fail err
+  }
   envelope := strings.format("{{\"version\":1,\"kms_uri\":{},\"ciphertext\":{}}}\n",
     json.write_string(kms_uri),
     json.write_string(ct),
   )
   tmp_path := strings.format("{}.tmp-{}-{}", kms_path, process.process_id(), time.monotonic_ns())
-  f := try fs.create_private(tmp_path)
+  f := fs.create_private(tmp_path) catch err {
+    ds_wipe_bytes(key[..])
+    fail err
+  }
   w_ok := true
   io.write_str(fs.writer(&f), envelope) catch { w_ok = false }
   if w_ok {
@@ -390,11 +397,13 @@ pub fn kms_ensure_master_key(state_dir: str, kms_uri: str) [32]u8!io.IoErr in re
   fs.close(&f)
   if !w_ok {
     fs.remove(tmp_path) catch {}
+    ds_wipe_bytes(key[..])
     fail .InvalidInput
   }
   fs.rename_exclusive(tmp_path, kms_path) catch err {
     fs.remove(tmp_path) catch {}
-    if err == .AlreadyExists { return try kms_read_and_unwrap(kms_path, kms_uri) }
+    ds_wipe_bytes(key[..])
+    if err == .AlreadyExists { return try kms_read_and_unwrap(state_dir, kms_uri) }
     fail err
   }
   return key
@@ -408,9 +417,10 @@ pub fn kms_rewrap_master_key(state_dir: str, old_kms_uri: str, new_kms_uri: str)
   kms_path := strings.format("{}/master.key.kms", state_dir)
   plain_path := strings.format("{}/master.key", state_dir)
   key: [32]u8
+  defer ds_wipe_bytes(key[..])
   has_key := false
   if fs.exists(kms_path) {
-    raw := try fs.read_all(kms_path, 65536)
+    raw := try fs.read_in(fs.Root{ path: state_dir }, "master.key.kms", 65536)
     doc := json.parse_borrowed_bytes(raw) catch { fail .InvalidInput }
     ct := json.get<str>(doc, "ciphertext") catch ""
     src_uri := old_kms_uri
@@ -419,14 +429,13 @@ pub fn kms_rewrap_master_key(state_dir: str, old_kms_uri: str, new_kms_uri: str)
     key = try kms_unwrap_key(src_uri, ct)
     has_key = true
   } else if fs.exists(plain_path) {
-    key = try read_master_key_file(plain_path)
+    key = try read_master_key_file(state_dir, "master.key")
     has_key = true
   }
   if !has_key {
     key = try generate_key()
   }
   new_ct := try kms_wrap_key(new_kms_uri, &key)
-  ds_wipe_bytes(key[..])
   envelope := strings.format("{{\"version\":1,\"kms_uri\":{},\"ciphertext\":{}}}\n",
     json.write_string(new_kms_uri),
     json.write_string(new_ct),

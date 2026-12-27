@@ -33,16 +33,20 @@ fn test_request_host() {
 
 // ---- Local loopback HTTP/1.1 keep-alive test server ----
 
-struct LoopbackServer {
-  listener: net.Listener,
-  port: u16,
+nocopy struct LoopbackStats {
+  port: atomic.AtomicU32,
   stop: atomic.AtomicU32,
   accepts: atomic.AtomicU64,
   requests: atomic.AtomicU64,
 }
 
-struct ConnArg {
-  srv: *LoopbackServer,
+nocopy struct AcceptArg {
+  listener: net.Listener,
+  stats: *const LoopbackStats,
+}
+
+nocopy struct ConnArg {
+  stats: *const LoopbackStats,
   conn: net.Connection,
 }
 
@@ -74,8 +78,8 @@ fn parse_header_val(head: str, name: str) str {
   return ""
 }
 
-fn serve_conn(arg: *ConnArg) {
-  srv := arg.srv
+fn serve_conn(arg: ConnArg) {
+  srv := arg.stats
   conn := #take(&arg.conn)
   defer net.connection_close(&conn)
   socket.receive_timeout(conn.descriptor, 5 * time.Second) catch {}
@@ -147,28 +151,28 @@ fn serve_conn(arg: *ConnArg) {
   }
 }
 
-fn accept_loop(srv: *LoopbackServer) {
+fn accept_loop(arg: AcceptArg) {
+  srv := arg.stats
+  listener := #take(&arg.listener)
+  defer net.listener_close(&listener)
   region {
     threads: [64]*posix.Thread
-    args: [64]ConnArg
     n_threads: usize = 0
 
     for atomic.load_u32(&srv.stop, atomic.SeqCst) == 0 {
-      conn := net.listener_accept(&srv.listener) catch { break }
+      conn := net.listener_accept(&listener) catch { break }
       if atomic.load_u32(&srv.stop, atomic.SeqCst) != 0 {
         net.connection_close(&conn)
         break
       }
       _ = atomic.fetch_add_u64(&srv.accepts, 1, atomic.SeqCst)
       if n_threads < 64 {
-        args[n_threads] = .{ srv: srv, conn: #take(&conn) }
+        carg := ConnArg{ stats: srv, conn: #take(&conn) }
         no_t: *posix.Thread = nil
-        th := posix.spawn<ConnArg>(serve_conn, &args[n_threads], .{ stack_size: 256 * 1024 }) catch no_t
+        th := posix.spawn<ConnArg>(serve_conn, #take(&carg), .{ stack_size: 256 * 1024 }) catch no_t
         if th != nil {
           threads[n_threads] = th
           n_threads += 1
-        } else {
-          net.connection_close(&args[n_threads].conn)
         }
       } else {
         net.connection_close(&conn)
@@ -180,48 +184,59 @@ fn accept_loop(srv: *LoopbackServer) {
   }
 }
 
-fn start_loopback() *LoopbackServer in region {
-  srv := #alloc(LoopbackServer)
+nocopy struct RunningLoopback {
+  stats: *LoopbackStats,
+  accept_th: *posix.Thread,
+}
+
+fn start_loopback() RunningLoopback in region {
+  stats := #alloc(LoopbackStats)
   addr := socket.ipv4(127, 0, 0, 1, 0)
   l := net.listen_tcp_ipv4(&addr, 32) catch {
     testing.expect(false, "listen_tcp_ipv4")
-    return srv
+    return .{ stats: stats, accept_th: nil }
   }
   local := socket.Address{}
   socket.local_address(l.descriptor, &local) catch {
     testing.expect(false, "local_address")
   }
-  srv.listener = #take(&l)
-  srv.port = (#cast(u16, local.bytes[2]) << 8) | #cast(u16, local.bytes[3])
-  return srv
+  port := (#cast(u16, local.bytes[2]) << 8) | #cast(u16, local.bytes[3])
+  atomic.store_u32(&stats.port, port, atomic.SeqCst)
+  aarg := AcceptArg{ listener: #take(&l), stats: stats }
+  no_t: *posix.Thread = nil
+  accept_th := posix.spawn<AcceptArg>(accept_loop, #take(&aarg), .{ stack_size: 256 * 1024 }) catch no_t
+  testing.expect(accept_th != nil, "spawn accept loop")
+  return .{ stats: stats, accept_th: accept_th }
 }
 
-fn stop_loopback(srv: *LoopbackServer, accept_th: *posix.Thread) {
+fn stop_loopback(run: *RunningLoopback) {
   close_pools()
-  atomic.store_u32(&srv.stop, 1, atomic.SeqCst)
+  atomic.store_u32(&run.stats.stop, 1, atomic.SeqCst)
+  port := #cast(u16, atomic.load_u32(&run.stats.port, atomic.SeqCst))
   // Wake up accept() on the loopback listener.
-  wake_addr := socket.ipv4(127, 0, 0, 1, srv.port)
+  wake_addr := socket.ipv4(127, 0, 0, 1, port)
   c := net.connect_tcp_ipv4(&wake_addr) catch {
-    net.listener_close(&srv.listener)
-    posix.join(accept_th) catch {}
+    if run.accept_th != nil {
+      posix.join(run.accept_th) catch {}
+    }
     return
   }
   net.connection_close(&c)
-  posix.join(accept_th) catch {}
-  net.listener_close(&srv.listener)
+  if run.accept_th != nil {
+    posix.join(run.accept_th) catch {}
+  }
 }
 
 fn test_native_http_keepalive_and_features() {
   region {
     close_pools()
 
-    srv := start_loopback()
-    no_t: *posix.Thread = nil
-    accept_th := posix.spawn<LoopbackServer>(accept_loop, srv, .{ stack_size: 256 * 1024 }) catch no_t
-    testing.expect(accept_th != nil, "spawn accept loop")
-    defer stop_loopback(srv, accept_th)
+    run := start_loopback()
+    defer stop_loopback(&run)
+    srv := run.stats
+    port := #cast(u16, atomic.load_u32(&srv.port, atomic.SeqCst))
 
-    base := strings.format("http://127.0.0.1:{}", srv.port)
+    base := strings.format("http://127.0.0.1:{}", port)
     opts := default_options()
     opts.timeout_secs = 5
 
@@ -314,10 +329,10 @@ struct WorkerArg {
   port: u16,
   id: usize,
   iters: usize,
-  failures: *atomic.AtomicU64,
+  failures: *const atomic.AtomicU64,
 }
 
-fn concurrent_worker(arg: *WorkerArg) {
+fn concurrent_worker(arg: WorkerArg) {
   opts := default_options()
   opts.timeout_secs = 5
   for i in 0..arg.iters {
@@ -340,18 +355,17 @@ fn test_native_http_concurrent_pool() {
   region {
     close_pools()
 
-    srv := start_loopback()
-    no_t: *posix.Thread = nil
-    accept_th := posix.spawn<LoopbackServer>(accept_loop, srv, .{ stack_size: 256 * 1024 }) catch no_t
-    testing.expect(accept_th != nil, "spawn accept loop")
-    defer stop_loopback(srv, accept_th)
+    run := start_loopback()
+    defer stop_loopback(&run)
+    srv := run.stats
+    port := #cast(u16, atomic.load_u32(&srv.port, atomic.SeqCst))
 
     failures := atomic.AtomicU64{}
     workers: [12]*posix.Thread
-    wargs: [12]WorkerArg
+    no_t: *posix.Thread = nil
     for i in 0..12 {
-      wargs[i] = .{ port: srv.port, id: i, iters: 8, failures: &failures }
-      th := posix.spawn<WorkerArg>(concurrent_worker, &wargs[i], .{ stack_size: 256 * 1024 }) catch no_t
+      warg := WorkerArg{ port: port, id: i, iters: 8, failures: &failures }
+      th := posix.spawn<WorkerArg>(concurrent_worker, warg, .{ stack_size: 256 * 1024 }) catch no_t
       testing.expect(th != nil, "spawn worker")
       workers[i] = th
     }

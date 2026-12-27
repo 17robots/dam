@@ -74,10 +74,6 @@ nocopy struct LeaseState {
   pg_fence: LockFence,
 }
 
-struct LeasePg {
-  conn: *PgRemoteConn,
-}
-
 struct LostReason {
   buf: [512]u8,
   len: usize,
@@ -95,7 +91,7 @@ g_push_mu: sync.Mutex
 g_s3_mu: sync.Mutex
 g_pg_io: sync.Mutex
 g_lease: sync.Locked<LeaseState>
-g_lease_pg: sync.Locked<LeasePg>
+g_lease_pg: atomic.AtomicPtr<PgRemoteConn>
 g_lock_lost: atomic.AtomicU32
 g_lost_claim: atomic.AtomicU32
 g_lost_reason: sync.Locked<LostReason>
@@ -116,7 +112,7 @@ fn lease_secs_val() i64 {
 pub fn lease_enable() bool {
   if atomic.load_u32(&g_lease_enabled, atomic.SeqCst) != 0 { return true }
   ls := sync.acquire(&g_lease)
-  ls.mem = region(label: "dam.lease", limit: 256 * 1024)
+  ls.mem = region(label: "dam.lease", limit: 256 * 1024, zero_on_exit: true)
   sync.release(&g_lease)
   atomic.store_u64(&g_lease_secs, #cast(u64, lock_lease_secs()), atomic.SeqCst)
   atomic.store_u32(&g_lease_enabled, 1, atomic.SeqCst)
@@ -129,10 +125,8 @@ pub fn lease_enable() bool {
 fn ensure_heartbeat_locked(ls: *LeaseState, kind: usize) bool {
   if kind >= 3 || ls.started[kind] { return true }
   in ls.mem {
-    hb := #alloc(Heartbeat)
-    hb.kind = #cast(i32, kind)
     no_t: *posix.Thread = nil
-    th := posix.spawn<Heartbeat>(lease_heartbeat, hb, .{ stack_size: 512 * 1024 }) catch no_t
+    th := posix.spawn<Heartbeat>(lease_heartbeat, .{ kind: #cast(i32, kind) }, .{ stack_size: 512 * 1024 }) catch no_t
     if th != nil {
       ls.started[kind] = true
       return true
@@ -418,6 +412,7 @@ pub fn lease_untrack_s3(conn: *S3StateConn) in region {
     state_missing = ls.s3.state_missing
     fence = ls.s3.fence
     ls.s3_active = false
+    s3_wipe_conn_keys(&ls.s3)
   }
   fence_recompute(ls)
   sync.release(&g_lease)
@@ -458,9 +453,7 @@ pub fn lease_track_pg(conn: *PgRemoteConn, db_path: str, fence: LockFence) bool 
   }
   if r == 1 { f = start }
   sync.lock(&g_pg_io)
-  lp := sync.acquire(&g_lease_pg)
-  lp.conn = conn
-  sync.release(&g_lease_pg)
+  atomic.store_ptr(&g_lease_pg, conn, atomic.SeqCst)
   ls := sync.acquire(&g_lease)
   lease_store_pg(ls, db_path, r != 0 && r != -2)
   hb_ok := true
@@ -487,9 +480,7 @@ pub fn lease_track_pg(conn: *PgRemoteConn, db_path: str, fence: LockFence) bool 
 pub fn lease_untrack_pg(conn: *const PgRemoteConn) {
   if !lease_enabled() { return }
   sync.lock(&g_pg_io)
-  lp := sync.acquire(&g_lease_pg)
-  cur_pg := lp.conn
-  sync.release(&g_lease_pg)
+  cur_pg := atomic.load_ptr(&g_lease_pg, atomic.SeqCst)
   ls := sync.acquire(&g_lease)
   if ls.pg_active && cur_pg == conn {
     ls.pg_active = false
@@ -547,9 +538,7 @@ pub fn lease_preflight() {
   ls := sync.acquire(&g_lease)
   active := ls.pg_active
   sync.release(&g_lease)
-  lp := sync.acquire(&g_lease_pg)
-  pg := lp.conn
-  sync.release(&g_lease_pg)
+  pg := atomic.load_ptr(&g_lease_pg, atomic.SeqCst)
   if active && pg != nil {
     lease := lease_secs_val()
     region preflight(label: "dam.lease.preflight", limit: 256 * 1024) {
@@ -561,7 +550,7 @@ pub fn lease_preflight() {
   sync.unlock(&g_pg_io)
 }
 
-fn lease_heartbeat(hb: *Heartbeat) {
+fn lease_heartbeat(hb: Heartbeat) {
   interval := lease_secs_val() * time.Second / 6
   for true {
     time.sleep(interval)
@@ -650,7 +639,9 @@ fn lease_update_s3_state(ls: *LeaseState, state_etag: str, state_missing: bool, 
 // each request. 1 renewed, 0 lost (noted), -1 no answer.
 fn s3_renew_tracked(timeout_secs: i64) i32 in region {
   sbuf: [16384]u8
+  defer ds_wipe_bytes(sbuf[..])
   c := S3StateConn{}
+  defer s3_wipe_conn_keys(&c)
   ls := sync.acquire(&g_lease)
   copied := s3_copy_into_buf(sbuf[..], ls, &c)
   sync.release(&g_lease)
@@ -684,9 +675,7 @@ fn lease_renew_pg() in region {
   ls := sync.acquire(&g_lease)
   active := ls.pg_active
   sync.release(&g_lease)
-  lp := sync.acquire(&g_lease_pg)
-  pg := lp.conn
-  sync.release(&g_lease_pg)
+  pg := atomic.load_ptr(&g_lease_pg, atomic.SeqCst)
   if active && pg != nil && !lock_lost() {
     fence := fence_from_now(lease)
     pg_renewed(pg_renew_lock_locked(pg, lease), fence)
@@ -705,7 +694,9 @@ pub fn lease_wave_check() {
     sync.lock(&g_push_mu)
     defer sync.unlock(&g_push_mu)
     sbuf: [16384]u8
+    defer ds_wipe_bytes(sbuf[..])
     c := S3StateConn{}
+    defer s3_wipe_conn_keys(&c)
     sync.lock(&g_s3_mu)
     ls := sync.acquire(&g_lease)
     active := ls.s3_active
@@ -809,7 +800,9 @@ fn lease_push_s3(path: str, budget_secs: i64) i32 in region {
   }
   r := s3_renew_tracked(t)
   sbuf: [16384]u8
+  defer ds_wipe_bytes(sbuf[..])
   c := S3StateConn{}
+  defer s3_wipe_conn_keys(&c)
   ls2 := sync.acquire(&g_lease)
   copied := s3_copy_into_buf(sbuf[..], ls2, &c)
   sync.release(&g_lease)
@@ -872,9 +865,7 @@ fn lease_push_pg(path: str, budget_secs: i64) bool in region {
   ls := sync.acquire(&g_lease)
   active := ls.pg_active
   sync.release(&g_lease)
-  lp := sync.acquire(&g_lease_pg)
-  pg := lp.conn
-  sync.release(&g_lease_pg)
+  pg := atomic.load_ptr(&g_lease_pg, atomic.SeqCst)
   ok := false
   if active && pg != nil && !lock_lost() {
     ok = pg_push_file_locked(pg, path)
@@ -1006,9 +997,7 @@ pub fn lease_release_all_for_exit(deadline_ns: i64) in region {
         fence_recompute(ls4)
       }
       sync.release(&g_lease)
-      lp := sync.acquire(&g_lease_pg)
-      pg := lp.conn
-      sync.release(&g_lease_pg)
+      pg := atomic.load_ptr(&g_lease_pg, atomic.SeqCst)
       if active && pg != nil {
         pg_release_and_close_locked(pg)
       }

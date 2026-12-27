@@ -115,6 +115,28 @@ fn is_redirect_status(status: u16) bool {
   return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
 }
 
+fn clone_http_resp(resp: http.ClientResponse) HttpResp in region {
+  if resp.raw.len >= resp.body.len {
+    head_len := resp.raw.len - resp.body.len
+    final_raw := #alloc([]u8, resp.raw.len)
+    if resp.raw.len > 0 { _ = slice.copy(final_raw, resp.raw) }
+    return .{
+      status: resp.status,
+      raw: final_raw,
+      body: final_raw[head_len..],
+      ok: resp.status >= 200 && resp.status < 300,
+    }
+  }
+  final_raw := #clone(resp.raw)
+  final_body := #clone(resp.body)
+  return .{
+    status: resp.status,
+    raw: final_raw,
+    body: final_body,
+    ok: resp.status >= 200 && resp.status < 300,
+  }
+}
+
 fn wrap_http_resp(resp: http.ClientResponse) HttpResp {
   return .{
     status: resp.status,
@@ -165,13 +187,15 @@ fn http_do_pooled(
         resp = try http.client_fetch(pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
       }
       if !is_redirect_status(resp.status) || hop >= 5 {
-        #adopt(&out, &hop_mem)
-        return wrap_http_resp(resp)
+        in out {
+          return clone_http_resp(resp)
+        }
       }
       loc := http.client_header(&resp, "Location") catch ""
       if loc.len == 0 {
-        #adopt(&out, &hop_mem)
-        return wrap_http_resp(resp)
+        in out {
+          return clone_http_resp(resp)
+        }
       }
       next_url: str = ""
       in req_mem {
@@ -179,17 +203,22 @@ fn http_do_pooled(
       }
       hop_policy := inspect_redirect(cur_url, next_url)
       if hop_policy.downgrade {
-        #adopt(&out, &hop_mem)
-        return wrap_http_resp(resp)
+        in out {
+          return clone_http_resp(resp)
+        }
       }
       if !hop_policy.same_origin {
         in req_mem {
           cur_hdrs = without_authorization(cur_hdrs)
         }
       }
-      if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
+      if (resp.status == 303 && cur_method != "GET" && cur_method != "HEAD") ||
+        ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
         cur_method = "GET"
         cur_body = []
+        in req_mem {
+          cur_hdrs = without_body_headers(cur_hdrs)
+        }
       }
       cur_url = next_url
       hop += 1
@@ -197,17 +226,46 @@ fn http_do_pooled(
   }
 }
 
+fn is_sensitive_redirect_header(name: str) bool {
+  return strings.equal_ascii_fold(name, "Authorization") ||
+    strings.equal_ascii_fold(name, "Proxy-Authorization") ||
+    strings.equal_ascii_fold(name, "Cookie")
+}
+
 fn without_authorization(headers: []const http.Header) []const http.Header in region {
   keep: usize = 0
   for h in headers {
-    if !strings.equal_ascii_fold(h.name, "Authorization") { keep += 1 }
+    if !is_sensitive_redirect_header(h.name) { keep += 1 }
   }
   if keep == headers.len { return headers }
   if keep == 0 { return [] }
   out := #alloc([]http.Header, keep)
   idx: usize = 0
   for h in headers {
-    if !strings.equal_ascii_fold(h.name, "Authorization") {
+    if !is_sensitive_redirect_header(h.name) {
+      out[idx] = h
+      idx += 1
+    }
+  }
+  return out
+}
+
+fn is_body_header(name: str) bool {
+  return strings.equal_ascii_fold(name, "Content-Type") ||
+    strings.equal_ascii_fold(name, "Content-Length")
+}
+
+fn without_body_headers(headers: []const http.Header) []const http.Header in region {
+  keep: usize = 0
+  for h in headers {
+    if !is_body_header(h.name) { keep += 1 }
+  }
+  if keep == headers.len { return headers }
+  if keep == 0 { return [] }
+  out := #alloc([]http.Header, keep)
+  idx: usize = 0
+  for h in headers {
+    if !is_body_header(h.name) {
       out[idx] = h
       idx += 1
     }
@@ -280,6 +338,7 @@ pub fn resolve_location(base: str, loc: str) str in region {
   path := base[origin.len..]
   q := strings.find_byte(path, '?') catch path.len
   path = path[..q]
+  if loc.len > 0 && loc[0] == '?' { return concat3(origin, path, loc) }
   slash := strings.find_last_byte(path, '/') catch path.len
   if slash >= path.len { return concat3(origin, "/", loc) }
   return concat3(origin, path[..slash + 1], loc)

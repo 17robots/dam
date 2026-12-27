@@ -404,15 +404,109 @@ fn api_write_event_parts_locked(st: *ApiState, prefix: str, tail: str) {
   }
 }
 
+fn api_buf_push_str(buf: []u8, pos: *usize, s: str) {
+  for i in 0..s.len {
+    if pos.* >= buf.len { return }
+    buf[pos.*] = s[i]
+    pos.* += 1
+  }
+}
+
+fn api_buf_push_u64(buf: []u8, pos: *usize, val: u64) {
+  digits: [24]u8
+  dn: usize = 0
+  v := val
+  if v == 0 {
+    digits[0] = '0'
+    dn = 1
+  } else {
+    for v > 0 {
+      digits[dn] = '0' + #cast(u8, v % 10)
+      dn += 1
+      v /= 10
+    }
+  }
+  for k in 0..dn {
+    if pos.* >= buf.len { return }
+    buf[pos.*] = digits[dn - 1 - k]
+    pos.* += 1
+  }
+}
+
+fn api_buf_push_i64(buf: []u8, pos: *usize, val: i64) {
+  if val < 0 {
+    api_buf_push_str(buf, pos, "-")
+    api_buf_push_u64(buf, pos, #cast(u64, #wrapping(0 - val)))
+  } else {
+    api_buf_push_u64(buf, pos, #cast(u64, val))
+  }
+}
+
+fn api_format_iso8601_into(buf: *[20]u8, dt: *const time.DateTime) str {
+  y := dt.year
+  if y < 0 { y = 0 }
+  if y > 9999 { y = 9999 }
+  buf.*[0] = '0' + #cast(u8, (y / 1000) % 10)
+  buf.*[1] = '0' + #cast(u8, (y / 100) % 10)
+  buf.*[2] = '0' + #cast(u8, (y / 10) % 10)
+  buf.*[3] = '0' + #cast(u8, y % 10)
+  buf.*[4] = '-'
+  buf.*[5] = '0' + (dt.month / 10) % 10
+  buf.*[6] = '0' + dt.month % 10
+  buf.*[7] = '-'
+  buf.*[8] = '0' + (dt.day / 10) % 10
+  buf.*[9] = '0' + dt.day % 10
+  buf.*[10] = 'T'
+  buf.*[11] = '0' + (dt.hour / 10) % 10
+  buf.*[12] = '0' + dt.hour % 10
+  buf.*[13] = ':'
+  buf.*[14] = '0' + (dt.minute / 10) % 10
+  buf.*[15] = '0' + dt.minute % 10
+  buf.*[16] = ':'
+  buf.*[17] = '0' + (dt.second / 10) % 10
+  buf.*[18] = '0' + dt.second % 10
+  buf.*[19] = 'Z'
+  return #cast(str, buf.*[..])
+}
+
+fn api_write_event_locked_fields(st: *ApiState, kind: str, fields: str) {
+  st.seq += 1
+  dt := time.date_time(time.realtime_now(), 0)
+  iso_buf: [20]u8
+  iso := api_format_iso8601_into(&iso_buf, &dt)
+  elapsed := time.since(st.started) / time.Millisecond
+  head_buf: [256]u8
+  pos: usize = 0
+  api_buf_push_str(head_buf[..], &pos, "{\"schema\":\"")
+  api_buf_push_str(head_buf[..], &pos, ApiEventSchema)
+  api_buf_push_str(head_buf[..], &pos, "\",\"seq\":")
+  api_buf_push_u64(head_buf[..], &pos, st.seq)
+  api_buf_push_str(head_buf[..], &pos, ",\"time\":\"")
+  api_buf_push_str(head_buf[..], &pos, iso)
+  api_buf_push_str(head_buf[..], &pos, "\",\"elapsed_ms\":")
+  api_buf_push_i64(head_buf[..], &pos, elapsed)
+  api_buf_push_str(head_buf[..], &pos, ",\"type\":\"")
+  api_buf_push_str(head_buf[..], &pos, kind)
+  api_buf_push_str(head_buf[..], &pos, "\"")
+  head := #cast(str, head_buf[..pos])
+  if st.has_events_file {
+    w := fs.writer(&st.events_file)
+    io.write_str(w, head) catch {}
+    io.write_str(w, fields) catch {}
+    io.write_str(w, "}\n") catch {}
+  } else {
+    console.print("{}{}}}\n", head, fields)
+  }
+}
+
 // Emits one event; `fields` is `,"key":value...` (or ""). Safe from any thread:
-// the line is built in the caller's region while holding `g_api` so `time` and
-// `elapsed_ms` are strictly monotonic with `seq`.
-pub fn api_emit(kind: str, fields: str) in region {
+// the header is formatted on the stack while holding `g_api` so `time` and
+// `elapsed_ms` are strictly monotonic with `seq` with zero heap allocation under lock.
+pub fn api_emit(kind: str, fields: str) {
   if atomic.load_u32(&g_api_events, atomic.SeqCst) == 0 { return }
   st := sync.acquire(&g_api)
   if st.events && !st.finished {
-    line := api_event_line(st, kind, fields)
-    api_write_event_locked(st, line)
+    api_write_event_locked_fields(st, kind, fields)
   }
   sync.release(&g_api)
 }
@@ -603,32 +697,52 @@ pub fn api_claim_finish(owner: u32) bool {
 pub fn api_finish(exit_code: i32) in region {
   if atomic.exchange_u32(&g_api_finished, 1, atomic.SeqCst) != 0 { return }
   if atomic.load_u32(&g_api_on, atomic.SeqCst) == 0 { return }
-  result_line: str = ""
+  cmd_buf: [256]u8
+  cmd_len: usize = 0
+  ok := false
+  duration: i64 = 0
+  want_events := false
+  {
+    st := sync.acquire(&g_api)
+    ok = api_ok(exit_code, st.changes, st.payload_set)
+    if st.stacks.len > 0 {
+      // A project is ok when its own exit code says so.
+      ok = exit_code == 0 || (exit_code == 2 && st.changes)
+    }
+    duration = time.since(st.started) / time.Millisecond
+    want_events = st.events
+    cmd_len = st.command.len
+    if cmd_len > cmd_buf.len { cmd_len = cmd_buf.len }
+    for i in 0..cmd_len { cmd_buf[i] = st.command[i] }
+    sync.release(&g_api)
+  }
+  run_end_fields: str = ""
+  if want_events {
+    run_end_fields = strings.format(",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(#cast(str, cmd_buf[..cmd_len])), ok, exit_code, duration)
+  }
+  snap: ApiState
   do_json := false
-  st := sync.acquire(&g_api)
-  ok := api_ok(exit_code, st.changes, st.payload_set)
-  if st.stacks.len > 0 {
-    // A project is ok when its own exit code says so.
-    ok = exit_code == 0 || (exit_code == 2 && st.changes)
+  {
+    st := sync.acquire(&g_api)
+    if st.events {
+      api_write_event_locked_fields(st, "run_end", run_end_fields)
+    }
+    st.finished = true
+    st.events = false
+    atomic.store_u32(&g_api_events, 0, atomic.SeqCst)
+    if st.has_events_file {
+      fs.close(&st.events_file)
+      st.has_events_file = false
+    }
+    do_json = st.json
+    if do_json {
+      snap = #take(st)
+      st.finished = true
+    }
+    sync.release(&g_api)
   }
-  duration := time.since(st.started) / time.Millisecond
-  if st.events {
-    fields := strings.format(",\"command\":{},\"ok\":{},\"exit_code\":{},\"duration_ms\":{}", json.write_string(st.command), ok, exit_code, duration)
-    api_write_event_locked(st, api_event_line(st, "run_end", fields))
-  }
-  st.finished = true
-  st.events = false
-  atomic.store_u32(&g_api_events, 0, atomic.SeqCst)
-  if st.has_events_file {
-    fs.close(&st.events_file)
-    st.has_events_file = false
-  }
-  do_json = st.json
   if do_json {
-    result_line = api_result_line(st, exit_code, ok, duration)
-  }
-  sync.release(&g_api)
-  if do_json {
+    result_line := api_result_line(&snap, exit_code, ok, duration)
     console.println("{}", result_line)
   }
 }

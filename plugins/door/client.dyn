@@ -89,9 +89,12 @@ nocopy struct DoorPoolSlot {
   initialized: bool,
 }
 
-door_pool_mu: sync.Mutex
-door_pool_slots: [16]DoorPoolSlot
-door_pool_in_use: [16]bool
+nocopy struct DoorPoolTable {
+  slots: [16]DoorPoolSlot,
+  in_use: [16]bool,
+}
+
+g_door_pools: sync.Locked<DoorPoolTable>
 
 fn tls_opts_key(https: bool, opts: *const ApiTlsOpts) str in region {
   if !https { return "http" }
@@ -100,19 +103,19 @@ fn tls_opts_key(https: bool, opts: *const ApiTlsOpts) str in region {
 }
 
 fn door_checkout_slot(want_key: str) *DoorPoolSlot {
-  sync.lock(&door_pool_mu)
-  defer sync.unlock(&door_pool_mu)
+  tbl := sync.acquire(&g_door_pools)
+  defer sync.release(&g_door_pools)
   // Prefer an idle slot already configured for the same TLS settings.
   for i in 0..DoorPoolSlots {
-    if !door_pool_in_use[i] && door_pool_slots[i].initialized && door_pool_slots[i].tls_key == want_key {
-      door_pool_in_use[i] = true
-      return &door_pool_slots[i]
+    if !tbl.in_use[i] && tbl.slots[i].initialized && tbl.slots[i].tls_key == want_key {
+      tbl.in_use[i] = true
+      return &tbl.slots[i]
     }
   }
   for i in 0..DoorPoolSlots {
-    if !door_pool_in_use[i] {
-      door_pool_in_use[i] = true
-      return &door_pool_slots[i]
+    if !tbl.in_use[i] {
+      tbl.in_use[i] = true
+      return &tbl.slots[i]
     }
   }
   return nil
@@ -120,11 +123,11 @@ fn door_checkout_slot(want_key: str) *DoorPoolSlot {
 
 fn door_checkin_slot(slot: *DoorPoolSlot) {
   if slot == nil { return }
-  sync.lock(&door_pool_mu)
-  defer sync.unlock(&door_pool_mu)
+  tbl := sync.acquire(&g_door_pools)
+  defer sync.release(&g_door_pools)
   for i in 0..DoorPoolSlots {
-    if &door_pool_slots[i] == slot {
-      door_pool_in_use[i] = false
+    if &tbl.slots[i] == slot {
+      tbl.in_use[i] = false
       return
     }
   }
@@ -135,71 +138,79 @@ fn door_http(cl: *const DoorClient, method: str, path: str, body: str) DoorResp 
     base := cl.server
     if strings.ends_with(base, "/") { base = base[..base.len - 1] }
     url := strings.format("{}{}", base, path)
-    hdrs: [..]http.Header
-    if cl.token.len > 0 {
-      #push(&hdrs, .{ name: "Authorization", value: strings.format("Bearer {}", cl.token) })
-    }
-    if body.len > 0 {
-      #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
-    }
-    https := is_https_url(base)
-    want_key := tls_opts_key(https, &cl.tls)
-    slot := door_checkout_slot(want_key)
-    if slot != nil {
-      defer door_checkin_slot(slot)
-      slot.pool.timeout_ns = 15 * time.Second
-      if !slot.initialized || slot.tls_key != want_key {
-        http.pool_close(&slot.pool)
-        slot.pool = .{ timeout_ns: 15 * time.Second }
-        slot.key_mem = region(label: "door.pool_tls", limit: 2 * 1024 * 1024)
-        in slot.key_mem {
-          slot.tls_opts = cl.tls
-          slot.tls_opts.ca_file = #clone(cl.tls.ca_file)
-          slot.tls_opts.last_error_len = 0
-          slot.tls_key = #clone(want_key)
-          if https {
-            terr := pool_apply_tls(&slot.pool, &slot.tls_opts)
-            if terr.len > 0 {
-              slot.initialized = false
-              in out { return .{ tls_failed: true, error: #clone(terr) } }
+    auth_buf: [8192]u8
+    region auth_sec(auth_buf[..], label: "door.auth", zero_on_exit: true) {
+      hdrs_buf: [2]http.Header
+      nhdrs: usize = 0
+      if cl.token.len > 0 {
+        hdrs_buf[nhdrs] = .{ name: "Authorization", value: strings.format("Bearer {}", cl.token) }
+        nhdrs += 1
+      }
+      if body.len > 0 {
+        hdrs_buf[nhdrs] = .{ name: "Content-Type", value: "application/json" }
+        nhdrs += 1
+      }
+      in scratch {
+        https := is_https_url(base)
+        want_key := tls_opts_key(https, &cl.tls)
+        slot := door_checkout_slot(want_key)
+        if slot != nil {
+          defer door_checkin_slot(slot)
+          slot.pool.timeout_ns = 15 * time.Second
+          if !slot.initialized || slot.tls_key != want_key {
+            http.pool_close(&slot.pool)
+            slot.pool = .{ timeout_ns: 15 * time.Second }
+            slot.key_mem = region(label: "door.pool_tls", limit: 2 * 1024 * 1024)
+            in slot.key_mem {
+              slot.tls_opts = cl.tls
+              slot.tls_opts.ca_file = #clone(cl.tls.ca_file)
+              slot.tls_opts.last_error_len = 0
+              slot.tls_key = #clone(want_key)
+              if https {
+                terr := pool_apply_tls(&slot.pool, &slot.tls_opts)
+                if terr.len > 0 {
+                  slot.initialized = false
+                  in out { return .{ tls_failed: true, error: #clone(terr) } }
+                }
+              }
+            }
+            slot.initialized = true
+          } else {
+            slot.tls_opts.last_error_len = 0
+          }
+          r := http.client_fetch(&slot.pool, url, method, hdrs_buf[..nhdrs], body, 0) catch {
+            in out {
+              why := take_tls_error(&slot.tls_opts)
+              if why.len > 0 { return .{ tls_failed: true, error: strings.format("door server at {}: {}", cl.server, why) } }
+              return .{ error: strings.format("failed to reach door server at {}", cl.server) }
             }
           }
+          in out {
+            return .{ status: r.status, body: #clone(http.response_body_str(&r)), ok: r.status >= 200 && r.status < 300, reached: true }
+          }
         }
-        slot.initialized = true
-      } else {
-        slot.tls_opts.last_error_len = 0
-      }
-      r := http.client_fetch(&slot.pool, url, method, hdrs[..], body, 0) catch {
+        // Fallback transient pool when all 16 pooled slots are simultaneously busy.
+        pool := http.ClientPool{ timeout_ns: 15 * time.Second }
+        defer http.pool_close(&pool)
+        tls_opts := cl.tls
+        tls_opts.last_error_len = 0
+        if https {
+          terr := pool_apply_tls(&pool, &tls_opts)
+          if terr.len > 0 {
+            in out { return .{ tls_failed: true, error: #clone(terr) } }
+          }
+        }
+        r := http.client_fetch(&pool, url, method, hdrs_buf[..nhdrs], body, 0) catch {
+          in out {
+            why := take_tls_error(&tls_opts)
+            if why.len > 0 { return .{ tls_failed: true, error: strings.format("door server at {}: {}", cl.server, why) } }
+            return .{ error: strings.format("failed to reach door server at {}", cl.server) }
+          }
+        }
         in out {
-          why := take_tls_error(&slot.tls_opts)
-          if why.len > 0 { return .{ tls_failed: true, error: strings.format("door server at {}: {}", cl.server, why) } }
-          return .{ error: strings.format("failed to reach door server at {}", cl.server) }
+          return .{ status: r.status, body: #clone(http.response_body_str(&r)), ok: r.status >= 200 && r.status < 300, reached: true }
         }
       }
-      in out {
-        return .{ status: r.status, body: #clone(http.response_body_str(&r)), ok: r.status >= 200 && r.status < 300, reached: true }
-      }
-    }
-    // Fallback transient pool when all 16 pooled slots are simultaneously busy.
-    pool := http.ClientPool{ timeout_ns: 15 * time.Second }
-    defer http.pool_close(&pool)
-    tls_opts := cl.tls
-    tls_opts.last_error_len = 0
-    if https {
-      terr := pool_apply_tls(&pool, &tls_opts)
-      if terr.len > 0 {
-        in out { return .{ tls_failed: true, error: #clone(terr) } }
-      }
-    }
-    r := http.client_fetch(&pool, url, method, hdrs[..], body, 0) catch {
-      in out {
-        why := take_tls_error(&tls_opts)
-        if why.len > 0 { return .{ tls_failed: true, error: strings.format("door server at {}: {}", cl.server, why) } }
-        return .{ error: strings.format("failed to reach door server at {}", cl.server) }
-      }
-    }
-    in out {
-      return .{ status: r.status, body: #clone(http.response_body_str(&r)), ok: r.status >= 200 && r.status < 300, reached: true }
     }
   }
 }

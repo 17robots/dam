@@ -47,6 +47,28 @@ fn dcf_values_equal(a: *const dcf.Value, b: *const dcf.Value) bool {
   }
 }
 
+const InlineBareChar: u8 = 1
+const InlineSimpleQuotedChar: u8 = 2
+
+fn build_inline_char_class() [256]u8 {
+  t: [256]u8
+  for c in 0..256 {
+    u := #cast(u8, c)
+    flags: u8 = 0
+    if (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') ||
+      u == '_' || u == '-' || u == '.' || u == '/' || u == ':' || u == '@' || u == '+' {
+      flags |= InlineBareChar
+    }
+    if u >= 0x20 && u != 0x7f && u != '"' && u != '\\' {
+      flags |= InlineSimpleQuotedChar
+    }
+    t[c] = flags
+  }
+  return t
+}
+
+const InlineCharClass: [256]u8 = build_inline_char_class()
+
 fn inline_bare_word(text: str) bool {
   if text.len == 0 || text == "true" || text == "false" || text == "use" || text == "extend" || strings.contains(text, "//") {
     return false
@@ -58,16 +80,14 @@ fn inline_bare_word(text: str) bool {
     return false
   }
   for c in text {
-    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-      c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '@' || c == '+'
-    if !ok { return false }
+    if (InlineCharClass[c] & InlineBareChar) == 0 { return false }
   }
   return true
 }
 
 fn inline_simple_quoted(text: str) bool {
   for c in text {
-    if c == '"' || c == '\\' || c < 0x20 || c == 0x7f { return false }
+    if (InlineCharClass[c] & InlineSimpleQuotedChar) == 0 { return false }
   }
   return true
 }
@@ -175,7 +195,10 @@ fn diff_dcf_values_with_real(
         if sens {
           #push(out, strings.format("+ {} = <sensitive>", kpath))
         } else {
-          #push(out, strings.format("+ {} = {}", kpath, format_inline_val(nc)))
+          region scratch {
+            ns := format_inline_val(nc)
+            in keep { #push(out, strings.format("+ {} = {}", kpath, ns)) }
+          }
         }
       } else if sens {
         if dcf.kind(oc) == .String && oc.text == RedactedMarker {
@@ -214,7 +237,10 @@ fn diff_dcf_values_with_real(
         if is_sensitive_key(oc.key, sensitive_keys) || is_sensitive_key(kpath, sensitive_keys) {
           #push(out, strings.format("- {} = <sensitive>", kpath))
         } else {
-          #push(out, strings.format("- {} = {}", kpath, format_inline_val(oc)))
+          region scratch {
+            os := format_inline_val(oc)
+            in keep { #push(out, strings.format("- {} = {}", kpath, os)) }
+          }
         }
       }
       oc = oc.next
@@ -235,16 +261,32 @@ fn diff_dcf_values_with_real(
     }
     return
   }
-  old_s := format_inline_val(old_v)
-  new_s := format_inline_val(new_v)
-  if old_s != new_s {
+  if dcf.kind(old_v) == .String && dcf.kind(new_v) == .String && (is_multiline_text(old_v) || is_multiline_text(new_v)) {
+    // dcf_values_equal above already confirmed the two strings differ; skip
+    // formatting both into temporary DCF strings before diffing lines.
     if is_sensitive_key(prefix, sensitive_keys) {
       #push(out, strings.format("~ {}: <sensitive> -> <sensitive>", prefix))
-    } else if is_multiline_text(old_v) || is_multiline_text(new_v) {
-      push_text_diff(prefix, old_v, new_v, out)
     } else {
-      #push(out, strings.format("~ {}: {} -> {}", prefix, old_s, new_s))
+      push_text_diff(prefix, old_v, new_v, out)
     }
+    return
+  }
+  diff_multiline := false
+  region scratch {
+    old_s := format_inline_val(old_v)
+    new_s := format_inline_val(new_v)
+    if old_s != new_s {
+      if is_sensitive_key(prefix, sensitive_keys) {
+        in keep { #push(out, strings.format("~ {}: <sensitive> -> <sensitive>", prefix)) }
+      } else if is_multiline_text(old_v) || is_multiline_text(new_v) {
+        diff_multiline = true
+      } else {
+        in keep { #push(out, strings.format("~ {}: {} -> {}", prefix, old_s, new_s)) }
+      }
+    }
+  }
+  if diff_multiline {
+    push_text_diff(prefix, old_v, new_v, out)
   }
 }
 
@@ -286,22 +328,31 @@ fn push_text_diff(prop: str, old_v: *const dcf.Value, new_v: *const dcf.Value, o
     b := text_lines(new_v)
     n := a.len
     m := b.len
-    if (n + 1) * (m + 1) > MaxTextDiffCells {
+    // Trim common prefix and suffix lines before allocating the O(N*M) LCS table.
+    pref: usize = 0
+    for pref < n && pref < m && a[pref] == b[pref] { pref += 1 }
+    suff: usize = 0
+    for pref + suff < n && pref + suff < m && a[n - 1 - suff] == b[m - 1 - suff] { suff += 1 }
+    a_mid := a[pref..n - suff]
+    b_mid := b[pref..m - suff]
+    n2 := a_mid.len
+    m2 := b_mid.len
+    if (n2 + 1) * (m2 + 1) > MaxTextDiffCells {
       in keep {
         #push(out, strings.format("~ {}: text changed ({} -> {} lines; too long to diff)", prop, n, m))
       }
       return
     }
-    // lcs[i * (m + 1) + j]: the longest common subsequence of a[i..] and b[j..].
-    w := m + 1
-    lcs := #alloc([]u32, (n + 1) * w)
-    i := n
+    // lcs[i * (m2 + 1) + j]: the longest common subsequence of a_mid[i..] and b_mid[j..].
+    w := m2 + 1
+    lcs := #alloc([]u32, (n2 + 1) * w)
+    i := n2
     for i > 0 {
       i -= 1
-      j := m
+      j := m2
       for j > 0 {
         j -= 1
-        if a[i] == b[j] {
+        if a_mid[i] == b_mid[j] {
           lcs[i * w + j] = lcs[(i + 1) * w + j + 1] + 1
         } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
           lcs[i * w + j] = lcs[(i + 1) * w + j]
@@ -317,8 +368,8 @@ fn push_text_diff(prop: str, old_v: *const dcf.Value, new_v: *const dcf.Value, o
     in_run := false
     i = 0
     j: usize = 0
-    for i < n || j < m {
-      if i < n && j < m && a[i] == b[j] {
+    for i < n2 || j < m2 {
+      if i < n2 && j < m2 && a_mid[i] == b_mid[j] {
         in_run = false
         i += 1
         j += 1
@@ -326,21 +377,21 @@ fn push_text_diff(prop: str, old_v: *const dcf.Value, new_v: *const dcf.Value, o
       }
       if !in_run {
         if lines.len < MaxTextDiffLines {
-          #push(&lines, strings.format("    @@ line {}", j + 1))
+          #push(&lines, strings.format("    @@ line {}", pref + j + 1))
         }
         total_diff_lines += 1
         in_run = true
       }
-      if j >= m || (i < n && lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) {
+      if j >= m2 || (i < n2 && lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) {
         if lines.len < MaxTextDiffLines {
-          #push(&lines, strings.format("    - {}", a[i]))
+          #push(&lines, strings.format("    - {}", a_mid[i]))
         }
         total_diff_lines += 1
         i += 1
         removed += 1
       } else {
         if lines.len < MaxTextDiffLines {
-          #push(&lines, strings.format("    + {}", b[j]))
+          #push(&lines, strings.format("    + {}", b_mid[j]))
         }
         total_diff_lines += 1
         j += 1

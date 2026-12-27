@@ -53,6 +53,8 @@ pub struct CondEnv {
   secrets: u8,
   // Optional run-scoped cache of resolved `${secret.*}` values.
   secrets_cache: *SecretCache,
+  // Optional pass-scoped cache of compiled full-match regex programs.
+  regex_cache: *RegexCache,
 }
 
 pub struct CondReport {
@@ -141,7 +143,7 @@ fn each_as_input(node: *const dcf.Value) *const dcf.Value in region {
 }
 
 // A list node of the checked blocks of `node` (one block or a list).
-fn cond_list(node: *const dcf.Value, where: str, what: str, need_message: bool, err: *str) *const dcf.Value in region {
+fn cond_list(node: *const dcf.Value, where: str, what: str, need_message: bool, err: *str) *dcf.Value in region {
   items: [..]*const dcf.Value
   e := cond_items(node, where, what, &items)
   if e != "" {
@@ -177,7 +179,7 @@ pub fn decode_lifecycle_conditions(where: str, lc_node: *const dcf.Value, err: *
       err.* = strings.format("{}: a precondition is checked before the object exists, so only a postcondition may use ${{self.ATTR}}", where)
       return nil
     }
-    table_add(out, k, #cast(*dcf.Value, l))
+    table_add(out, k, l)
     any = true
   }
   if !any { return nil }
@@ -214,7 +216,7 @@ pub fn is_output_with_conditions(node: *const dcf.Value) bool {
 // The stack's `checks { NAME { assert = ... } }`.
 pub fn decode_checks(node: *const dcf.Value, out: *[]CheckSpec) str in region {
   list: [..]CheckSpec
-  out.* = list[..]
+  out.* = []
   if dcf.is_missing(node) { return "" }
   if dcf.kind(node) != .Table { return "`checks` must be a table of named checks" }
   c := node.first
@@ -374,7 +376,7 @@ pub fn eval_cond_block(
     why.* = strings.format("{} (the condition could not be evaluated: {})", msg, cond.error)
     return .Failed
   }
-  if dcf.kind(cond.value) != .Table || !condition_holds(cond.value, ev.value) {
+  if dcf.kind(cond.value) != .Table || !condition_holds_cached(cond.value, ev.value, env.regex_cache) {
     why.* = strings.format("{} (got '{}')", msg, cond_show(&ev))
     return .Failed
   }
@@ -409,10 +411,19 @@ pub fn eval_cond_list(
   if l != nil && dcf.kind(l) == .List {
     it = l.first
   }
+  if it == nil { return .{ failures: fails[..], unknown: 0 } }
+  local_rc: RegexCache
+  defer regex_cache_clear(&local_rc)
+  local_env := env.*
+  use_env := env
+  if env.regex_cache == nil {
+    local_env.regex_cache = &local_rc
+    use_env = &local_env
+  }
   for it != nil {
     region scratch {
       why: str = ""
-      o := eval_cond_block(it, self_prefix, env, &why)
+      o := eval_cond_block(it, self_prefix, use_env, &why)
       if o == .Failed {
         in keep { #push(&fails, strings.format("{}: {} failed: {}", what, kind, why)) }
       }
@@ -430,6 +441,15 @@ pub fn eval_checks(
   env: *const CondEnv,
 ) []str in region keep {
   out: [..]str
+  if checks.len == 0 { return out[..] }
+  local_rc: RegexCache
+  defer regex_cache_clear(&local_rc)
+  local_env := env.*
+  use_env := env
+  if env.regex_cache == nil {
+    local_env.regex_cache = &local_rc
+    use_env = &local_env
+  }
   for c in checks {
     unknown := false
     it: *const dcf.Value = nil
@@ -439,7 +459,7 @@ pub fn eval_checks(
     for it != nil {
       region scratch {
         why: str = ""
-        o := eval_cond_block(it, "", env, &why)
+        o := eval_cond_block(it, "", use_env, &why)
         if o == .Failed {
           in keep { #push(&out, strings.format("check '{}': {}", c.name, why)) }
         }
@@ -501,6 +521,14 @@ pub fn plan_conditions(
   warnings: *[]str,
 ) str in region keep {
   fails: [..]str
+  local_rc: RegexCache
+  defer regex_cache_clear(&local_rc)
+  local_env := env.*
+  use_env := env
+  if env.regex_cache == nil {
+    local_env.regex_cache = &local_rc
+    use_env = &local_env
+  }
   has_res_conds := false
   for r in stack.resources {
     if r.conditions != nil {
@@ -529,14 +557,14 @@ pub fn plan_conditions(
       }
       region scratch {
         what := strings.format("resource '{}'", addr)
-        pre := eval_conditions(spec.conditions, "precondition", what, "", env)
+        pre := eval_conditions(spec.conditions, "precondition", what, "", use_env)
         if pre.failures.len > 0 {
           in keep {
             for f in pre.failures { #push(&fails, #clone(f)) }
           }
         }
         if !is_changed {
-          post := eval_conditions(spec.conditions, "postcondition", what, self_ref_prefix(addr), env)
+          post := eval_conditions(spec.conditions, "postcondition", what, self_ref_prefix(addr), use_env)
           if post.failures.len > 0 {
             in keep {
               for f in post.failures { #push(&fails, #clone(f)) }
@@ -546,10 +574,10 @@ pub fn plan_conditions(
       }
     }
   }
-  ofails := output_precondition_failures(stack, env)
+  ofails := output_precondition_failures(stack, use_env)
   #reserve(&fails, fails.len + ofails.len)
   for f in ofails { #push(&fails, f) }
-  warnings.* = eval_checks(stack.checks, env)
+  warnings.* = eval_checks(stack.checks, use_env)
   return join_lines(fails[..])
 }
 
@@ -557,10 +585,18 @@ pub fn plan_conditions(
 // resource is absent, and not checked).
 pub fn output_precondition_failures(stack: *const StackSpec, env: *const CondEnv) []str in region keep {
   fails: [..]str
+  local_rc: RegexCache
+  defer regex_cache_clear(&local_rc)
+  local_env := env.*
+  use_env := env
+  if env.regex_cache == nil {
+    local_env.regex_cache = &local_rc
+    use_env = &local_env
+  }
   for out in stack.outputs {
     if out.preconditions == nil || value_refs_switched_off(stack, out.value) { continue }
     region scratch {
-      r := eval_cond_list(out.preconditions, "precondition", strings.format("output '{}'", out.name), "", env)
+      r := eval_cond_list(out.preconditions, "precondition", strings.format("output '{}'", out.name), "", use_env)
       if r.failures.len > 0 {
         in keep {
           for f in r.failures { #push(&fails, #clone(f)) }

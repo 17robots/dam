@@ -1,4 +1,6 @@
+use "core/slice"
 use "core/strings"
+use "core/sync/atomic"
 use "std/net"
 use "std/net/http"
 use "std/net/socket"
@@ -20,6 +22,8 @@ fn test_http_redirect_origin_and_downgrade_checks() {
     testing.expect(r2 == "https://reg.io/v2/app/blobs/next", "path-relative redirect")
     r3 := resolve_location("https://reg.io/v2/", "//cdn.reg.io/blob")
     testing.expect(r3 == "https://cdn.reg.io/blob", "protocol-relative redirect")
+    r4 := resolve_location("https://reg.io/v2/app?old=1", "?new=2")
+    testing.expect(r4 == "https://reg.io/v2/app?new=2", "query-relative redirect preserves path")
   }
 }
 
@@ -28,11 +32,20 @@ fn test_http_client_and_authorization_stripping() {
     filtered := without_authorization([
       .{ name: "Accept", value: "application/json" },
       .{ name: "authorization", value: "Bearer secret" },
+      .{ name: "Cookie", value: "sid=abc" },
+      .{ name: "Proxy-Authorization", value: "Basic xyz" },
       .{ name: "X-Custom", value: "1" },
     ])
-    testing.expect(filtered.len == 2, "drops Authorization case-insensitively")
+    testing.expect(filtered.len == 2, "drops Authorization, Proxy-Authorization, and Cookie case-insensitively")
     testing.expect(filtered[0].name == "Accept", "preserves first non-auth header")
     testing.expect(filtered[1].name == "X-Custom", "preserves second non-auth header")
+
+    no_body := without_body_headers([
+      .{ name: "Accept", value: "*/*" },
+      .{ name: "Content-Type", value: "application/json" },
+      .{ name: "content-length", value: "12" },
+    ])
+    testing.expect(no_body.len == 1 && no_body[0].name == "Accept", "drops Content-Type and Content-Length on POST->GET")
 
     unchanged := without_authorization(filtered)
     testing.expect(unchanged.len == 2, "no-op when Authorization absent")
@@ -70,33 +83,49 @@ fn test_http_client_and_authorization_stripping() {
   }
 }
 
-struct RedirectServerCtx {
-  ln: net.Listener,
-  expected_requests: usize,
-  reply_location: str,
-  saw_final_get: bool,
-  saw_auth_on_cross_origin: bool,
+struct RedirectServerResult {
+  saw_final_get: atomic.AtomicU32,
+  saw_auth_on_cross_origin: atomic.AtomicU32,
 }
 
-fn redirect_server_worker(ctx: *RedirectServerCtx) {
+nocopy struct RedirectServerJob {
+  ln: net.Listener,
+  expected_requests: usize,
+  reply_location: [128]u8,
+  reply_location_len: usize,
+  result: *const RedirectServerResult,
+}
+
+fn set_reply_location(job: *RedirectServerJob, loc: str) {
+  n := loc.len
+  if n > job.reply_location.len { n = job.reply_location.len }
+  if n > 0 { _ = slice.copy(job.reply_location[..n], loc[..n]) }
+  job.reply_location_len = n
+}
+
+fn redirect_server_worker(job: RedirectServerJob) {
+  defer net.listener_close(&job.ln)
   req_buf: [4096]u8
-  for _ in 0..ctx.expected_requests {
-    conn := net.listener_accept(&ctx.ln) catch { break }
+  for _ in 0..job.expected_requests {
+    conn := net.listener_accept(&job.ln) catch { break }
     n := net.connection_read(&conn, req_buf[..]) catch 0
     req := #cast(str, req_buf[..n])
     if strings.starts_with(req, "POST /hop0 ") || strings.starts_with(req, "GET /hop0 ") {
       region scratch {
         // Return a non-empty redirect body to verify intermediate hop memory is discarded cleanly.
+        loc := #cast(str, job.reply_location[..job.reply_location_len])
         wire := strings.format(
           "HTTP/1.1 302 Found\r\nLocation: {}\r\nConnection: close\r\nContent-Length: 24\r\n\r\nintermediate-hop-body-00",
-          ctx.reply_location,
+          loc,
         )
         net.connection_write(&conn, #cast([]const u8, wire)) catch {}
       }
     } else if strings.starts_with(req, "GET /final ") {
-      ctx.saw_final_get = true
-      if strings.contains(req, "Authorization:") || strings.contains(req, "authorization:") {
-        ctx.saw_auth_on_cross_origin = true
+      if job.result != nil {
+        atomic.store_u32(&job.result.saw_final_get, 1, atomic.Release)
+        if strings.contains(req, "Authorization:") || strings.contains(req, "authorization:") {
+          atomic.store_u32(&job.result.saw_auth_on_cross_origin, 1, atomic.Release)
+        }
       }
       wire := "HTTP/1.1 200 OK\r\nX-Final: yes\r\nConnection: close\r\nContent-Length: 14\r\n\r\nfinal-payload!"
       net.connection_write(&conn, #cast([]const u8, wire)) catch {}
@@ -131,25 +160,25 @@ fn test_http_redirect_adopt_and_cross_origin_auth() {
     }
     port2 := listener_port(&ln2)
 
-    srv1 := RedirectServerCtx{
+    res2 := RedirectServerResult{}
+    job1 := RedirectServerJob{
       ln: #take(&ln1),
       expected_requests: 1,
-      reply_location: strings.format("http://127.0.0.1:{}/final", port2),
     }
-    srv2 := RedirectServerCtx{
+    set_reply_location(&job1, strings.format("http://127.0.0.1:{}/final", port2))
+    job2 := RedirectServerJob{
       ln: #take(&ln2),
       expected_requests: 1,
+      result: &res2,
     }
-    t1 := thread.spawn(redirect_server_worker, &srv1, .{}) catch {
-      net.listener_close(&srv1.ln)
-      net.listener_close(&srv2.ln)
+    scope := thread.scope()
+    defer thread.scope_join(&scope)
+    thread.scope_spawn(&scope, redirect_server_worker, #take(&job1), .{}) catch {
+      net.listener_close(&job2.ln)
       testing.expect(false, "spawn server 1")
       return
     }
-    t2 := thread.spawn(redirect_server_worker, &srv2, .{}) catch {
-      net.listener_close(&srv1.ln)
-      net.listener_close(&srv2.ln)
-      thread.join(t1) catch {}
+    thread.scope_spawn(&scope, redirect_server_worker, #take(&job2), .{}) catch {
       testing.expect(false, "spawn server 2")
       return
     }
@@ -166,16 +195,13 @@ fn test_http_redirect_adopt_and_cross_origin_auth() {
         break
       }
     }
-    thread.join(t1) catch {}
-    thread.join(t2) catch {}
-    net.listener_close(&srv1.ln)
-    net.listener_close(&srv2.ln)
+    thread.scope_join(&scope)
 
     testing.expect(resp.ok && resp.status == 200, "followed cross-origin redirect to 200")
     testing.expect(body_str(&resp) == "final-payload!", "adopted final response body intact")
     testing.expect(http_header(&resp, "x-final") == "yes", "adopted final response header intact")
-    testing.expect(srv2.saw_final_get, "POST -> 302 switched to GET on final hop")
-    testing.expect(!srv2.saw_auth_on_cross_origin, "Authorization stripped on cross-origin redirect")
+    testing.expect(atomic.load_u32(&res2.saw_final_get, atomic.Acquire) != 0, "POST -> 302 switched to GET on final hop")
+    testing.expect(atomic.load_u32(&res2.saw_auth_on_cross_origin, atomic.Acquire) == 0, "Authorization stripped on cross-origin redirect")
     testing.expect(client.pool.tls_anchors.len == 0, "HTTP-only redirect does not load TLS roots")
   }
 }
@@ -199,13 +225,14 @@ fn test_http_to_https_redirect_caches_system_roots() {
     }
     srv_port := listener_port(&ln_srv)
 
-    srv := RedirectServerCtx{
+    job := RedirectServerJob{
       ln: #take(&ln_srv),
       expected_requests: 2,
-      reply_location: strings.format("https://127.0.0.1:{}/secure", closed_port),
     }
-    t := thread.spawn(redirect_server_worker, &srv, .{}) catch {
-      net.listener_close(&srv.ln)
+    set_reply_location(&job, strings.format("https://127.0.0.1:{}/secure", closed_port))
+    scope := thread.scope()
+    defer thread.scope_join(&scope)
+    thread.scope_spawn(&scope, redirect_server_worker, #take(&job), .{}) catch {
       testing.expect(false, "spawn redirect server")
       return
     }
@@ -228,8 +255,6 @@ fn test_http_to_https_redirect_caches_system_roots() {
       _ = http_client_do(&insecure, "GET", url, [], "") catch { break }
     }
     testing.expect(insecure.pool.tls_anchors.len == 0, "insecure client skips loading system TLS roots")
-
-    thread.join(t) catch {}
-    net.listener_close(&srv.ln)
+    thread.scope_join(&scope)
   }
 }

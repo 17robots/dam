@@ -6,6 +6,8 @@
 // - Keep-alive remote HTTP pooling & threadless nonblocking deadline cuts
 
 use aead "core/crypto/chacha20poly1305"
+use "core/bytes"
+use "core/compress/gzip"
 use "core/io"
 use atomic "core/sync/atomic"
 use "core/encoding/base64"
@@ -55,8 +57,9 @@ fn test_perf_sops_file_and_secret_cache() {
     set_dial_secrets_config(sfile, "", key_hex)
     defer set_dial_secrets_config("", "", "")
 
-    loads_before := g_sops_cache.file_loads
-    decs_before := g_sops_cache.decrypt_ops
+    st_before := sops_cache_stats()
+    loads_before := st_before.file_loads
+    decs_before := st_before.decrypt_ops
 
     // 10 repeated lookups across k1 and k2 should read the file once and decrypt each key once.
     for _ in 0..5 {
@@ -67,8 +70,9 @@ fn test_perf_sops_file_and_secret_cache() {
         testing.expect(v2 == p2, "k2 decrypted value matches")
       }
     }
-    testing.expect(g_sops_cache.file_loads == loads_before + 1, "SOPS file loaded exactly once")
-    testing.expect(g_sops_cache.decrypt_ops == decs_before + 2, "each SOPS key decrypted exactly once")
+    st_mid := sops_cache_stats()
+    testing.expect(st_mid.file_loads == loads_before + 1, "SOPS file loaded exactly once")
+    testing.expect(st_mid.decrypt_ops == decs_before + 2, "each SOPS key decrypted exactly once")
 
     // Unrelated broken key still surfaces a decrypt error without poisoning valid keys.
     bad_err: io.IoErr = .NotFound
@@ -87,7 +91,7 @@ fn test_perf_sops_file_and_secret_cache() {
     }
     v1_rot := dial_resolve_secret_fallback("k1") catch ""
     testing.expect(v1_rot == "rotated-plain-secret", "cache reloaded after file change")
-    testing.expect(g_sops_cache.file_loads == loads_before + 2, "SOPS file reloaded once after change")
+    testing.expect(sops_cache_stats().file_loads == loads_before + 2, "SOPS file reloaded once after change")
 
     // Per-run SecretCache in EvalIndex caches repeated ${secret.*} tokens across evaluations.
     store := open_sqlite_store(":memory:") catch {
@@ -267,24 +271,32 @@ fn test_perf_apply_plan_item_map_and_out_edge_index() {
   }
 }
 
-struct KeepAliveServerArg {
-  listener: net.Listener,
+nocopy struct KeepAliveStats {
   accepts: atomic.AtomicU32,
   reqs: atomic.AtomicU32,
-  expected_reqs: u32,
+  expected_reqs: atomic.AtomicU32,
 }
 
-fn keepalive_test_server(arg: *KeepAliveServerArg) {
+nocopy struct KeepAliveServerArg {
+  listener: net.Listener,
+  stats: *const KeepAliveStats,
+}
+
+fn keepalive_test_server(arg: KeepAliveServerArg) {
+  listener := #take(&arg.listener)
+  defer net.listener_close(&listener)
+  stats := arg.stats
+  expected := atomic.load_u32(&stats.expected_reqs, atomic.SeqCst)
   region {
-    for atomic.load_u32(&arg.reqs, atomic.SeqCst) < arg.expected_reqs {
-      conn := net.listener_accept(&arg.listener) catch { return }
-      _ = atomic.fetch_add_u32(&arg.accepts, 1, atomic.SeqCst)
+    for atomic.load_u32(&stats.reqs, atomic.SeqCst) < expected {
+      conn := net.listener_accept(&listener) catch { return }
+      _ = atomic.fetch_add_u32(&stats.accepts, 1, atomic.SeqCst)
       socket.receive_timeout(conn.descriptor, 2 * time.Second) catch {}
       buf: [4096]u8
-      for atomic.load_u32(&arg.reqs, atomic.SeqCst) < arg.expected_reqs {
+      for atomic.load_u32(&stats.reqs, atomic.SeqCst) < expected {
         n := socket.receive(conn.descriptor, buf[..], 0) catch { break }
         if n == 0 { break }
-        _ = atomic.fetch_add_u32(&arg.reqs, 1, atomic.SeqCst)
+        _ = atomic.fetch_add_u32(&stats.reqs, 1, atomic.SeqCst)
         reply := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
         _ = socket.send(conn.descriptor, #cast([]const u8, reply), 0) catch { break }
       }
@@ -293,12 +305,14 @@ fn keepalive_test_server(arg: *KeepAliveServerArg) {
   }
 }
 
-struct StallServerArg {
+nocopy struct StallServerArg {
   listener: net.Listener,
 }
 
-fn stall_test_server(arg: *StallServerArg) {
-  conn := net.listener_accept(&arg.listener) catch { return }
+fn stall_test_server(arg: StallServerArg) {
+  listener := #take(&arg.listener)
+  defer net.listener_close(&listener)
+  conn := net.listener_accept(&listener) catch { return }
   // Hold the socket open without replying until the client aborts it.
   buf: [256]u8
   socket.receive_timeout(conn.descriptor, 2 * time.Second) catch {}
@@ -326,10 +340,10 @@ fn test_perf_http_remote_pool_keepalive_and_deadline_cut() {
     }
     port_ka := socket.address_ip(&var_local).port
 
-    ka_arg := #alloc(KeepAliveServerArg)
-    ka_arg.* = .{ listener: #take(&ln_ka), accepts: atomic.atomic_u32(0), reqs: atomic.atomic_u32(0), expected_reqs: 3 }
-    th_ka := posix.spawn<KeepAliveServerArg>(keepalive_test_server, ka_arg, .{ stack_size: 128 * 1024 }) catch {
-      net.listener_close(&ln_ka)
+    ka_stats := #alloc(KeepAliveStats)
+    ka_stats.* = .{ accepts: atomic.atomic_u32(0), reqs: atomic.atomic_u32(0), expected_reqs: atomic.atomic_u32(3) }
+    ka_arg := KeepAliveServerArg{ listener: #take(&ln_ka), stats: ka_stats }
+    th_ka := posix.spawn<KeepAliveServerArg>(keepalive_test_server, #take(&ka_arg), .{ stack_size: 128 * 1024 }) catch {
       testing.expect(false, "spawn keepalive server")
       return
     }
@@ -345,9 +359,8 @@ fn test_perf_http_remote_pool_keepalive_and_deadline_cut() {
     }
     close_remote_http_pools()
     posix.join(th_ka) catch {}
-    net.listener_close(&ka_arg.listener)
-    testing.expect(atomic.load_u32(&ka_arg.accepts, atomic.SeqCst) == 1, "all 3 requests reused 1 keep-alive TCP connection")
-    testing.expect(atomic.load_u32(&ka_arg.reqs, atomic.SeqCst) == 3, "server served all 3 requests")
+    testing.expect(atomic.load_u32(&ka_stats.accepts, atomic.SeqCst) == 1, "all 3 requests reused 1 keep-alive TCP connection")
+    testing.expect(atomic.load_u32(&ka_stats.reqs, atomic.SeqCst) == 3, "server served all 3 requests")
 
     // Part B: native_http_do_cut enforces a hard deadline via nonblocking poll without a watchdog thread.
     addr_st := socket.ipv4(127, 0, 0, 1, 0)
@@ -362,10 +375,8 @@ fn test_perf_http_remote_pool_keepalive_and_deadline_cut() {
       return
     }
     port_st := socket.address_ip(&st_local).port
-    st_arg := #alloc(StallServerArg)
-    st_arg.* = .{ listener: #take(&ln_st) }
-    th_st := posix.spawn<StallServerArg>(stall_test_server, st_arg, .{ stack_size: 128 * 1024 }) catch {
-      net.listener_close(&ln_st)
+    st_arg := StallServerArg{ listener: #take(&ln_st) }
+    th_st := posix.spawn<StallServerArg>(stall_test_server, #take(&st_arg), .{ stack_size: 128 * 1024 }) catch {
       testing.expect(false, "spawn stall server")
       return
     }
@@ -383,9 +394,111 @@ fn test_perf_http_remote_pool_keepalive_and_deadline_cut() {
     }
     elapsed_ms := (time.monotonic_ns() - started) / time.Millisecond
     posix.join(th_st) catch {}
-    net.listener_close(&st_arg.listener)
     testing.expect(cut_err == .Interrupted, "deadline cut returns Interrupted")
     testing.expect(cut.cut && cut.size == 13 && cut.elapsed_ns > 0, "HttpCut populated on deadline cutoff")
     testing.expect(elapsed_ms >= 100 && elapsed_ms < 1000, strings.format("deadline cut elapsed {}ms", elapsed_ms))
+  }
+}
+
+fn test_perf_decompress_gzip_bounded_bulk() {
+  region {
+    // Multi-chunk (> 64 KiB) non-uniform payload roundtrip, exact-fit, overflow by 1, and max_bytes == 0.
+    big := #alloc([]u8, 160000)
+    for i in 0..big.len {
+      big[i] = (i * 31 + 17) & 0xff
+    }
+    gz_big := gzip.compress(big, 6)
+
+    too_large := false
+    got := decompress_gzip_bounded(gz_big, big.len, &too_large) catch {
+      testing.expect(false, "exact-fit multi-chunk gzip failed")
+      return
+    }
+    testing.expect(!too_large && bytes.equal(got, big), "exact-fit multi-chunk gzip roundtrip")
+
+    too_large2 := false
+    ok_over := true
+    for _ in 0..1 {
+      _ = decompress_gzip_bounded(gz_big, big.len - 1, &too_large2) catch {
+        ok_over = false
+        break
+      }
+    }
+    testing.expect(!ok_over && too_large2, "multi-chunk gzip rejects max_bytes - 1")
+
+    empty_gz := gzip.compress([], 6)
+    too_large3 := false
+    got_empty := decompress_gzip_bounded(empty_gz, 0, &too_large3) catch {
+      testing.expect(false, "empty gzip with max_bytes == 0 failed")
+      return
+    }
+    testing.expect(!too_large3 && got_empty.len == 0, "empty gzip with max_bytes == 0 succeeds")
+
+    one_gz := gzip.compress("x", 6)
+    too_large4 := false
+    ok_zero := true
+    for _ in 0..1 {
+      _ = decompress_gzip_bounded(one_gz, 0, &too_large4) catch {
+        ok_zero = false
+        break
+      }
+    }
+    testing.expect(!ok_zero && too_large4, "non-empty gzip rejected when max_bytes == 0")
+  }
+}
+
+fn test_perf_validate_regex_cache_and_cidr_hoist() {
+  region {
+    problem: dcf.Problem
+    _ = problem
+    cond_tree := dcf.parse_tree("regex = \"^[a-z][a-z0-9-]{2,15}$\"\n", &problem) catch {
+      testing.expect(false, "parse regex cond")
+      return
+    }
+    not_tree := dcf.parse_tree("not { regex = \"^[a-z][a-z0-9-]{2,15}$\" }\n", &problem) catch {
+      testing.expect(false, "parse not regex cond")
+      return
+    }
+    bad_tree := dcf.parse_tree("regex = \"[unterminated\"\n", &problem) catch {
+      testing.expect(false, "parse bad regex cond")
+      return
+    }
+
+    rc: RegexCache
+    defer regex_cache_clear(&rc)
+    for i in 0..10 {
+      region scratch {
+        v := make_string_val(strings.format("svc-{}", i))
+        testing.expect(condition_holds_cached(cond_tree, v, &rc), "cached regex matches")
+      }
+    }
+    testing.expect(rc.misses == 1 && rc.hits == 9, strings.format("expected 1 miss / 9 hits, got {}/{}", rc.misses, rc.hits))
+
+    // `not { regex = ... }` over a list reuses the same cached program across all elements.
+    list_v := make_list_val()
+    for i in 0..5 {
+      list_add(list_v, make_string_val(strings.format("BAD_{}", i)))
+    }
+    testing.expect(condition_holds_cached(not_tree, list_v, &rc), "not regex list holds")
+    testing.expect(rc.misses == 1 && rc.hits == 14, strings.format("expected 1 miss / 14 hits, got {}/{}", rc.misses, rc.hits))
+
+    // Failed compile is also cached without recompiling.
+    testing.expect(!condition_holds_cached(bad_tree, make_string_val("abc"), &rc), "invalid regex fails")
+    testing.expect(!condition_holds_cached(bad_tree, make_string_val("def"), &rc), "invalid regex cached fail")
+    testing.expect(rc.misses == 2 && rc.hits == 15, strings.format("expected 2 misses / 15 hits, got {}/{}", rc.misses, rc.hits))
+
+    // Hoisted CIDR collection check: empty list is vacuously true; populated list matches/rejects properly.
+    cidr_cond := dcf.parse_tree("cidr_within = [\"10.0.0.0/8\", \"192.168.0.0/16\"]\n", &problem) catch {
+      testing.expect(false, "parse cidr cond")
+      return
+    }
+    empty_list := make_list_val()
+    testing.expect(condition_holds_cached(cidr_cond, empty_list, &rc), "empty list vacuously satisfies cidr_within")
+    ok_cidrs := make_list_val()
+    list_add(ok_cidrs, make_string_val("10.1.0.0/16"))
+    list_add(ok_cidrs, make_string_val("192.168.10.0/24"))
+    testing.expect(condition_holds_cached(cidr_cond, ok_cidrs, &rc), "valid cidr list holds")
+    list_add(ok_cidrs, make_string_val("172.16.0.0/16"))
+    testing.expect(!condition_holds_cached(cidr_cond, ok_cidrs, &rc), "out-of-range cidr rejected")
   }
 }

@@ -2,6 +2,7 @@
 // on a network, as DCF).
 
 use "core/parse"
+use atomic "core/sync/atomic"
 use "core/strings"
 use "std/fs"
 use "std/net/socket"
@@ -157,14 +158,18 @@ fn tcp_port_open(ip: str, port: u16) bool in region {
 }
 
 struct DiscoverProbeJob {
-  ip: str,
+  ip_buf: [64]u8,
+  ip_len: usize,
   port: u16,
-  open: bool,
+  open: *const atomic.AtomicU32,
 }
 
-fn run_discover_probe(job: *DiscoverProbeJob) {
+fn run_discover_probe(job: DiscoverProbeJob) {
   region scratch {
-    job.open = tcp_port_open(job.ip, job.port)
+    ip := #cast(str, job.ip_buf[..job.ip_len])
+    if tcp_port_open(ip, job.port) {
+      atomic.store_u32(job.open, 1, atomic.SeqCst)
+    }
   }
 }
 
@@ -215,23 +220,26 @@ fn cmd_discover(args: []str) i32 in region {
 
   targets := expand_discover_targets(target_spec)
   // Probe TCP port reachability with bounded concurrency (32 workers, 500ms timeout).
-  probe_jobs := #alloc([]DiscoverProbeJob, targets.len)
-  for ti in 0..targets.len {
-    probe_jobs[ti] = .{ ip: targets[ti], port: port, open: false }
-  }
+  probe_open := #alloc([]atomic.AtomicU32, targets.len)
   max_batch: usize = 32
   threads: [32]*posix.Thread
   offset: usize = 0
-  for offset < probe_jobs.len {
+  for offset < targets.len {
     end := offset + max_batch
-    if end > probe_jobs.len { end = probe_jobs.len }
+    if end > targets.len { end = targets.len }
     bn := end - offset
     for bi in 0..bn {
+      ti := offset + bi
+      job := DiscoverProbeJob{ port: port, open: &probe_open[ti] }
+      n := targets[ti].len
+      if n > job.ip_buf.len { n = job.ip_buf.len }
+      for k in 0..n { job.ip_buf[k] = targets[ti][k] }
+      job.ip_len = n
       no_t: *posix.Thread = nil
-      th := posix.spawn<DiscoverProbeJob>(run_discover_probe, &probe_jobs[offset + bi], .{ stack_size: 256 * 1024 }) catch no_t
+      th := posix.spawn<DiscoverProbeJob>(run_discover_probe, job, .{ stack_size: 256 * 1024 }) catch no_t
       threads[bi] = th
       if th == nil {
-        run_discover_probe(&probe_jobs[offset + bi])
+        run_discover_probe(job)
       }
     }
     for bi in 0..bn {
@@ -247,9 +255,9 @@ fn cmd_discover(args: []str) i32 in region {
   strings.push(&out, "discovered_nodes {\n")
 
   found: usize = 0
-  for ti in 0..probe_jobs.len {
-    if !probe_jobs[ti].open { continue }
-    ip := probe_jobs[ti].ip
+  for ti in 0..targets.len {
+    if atomic.load_u32(&probe_open[ti], atomic.SeqCst) == 0 { continue }
+    ip := targets[ti]
     found += 1
     // Probe hardware metadata over read-only SSH without mutating ~/.ssh/known_hosts.
     sargs: [..]str

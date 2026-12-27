@@ -7,7 +7,7 @@ use "std/net"
 use "std/net/dns"
 use "std/net/http"
 use "std/net/socket"
-use tls13 "std/net/tls13"
+use "std/net/tls"
 use "std/sync"
 use "std/time"
 
@@ -18,9 +18,9 @@ pub struct NativeHttpResp {
   ok: bool,
 }
 
-// System TLS root certificates (cached process-wide by std/net/tls13).
+// System TLS root certificates (cached process-wide by std/net/tls).
 pub fn cached_system_roots() []const []const u8!io.IoErr in region {
-  return try tls13.load_system_roots()
+  return try tls.load_system_roots()
 }
 
 // Thread-safe checkout pool of plain-HTTP ClientPools for localhost provider plugins
@@ -28,42 +28,56 @@ pub fn cached_system_roots() []const []const u8!io.IoErr in region {
 // and closing a TCP socket per resource.
 const LocalHttpPoolSlots: usize = 16
 
-local_http_mu: sync.Mutex
-local_http_pools: [16]http.ClientPool
-local_http_in_use: [16]bool
+nocopy struct LocalHttpSlot {
+  pool: http.ClientPool,
+  mem: region,
+}
 
-pub fn checkout_local_http_pool(timeout_ns: i64) *http.ClientPool {
-  sync.lock(&local_http_mu)
-  defer sync.unlock(&local_http_mu)
+nocopy struct LocalHttpPoolTable {
+  slots: [16]LocalHttpSlot,
+  in_use: [16]bool,
+}
+
+g_local_http_pools: sync.Locked<LocalHttpPoolTable>
+
+fn checkout_local_slot(timeout_ns: i64) *LocalHttpSlot {
+  tbl := sync.acquire(&g_local_http_pools)
+  defer sync.release(&g_local_http_pools)
   for i in 0..LocalHttpPoolSlots {
-    if !local_http_in_use[i] {
-      local_http_in_use[i] = true
-      p := &local_http_pools[i]
-      p.timeout_ns = timeout_ns
-      return p
+    if !tbl.in_use[i] {
+      tbl.in_use[i] = true
+      s := &tbl.slots[i]
+      s.pool.timeout_ns = timeout_ns
+      return s
     }
   }
   return nil
 }
 
+pub fn checkout_local_http_pool(timeout_ns: i64) *http.ClientPool {
+  s := checkout_local_slot(timeout_ns)
+  if s == nil { return nil }
+  return &s.pool
+}
+
 pub fn checkin_local_http_pool(pool: *http.ClientPool) {
   if pool == nil { return }
-  sync.lock(&local_http_mu)
-  defer sync.unlock(&local_http_mu)
+  tbl := sync.acquire(&g_local_http_pools)
+  defer sync.release(&g_local_http_pools)
   for i in 0..LocalHttpPoolSlots {
-    if &local_http_pools[i] == pool {
-      local_http_in_use[i] = false
+    if &tbl.slots[i].pool == pool {
+      tbl.in_use[i] = false
       return
     }
   }
 }
 
 pub fn close_local_http_pools() {
-  sync.lock(&local_http_mu)
-  defer sync.unlock(&local_http_mu)
+  tbl := sync.acquire(&g_local_http_pools)
+  defer sync.release(&g_local_http_pools)
   for i in 0..LocalHttpPoolSlots {
-    if !local_http_in_use[i] {
-      http.pool_close(&local_http_pools[i])
+    if !tbl.in_use[i] {
+      http.pool_close(&tbl.slots[i].pool)
     }
   }
 }
@@ -73,43 +87,57 @@ pub fn close_local_http_pools() {
 // instead of performing a fresh TCP + TLS 1.3 handshake per request.
 const RemoteHttpPoolSlots: usize = 8
 
-remote_http_mu: sync.Mutex
-remote_http_pools: [8]http.ClientPool
-remote_http_in_use: [8]bool
+nocopy struct RemoteHttpSlot {
+  pool: http.ClientPool,
+  mem: region,
+}
 
-pub fn checkout_remote_http_pool(timeout_ns: i64) *http.ClientPool {
-  sync.lock(&remote_http_mu)
-  defer sync.unlock(&remote_http_mu)
+nocopy struct RemoteHttpPoolTable {
+  slots: [8]RemoteHttpSlot,
+  in_use: [8]bool,
+}
+
+g_remote_http_pools: sync.Locked<RemoteHttpPoolTable>
+
+fn checkout_remote_slot(timeout_ns: i64) *RemoteHttpSlot {
+  tbl := sync.acquire(&g_remote_http_pools)
+  defer sync.release(&g_remote_http_pools)
   for i in 0..RemoteHttpPoolSlots {
-    if !remote_http_in_use[i] {
-      remote_http_in_use[i] = true
-      p := &remote_http_pools[i]
-      p.tls_insecure_skip_verify = false
-      p.timeout_ns = timeout_ns
-      return p
+    if !tbl.in_use[i] {
+      tbl.in_use[i] = true
+      s := &tbl.slots[i]
+      s.pool.tls_insecure_skip_verify = false
+      s.pool.timeout_ns = timeout_ns
+      return s
     }
   }
   return nil
 }
 
+pub fn checkout_remote_http_pool(timeout_ns: i64) *http.ClientPool {
+  s := checkout_remote_slot(timeout_ns)
+  if s == nil { return nil }
+  return &s.pool
+}
+
 pub fn checkin_remote_http_pool(pool: *http.ClientPool) {
   if pool == nil { return }
-  sync.lock(&remote_http_mu)
-  defer sync.unlock(&remote_http_mu)
+  tbl := sync.acquire(&g_remote_http_pools)
+  defer sync.release(&g_remote_http_pools)
   for i in 0..RemoteHttpPoolSlots {
-    if &remote_http_pools[i] == pool {
-      remote_http_in_use[i] = false
+    if &tbl.slots[i].pool == pool {
+      tbl.in_use[i] = false
       return
     }
   }
 }
 
 pub fn close_remote_http_pools() {
-  sync.lock(&remote_http_mu)
-  defer sync.unlock(&remote_http_mu)
+  tbl := sync.acquire(&g_remote_http_pools)
+  defer sync.release(&g_remote_http_pools)
   for i in 0..RemoteHttpPoolSlots {
-    if !remote_http_in_use[i] {
-      http.pool_close(&remote_http_pools[i])
+    if !tbl.in_use[i] {
+      http.pool_close(&tbl.slots[i].pool)
     }
   }
 }
@@ -307,9 +335,8 @@ fn fill_http_cut(dc: *const DeadlineConn, cut: *HttpCut, body_len: usize) {
   }
 }
 
-fn deadline_write(data: rawptr, src: []const u8) usize!io.IoErr {
+fn deadline_write(dc: *DeadlineConn, src: []const u8) usize!io.IoErr {
   if src.len == 0 { return 0 }
-  dc := #cast(*DeadlineConn, data)
   n := src.len
   if n > 16 * 1024 { n = 16 * 1024 }
   op_deadline := time.monotonic_ns() + dc.op_timeout_ns
@@ -341,9 +368,8 @@ fn deadline_write(data: rawptr, src: []const u8) usize!io.IoErr {
   return 0
 }
 
-fn deadline_read(data: rawptr, dst: []u8) usize!io.IoErr {
+fn deadline_read(dc: *DeadlineConn, dst: []u8) usize!io.IoErr {
   if dst.len == 0 { return 0 }
-  dc := #cast(*DeadlineConn, data)
   op_deadline := time.monotonic_ns() + dc.op_timeout_ns
   for {
     now := time.monotonic_ns()
@@ -397,8 +423,8 @@ fn native_http_deadline(dc: *DeadlineConn, method: str, url: str, headers: []con
     body: body,
     keep_alive: false,
   }
-  in_r := io.Reader{ data: dc, read: deadline_read }
-  out_w := io.Writer{ data: dc, write: deadline_write }
+  in_r := io.reader(dc, deadline_read)
+  out_w := io.writer(dc, deadline_write)
   if !parsed.secure {
     resp := try http.client_do_with(in_r, out_w, req)
     if deadline_remaining(dc) <= 0 {
@@ -410,20 +436,20 @@ fn native_http_deadline(dc: *DeadlineConn, method: str, url: str, headers: []con
   }
   anchors: []const []const u8
   if tls_verify { anchors = try cached_system_roots() }
-  cfg := tls13.ClientConfig{
+  cfg := tls.ClientConfig{
     hostname: parsed.host,
     alpn: "http/1.1",
     anchors: anchors,
     now_unix: now_unix_secs(),
     insecure_skip_verify: !tls_verify,
   }
-  sess := try tls13.client_handshake(in_r, out_w, cfg)
+  sess := try tls.client_handshake(in_r, out_w, cfg)
   defer {
     if !dc.fired {
-      tls13.close_notify(sess) catch {}
+      tls.close_notify(sess) catch {}
     }
   }
-  resp := try http.client_do_with(tls13.reader(sess), tls13.writer(sess), req)
+  resp := try http.client_do_with(tls.reader(sess), tls.writer(sess), req)
   if deadline_remaining(dc) <= 0 {
     deadline_abort(dc)
     fail .Interrupted

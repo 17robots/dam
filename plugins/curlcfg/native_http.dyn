@@ -6,7 +6,7 @@
 use "core/io"
 use "core/strings"
 use "std/net/http"
-use tls13 "std/net/tls13"
+use "std/net/tls"
 use "std/sync"
 use "std/time"
 
@@ -30,10 +30,10 @@ pub fn default_options() RequestOptions {
   return .{ timeout_secs: 30, max_redirects: 0, tls_insecure: false }
 }
 
-// System TLS root certificates (cached process-wide by std/net/tls13).
-// tls13.load_system_roots also honors SSL_CERT_FILE and CURL_CA_BUNDLE.
+// System TLS root certificates (cached process-wide by std/net/tls).
+// tls.load_system_roots also honors SSL_CERT_FILE and CURL_CA_BUNDLE.
 pub fn cached_system_roots() []const []const u8!io.IoErr in region {
-  return try tls13.load_system_roots()
+  return try tls.load_system_roots()
 }
 
 // Thread-safe checkout pool of persistent HTTP/HTTPS ClientPools (16 slots,
@@ -46,19 +46,22 @@ nocopy struct PoolSlot {
   roots_mem: region,
 }
 
-pool_mu: sync.Mutex
-http_slots: [16]PoolSlot
-http_pool_in_use: [16]bool
-http_pool_close_pending: [16]bool
+nocopy struct HttpPoolTable {
+  slots: [16]PoolSlot,
+  in_use: [16]bool,
+  close_pending: [16]bool,
+}
+
+g_http_pools: sync.Locked<HttpPoolTable>
 
 fn checkout_slot(timeout_ns: i64) *PoolSlot {
-  sync.lock(&pool_mu)
-  defer sync.unlock(&pool_mu)
+  tbl := sync.acquire(&g_http_pools)
+  defer sync.release(&g_http_pools)
   for i in 0..HttpPoolSlots {
-    if !http_pool_in_use[i] {
-      http_pool_in_use[i] = true
-      http_pool_close_pending[i] = false
-      s := &http_slots[i]
+    if !tbl.in_use[i] {
+      tbl.in_use[i] = true
+      tbl.close_pending[i] = false
+      s := &tbl.slots[i]
       s.pool.timeout_ns = timeout_ns
       return s
     }
@@ -68,17 +71,17 @@ fn checkout_slot(timeout_ns: i64) *PoolSlot {
 
 fn checkin_slot(slot: *PoolSlot) {
   if slot == nil { return }
-  sync.lock(&pool_mu)
-  defer sync.unlock(&pool_mu)
+  tbl := sync.acquire(&g_http_pools)
+  defer sync.release(&g_http_pools)
   for i in 0..HttpPoolSlots {
-    if &http_slots[i] == slot {
-      if http_pool_close_pending[i] {
-        http.pool_close(&http_slots[i].pool)
-        http_slots[i].pool.tls_anchors = []
-        #clear(&http_slots[i].roots_mem)
-        http_pool_close_pending[i] = false
+    if &tbl.slots[i] == slot {
+      if tbl.close_pending[i] {
+        http.pool_close(&tbl.slots[i].pool)
+        tbl.slots[i].pool.tls_anchors = []
+        #clear(&tbl.slots[i].roots_mem)
+        tbl.close_pending[i] = false
       }
-      http_pool_in_use[i] = false
+      tbl.in_use[i] = false
       return
     }
   }
@@ -102,33 +105,33 @@ pub fn checkout_pool(timeout_ns: i64) *http.ClientPool {
 
 pub fn checkin_pool(pool: *http.ClientPool) {
   if pool == nil { return }
-  sync.lock(&pool_mu)
-  defer sync.unlock(&pool_mu)
+  tbl := sync.acquire(&g_http_pools)
+  defer sync.release(&g_http_pools)
   for i in 0..HttpPoolSlots {
-    if &http_slots[i].pool == pool {
-      if http_pool_close_pending[i] {
-        http.pool_close(&http_slots[i].pool)
-        http_slots[i].pool.tls_anchors = []
-        #clear(&http_slots[i].roots_mem)
-        http_pool_close_pending[i] = false
+    if &tbl.slots[i].pool == pool {
+      if tbl.close_pending[i] {
+        http.pool_close(&tbl.slots[i].pool)
+        tbl.slots[i].pool.tls_anchors = []
+        #clear(&tbl.slots[i].roots_mem)
+        tbl.close_pending[i] = false
       }
-      http_pool_in_use[i] = false
+      tbl.in_use[i] = false
       return
     }
   }
 }
 
 pub fn close_pools() {
-  sync.lock(&pool_mu)
-  defer sync.unlock(&pool_mu)
+  tbl := sync.acquire(&g_http_pools)
+  defer sync.release(&g_http_pools)
   for i in 0..HttpPoolSlots {
-    if !http_pool_in_use[i] {
-      http.pool_close(&http_slots[i].pool)
-      http_slots[i].pool.tls_anchors = []
-      #clear(&http_slots[i].roots_mem)
-      http_pool_close_pending[i] = false
+    if !tbl.in_use[i] {
+      http.pool_close(&tbl.slots[i].pool)
+      tbl.slots[i].pool.tls_anchors = []
+      #clear(&tbl.slots[i].roots_mem)
+      tbl.close_pending[i] = false
     } else {
-      http_pool_close_pending[i] = true
+      tbl.close_pending[i] = true
     }
   }
 }

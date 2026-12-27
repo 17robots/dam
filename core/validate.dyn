@@ -265,12 +265,109 @@ fn has_token(v: *const dcf.Value) bool {
   }
 }
 
+const RegexCacheOk: u8 = 1
+const RegexCacheInvalid: u8 = 2
+
+struct RegexCacheEntry {
+  state: u8,
+  prog: regex.Program,
+}
+
+// Per-validation-pass cache of compiled full-match regex programs so repeated
+// inputs, list elements, or condition checks sharing a pattern compile once.
+// Owns its own region so cached programs survive inner scratch regions and
+// release cleanly via `regex_cache_clear` with zero global state.
+pub nocopy struct RegexCache {
+  mem: region = region(label: "dam.validate.regex"),
+  entries: map[str]RegexCacheEntry,
+  hits: usize,
+  misses: usize,
+}
+
+pub fn regex_cache_clear(c: *RegexCache) {
+  if c == nil { return }
+  empty: map[str]RegexCacheEntry
+  c.entries = #take(&empty)
+  #clear(&c.mem)
+  c.hits = 0
+  c.misses = 0
+}
+
 // Compiles `pattern` so that it must match the whole value.
 fn compile_full(pattern: str, prog: *regex.Program) bool in region {
   full := strings.format("^({})$", pattern)
   p := regex.compile(full) catch { return false }
   prog.* = p
   return true
+}
+
+// Compiles `pattern` into `cache.mem` on first sight and returns whether it
+// matches `text` in full. Returns false when `pattern` fails to compile.
+fn regex_full_matches_cached(pattern: str, text: str, cache: *RegexCache) bool in region {
+  if cache == nil {
+    prog := regex.Program{}
+    if !compile_full(pattern, &prog) { return false }
+    return regex.matches(prog, text)
+  }
+  in cache.mem {
+    empty := RegexCacheEntry{}
+    hit := cache.entries[pattern] catch empty
+    if hit.state != 0 {
+      cache.hits += 1
+      if hit.state != RegexCacheOk { return false }
+      return regex.matches(hit.prog, text)
+    }
+    cache.misses += 1
+    ck := #clone(pattern)
+    p := regex.Program{}
+    ok := compile_full(ck, &p)
+    st := RegexCacheInvalid
+    if ok { st = RegexCacheOk }
+    cache.entries[ck] = .{ state: st, prog: p }
+    if !ok { return false }
+    return regex.matches(p, text)
+  }
+}
+
+fn regex_full_matches_coll_with_prog(prog: regex.Program, value: *const dcf.Value) bool {
+  it := value.first
+  for it != nil {
+    matched := false
+    region scratch {
+      matched = regex.matches(prog, value_to_interp_text(it))
+    }
+    if !matched { return false }
+    it = it.next
+  }
+  return true
+}
+
+// Like `regex_full_matches_cached`, checking every element of collection `value`
+// against a single compiled lookup.
+fn regex_full_matches_coll_cached(pattern: str, value: *const dcf.Value, cache: *RegexCache) bool in region {
+  if cache == nil {
+    prog := regex.Program{}
+    if !compile_full(pattern, &prog) { return false }
+    return regex_full_matches_coll_with_prog(prog, value)
+  }
+  in cache.mem {
+    empty := RegexCacheEntry{}
+    hit := cache.entries[pattern] catch empty
+    if hit.state != 0 {
+      cache.hits += 1
+      if hit.state != RegexCacheOk { return false }
+      return regex_full_matches_coll_with_prog(hit.prog, value)
+    }
+    cache.misses += 1
+    ck := #clone(pattern)
+    p := regex.Program{}
+    ok := compile_full(ck, &p)
+    st := RegexCacheInvalid
+    if ok { st = RegexCacheOk }
+    cache.entries[ck] = .{ state: st, prog: p }
+    if !ok { return false }
+    return regex_full_matches_coll_with_prog(p, value)
+  }
 }
 
 // A regex the engine would read differently from most others: `\d`, `\w`,
@@ -659,7 +756,7 @@ fn check_condition(cond: *const dcf.Value, nested: bool) str in region keep {
 pub fn decode_input_validations(name: str, node: *const dcf.Value, out: *[]InputValidation) str in region {
   list: [..]InputValidation
   if dcf.is_missing(node) {
-    out.* = list[..]
+    out.* = []
     return ""
   }
   items: [..]*const dcf.Value
@@ -749,13 +846,9 @@ fn number_of(v: *const dcf.Value, out: *f64) bool {
 }
 
 // Whether one scalar `v` passes predicate `key` with evaluated operand `op`.
-fn scalar_holds(key: str, op: *const dcf.Value, v: *const dcf.Value) bool in region {
+fn scalar_holds(key: str, op: *const dcf.Value, v: *const dcf.Value, cache: *RegexCache) bool in region {
   text := value_to_interp_text(v)
-  if key == "regex" {
-    prog := regex.Program{}
-    if !compile_full(value_to_interp_text(op), &prog) { return false }
-    return regex.matches(prog, text)
-  }
+  if key == "regex" { return regex_full_matches_cached(value_to_interp_text(op), text, cache) }
   if key == "in" {
     if dcf.kind(op) != .List { return value_to_interp_text(op) == text }
     it := op.first
@@ -833,10 +926,19 @@ fn cond_has_non_length(cond: *const dcf.Value) bool {
   return false
 }
 
+fn cond_has_regex(cond: *const dcf.Value) bool {
+  c := cond.first
+  for c != nil {
+    if c.key == "regex" { return true }
+    c = c.next
+  }
+  return false
+}
+
 // Evaluates every predicate inside a `not { ... }` block against element `elem`
 // of collection `whole` (using `whole` for length predicates and `elem` for
 // value predicates).
-fn not_elem_matches(not_cond: *const dcf.Value, elem: *const dcf.Value, whole: *const dcf.Value) bool in region {
+fn not_elem_matches(not_cond: *const dcf.Value, elem: *const dcf.Value, whole: *const dcf.Value, cache: *RegexCache) bool in region {
   c := not_cond.first
   for c != nil {
     key := c.key
@@ -850,7 +952,7 @@ fn not_elem_matches(not_cond: *const dcf.Value, elem: *const dcf.Value, whole: *
       if key == "min_length" && n < lim { return false }
       if key == "max_length" && n > lim { return false }
     } else {
-      if !scalar_holds(key, c, elem) { return false }
+      if !scalar_holds(key, c, elem, cache) { return false }
     }
     c = c.next
   }
@@ -862,6 +964,10 @@ fn not_elem_matches(not_cond: *const dcf.Value, elem: *const dcf.Value, whole: *
 // value predicates) apply to every element (or value) and the length
 // predicates to the list itself.
 fn condition_holds(cond: *const dcf.Value, value: *const dcf.Value) bool in region {
+  return condition_holds_cached(cond, value, nil)
+}
+
+fn condition_holds_cached(cond: *const dcf.Value, value: *const dcf.Value, cache: *RegexCache) bool in region {
   is_coll := dcf.kind(value) == .List || dcf.kind(value) == .Table
   c := cond.first
   for c != nil {
@@ -869,13 +975,23 @@ fn condition_holds(cond: *const dcf.Value, value: *const dcf.Value) bool in regi
     if key == "not" {
       if is_coll && cond_has_non_length(c) {
         // Per-element negation: ∀ x ∈ value: !P(x).
-        it := value.first
-        for it != nil {
-          if not_elem_matches(c, it, value) { return false }
-          it = it.next
+        if cache == nil && cond_has_regex(c) {
+          local_rc: RegexCache
+          defer regex_cache_clear(&local_rc)
+          it := value.first
+          for it != nil {
+            if not_elem_matches(c, it, value, &local_rc) { return false }
+            it = it.next
+          }
+        } else {
+          it := value.first
+          for it != nil {
+            if not_elem_matches(c, it, value, cache) { return false }
+            it = it.next
+          }
         }
       } else {
-        if condition_holds(c, value) { return false }
+        if condition_holds_cached(c, value, cache) { return false }
       }
     } else if is_length_predicate(key) {
       lim: f64 = 0.0
@@ -888,22 +1004,71 @@ fn condition_holds(cond: *const dcf.Value, value: *const dcf.Value) bool in regi
       if key == "max_length" && n > lim { return false }
     } else if is_coll {
       if key == "regex" {
-        prog := regex.Program{}
-        if !compile_full(value_to_interp_text(c), &prog) { return false }
-        it := value.first
-        for it != nil {
-          if !regex.matches(prog, value_to_interp_text(it)) { return false }
-          it = it.next
+        if !regex_full_matches_coll_cached(value_to_interp_text(c), value, cache) { return false }
+      } else if key == "cidr_within" || key == "cidr_contains" || key == "cidr_overlaps" {
+        if value.first != nil {
+          cidr_ok := true
+          region scratch {
+            ok := true
+            ops := cidr_operands(c, &ok)
+            if !ok {
+              cidr_ok = false
+            } else {
+              it := value.first
+              for it != nil {
+                ci := Cidr{}
+                if !parse_cidr(value_to_interp_text(it), &ci) {
+                  cidr_ok = false
+                  break
+                }
+                if key == "cidr_within" {
+                  matched := false
+                  for o in ops {
+                    if cidr_contains(&o, &ci) {
+                      matched = true
+                      break
+                    }
+                  }
+                  if !matched {
+                    cidr_ok = false
+                    break
+                  }
+                } else if key == "cidr_contains" {
+                  for o in ops {
+                    if !cidr_contains(&ci, &o) {
+                      cidr_ok = false
+                      break
+                    }
+                  }
+                  if !cidr_ok { break }
+                } else {
+                  matched := false
+                  for o in ops {
+                    if cidr_overlaps(&ci, &o) {
+                      matched = true
+                      break
+                    }
+                  }
+                  if !matched {
+                    cidr_ok = false
+                    break
+                  }
+                }
+                it = it.next
+              }
+            }
+          }
+          if !cidr_ok { return false }
         }
       } else {
         it := value.first
         for it != nil {
-          if !scalar_holds(key, c, it) { return false }
+          if !scalar_holds(key, c, it, cache) { return false }
           it = it.next
         }
       }
     } else {
-      if !scalar_holds(key, c, value) { return false }
+      if !scalar_holds(key, c, value, cache) { return false }
     }
     c = c.next
   }
@@ -970,18 +1135,35 @@ fn distance_detail(
 pub fn validate_inputs(decls: []const InputSpec, inputs: []const InputValue) str in region {
   b := strings.Builder{}
   no_live: []ResourceOutputsEntry
+  rc: RegexCache
+  defer regex_cache_clear(&rc)
+  in_map: map[str]*const dcf.Value
+  defer #clear(&in_map)
+  use_map := inputs.len >= 8
+  if use_map {
+    #reserve(&in_map, inputs.len)
+    for inp in inputs { in_map[inp.name] = inp.value }
+  }
+  no_val: *const dcf.Value = nil
   for decl in decls {
     if decl.validations.len == 0 { continue }
     val: *const dcf.Value = nil
-    for inp in inputs {
-      if inp.name == decl.name { val = inp.value }
+    if use_map {
+      val = in_map[decl.name] catch no_val
+    } else {
+      for inp in inputs {
+        if inp.name == decl.name {
+          val = inp.value
+          break
+        }
+      }
     }
     if val == nil { continue }
     for v in decl.validations {
       ev := eval_value(v.condition, inputs, no_live, nil, false, false)
       held := false
       if ev.ok && dcf.kind(ev.value) == .Table {
-        held = condition_holds(ev.value, val)
+        held = condition_holds_cached(ev.value, val, &rc)
       }
       if !held {
         if strings.text(&b).len > 0 { strings.push(&b, "\n") }

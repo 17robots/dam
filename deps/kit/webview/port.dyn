@@ -1,0 +1,228 @@
+// Deterministic port pool, TCP port availability checks, collision-safe port
+// selection, and HTTP health identity probes for local desktop app servers.
+
+use "core/parse"
+use "core/strings"
+use "std/net/socket"
+use "std/process"
+use "std/time"
+
+/// Computes a stable port in `[base, base + span)` from `seed` using 32-bit FNV-1a.
+///
+/// Keeps browser localStorage / WebView per-origin settings deterministic across
+/// launches for the same workspace or vault path.
+pub fn deterministic_port(seed: str, base: u16, span: u16) u16 {
+  if span <= 1 { return base }
+  max_span: u32 = 65536 - #cast(u32, base)
+  eff_span: u32 = span
+  if eff_span > max_span { eff_span = max_span }
+  if eff_span <= 1 { return base }
+
+  hash: u64 = 2166136261
+  for b in seed {
+    hash = ((hash ^ b) * 16777619) & 0xFFFFFFFF
+  }
+  offset := #cast(u16, hash % eff_span)
+  return base + offset
+}
+
+fn parse_ipv4_octets(host: str, out: []u8) bool {
+  if out.len < 4 { return false }
+  h := strings.trim(host)
+  if h.len == 0 || strings.equal_ascii_fold(h, "localhost") {
+    out[0] = 127
+    out[1] = 0
+    out[2] = 0
+    out[3] = 1
+    return true
+  }
+  parts: usize = 0
+  start: usize = 0
+  for i in 0..(h.len + 1) {
+    if i == h.len || h[i] == '.' {
+      if parts >= 4 { return false }
+      seg := h[start..i]
+      if seg.len == 0 || seg.len > 3 { return false }
+      if seg.len > 1 && seg[0] == '0' { return false }
+      for j in 0..seg.len {
+        if seg[j] < '0' || seg[j] > '9' { return false }
+      }
+      val := parse.value<u64>(seg) catch 999
+      if val > 255 { return false }
+      out[parts] = #cast(u8, val)
+      parts += 1
+      start = i + 1
+    }
+  }
+  return parts == 4
+}
+
+fn ipv4_addr_for(host: str, port: u16, out: *socket.Ipv4Address) bool {
+  octets: [4]u8
+  if !parse_ipv4_octets(host, octets[..]) { return false }
+  out.* = socket.ipv4(octets[0], octets[1], octets[2], octets[3], port)
+  return true
+}
+
+/// Returns true when `host:port` can be bound by a new TCP listener (not in use).
+///
+/// Empty `host` or `"localhost"` resolves to `127.0.0.1`. Returns `false` for port `0`
+/// or an unparseable non-IPv4 host.
+pub fn is_tcp_port_free(host: str, port: u16) bool {
+  if port == 0 { return false }
+  address: socket.Ipv4Address
+  if !ipv4_addr_for(host, port, &address) { return false }
+  fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
+  defer socket.close(fd)
+  socket.bind_ipv4(fd, &address) catch { return false }
+  return true
+}
+
+/// Returns true when a TCP listener is currently accepting connections on `host:port`.
+pub fn is_tcp_port_open(host: str, port: u16) bool {
+  if port == 0 { return false }
+  address: socket.Ipv4Address
+  if !ipv4_addr_for(host, port, &address) { return false }
+  fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
+  defer socket.close(fd)
+  socket.send_timeout(fd, 250 * time.Millisecond) catch {}
+  socket.receive_timeout(fd, 250 * time.Millisecond) catch {}
+  socket.connect_ipv4(fd, &address) catch { return false }
+  return true
+}
+
+/// Picks an available TCP port on `host`, trying `preferred` first and falling back
+/// to `[fallback_base, fallback_base + fallback_span)`, then an ephemeral fallback
+/// in `32768..60999`. Returns `0` only if no port could be bound.
+pub fn pick_available_port_on(
+  host: str,
+  preferred: u16,
+  fallback_base: u16,
+  fallback_span: u16,
+) u16 {
+  if preferred != 0 && is_tcp_port_free(host, preferred) { return preferred }
+  if fallback_base != 0 && fallback_span > 0 {
+    max_span: u32 = 65536 - #cast(u32, fallback_base)
+    eff_span: u32 = fallback_span
+    if eff_span > max_span { eff_span = max_span }
+
+    start_offset: u32 = 0
+    pref_u32: u32 = preferred
+    base_u32: u32 = fallback_base
+    if pref_u32 >= base_u32 && pref_u32 < base_u32 + eff_span {
+      start_offset = (pref_u32 - base_u32 + 1) % eff_span
+    }
+
+    tries: u32 = eff_span
+    if tries > 256 { tries = 256 }
+    for t in 0..tries {
+      cand := #cast(u16, base_u32 + ((start_offset + t) % eff_span))
+      if cand == preferred { continue }
+      if is_tcp_port_free(host, cand) { return cand }
+    }
+  }
+
+  // Ephemeral randomized fallback in 32768..60999 seeded by preferred port, PID, and wall clock.
+  now := time.realtime_now()
+  seed: u64 = (#cast(u64, preferred) ^
+      #cast(u64, process.process_id()) ^
+      #cast(u64, now.nanoseconds) ^
+      ((#cast(u64, now.seconds) & 0xFFFFFFFF) << 16)) & 0x0000000FFFFFFFFF
+  for _ in 0..64 {
+    seed = (((seed & 0x0000000FFFFFFFFF) * 16777619) ^ (seed >> 28) ^ 0x9E3779B9) & 0x0000000FFFFFFFFF
+    cand := #cast(u16, 32768 + ((seed >> 8) % 28232))
+    if is_tcp_port_free(host, cand) { return cand }
+  }
+  return 0
+}
+
+/// Picks an available loopback (`127.0.0.1`) TCP port: tries `preferred` first, then
+/// scans `[fallback_base, fallback_base + fallback_span)`, then an ephemeral fallback.
+pub fn pick_available_port(preferred: u16, fallback_base: u16, fallback_span: u16) u16 {
+  return pick_available_port_on("127.0.0.1", preferred, fallback_base, fallback_span)
+}
+
+/// Probes `http://<host>:<port><health_path>` with a short timeout and returns true
+/// only when the endpoint responds with HTTP `200` and (when `expected_substr` is
+/// non-empty) its response body contains `expected_substr`.
+///
+/// Used to distinguish our own already-running server from an unrelated process
+/// occupying the same port.
+pub fn probe_http_health(
+  host: str,
+  port: u16,
+  health_path: str,
+  expected_substr: str,
+) bool {
+  if port == 0 { return false }
+  address: socket.Ipv4Address
+  if !ipv4_addr_for(host, port, &address) { return false }
+
+  fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
+  defer socket.close(fd)
+  socket.send_timeout(fd, 400 * time.Millisecond) catch {}
+  socket.receive_timeout(fd, 400 * time.Millisecond) catch {}
+  socket.connect_ipv4(fd, &address) catch { return false }
+
+  path := health_path
+  if path.len == 0 { path = "/health" }
+  host_hdr := strings.trim(host)
+  if host_hdr.len == 0 { host_hdr = "127.0.0.1" }
+  if path.len > 256 || host_hdr.len > 128 { return false }
+  for ch in path {
+    if ch <= 0x20 || ch == 0x7f { return false }
+  }
+
+  req_buf: [640]u8
+  region scratch(req_buf[..]) {
+    lead := ""
+    if path[0] != '/' { lead = "/" }
+    req := strings.format(
+      "GET {}{} HTTP/1.0\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+      lead,
+      path,
+      host_hdr,
+      port,
+    )
+    raw_req := strings.as_bytes(req)
+    sent: usize = 0
+    for sent < raw_req.len {
+      w := socket.send(fd, raw_req[sent..], 0) catch { return false }
+      if w == 0 { return false }
+      sent += w
+    }
+  }
+
+  resp_buf: [4096]u8
+  total: usize = 0
+  status_checked := false
+  for total < resp_buf.len {
+    n := socket.receive(fd, resp_buf[total..], 0) catch { break }
+    if n == 0 { break }
+    total += n
+    resp := strings.from_bytes(resp_buf[..total])
+    if !status_checked && strings.contains(resp, "\r\n") {
+      status_checked = true
+      ok_status :=
+        strings.starts_with(resp, "HTTP/1.1 200 ") ||
+        strings.starts_with(resp, "HTTP/1.0 200 ") ||
+        strings.starts_with(resp, "HTTP/1.1 200\r") ||
+        strings.starts_with(resp, "HTTP/1.0 200\r")
+      if !ok_status { return false }
+    }
+    sep := strings.find(resp, "\r\n\r\n") catch total
+    if sep + 4 <= total {
+      if !status_checked { return false }
+      if expected_substr.len == 0 { return true }
+      body := resp[sep + 4..]
+      if strings.contains(body, expected_substr) { return true }
+    }
+  }
+
+  if !status_checked { return false }
+  resp := strings.from_bytes(resp_buf[..total])
+  sep := strings.find(resp, "\r\n\r\n") catch total
+  if sep + 4 > total { return false }
+  if expected_substr.len == 0 { return true }
+  return strings.contains(resp[sep + 4..], expected_substr)
+}

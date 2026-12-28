@@ -18,7 +18,7 @@ Fast native binary + pure-Dyn provider plugins (`podman`, `aws`, `gcp`, `do` (Di
   - **`dam-provider-gcp`** (in-place PATCH / `setLabels`): `gcp.network`, `gcp.firewall`, `gcp.storage_bucket`, `gcp.compute_instance`, `gcp.sql_instance`.
   - **`dam-provider-do`** (DigitalOcean API + Spaces SigV4, in-place updates with gated resize): `do.project`, `do.project_resources`, `do.vpc`, `do.tag`, `do.firewall`, `do.droplet`, `do.reserved_ip`, `do.reserved_ip_assignment`, `do.spaces_bucket`, `do.spaces_key`, and `data` `do.ssh_key`.
   - **`dam-provider-cloudflare`** (in-place PUT): `cloudflare.dns_record`, `cloudflare.r2_bucket`.
-  - **`dam-provider-draw`** (`draw.image`), **`dam-provider-desk`** (`desk.apply`, `desk.secret`), **`dam-provider-podman`** (`podman.*`), **`dam-provider-ssh`** (`ssh.exec`, `ssh.desk_agent`), and **`dam-operator-bridge`**.
+  - **`dam-provider-draw`** (`draw.image`), **`dam-provider-desk`** (`desk.apply`, `desk.secret`), **`dam-provider-deck`** (`deck.server`, `deck.worker`, `deck.stack`), **`dam-provider-podman`** (`podman.*`), **`dam-provider-ssh`** (`ssh.exec`, `ssh.desk_agent`), and **`dam-operator-bridge`**.
 - **Projects:** one `project.dcf` runs several stacks in dependency order (`dam project plan|apply|destroy|cost`), each reading the others' outputs as `${stack.<key>.<output>}` from their state, with one cost gate over all of them (named spend phases in one approved file), one shared state backend with a key per stack, named input types shared by every stack, and credential-free pull request plans from redacted snapshots (`dam project plan --state-dir`).
 - **Terraform / OpenTofu Provider Bridge (`dam-provider-tf`)**: any Terraform/OpenTofu Registry provider as `kind = tf.<resource_type>` (resources and data sources), planned by tofu itself (replacements, drift, sensitive attributes as encrypted ephemeral outputs, `dam import` by import id), its tofu state kept encrypted in dam's state, with typed DCF schemas from `dam tf-schema <provider>`; see [Providers](docs/providers.md#terraform--opentofu-providers-dam-provider-tf).
 - **Preconditions, postconditions and checks:** `lifecycle { precondition, postcondition }` on resources and data sources (`${self.ATTR}` in a postcondition), preconditions on outputs, and stack-wide `checks` that only warn, written with the predicates of input validation (no expression language); plan fails on what it can already tell, apply on the rest; see [Conditions](docs/stacks.md#preconditions-postconditions-and-checks).
@@ -70,6 +70,9 @@ dam plan stack.dcf --destroy --out destroy.plan && dam apply destroy.plan
 ```bash
 # Register $dam schemas for dcf lsp autocomplete
 dam schemas
+
+# Check dam version, provider plugins, $dam schema prefix, Dial config, and tools
+dam doctor                 # or: dam doctor --json
 
 # Upgrade later to the newest release (signature and SHA-256 verified; mise/brew use their managers)
 dam self-update            # or: dam self-update --check, dam self-update 1.2.3
@@ -132,11 +135,13 @@ signature check; the archive is still checked against `SHA256SUMS.txt`.
 ## Development
 
 ```bash
-just check    # Typecheck all Dyn packages
-just test     # Validate DCF schemas + run all unit tests
-just smoke    # Build + the offline smoke suites (what CI runs)
-just verify   # test + smoke + the Podman/desk integration suite
-just install  # Build optimized release binaries and install to ~/.local/bin
+deck run check       # Typecheck all Dyn packages (native + aarch64-macos)
+deck run vet         # Run Dyn static analyzer (dyn vet)
+deck run test        # Validate DCF schemas + run all unit tests
+deck run site-check  # Build & validate the static docs site
+deck run smoke       # Build + the offline smoke suites (what CI runs)
+deck run verify      # Full verification suite (check + vet + test + site-check + smoke)
+deck run install     # Build optimized release binaries and install to ~/.local/bin
 ```
 
 The smoke suites in `scripts/` run the built binaries end to end, each against local
@@ -157,10 +162,10 @@ mocks in `tests/` unless noted. Each takes the dam binary as its first argument 
 | `smoke_modules.sh` | Remote module sources from local git repositories and a served archive: `dam modules get` (a tag, a commit, a branch, a subdir module, a nested remote module), plan/apply through them, the checks on every load (not locked, edited, missing, another sha256), `--update`, offline use, refused archives (links, `..`, absolute paths, wrong bytes), and git trees read without the user's git filters (git-lfs) or eol settings. Needs git. |
 | `smoke_providers.sh` | The plugin contract (API errors, not-found, deletes, secrets out of curl's argv) and the schemas for `dcf` (`dam schemas`, `dcf check`, `dcf lsp`). Needs dcf. |
 | `smoke_aws.sh`, `smoke_digitalocean.sh` | `dam-provider-aws` and `dam-provider-do` against stateful API mocks. |
-| `smoke_podman_and_desk.sh` | Real Podman resources handed off to desk (`just verify`). |
-| `smoke_tools.sh` | dial, door, desk and draw resources and tool versions (`just smoke-tools`; downloads releases). |
-| `smoke_door_connectors.sh` | door connectors and TLS against a real door (`just smoke-door`). |
-| `smoke_pg.sh` | PostgreSQL remote state (`--pg-url`: a percent-encoded password, each `sslmode` and the libpq defaults (`prefer`, `PGSSLMODE`, `~/.postgresql/root.crt`) against a TLS-only server with a private CA; the lock after SIGINT and SIGKILL, a live run, a stuck session, a run whose session the server ends, a 16 MB state pulled over a slowed link while the heartbeat runs) in throwaway postgres:16 podman containers (`just smoke-pg`; CI runs it). Needs podman and openssl. |
-| `smoke_tf.sh` | `dam-provider-tf` with the hashicorp/random, null, tls, local and time providers run by OpenTofu: import, create, no-change plans (also without the bridge's work directories), in-place updates, replacements, drift, data sources, sensitive values, nested blocks, lists, sets and maps, provider configuration, destroy (`just smoke-tf`; CI runs it). Needs tofu or terraform, openssl and the registry. |
-| `smoke_convert.sh` | `dam convert` against golden stacks (a round-trip configuration and one full of what dam can't express, every item reported with its file and line), then the OpenTofu round trip: tofu applies the configuration (count, for_each, a local module, data sources, sensitive values, nested blocks, pre/postconditions and a check), `dam state import-tfstate` adopts all of it, `dam plan --detailed-exitcode` has nothing to change (and a converted precondition still fails a plan), a state with `registry.terraform.io` providers too, and `dam destroy` (`just smoke-convert`; CI runs it; `just smoke` runs the offline part). Needs tofu or terraform and the registry for the round trip. |
-| `smoke_ssh.sh` | Remote SSH/systemd hosts in a throwaway podman container (`just smoke-ssh`). |
+| `smoke_podman_and_desk.sh` | Real Podman resources handed off to desk (`deck run verify`). |
+| `smoke_tools.sh` | dial, door, desk and draw resources and tool versions (`deck run smoke-tools`; downloads releases). |
+| `smoke_door_connectors.sh` | door connectors and TLS against a real door (`deck run smoke-door`). |
+| `smoke_pg.sh` | PostgreSQL remote state (`--pg-url`: a percent-encoded password, each `sslmode` and the libpq defaults (`prefer`, `PGSSLMODE`, `~/.postgresql/root.crt`) against a TLS-only server with a private CA; the lock after SIGINT and SIGKILL, a live run, a stuck session, a run whose session the server ends, a 16 MB state pulled over a slowed link while the heartbeat runs) in throwaway postgres:16 podman containers (`deck run smoke-pg`; CI runs it). Needs podman and openssl. |
+| `smoke_tf.sh` | `dam-provider-tf` with the hashicorp/random, null, tls, local and time providers run by OpenTofu: import, create, no-change plans (also without the bridge's work directories), in-place updates, replacements, drift, data sources, sensitive values, nested blocks, lists, sets and maps, provider configuration, destroy (`deck run smoke-tf`; CI runs it). Needs tofu or terraform, openssl and the registry. |
+| `smoke_convert.sh` | `dam convert` against golden stacks (a round-trip configuration and one full of what dam can't express, every item reported with its file and line), then the OpenTofu round trip: tofu applies the configuration (count, for_each, a local module, data sources, sensitive values, nested blocks, pre/postconditions and a check), `dam state import-tfstate` adopts all of it, `dam plan --detailed-exitcode` has nothing to change (and a converted precondition still fails a plan), a state with `registry.terraform.io` providers too, and `dam destroy` (`deck run smoke-convert`; CI runs it; `deck run smoke` runs the offline part). Needs tofu or terraform and the registry for the round trip. |
+| `smoke_ssh.sh` | Remote SSH/systemd hosts in a throwaway podman container (`deck run smoke-ssh`). |

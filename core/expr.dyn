@@ -1,7 +1,10 @@
 // Typed input resolution and ${input.*}, ${ref.<res>.<attr>}, ${secret.*} expression evaluator for dam.
 
 use "core/io"
+use "core/sort"
 use "core/strings"
+use "std/fs"
+use "std/process"
 use dcf "../deps/dcf"
 
 pub struct InputValue {
@@ -259,10 +262,79 @@ pub fn merge_vars_tables(a: *const dcf.Value, b: *const dcf.Value) *dcf.Value in
   return out
 }
 
+// Discovers auto-loaded vars files in the stack's directory: `dam.auto.vars.dcf`
+// first (if present), then all other `*.auto.vars.dcf` files sorted lexicographically.
+pub fn discover_auto_vars_files(stack_path: str) []str in region {
+  dir := parent_dir_of(stack_path)
+  if dir.len == 0 { dir = "." }
+  entries := fs.list(dir) catch { return [] }
+  has_dam_auto := false
+  others: [..]str
+  for e in entries {
+    if e.name.len == 0 || e.name[0] == '.' { continue }
+    if !strings.ends_with(e.name, ".auto.vars.dcf") { continue }
+    is_file := false
+    region scratch {
+      full := strings.format("{}/{}", dir, e.name)
+      if dir == "." { full = e.name }
+      md := fs.metadata(full) catch { continue }
+      is_file = !fs.is_directory(md)
+    }
+    if !is_file { continue }
+    if e.name == "dam.auto.vars.dcf" {
+      has_dam_auto = true
+    } else {
+      #push(&others, e.name)
+    }
+  }
+  sort.sort_by(others[..], str_less)
+  out: [..]str
+  #reserve(&out, others.len + 1)
+  if has_dam_auto {
+    if dir == "." {
+      #push(&out, "dam.auto.vars.dcf")
+    } else {
+      #push(&out, strings.format("{}/dam.auto.vars.dcf", dir))
+    }
+  }
+  for name in others[..] {
+    if dir == "." {
+      #push(&out, name)
+    } else {
+      #push(&out, strings.format("{}/{}", dir, name))
+    }
+  }
+  return out[..]
+}
+
+// Collects `DAM_VAR_<name>` environment variables for declared inputs of `stack`.
+pub fn collect_dam_env_vars(stack: *const StackSpec) []KvPair in region {
+  out: [..]KvPair
+  #reserve(&out, stack.inputs.len)
+  for decl in stack.inputs {
+    if is_stack_ref_input(decl.name) { continue }
+    key := strings.format("DAM_VAR_{}", decl.name)
+    val := process.environment(key) catch { continue }
+    #push(&out, .{ key: decl.name, value: val })
+  }
+  return out[..]
+}
+
+// Resolves all declared stack inputs using precedence:
+// CLI --var > DAM_VAR_<name> > --vars-json > --vars-file > *.auto.vars.dcf > stack default.
 pub fn resolve_inputs(
   stack: *const StackSpec,
   all_cli_vars: []const KvPair,
   vars_file: *const dcf.Value,
+) InputResolveResult in region {
+  return resolve_inputs_with_env(stack, all_cli_vars, vars_file, collect_dam_env_vars(stack))
+}
+
+pub fn resolve_inputs_with_env(
+  stack: *const StackSpec,
+  all_cli_vars: []const KvPair,
+  vars_file: *const dcf.Value,
+  env_vars: []const KvPair,
 ) InputResolveResult in region {
   out: [..]InputValue
   cli_vars := scope_cli_vars(all_cli_vars, stack.name)
@@ -323,7 +395,26 @@ pub fn resolve_inputs(
       }
     }
 
-    // 2. Check --vars-file table
+    // 2. Check DAM_VAR_<name> environment variable override
+    if chosen == nil {
+      for ev in env_vars {
+        if ev.key == decl.name {
+          parsed := parse_cli_input_value(ev.value, decl.type_name) catch {
+            shown_v := ev.value
+            if decl.sensitive {
+              shown_v = "<sensitive>"
+            }
+            return .{
+              ok: false,
+              error: strings.format("env DAM_VAR_{} expects type '{}', got '{}'", decl.name, decl.type_name, shown_v),
+            }
+          }
+          chosen = parsed
+        }
+      }
+    }
+
+    // 3. Check --vars-file / --vars-json / *.auto.vars.dcf table
     if chosen == nil && vars_file != nil && dcf.kind(vars_file) == .Table {
       fv := dcf.get(vars_file, decl.name)
       if !dcf.is_missing(fv) {

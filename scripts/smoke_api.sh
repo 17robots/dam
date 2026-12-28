@@ -15,7 +15,7 @@
 #   7. policy and cost: their reports in the result and as events
 #   8. dam test and dam project plan results; the legacy --json fields remain
 #   9. the checker refuses output that breaks the schemas
-#  10. a saved plan applies whatever its name; unknown flags are refused (exit 1);
+#  10. a saved plan applies whatever its name; unknown flags are refused (exit 2);
 #      `dam output --stack` of a stack the state lacks is an error
 #
 # Usage: scripts/smoke_api.sh [path/to/dam]   (needs python3)
@@ -188,7 +188,7 @@ RESULT="$(tail -n 1 "$TMP/out")"
 check --result-last <"$TMP/out" || fail "project plan result"
 RESULT="$(tail -n 1 "$TMP/out")"
 [[ "$(field 'r["ok"], r["exit_code"], [(s["key"], s["has_changes"]) for s in r["stacks"]]')" == "(True, 2, [('a', False), ('b', True)])" ]] || fail "project plan: $RESULT"
-(cd proj && "$DAM" project destroy >/dev/null 2>&1) || fail "project destroy"
+(cd proj && "$DAM" project destroy --yes >/dev/null 2>&1) || fail "project destroy"
 expect_ok '^\{"schema":"dam.result/v1","command":"plan".*"stack":"api","create":0,"update":0,"move":0,"drift":0,"destroy":0,"unchanged":2,"has_changes":false' "$DAM" plan stack.dcf --var msg=hi --json
 
 echo "== 9. the checker refuses broken output"
@@ -205,7 +205,7 @@ api 0 apply saved.plan
 grep -q '^saved 1' out/f.txt || fail "the saved plan was not applied"
 for cmd in "plan stack.dcf --no-such-flag" "plan stack.dcf --bogus x" "apply stack.dcf --dot" "state list --frob" "output --refresh=false" "test --nope"; do
   # shellcheck disable=SC2086
-  api 1 $cmd
+  api 2 $cmd
   [[ "$(field 'r["diagnostics"][0]["message"]')" == "dam "*": unknown flag '--"* ]] || fail "dam $cmd: $RESULT"
 done
 api 0 plan stack.dcf --var=msg=x --out=eq.plan

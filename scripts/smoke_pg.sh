@@ -368,7 +368,7 @@ start python3 "$ROOT/tests/slow_proxy.py" "$PROXY" "$PORT" 1500000
 wait_tcp "$PROXY"
 SLOW_URL="postgres://dam:$PASS_ENC@127.0.0.1:$PROXY/$DB_ENC"
 rm -rf "$P5/.dam"
-out="$(cd "$P5" && DAM_LOCK_LEASE=20 HOME="$TMP/home" "$DAM" apply chain.dcf --pg-url "$SLOW_URL" 2>&1)" || { echo "$out" >&2; fail "an apply pulling a large state over a slow link failed"; }
+out="$(cd "$P5" && DAM_LOCK_LEASE=20 HOME="$TMP/home" "$DAM" apply --yes chain.dcf --pg-url "$SLOW_URL" 2>&1)" || { echo "$out" >&2; fail "an apply pulling a large state over a slow link failed"; }
 grep -q '0 create, 0 update, 0 drift, 0 destroy, 3 unchanged' <<<"$out" || { echo "$out" >&2; fail "the large state was not read whole"; }
 pq "SELECT db_b64 FROM dam_remote_state WHERE stack_key = 'pg-chain'" | python3 -I -c '
 import base64, hashlib, os, sqlite3, sys, tempfile

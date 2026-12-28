@@ -53,7 +53,7 @@ resources {
   }
 }
 EOF
-AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" apply s3_stack.dcf >/dev/null
+AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" apply --yes s3_stack.dcf >/dev/null
 curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/my-dam-state/workspaces/staging/prod/state.db" || fail "the state was not pushed under the workspace's key"
 [[ "$(curl -sS "http://127.0.0.1:$P_S3/_last_key")" == AKIATEST ]] || fail "S3 requests are not SigV4-signed with the AWS_* credentials"
 if curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/my-dam-state/workspaces/staging/prod/state.db.lock" 2>/dev/null; then fail "apply left the S3 lock behind"; fi
@@ -87,15 +87,15 @@ resources {
 EOF
 export AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST
 ctl "$P_PROV" '{"fail_create": ["second"]}'
-(cd "$TMP/s3work" && expect_fail "create 'second'" "$DAM" apply stack.dcf)
+(cd "$TMP/s3work" && expect_fail "create 'second'" "$DAM" apply --yes stack.dcf)
 curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/st/fixes/state.db" || fail "partly failed apply did not push state to S3"
 rm -rf "$TMP/s3work/.dam"
 ctl "$P_PROV" '{"fail_create": []}'
-(cd "$TMP/s3work" && expect_ok 'created 1, updated 0' "$DAM" apply stack.dcf)
+(cd "$TMP/s3work" && expect_ok 'created 1, updated 0' "$DAM" apply --yes stack.dcf)
 ctl "$P_S3" '{"fail_get": 500}'
 (cd "$TMP/s3work" && expect_fail 'S3 remote state' "$DAM" plan stack.dcf)
 ctl "$P_S3" '{"fail_get": 403}'
-(cd "$TMP/s3work" && expect_fail 'S3 remote state' "$DAM" apply stack.dcf)
+(cd "$TMP/s3work" && expect_fail 'S3 remote state' "$DAM" apply --yes stack.dcf)
 ctl "$P_S3" '{"fail_get": 0}'
 rm -rf "$TMP/s3work/.dam"
 (cd "$TMP/s3work" && expect_ok '0 create, 0 update, 0 drift, 0 destroy, 2 unchanged' "$DAM" plan stack.dcf)
@@ -117,7 +117,7 @@ curl -sS -X PUT --data-binary '{"holder":"someone-else"}' "http://127.0.0.1:$P_S
 (cd "$TMP/s3work" && expect_fail 'locked by someone-else' "$DAM" state push stack.dcf "$TMP/stale.db" --force)
 curl -sS -X DELETE "http://127.0.0.1:$P_S3/st/fixes/state.db.lock" >/dev/null
 # After another run the remote holds history stale.db lacks: --force needed.
-(cd "$TMP/s3work" && expect_ok 'created 1' "$DAM" apply stack.dcf)
+(cd "$TMP/s3work" && expect_ok 'created 1' "$DAM" apply --yes stack.dcf)
 (cd "$TMP/s3work" && expect_fail 'is newer or from another history.*--force' "$DAM" state push stack.dcf "$TMP/stale.db")
 (cd "$TMP/s3work" && expect_ok 'pushed ' "$DAM" state push stack.dcf "$TMP/stale.db" --force)
 rm -rf "$TMP/s3work/.dam"
@@ -133,11 +133,11 @@ ctl "$P_S3" '{"deny_missing": true}'
 # A key's first run cannot tell "no state yet" from "denied" without ListBucket.
 (cd "$TMP/s3deny" && expect_fail 's3:ListBucket' "$DAM" plan stack.dcf)
 ctl "$P_S3" '{"deny_missing": false}'
-(cd "$TMP/s3deny" && expect_ok 'created 2' "$DAM" apply stack.dcf)
+(cd "$TMP/s3deny" && expect_ok 'created 2' "$DAM" apply --yes stack.dcf)
 ctl "$P_S3" '{"deny_missing": true}'
 rm -rf "$TMP/s3deny/.dam"
 (cd "$TMP/s3deny" && expect_ok '0 create, 0 update, 0 drift, 0 destroy, 2 unchanged' "$DAM" plan stack.dcf)
-(cd "$TMP/s3deny" && expect_ok 'Apply complete|created 0' "$DAM" apply stack.dcf)
+(cd "$TMP/s3deny" && expect_ok 'Apply complete|created 0' "$DAM" apply --yes stack.dcf)
 curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/st/fixes/deny.db.lock" 2>/dev/null && fail "lock object left behind"
 # A real lock still blocks, and names its holder.
 curl -sS -X PUT -d '{"holder":"dam-pid-4242","ts":1}' "http://127.0.0.1:$P_S3/st/fixes/deny.db.lock" >/dev/null
@@ -186,7 +186,7 @@ S3EP="http://127.0.0.1:$P_S3"
 (cd "$TMP/s20" && expect_fail "cannot resolve secret 'state_ak' for state.access_key" env DAM_STATE_S3_ENDPOINT="$S3EP" "$DAM" state lock-test stack.dcf --backend-config bucket=st)
 export DAM_SECRET_STATE_AK=AK-FROM-STACK-SECRET DAM_SECRET_STATE_SK=sk-from-stack-s3cret DAM_SECRET_STATE_ENC=enc-passphrase-s3cret
 # The stack's secrets win over the generic AWS_* variables (the AWS provider may use those).
-(cd "$TMP/s20" && expect_ok 'created 1' env DAM_STATE_S3_ENDPOINT="$S3EP" DAM_STATE_S3_BUCKET=wrong-env-bucket AWS_ACCESS_KEY_ID=AK-AWS AWS_SECRET_ACCESS_KEY=x "$DAM" apply stack.dcf --backend-config bucket=st)
+(cd "$TMP/s20" && expect_ok 'created 1' env DAM_STATE_S3_ENDPOINT="$S3EP" DAM_STATE_S3_BUCKET=wrong-env-bucket AWS_ACCESS_KEY_ID=AK-AWS AWS_SECRET_ACCESS_KEY=x "$DAM" apply --yes stack.dcf --backend-config bucket=st)
 [[ "$(last_key)" == "AK-FROM-STACK-SECRET" ]] || fail "state credentials: used $(last_key), want the stack's secret"
 curl -sS -f -o /dev/null "$S3EP/_has/st/cfg/state.db" || fail "--backend-config bucket did not win over DAM_STATE_S3_BUCKET"
 curl -sS "$S3EP/st/cfg/state.db" | grep '^dam-s3-v1:' >/dev/null || fail "encryption_key secret did not encrypt the state"

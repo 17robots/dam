@@ -198,6 +198,134 @@ pub fn import_existing_resource(
   return .{ ok: true, kind: target.kind, provider_id: final_id, outputs_dcf: outs_dcf, generated_dcf: gen_dcf }
 }
 
+fn import_is_printable_text(raw: []const u8) bool {
+  for b in raw {
+    if b == 0 { return false }
+  }
+  return true
+}
+
+// Adopts an existing live resource into state even when `<address>` is not yet
+// declared in the stack file, reading live attributes from the provider and
+// emitting a ready-to-paste DCF resource block (`dam import <kind> <addr> <id> --generate`).
+pub fn import_undeclared_resource(
+  store: *const StateStore,
+  stack: *const StackSpec,
+  kind: str,
+  address: str,
+  provider_id: str,
+) ImportResult in region {
+  dot := strings.find_byte(kind, '.') catch kind.len
+  if dot == 0 || dot + 1 >= kind.len {
+    return .{ ok: false, error: strings.format("invalid resource kind '{}' (expected <provider>.<type>, e.g. aws.s3_bucket or local.file)", kind) }
+  }
+  if address.len == 0 {
+    return .{ ok: false, error: "resource address cannot be empty" }
+  }
+  prov_name := kind[..dot]
+  res_type := kind[dot + 1..]
+
+  lock_err := take_state_lock(store)
+  if lock_err.len > 0 { return .{ ok: false, error: lock_err } }
+  defer release_lock(store)
+
+  existing_states := list_resources(store) catch []
+  for st in existing_states {
+    if st.address == address && !owned_by(&st, stack.name) {
+      return .{ ok: false, error: foreign_collision_error(&st) }
+    }
+  }
+
+  empty_props := make_table_val()
+  probe_state := ResourceState{
+    address: address,
+    kind: kind,
+    provider: prov_name,
+    provider_id: provider_id,
+    props_dcf: "",
+    props_hash: "",
+    outputs_dcf: "",
+    status: "imported",
+    updated_at: now_unix_secs(),
+  }
+
+  live := provider_read(stack, &probe_state, empty_props, nil)
+  if !live.ok {
+    return .{ ok: false, error: strings.format("provider read failed: {}", live.error) }
+  }
+  if !live.exists {
+    return .{ ok: false, error: strings.format("live resource '{}' (kind {}, id '{}') was not found", address, kind, provider_id) }
+  }
+
+  final_id := live.provider_id
+  if final_id.len == 0 { final_id = provider_id }
+
+  // Build initial props from live outputs (plus file content for local.file when small UTF-8).
+  gen_props := make_table_val()
+  if kind == "local.file" {
+    table_add(gen_props, "path", make_string_val(final_id))
+    empty_b: []u8
+    raw := fs.read_all(final_id, 64 * 1024) catch empty_b
+    if raw.len > 0 && import_is_printable_text(raw) {
+      table_add(gen_props, "content", make_string_val(#cast(str, raw)))
+    }
+  } else if kind == "local.dir" {
+    table_add(gen_props, "path", make_string_val(final_id))
+  } else if live.outputs != nil && dcf.kind(live.outputs) == .Table {
+    ent := live.outputs.first
+    for ent != nil {
+      if !is_readonly_output_key(ent.key) {
+        table_add(gen_props, ent.key, clone_dcf_node(ent))
+      }
+      ent = ent.next
+    }
+  }
+
+  synth_spec := ResourceSpec{
+    address: address,
+    kind: kind,
+    provider_name: prov_name,
+    resource_type: res_type,
+    props: gen_props,
+  }
+  props_dcf := dcf.format_value(gen_props)
+  props_hash := desired_props_hash(provider_replace_rules(stack, prov_name), &synth_spec, gen_props, nil)
+  outs_dcf := ""
+  if live.outputs != nil {
+    outs_dcf = dcf.format_value(live.outputs)
+  }
+  rec := ResourceState{
+    address: address,
+    kind: kind,
+    provider: prov_name,
+    provider_id: final_id,
+    props_dcf: props_dcf,
+    props_hash: props_hash,
+    outputs_dcf: outs_dcf,
+    status: "ready",
+    updated_at: now_unix_secs(),
+    depends_on: "",
+    stack: stack.name,
+  }
+  eph_dcf: str = ""
+  if live.ephemeral_outputs != nil && dcf.kind(live.ephemeral_outputs) == .Table && live.ephemeral_outputs.first != nil {
+    eph_dcf = dcf.format_value(live.ephemeral_outputs)
+  }
+  store_begin(store)
+  put_resource(store, &rec) catch {
+    store_rollback(store)
+    return .{ ok: false, error: "failed to persist imported resource to state store" }
+  }
+  if !save_internal_secret(store, "props", address, "") || !save_internal_secret(store, "private", address, live.private) || !save_internal_secret(store, "ephemeral", address, eph_dcf) {
+    store_rollback(store)
+    return .{ ok: false, error: "failed to persist imported resource's secrets to state store" }
+  }
+  store_commit(store)
+  _ = record_run(store, stack.name, "import", strings.format("imported {} ({})", address, final_id)) catch 0
+  gen_dcf := format_imported_resource_dcf(address, kind, final_id, gen_props, live.outputs)
+  return .{ ok: true, kind: kind, provider_id: final_id, outputs_dcf: outs_dcf, generated_dcf: gen_dcf }
+}
+
 // --- Shared PostgreSQL Remote State + Advisory Lock (`--pg-url`) ---
 
 pub struct PgRemoteConn {

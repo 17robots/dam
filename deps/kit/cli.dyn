@@ -1,0 +1,616 @@
+// Declarative CLI flag & subcommand definitions, strict flag validation with
+// Levenshtein suggestions, help rendering, and CompletionSpec generation.
+
+use "core/strings"
+
+/// Declarative CLI flag specification.
+/// `long` may be written with or without a leading `"--"` (e.g. `"--port"` or `"port"`).
+/// `short` may be written with or without a leading `"-"` (e.g. `"-p"` or `"p"`), or `""`.
+/// Leave `value_name` empty for boolean flags; set it (e.g. `"PORT"`) for value-taking flags.
+pub struct FlagDef {
+  long: str,
+  short: str,
+  value_name: str,
+  desc: str,
+  default_val: str,
+  env_var: str,
+  hidden: bool,
+}
+
+/// Declarative CLI subcommand specification (supports nested subcommands).
+pub struct CmdDef {
+  name: str,
+  summary: str,
+  usage: str,
+  examples: []const str,
+  flags: []const FlagDef,
+  subcommands: []const CmdDef,
+  hidden: bool,
+}
+
+/// Declarative top-level CLI application specification.
+/// Drives help rendering, strict flag validation, and `CompletionSpec` generation
+/// from a single source of truth so help and shell completions never drift.
+pub struct AppDef {
+  name: str,
+  version: str,
+  summary: str,
+  usage: str,
+  global_flags: []const FlagDef,
+  commands: []const CmdDef,
+  dynamic_bash: str,
+  dynamic_zsh: str,
+  dynamic_fish: str,
+  dynamic_subcmds: []const str,
+}
+
+pub struct FlagValue {
+  /// Canonical flag name (normalized `"--long"`, or `"-short"` if no long name).
+  name: str,
+  /// `"true"`/`"false"` for boolean flags, or the parsed argument value.
+  value: str,
+}
+
+pub struct ParsedFlags {
+  ok: bool,
+  /// `0` on success, `-h`/`--help`, or `-V`/`--version`; `2` on usage/flag error.
+  exit_code: i32,
+  help: bool,
+  version: bool,
+  error: str,
+  flags: []FlagValue,
+  positionals: []str,
+  /// Arguments appearing after `--` (not parsed as flags).
+  passthrough: []str,
+}
+
+fn cli_norm_long(s: str) str in region {
+  if s.len == 0 { return "" }
+  if strings.starts_with(s, "--") { return s }
+  if strings.starts_with(s, "-") { return strings.format("-{}", s) }
+  return strings.format("--{}", s)
+}
+
+fn cli_norm_short(s: str) str in region {
+  if s.len == 0 { return "" }
+  if strings.starts_with(s, "-") { return s }
+  return strings.format("-{}", s)
+}
+
+fn cli_canonical_name(f: *const FlagDef) str in region {
+  if f.long.len > 0 { return cli_norm_long(f.long) }
+  return cli_norm_short(f.short)
+}
+
+fn cli_matches_long(def_long: str, token: str) bool {
+  if def_long.len == 0 || token.len < 3 || !strings.starts_with(token, "--") { return false }
+  if strings.starts_with(def_long, "--") { return def_long == token }
+  return token[2..] == def_long
+}
+
+fn cli_matches_short(def_short: str, token: str) bool {
+  if def_short.len == 0 || token.len != 2 || token[0] != '-' { return false }
+  if strings.starts_with(def_short, "-") { return def_short == token }
+  return def_short.len == 1 && token[1] == def_short[0]
+}
+
+fn cli_find_flag_def(defs: []const FlagDef, token: str) *const FlagDef {
+  for i in 0..defs.len {
+    if cli_matches_long(defs[i].long, token) || cli_matches_short(defs[i].short, token) {
+      return &defs[i]
+    }
+  }
+  return nil
+}
+
+fn cli_flag_name_eq(stored: str, query: str) bool {
+  if stored == query { return true }
+  if query.len == 0 || stored.len == 0 { return false }
+  if !strings.starts_with(query, "-") {
+    if stored.len == query.len + 2 && strings.starts_with(stored, "--") && stored[2..] == query {
+      return true
+    }
+    if stored.len == query.len + 1 && stored[0] == '-' && stored[1..] == query { return true }
+  }
+  return false
+}
+
+/// Returns true when `flag` (e.g. `"--json"` or `"json"`) was provided and not set to `"false"`.
+pub fn parsed_has(p: *const ParsedFlags, flag: str) bool {
+  found := false
+  val: str = ""
+  for fv in p.flags {
+    if cli_flag_name_eq(fv.name, flag) {
+      found = true
+      val = fv.value
+    }
+  }
+  if !found { return false }
+  return val != "false"
+}
+
+/// Returns the last value parsed for `flag` (e.g. `"--port"` or `"port"`), or `fallback` if unset.
+pub fn parsed_get(p: *const ParsedFlags, flag: str, fallback: str) str {
+  found := false
+  val: str = ""
+  for fv in p.flags {
+    if cli_flag_name_eq(fv.name, flag) {
+      found = true
+      val = fv.value
+    }
+  }
+  if !found { return fallback }
+  return val
+}
+
+/// Returns all values parsed for a repeatable `flag` in argument order.
+pub fn parsed_get_all(p: *const ParsedFlags, flag: str) []str in region {
+  out: [..]str
+  for fv in p.flags {
+    if cli_flag_name_eq(fv.name, flag) {
+      #push(&out, fv.value)
+    }
+  }
+  return out[..]
+}
+
+/// Suggests the closest flag name from `defs` (plus `--help` and `--version`) for a mistyped flag,
+/// or `""` when no candidate is close enough.
+pub fn suggest_flag(input: str, defs: []const FlagDef) str in region {
+  if input.len == 0 { return "" }
+  cands: [..]str
+  #reserve(&cands, defs.len * 2 + 2)
+  #push(&cands, "--help")
+  #push(&cands, "--version")
+  for i in 0..defs.len {
+    if defs[i].hidden { continue }
+    if defs[i].long.len > 0 { #push(&cands, cli_norm_long(defs[i].long)) }
+    if defs[i].short.len > 0 { #push(&cands, cli_norm_short(defs[i].short)) }
+  }
+  sug := did_you_mean(input, cands[..])
+  if sug == input { return "" }
+  return sug
+}
+
+/// Suggests the closest visible subcommand name from `cmds` for a mistyped command, or `""`.
+pub fn suggest_cmd(input: str, cmds: []const CmdDef) str in region {
+  if input.len == 0 || cmds.len == 0 { return "" }
+  cands: [..]str
+  #reserve(&cands, cmds.len)
+  for i in 0..cmds.len {
+    if cmds[i].hidden || cmds[i].name.len == 0 { continue }
+    #push(&cands, cmds[i].name)
+  }
+  sug := did_you_mean(input, cands[..])
+  if sug == input { return "" }
+  return sug
+}
+
+/// Looks up a command by exact name in `cmds`, returning `nil` if not found.
+pub fn find_cmd(cmds: []const CmdDef, name: str) *const CmdDef {
+  for i in 0..cmds.len {
+    if cmds[i].name == name { return &cmds[i] }
+  }
+  return nil
+}
+
+/// Strictly parses `args` against `defs`:
+/// - Handles `-h`/`--help` (`res.help = true`, `exit_code = 0`) and `-V`/`--version`
+///   (`res.version = true`, `exit_code = 0` unless overridden by a value flag in `defs`).
+/// - Splits arguments after `--` into `res.passthrough`.
+/// - Rejects unknown flags and missing/invalid flag values with `exit_code = 2` and a
+///   Levenshtein `"did you mean '--...'?"` hint when a close match exists.
+pub fn parse_flags(args: []const str, defs: []const FlagDef) ParsedFlags in region {
+  vals: [..]FlagValue
+  pos: [..]str
+  pass: [..]str
+  #reserve(&vals, args.len)
+  #reserve(&pos, args.len)
+
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" {
+      #reserve(&pass, args.len - i - 1)
+      for j in i + 1..args.len {
+        #push(&pass, args[j])
+      }
+      break
+    }
+    if a.len <= 1 || a[0] != '-' {
+      #push(&pos, a)
+      i += 1
+      continue
+    }
+
+    // Split optional `=VALUE` from the flag token.
+    flag_tok := a
+    has_eq := false
+    eq_val: str = ""
+    eq_pos := strings.find_byte(a, '=') catch a.len
+    if eq_pos < a.len {
+      flag_tok = a[..eq_pos]
+      eq_val = a[eq_pos + 1..]
+      has_eq = true
+    }
+
+    if flag_tok == "-h" || flag_tok == "--help" {
+      if has_eq {
+        return .{
+          ok: false,
+          exit_code: 2,
+          error: strings.format("flag '{}' does not accept a value", flag_tok),
+          flags: vals[..],
+          positionals: pos[..],
+          passthrough: pass[..],
+        }
+      }
+      return .{
+        ok: true,
+        exit_code: 0,
+        help: true,
+        flags: vals[..],
+        positionals: pos[..],
+        passthrough: pass[..],
+      }
+    }
+
+    def := cli_find_flag_def(defs, flag_tok)
+    if def == nil && (flag_tok == "-V" || flag_tok == "--version") {
+      if has_eq {
+        return .{
+          ok: false,
+          exit_code: 2,
+          error: strings.format("flag '{}' does not accept a value", flag_tok),
+          flags: vals[..],
+          positionals: pos[..],
+          passthrough: pass[..],
+        }
+      }
+      return .{
+        ok: true,
+        exit_code: 0,
+        version: true,
+        flags: vals[..],
+        positionals: pos[..],
+        passthrough: pass[..],
+      }
+    }
+
+    if def == nil {
+      sug := suggest_flag(flag_tok, defs)
+      err_msg: str = ""
+      if sug.len > 0 {
+        err_msg = strings.format("unknown flag '{}' (did you mean '{}'?)", flag_tok, sug)
+      } else {
+        err_msg = strings.format("unknown flag '{}'", flag_tok)
+      }
+      return .{
+        ok: false,
+        exit_code: 2,
+        error: err_msg,
+        flags: vals[..],
+        positionals: pos[..],
+        passthrough: pass[..],
+      }
+    }
+
+    canon := cli_canonical_name(def)
+    if def.value_name.len == 0 {
+      // Boolean flag.
+      if has_eq {
+        if eq_val != "true" && eq_val != "false" {
+          return .{
+            ok: false,
+            exit_code: 2,
+            error: strings.format("invalid boolean value '{}' for flag '{}' (expected true or false)", eq_val, flag_tok),
+            flags: vals[..],
+            positionals: pos[..],
+            passthrough: pass[..],
+          }
+        }
+        #push(&vals, .{ name: canon, value: eq_val })
+      } else {
+        #push(&vals, .{ name: canon, value: "true" })
+      }
+      i += 1
+      continue
+    }
+
+    // Value-taking flag.
+    if has_eq {
+      #push(&vals, .{ name: canon, value: eq_val })
+      i += 1
+      continue
+    }
+    if i + 1 >= args.len {
+      return .{
+        ok: false,
+        exit_code: 2,
+        error: strings.format("flag '{}' requires a value (<{}>)", flag_tok, def.value_name),
+        flags: vals[..],
+        positionals: pos[..],
+        passthrough: pass[..],
+      }
+    }
+    #push(&vals, .{ name: canon, value: args[i + 1] })
+    i += 2
+  }
+
+  return .{
+    ok: true,
+    exit_code: 0,
+    flags: vals[..],
+    positionals: pos[..],
+    passthrough: pass[..],
+  }
+}
+
+/// Parses `args` against the union of `cmd_flags` and `global_flags` (`cmd_flags` take precedence).
+pub fn parse_flags_with_globals(
+  args: []const str,
+  cmd_flags: []const FlagDef,
+  global_flags: []const FlagDef,
+) ParsedFlags in region {
+  merged := #alloc([]FlagDef, cmd_flags.len + global_flags.len)
+  for i in 0..cmd_flags.len { merged[i] = cmd_flags[i] }
+  for i in 0..global_flags.len { merged[cmd_flags.len + i] = global_flags[i] }
+  return parse_flags(args, merged[..])
+}
+
+/// Like `parse_flags`, prefixing any error message with `"<tool>: "` when `tool` is non-empty.
+pub fn validate_flags(tool: str, args: []const str, defs: []const FlagDef) ParsedFlags in region {
+  res := parse_flags(args, defs)
+  if !res.ok && tool.len > 0 && res.error.len > 0 {
+    res.error = strings.format("{}: {}", tool, res.error)
+  }
+  return res
+}
+
+// ------------------------------------------------------------ help rendering
+
+fn cli_format_flag_label(f: *const FlagDef) str in region {
+  b: strings.Builder
+  if f.short.len > 0 {
+    strings.push(&b, cli_norm_short(f.short))
+    if f.long.len > 0 { strings.push(&b, ", ") }
+  }
+  if f.long.len > 0 {
+    strings.push(&b, cli_norm_long(f.long))
+  }
+  if f.value_name.len > 0 {
+    strings.push_byte(&b, ' ')
+    strings.push_byte(&b, '<')
+    strings.push(&b, f.value_name)
+    strings.push_byte(&b, '>')
+  }
+  return strings.text(&b)
+}
+
+fn cli_push_flag_section(
+  out: *strings.Builder,
+  title: str,
+  flags: []const FlagDef,
+  include_builtin: bool,
+  color: bool,
+) in region {
+  labels: [..]str
+  descs: [..]str
+  #reserve(&labels, flags.len + 2)
+  #reserve(&descs, flags.len + 2)
+  max_w: usize = 0
+
+  for i in 0..flags.len {
+    if flags[i].hidden { continue }
+    lbl := cli_format_flag_label(&flags[i])
+    if lbl.len > max_w { max_w = lbl.len }
+    #push(&labels, lbl)
+
+    db: strings.Builder
+    strings.push(&db, flags[i].desc)
+    if flags[i].default_val.len > 0 {
+      if strings.len(&db) > 0 { strings.push_byte(&db, ' ') }
+      strings.push_format(&db, "[default: {}]", flags[i].default_val)
+    }
+    if flags[i].env_var.len > 0 {
+      if strings.len(&db) > 0 { strings.push_byte(&db, ' ') }
+      strings.push_format(&db, "[env: {}]", flags[i].env_var)
+    }
+    #push(&descs, strings.text(&db))
+  }
+
+  if include_builtin {
+    has_help := cli_find_flag_def(flags, "--help") != nil
+    has_ver := cli_find_flag_def(flags, "--version") != nil
+    if !has_help {
+      lbl := "-h, --help"
+      if lbl.len > max_w { max_w = lbl.len }
+      #push(&labels, lbl)
+      #push(&descs, "Show help")
+    }
+    if !has_ver {
+      lbl := "-V, --version"
+      if lbl.len > max_w { max_w = lbl.len }
+      #push(&labels, lbl)
+      #push(&descs, "Show version")
+    }
+  }
+
+  if labels.len == 0 { return }
+  strings.push_byte(out, '\n')
+  if color { strings.push(out, AnsiBold) }
+  strings.push(out, title)
+  if color { strings.push(out, AnsiReset) }
+  strings.push_byte(out, '\n')
+  for i in 0..labels.len {
+    strings.push(out, "  ")
+    if color { strings.push(out, AnsiCyan) }
+    strings.push(out, labels[i])
+    if color { strings.push(out, AnsiReset) }
+    if descs[i].len > 0 {
+      pad := max_w - labels[i].len + 2
+      for _ in 0..pad { strings.push_byte(out, ' ') }
+      strings.push(out, descs[i])
+    }
+    strings.push_byte(out, '\n')
+  }
+}
+
+fn cli_push_cmd_section(out: *strings.Builder, title: str, cmds: []const CmdDef, color: bool) in region {
+  max_w: usize = 0
+  visible: usize = 0
+  for i in 0..cmds.len {
+    if cmds[i].hidden { continue }
+    visible += 1
+    if cmds[i].name.len > max_w { max_w = cmds[i].name.len }
+  }
+  if visible == 0 { return }
+  strings.push_byte(out, '\n')
+  if color { strings.push(out, AnsiBold) }
+  strings.push(out, title)
+  if color { strings.push(out, AnsiReset) }
+  strings.push_byte(out, '\n')
+  for i in 0..cmds.len {
+    if cmds[i].hidden { continue }
+    strings.push(out, "  ")
+    if color { strings.push(out, AnsiGreen) }
+    strings.push(out, cmds[i].name)
+    if color { strings.push(out, AnsiReset) }
+    if cmds[i].summary.len > 0 {
+      pad := max_w - cmds[i].name.len + 2
+      for _ in 0..pad { strings.push_byte(out, ' ') }
+      strings.push(out, cmds[i].summary)
+    }
+    strings.push_byte(out, '\n')
+  }
+}
+
+/// Renders top-level `--help` output for `app`.
+pub fn render_app_help(app: *const AppDef, color: bool) str in region {
+  out: strings.Builder
+  if color { strings.push(&out, AnsiBold) }
+  strings.push(&out, app.name)
+  if app.version.len > 0 {
+    strings.push_byte(&out, ' ')
+    strings.push(&out, app.version)
+  }
+  if color { strings.push(&out, AnsiReset) }
+  if app.summary.len > 0 {
+    strings.push(&out, " — ")
+    strings.push(&out, app.summary)
+  }
+  strings.push(&out, "\n\n")
+
+  if color { strings.push(&out, AnsiBold) }
+  strings.push(&out, "Usage:")
+  if color { strings.push(&out, AnsiReset) }
+  strings.push_byte(&out, ' ')
+  if app.usage.len > 0 {
+    strings.push(&out, app.usage)
+  } else {
+    strings.push_format(&out, "{} <command> [flags]", app.name)
+  }
+  strings.push_byte(&out, '\n')
+
+  cli_push_cmd_section(&out, "Commands:", app.commands, color)
+  cli_push_flag_section(&out, "Flags:", app.global_flags, true, color)
+
+  if app.commands.len > 0 {
+    strings.push_byte(&out, '\n')
+    if color { strings.push(&out, AnsiDim) }
+    strings.push_format(&out, "Run '{} <command> --help' for more information on a command.", app.name)
+    if color { strings.push(&out, AnsiReset) }
+    strings.push_byte(&out, '\n')
+  }
+
+  return strings.text(&out)
+}
+
+/// Renders subcommand `--help` output for `cmd` under `app_name`.
+pub fn render_cmd_help(
+  app_name: str,
+  cmd: *const CmdDef,
+  global_flags: []const FlagDef,
+  color: bool,
+) str in region {
+  out: strings.Builder
+  if color { strings.push(&out, AnsiBold) }
+  strings.push(&out, "Usage:")
+  if color { strings.push(&out, AnsiReset) }
+  strings.push_byte(&out, ' ')
+  if cmd.usage.len > 0 {
+    strings.push_format(&out, "{} {} {}", app_name, cmd.name, cmd.usage)
+  } else if cmd.subcommands.len > 0 {
+    strings.push_format(&out, "{} {} <subcommand> [flags]", app_name, cmd.name)
+  } else {
+    strings.push_format(&out, "{} {} [flags]", app_name, cmd.name)
+  }
+  strings.push_byte(&out, '\n')
+
+  if cmd.summary.len > 0 {
+    strings.push_byte(&out, '\n')
+    strings.push(&out, cmd.summary)
+    strings.push_byte(&out, '\n')
+  }
+
+  cli_push_cmd_section(&out, "Subcommands:", cmd.subcommands, color)
+  cli_push_flag_section(&out, "Flags:", cmd.flags, false, color)
+  cli_push_flag_section(&out, "Global Flags:", global_flags, false, color)
+
+  if cmd.examples.len > 0 {
+    strings.push_byte(&out, '\n')
+    if color { strings.push(&out, AnsiBold) }
+    strings.push(&out, "Examples:")
+    if color { strings.push(&out, AnsiReset) }
+    strings.push_byte(&out, '\n')
+    for ex in cmd.examples {
+      strings.push(&out, "  ")
+      strings.push(&out, ex)
+      strings.push_byte(&out, '\n')
+    }
+  }
+
+  return strings.text(&out)
+}
+
+// ------------------------------------------------------------ completion spec generation
+
+fn cli_collect_flag_tokens(flags: []const FlagDef) []const str in region {
+  out: [..]str
+  #reserve(&out, flags.len * 2)
+  for i in 0..flags.len {
+    if flags[i].hidden { continue }
+    if flags[i].long.len > 0 { #push(&out, cli_norm_long(flags[i].long)) }
+    if flags[i].short.len > 0 { #push(&out, cli_norm_short(flags[i].short)) }
+  }
+  return out[..]
+}
+
+fn cli_convert_cmds(cmds: []const CmdDef, depth: usize) []const CompletionCmd in region {
+  if depth > 8 || cmds.len == 0 { return [] }
+  out: [..]CompletionCmd
+  #reserve(&out, cmds.len)
+  for i in 0..cmds.len {
+    if cmds[i].hidden { continue }
+    #push(&out, .{
+      name: cmds[i].name,
+      desc: cmds[i].summary,
+      flags: cli_collect_flag_tokens(cmds[i].flags),
+      subcommands: cli_convert_cmds(cmds[i].subcommands, depth + 1),
+    })
+  }
+  return out[..]
+}
+
+/// Converts an `AppDef` directly into a `CompletionSpec` for `render_completions` / `run_completions_cmd`.
+pub fn to_completion_spec(app: *const AppDef) CompletionSpec in region {
+  return .{
+    tool: app.name,
+    commands: cli_convert_cmds(app.commands, 0),
+    flags: cli_collect_flag_tokens(app.global_flags),
+    dynamic_bash: app.dynamic_bash,
+    dynamic_zsh: app.dynamic_zsh,
+    dynamic_fish: app.dynamic_fish,
+    dynamic_subcmds: app.dynamic_subcmds,
+  }
+}

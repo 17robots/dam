@@ -141,7 +141,7 @@ applied="$(ended_ok "$TMP/e1")"
 n_applied="$(wc -w <<<"$applied" | tr -d ' ')"
 [[ "$n_applied" -ge 1 && "$n_applied" -lt 4 ]] || fail "applied $n_applied of 4"
 expect_ok "Plan: $((4 - n_applied)) create, 0 update, 0 drift, 0 destroy, $n_applied unchanged" "$DAM" plan stack.dcf
-expect_ok 'created' "$DAM" apply stack.dcf
+expect_ok 'created' "$DAM" apply --yes stack.dcf
 expect_ok '0 create, 0 update, 0 drift, 0 destroy, 4 unchanged' "$DAM" plan stack.dcf
 
 echo "==> 2. a second SIGINT stops at once; SIGTERM with DAM_INTERRUPT_GRACE=0 exits 143"
@@ -172,7 +172,7 @@ check_api "$TMP/e2t"
 
 echo "==> 3. SIGINT mid-destroy: what was deleted is gone from state, the rest stays"
 rm -rf .dam
-expect_ok 'created 4' "$DAM" apply stack.dcf
+expect_ok 'created 4' "$DAM" apply --yes stack.dcf
 start_dam "$TMP/e3" destroy stack.dcf
 wait_for '"type":"resource_op_end".*"address":"d"' "$TMP/e3"
 kill -INT "$DPID"
@@ -185,7 +185,7 @@ deleted="$(ended_ok "$TMP/e3")"
 left="$(state_addrs stack.dcf)"
 for a in $deleted; do [[ " $left" != *" $a "* ]] || fail "$a was deleted but is still in state"; done
 [[ "$(($(wc -w <<<"$deleted") + $(wc -w <<<"$left")))" == 4 ]] || fail "deleted '$deleted' + left '$left' is not the 4 resources"
-out="$("$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 destroy after a forced stop failed"; }
+out="$("$DAM" destroy --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 destroy after a forced stop failed"; }
 
 echo "==> 4. SIGKILL leaves the lock; the next run on this host takes it over"
 rm -rf .dam
@@ -197,13 +197,13 @@ finish "$DPID"
 [[ "$(lock_rows "$DB")" == 1 ]] || fail "no lock left after SIGKILL"
 [[ "$(lock_field "$DB" pid)" == "$DPID" && -n "$(lock_field "$DB" host)" && -n "$(lock_field "$DB" token)" ]] || fail "the lock does not name its owner"
 [[ "$(lock_field "$DB" 'lease_until > acquired_at')" == 1 ]] || fail "the lock has no lease"
-expect_ok "took over the state lock of dam-pid-$DPID on host .* process $DPID on this host is no longer running" "$DAM" apply stack.dcf
+expect_ok "took over the state lock of dam-pid-$DPID on host .* process $DPID on this host is no longer running" "$DAM" apply --yes stack.dcf
 expect_ok '0 create, 0 update, 0 drift, 0 destroy, 4 unchanged' "$DAM" plan stack.dcf
 [[ "$(lock_rows "$DB")" == 0 ]] || fail "the lock was not released after the takeover run"
 # A live run's lock is never taken.
 start_dam "$TMP/e4l" destroy stack.dcf
 wait_for '"type":"resource_op_start"' "$TMP/e4l"
-expect_fail "state is locked by another dam process: dam-pid-$DPID .*is still running on this host" "$DAM" apply stack.dcf
+expect_fail "state is locked by another dam process: dam-pid-$DPID .*is still running on this host" "$DAM" apply --yes stack.dcf
 finish "$DPID"
 [[ "$rc" == 0 ]] || fail "the destroy holding the lock failed ($rc)"
 # Two runs at once on a dead lock: one takes it, the other is refused.
@@ -211,9 +211,9 @@ start_dam "$TMP/e4k" apply stack.dcf
 wait_for '"type":"resource_op_start"' "$TMP/e4k"
 kill -KILL "$DPID"
 finish "$DPID"
-("$DAM" apply stack.dcf >"$TMP/r1" 2>&1; echo "rc=$?" >>"$TMP/r1") &
+("$DAM" apply --yes stack.dcf >"$TMP/r1" 2>&1; echo "rc=$?" >>"$TMP/r1") &
 R1=$!
-("$DAM" apply stack.dcf >"$TMP/r2" 2>&1; echo "rc=$?" >>"$TMP/r2") &
+("$DAM" apply --yes stack.dcf >"$TMP/r2" 2>&1; echo "rc=$?" >>"$TMP/r2") &
 R2=$!
 wait "$R1" "$R2" || true
 [[ "$(cat "$TMP/r1" "$TMP/r2" | grep -c 'took over the state lock')" == 1 ]] || { cat "$TMP/r1" "$TMP/r2" >&2; fail "not exactly one takeover"; }
@@ -225,13 +225,13 @@ echo "==> 5. another host's lock on a local state file needs force-unlock, as an
 sql() { python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit()' "$DB" "$1"; }
 now="$(python3 -c 'import time; print(int(time.time()))')"
 sql "INSERT INTO state_lock (id, holder, acquired_at, host, boot, pidns, pid, started, token, lease_until) VALUES (1, 'dam-pid-77', $((now - 600)), 'elsewhere', 'x', '', 77, '1', 'far-token', $((now + 600)))"
-expect_fail 'locked by another dam process: dam-pid-77 on host elsewhere .*its lease runs until .*does not take over another host.s lock on a local state file.*force-unlock' "$DAM" apply stack.dcf
+expect_fail 'locked by another dam process: dam-pid-77 on host elsewhere .*its lease runs until .*does not take over another host.s lock on a local state file.*force-unlock' "$DAM" apply --yes stack.dcf
 # Its lease is by that host's clock, which this one cannot judge.
 sql "UPDATE state_lock SET lease_until = $((now - 1))"
-expect_fail 'locked by another dam process: dam-pid-77 on host elsewhere .*its lease expired at .*another host, whose clock .*force-unlock' "$DAM" apply stack.dcf
+expect_fail 'locked by another dam process: dam-pid-77 on host elsewhere .*its lease expired at .*another host, whose clock .*force-unlock' "$DAM" apply --yes stack.dcf
 sql "DELETE FROM state_lock"
 sql "INSERT INTO state_lock (id, holder, acquired_at) VALUES (1, 'dam-pid-4242', 1)"
-expect_fail 'locked by another dam process: dam-pid-4242 since 1970-01-01.*force-unlock' "$DAM" apply stack.dcf
+expect_fail 'locked by another dam process: dam-pid-4242 since 1970-01-01.*force-unlock' "$DAM" apply --yes stack.dcf
 expect_ok 'force-unlocked state' "$DAM" state force-unlock stack.dcf
 expect_ok '0 create' "$DAM" plan stack.dcf
 # The heartbeat renews the lease (every sixth of it) while a run lasts.
@@ -289,7 +289,7 @@ curl -sS "$LOCK_URL" | grep -q "\"pid\":$DPID" || fail "the S3 lock does not nam
 # the next run (with no local copy) plans from after taking over the lock.
 done_before="$(($(wc -w <<<"$(ended_ok "$TMP/s2")") + n))"
 rm -rf .dam
-out="$("$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "the apply after SIGKILL failed"; }
+out="$("$DAM" apply --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "the apply after SIGKILL failed"; }
 grep -qE "took over the S3 state lock s3://st/slow/state.db.lock of dam-pid-$DPID on host .*no longer running" <<<"$out" || { echo "$out" >&2; fail "no S3 takeover"; }
 grep -q "^Plan: $((4 - done_before)) create, 0 update, 0 drift, 0 destroy, $done_before unchanged" <<<"$out" || { echo "$out" >&2; fail "after SIGKILL the remote state lacks the finished waves"; }
 if has_lock; then fail "the takeover run left the S3 lock behind"; fi
@@ -302,9 +302,9 @@ kill -KILL "$DPID"
 finish "$DPID"
 mkdir -p "$TMP/s3b"
 cp stack.dcf "$TMP/s3b/"
-("$DAM" destroy stack.dcf >"$TMP/q1" 2>&1; echo "rc=$?" >>"$TMP/q1") &
+("$DAM" destroy --yes stack.dcf >"$TMP/q1" 2>&1; echo "rc=$?" >>"$TMP/q1") &
 R1=$!
-(cd "$TMP/s3b" && "$DAM" destroy stack.dcf >"$TMP/q2" 2>&1; echo "rc=$?" >>"$TMP/q2") &
+(cd "$TMP/s3b" && "$DAM" destroy --yes stack.dcf >"$TMP/q2" 2>&1; echo "rc=$?" >>"$TMP/q2") &
 R2=$!
 wait "$R1" "$R2" || true
 [[ "$(cat "$TMP/q1" "$TMP/q2" | grep -c 'took over the S3 state lock')" == 1 ]] || { cat "$TMP/q1" "$TMP/q2" >&2; fail "not exactly one S3 takeover"; }
@@ -393,7 +393,7 @@ ctl "$P_S3" '{"date_offset": 0}'
 curl -sS -X DELETE "$LOCK_URL" >/dev/null
 
 # A forced stop pushes a state without the run's lock row, and drops the lock.
-out="$("$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 apply failed"; }
+out="$("$DAM" apply --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 apply failed"; }
 [[ "$(remote_lock_rows "http://127.0.0.1:$P_S3/st/slow/state.db")" == 0 ]] || fail "the pushed state carries a lock row"
 start_dam "$TMP/h3" destroy stack.dcf
 wait_for '"type":"resource_op_end".*"ok":true' "$TMP/h3"
@@ -405,7 +405,7 @@ finish "$DPID"
 check_api "$TMP/h3"
 if has_lock; then fail "a forced stop left the S3 lock behind"; fi
 [[ "$(remote_lock_rows "http://127.0.0.1:$P_S3/st/slow/state.db")" == 0 ]] || fail "the pushed state carries a lock row"
-out="$("$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 destroy after a forced stop failed"; }
+out="$("$DAM" destroy --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "the S3 destroy after a forced stop failed"; }
 [[ "$(remote_lock_rows "http://127.0.0.1:$P_S3/st/slow/state.db")" == 0 ]] || fail "the pushed state carries a lock row"
 
 # A dead owner's lock on this host: on an endpoint that ignores If-Match it is
@@ -443,7 +443,7 @@ ctl "$P_S3" '{"reject_conditional": 501}'
 expect_fail 'rejected a conditional PUT \(If-None-Match\) \(HTTP 501\).*DAM_S3_CONDITIONAL=off' "$DAM" plan stack.dcf
 expect_fail 'rejected a conditional' "$DAM" state lock-test stack.dcf
 if has_lock; then fail "a rejected lock create left a lock"; fi
-out="$(DAM_S3_CONDITIONAL=off "$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "DAM_S3_CONDITIONAL=off: the destroy failed"; }
+out="$(DAM_S3_CONDITIONAL=off "$DAM" destroy --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "DAM_S3_CONDITIONAL=off: the destroy failed"; }
 grep -q 'warning: DAM_S3_CONDITIONAL=off: dam sends no If-Match' <<<"$out" || { echo "$out" >&2; fail "DAM_S3_CONDITIONAL=off ran without a warning"; }
 if has_lock; then fail "DAM_S3_CONDITIONAL=off left the lock behind"; fi
 now="$(python3 -c 'import time; print(int(time.time()))')"
@@ -478,7 +478,7 @@ s3stack "$FN" fenced/state.db
 FN_STATE="http://127.0.0.1:$P_S3/st/fenced/state.db"
 ctl "$P_S3" '{"upload_rate": 4000}'
 : >"$TMP/f1"
-(cd "$FN" && DAM_LOCK_LEASE=20 exec "$DAM" apply stack.dcf --output json --events-file "$TMP/f1" >"$TMP/f1.out" 2>"$TMP/f1.err") &
+(cd "$FN" && DAM_LOCK_LEASE=20 exec "$DAM" apply --yes stack.dcf --output json --events-file "$TMP/f1" >"$TMP/f1.out" 2>"$TMP/f1.err") &
 DPID=$!
 wait_for '"type":"resource_op_end"' "$TMP/f1"
 ctl "$P_S3" '{"fail_lock_key": "AKIATEST"}'
@@ -501,7 +501,7 @@ LG="$TMP/large"
 s3stack "$LG" large/state.db
 ctl "$P_S3" '{"upload_rate": 6000}'
 before="$(curl -sS "http://127.0.0.1:$P_S3/_multipart" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["completed"])')"
-out="$(cd "$LG" && DAM_LOCK_LEASE=20 DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply with a slow multipart upload failed"; }
+out="$(cd "$LG" && DAM_LOCK_LEASE=20 DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply with a slow multipart upload failed"; }
 ctl "$P_S3" '{"upload_rate": 0}'
 if grep -qiE 'lock|renew' <<<"$out"; then echo "$out" >&2; fail "an apply with slow state uploads had lock trouble"; fi
 curl -sS "http://127.0.0.1:$P_S3/_multipart" | python3 -I -c '
@@ -517,19 +517,19 @@ sys.exit(0 if m["completed"] >= int(sys.argv[1]) + 2 and m["open"] == 0 else 1)'
 mp_completed() { curl -sS "http://127.0.0.1:$P_S3/_multipart" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["completed"])'; }
 s3stack "$TMP/parts" parts/state.db
 before="$(mp_completed)"
-out="$(cd "$TMP/parts" && DAM_S3_PART_SIZE=32768 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply with a small DAM_S3_PART_SIZE failed"; }
+out="$(cd "$TMP/parts" && DAM_S3_PART_SIZE=32768 "$DAM" apply --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply with a small DAM_S3_PART_SIZE failed"; }
 grep -q 'warning: DAM_S3_PART_SIZE=32768 is below 5242880 bytes' <<<"$out" || { echo "$out" >&2; fail "no warning for a part size below 5 MiB"; }
 [[ "$(mp_completed)" == "$before" ]] || fail "a part size below 5 MiB was used"
 ctl "$P_S3" '{"min_part_size": 65536}'
 s3stack "$TMP/small" small/state.db
-out="$(cd "$TMP/small" && DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" && { echo "$out" >&2; fail "parts the endpoint refused were pushed"; }
+out="$(cd "$TMP/small" && DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply --yes stack.dcf 2>&1)" && { echo "$out" >&2; fail "parts the endpoint refused were pushed"; }
 ctl "$P_S3" '{"min_part_size": 0}'
 grep -q 'cannot push the state to s3://st/small/state.db: HTTP 400 (EntityTooSmall: ' <<<"$out" || { echo "$out" >&2; fail "no EntityTooSmall error"; }
 if grep -q 'DAM_S3_CONDITIONAL' <<<"$out"; then echo "$out" >&2; fail "EntityTooSmall suggested DAM_S3_CONDITIONAL=off"; fi
 curl -sS -X DELETE "http://127.0.0.1:$P_S3/st/small/state.db.lock" >/dev/null
 ctl "$P_S3" '{"complete_ignores_if_match": true}'
 s3stack "$TMP/mpno" mpno/state.db
-out="$(cd "$TMP/mpno" && DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply on an endpoint whose completions ignore If-Match failed"; }
+out="$(cd "$TMP/mpno" && DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply on an endpoint whose completions ignore If-Match failed"; }
 ctl "$P_S3" '{"complete_ignores_if_match": false}'
 [[ "$(grep -c 'completed a multipart upload although its If-Match named a stale ETag; so dam does not rely on a conditional multipart upload there, and pushes the state' <<<"$out")" == 1 ]] || { echo "$out" >&2; fail "no single warning about completions that ignore If-Match"; }
 [[ "$(cd "$TMP/mpno" && rm -rf .dam && "$DAM" plan stack.dcf 2>&1 | grep -E '^Plan:')" == "Plan: 0 create, 0 update, 0 drift, 0 destroy, 1 unchanged" ]] || fail "the single-PUT fallback did not land"
@@ -551,10 +551,10 @@ late_stack() {
   } >"$LT/stack.dcf"
 }
 late_stack 'echo x' a
-(cd "$LT" && "$DAM" apply stack.dcf >/dev/null 2>&1) || fail "late: the first apply failed"
+(cd "$LT" && "$DAM" apply --yes stack.dcf >/dev/null 2>&1) || fail "late: the first apply failed"
 curl -sS -o "$TMP/late1" "$LATE_URL"
 late_stack 'echo x' ab
-(cd "$LT" && "$DAM" apply stack.dcf >/dev/null 2>&1) || fail "late: the second apply failed"
+(cd "$LT" && "$DAM" apply --yes stack.dcf >/dev/null 2>&1) || fail "late: the second apply failed"
 curl -sS -o "$TMP/late2" "$LATE_URL"
 late_holder() {
   curl -sS -X PUT --data-binary @"$TMP/late1" "$LATE_URL" >/dev/null
@@ -567,14 +567,14 @@ late_holder() {
   ctl "$P_S3" '{"commit_delay": 0}'
 }
 late_holder 5
-(cd "$LT" && rm -rf .dam && DAM_LOCK_LEASE=20 "$DAM" apply stack.dcf --output json --events-file "$TMP/l1" >"$TMP/l1.out" 2>"$TMP/l1.err") || { cat "$TMP/l1.err" >&2; fail "late: the taker failed"; }
+(cd "$LT" && rm -rf .dam && DAM_LOCK_LEASE=20 "$DAM" apply --yes stack.dcf --output json --events-file "$TMP/l1" >"$TMP/l1.out" 2>"$TMP/l1.err") || { cat "$TMP/l1.err" >&2; fail "late: the taker failed"; }
 grep -q 'waiting 15s for a state write it may still have in flight' "$TMP/l1.err" || { cat "$TMP/l1.err" >&2; fail "late: the taker did not wait"; }
 if grep -q '"type":"resource_op_start"' "$TMP/l1"; then cat "$TMP/l1.err" >&2; fail "late: the taker planned on the state from before the holder's last write"; fi
 # Committed after the taker pulled (it waits 15 s, then reads data for 4 s):
 # the taker starts no operation on the copy it pulled.
 late_stack 'sleep 4; echo x' ab
 late_holder 18
-(cd "$LT" && rm -rf .dam && DAM_LOCK_LEASE=20 "$DAM" apply stack.dcf --output json --events-file "$TMP/l2" >"$TMP/l2.out" 2>"$TMP/l2.err") && fail "late: a taker whose pulled state was overwritten went on"
+(cd "$LT" && rm -rf .dam && DAM_LOCK_LEASE=20 "$DAM" apply --yes stack.dcf --output json --events-file "$TMP/l2" >"$TMP/l2.out" 2>"$TMP/l2.err") && fail "late: a taker whose pulled state was overwritten went on"
 grep -q 'was changed by something other than this run while it held the lock' "$TMP/l2.err" || { cat "$TMP/l2.err" >&2; fail "late: no error for a state written after the pull"; }
 if grep -q '"type":"resource_op_start"' "$TMP/l2"; then cat "$TMP/l2.err" >&2; fail "late: the taker started an operation on the state it pulled before the late write"; fi
 cmp -s <(curl -sS "$LATE_URL") "$TMP/late2" || fail "late: the holder's late write was overwritten"
@@ -584,7 +584,7 @@ if curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/st/late/state.db.lock" 
 # holder's lock over and pulls, so it plans on that write.
 late_stack 'sleep 30; echo x' a
 curl -sS -X PUT --data-binary @"$TMP/late1" "$LATE_URL" >/dev/null
-(cd "$LT" && rm -rf .dam && exec "$DAM" apply stack.dcf >/dev/null 2>&1) &
+(cd "$LT" && rm -rf .dam && exec "$DAM" apply --yes stack.dcf >/dev/null 2>&1) &
 DPID=$!
 for _ in $(seq 1 200); do curl -sS -f -o /dev/null "http://127.0.0.1:$P_S3/_has/st/late/state.db.lock" 2>/dev/null && break; sleep 0.05; done
 kill -KILL "$DPID"
@@ -594,7 +594,7 @@ ctl "$P_S3" '{"commit_delay": 3}'
 curl -sS -m 1 -X PUT -H "If-Match: $etag" --data-binary @"$TMP/late2" "$LATE_URL" >/dev/null 2>&1 || true
 ctl "$P_S3" '{"commit_delay": 0}'
 late_stack 'echo x' ab
-(cd "$LT" && rm -rf .dam && "$DAM" apply stack.dcf --output json --events-file "$TMP/l3" >"$TMP/l3.out" 2>"$TMP/l3.err") || { cat "$TMP/l3.err" >&2; fail "late: the run after a dead holder failed"; }
+(cd "$LT" && rm -rf .dam && "$DAM" apply --yes stack.dcf --output json --events-file "$TMP/l3" >"$TMP/l3.out" 2>"$TMP/l3.err") || { cat "$TMP/l3.err" >&2; fail "late: the run after a dead holder failed"; }
 grep -q "dam-pid-$DPID .*no longer running; waiting 5s for a state write it may have left in flight" "$TMP/l3.err" || { cat "$TMP/l3.err" >&2; fail "late: no wait before taking over a dead holder's lock"; }
 if grep -q '"type":"resource_op_start"' "$TMP/l3"; then cat "$TMP/l3.err" >&2; fail "late: the run planned on the state from before the dead holder's last write"; fi
 
@@ -604,7 +604,7 @@ if grep -q '"type":"resource_op_start"' "$TMP/l3"; then cat "$TMP/l3.err" >&2; f
 s3stack "$TMP/killed" killed/state.db
 ctl "$P_S3" '{"upload_rate": 4000}'
 : >"$TMP/k1"
-(cd "$TMP/killed" && DAM_LOCK_LEASE=50 exec "$DAM" apply stack.dcf --output json --events-file "$TMP/k1" >/dev/null 2>&1) &
+(cd "$TMP/killed" && DAM_LOCK_LEASE=50 exec "$DAM" apply --yes stack.dcf --output json --events-file "$TMP/k1" >/dev/null 2>&1) &
 DPID=$!
 wait_for '"type":"resource_op_end"' "$TMP/k1"
 sleep 3
@@ -622,11 +622,11 @@ ctl "$P_S3" '{"upload_rate": 0}'
 # rate it reached and a lease to set; that lease then works.
 s3stack "$TMP/fence" fence/state.db
 ctl "$P_S3" '{"upload_rate": 6000, "complete_ignores_if_match": true}'
-out="$(cd "$TMP/fence" && DAM_LOCK_LEASE=20 DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" && { echo "$out" >&2; fail "a push longer than the fence succeeded"; }
+out="$(cd "$TMP/fence" && DAM_LOCK_LEASE=20 DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply --yes stack.dcf 2>&1)" && { echo "$out" >&2; fail "a push longer than the fence succeeded"; }
 grep -q 'the state upload (.*) could not be sent before the lease fence: it had [0-9]*s, .*(DAM_LOCK_LEASE=20); at the .*/s it reached, it needs about [0-9]*s, so set DAM_LOCK_LEASE=[0-9]* or more, or use an endpoint that passes the multipart check of `dam state lock-test`' <<<"$out" || { echo "$out" >&2; fail "no fence error with a lease to set"; }
 want="$(grep -o 'set DAM_LOCK_LEASE=[0-9]*' <<<"$out" | head -n 1 | cut -d= -f2)"
 curl -sS -X DELETE "http://127.0.0.1:$P_S3/st/fence/state.db.lock" >/dev/null
-out="$(cd "$TMP/fence" && DAM_LOCK_LEASE="$want" DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "the suggested DAM_LOCK_LEASE=$want did not let the push finish"; }
+out="$(cd "$TMP/fence" && DAM_LOCK_LEASE="$want" DAM_S3_PART_SIZE=32768 DAM_S3_PART_SIZE_UNSAFE=1 "$DAM" apply --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "the suggested DAM_LOCK_LEASE=$want did not let the push finish"; }
 ctl "$P_S3" '{"upload_rate": 0, "complete_ignores_if_match": false}'
 
 # The check before each wave rides out transient errors (backing off), and
@@ -639,10 +639,10 @@ chain "$TMP/heads/stack.dcf" heads "state {
   endpoint = \"http://127.0.0.1:$P_S3\"
 }"
 ctl "$P_S3" '{"fail_head": 5}'
-out="$(cd "$TMP/heads" && "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "transient HEAD errors stopped a run"; }
+out="$(cd "$TMP/heads" && "$DAM" apply --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "transient HEAD errors stopped a run"; }
 ctl "$P_S3" '{"fail_head": 100000}'
 t0=$SECONDS
-out="$(cd "$TMP/heads" && DAM_LOCK_LEASE=20 "$DAM" destroy stack.dcf 2>&1)" && { echo "$out" >&2; fail "a run went on without the remote state confirmed"; }
+out="$(cd "$TMP/heads" && DAM_LOCK_LEASE=20 "$DAM" destroy --yes stack.dcf 2>&1)" && { echo "$out" >&2; fail "a run went on without the remote state confirmed"; }
 ctl "$P_S3" '{"fail_head": 0}'
 grep -q 'cannot confirm that the remote state s3://st/heads/state.db is still the copy this run has: no answer to [0-9]* tries over [0-9]*s, up to the lease fence' <<<"$out" || { echo "$out" >&2; fail "no error for a state that could not be confirmed"; }
 (( SECONDS - t0 <= 25 )) || fail "the unconfirmed state check ran past the fence ($((SECONDS - t0))s)"
@@ -681,7 +681,7 @@ chain stack.dcf dropput "state {
   endpoint = \"http://127.0.0.1:$P_S3\"
 }"
 ctl "$P_S3" '{"drop_put": 1}'
-out="$("$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply whose first upload answer was lost failed"; }
+out="$("$DAM" apply --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "an apply whose first upload answer was lost failed"; }
 [[ "$(rm -rf .dam && "$DAM" plan stack.dcf 2>&1 | grep -E '^Plan:')" == "Plan: 0 create, 0 update, 0 drift, 0 destroy, 4 unchanged" ]] || fail "the remote state lacks the apply after a lost upload answer"
 ctl "$P_S3" '{"drop_put": 0}'
 

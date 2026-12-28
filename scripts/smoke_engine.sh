@@ -66,10 +66,10 @@ resources {
   }
 }
 EOF
-"$DAM" apply "$TMP/s1.dcf" --var tok=r34l-t0ken --state "$ST1" >/dev/null
+"$DAM" apply --yes "$TMP/s1.dcf" --var tok=r34l-t0ken --state "$ST1" >/dev/null
 ctl "$P_PROV" '{"fail_read": true}'
 expect_fail 'provider read failed.*503' "$DAM" plan "$TMP/s1.dcf" --var tok=r34l-t0ken --state "$ST1"
-expect_fail 'provider read failed.*503' "$DAM" apply "$TMP/s1.dcf" --var tok=r34l-t0ken --state "$ST1"
+expect_fail 'provider read failed.*503' "$DAM" apply --yes "$TMP/s1.dcf" --var tok=r34l-t0ken --state "$ST1"
 expect_fail 'provider read failed' "$DAM" refresh "$TMP/s1.dcf" --state "$ST1"
 ctl "$P_PROV" '{"fail_read": false}'
 expect_ok 'refreshed 1 resource' "$DAM" refresh "$TMP/s1.dcf" --state "$ST1"
@@ -87,7 +87,7 @@ sed 's/size = small/size = large/' "$TMP/s1.dcf" >"$TMP/s1b.dcf"
 out="$("$DAM" plan "$TMP/s1b.dcf" --var tok=r0tated-t0ken --state "$ST1" 2>&1)" || { echo "$out" >&2; fail "plan of a real update"; }
 grep -E '0 create, 1 update' >/dev/null <<<"$out" || { echo "$out" >&2; fail "a size change is one update"; }
 grep -F 'token' >/dev/null <<<"$out" && { echo "$out" >&2; fail "a credential shows in the plan's diff"; }
-"$DAM" apply "$TMP/s1b.dcf" --var tok=r0tated-t0ken --state "$ST1" >/dev/null
+"$DAM" apply --yes "$TMP/s1b.dcf" --var tok=r0tated-t0ken --state "$ST1" >/dev/null
 curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log1b.json"
 python3 - "$TMP/log1b.json" <<'PY'
 import json, sys
@@ -109,7 +109,7 @@ resources {
 EOF
 for reply in '{}' '[]' 'null' '{"exists": false, "provider_id": "x"}' '{"provider_id": ""}'; do
   ctl "$P_PROV" "$(python3 -c 'import json,sys; print(json.dumps({"create_reply": sys.argv[1]}))' "$reply")"
-  expect_fail 'malformed provider response' "$DAM" apply "$TMP/s2.dcf" --state "$ST2"
+  expect_fail 'malformed provider response' "$DAM" apply --yes "$TMP/s2.dcf" --state "$ST2"
   expect_ok 'State is empty' "$DAM" state list --state "$ST2"
 done
 ctl "$P_PROV" '{"create_reply": null}'
@@ -127,14 +127,14 @@ resources {
   }
 }
 EOF
-"$DAM" apply "$TMP/s3.dcf" --state "$ST3" >/dev/null
+"$DAM" apply --yes "$TMP/s3.dcf" --state "$ST3" >/dev/null
 ctl "$P_PROV" '{"fail_delete": ["web"]}'
-expect_fail "deleting the old one .* failed.*kept in state as 'web#deposed-" "$DAM" apply "$TMP/s3.dcf" --replace web --state "$ST3"
+expect_fail "deleting the old one .* failed.*kept in state as 'web#deposed-" "$DAM" apply --yes "$TMP/s3.dcf" --replace web --state "$ST3"
 expect_ok 'web#deposed-.*deposed' "$DAM" state list --state "$ST3"
 expect_ok 'destroy deposed' "$DAM" plan "$TMP/s3.dcf" --state "$ST3"
-expect_fail "destroy orphan 'web#deposed-" "$DAM" apply "$TMP/s3.dcf" --state "$ST3"
+expect_fail "destroy orphan 'web#deposed-" "$DAM" apply --yes "$TMP/s3.dcf" --state "$ST3"
 ctl "$P_PROV" '{"fail_delete": []}'
-expect_ok 'destroyed 1' "$DAM" apply "$TMP/s3.dcf" --state "$ST3"
+expect_ok 'destroyed 1' "$DAM" apply --yes "$TMP/s3.dcf" --state "$ST3"
 if "$DAM" state list --state "$ST3" | grep deposed >/dev/null; then fail "deposed record not cleaned up"; fi
 
 echo "==> 4. orphans are deleted dependents first"
@@ -163,9 +163,9 @@ resources {
   }
 }
 EOF
-"$DAM" apply "$TMP/s4.dcf" --state "$ST4" >/dev/null
+"$DAM" apply --yes "$TMP/s4.dcf" --state "$ST4" >/dev/null
 # Address order would delete zz_net first, while aa_app still uses it.
-expect_ok 'destroyed 2' "$DAM" apply "$TMP/s4b.dcf" --state "$ST4"
+expect_ok 'destroyed 2' "$DAM" apply --yes "$TMP/s4b.dcf" --state "$ST4"
 curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log4.json"
 python3 - "$TMP/log4.json" <<'PY'
 import json, sys
@@ -175,7 +175,7 @@ PY
 
 echo "==> 5. unknown --target / --replace addresses are errors"
 expect_fail "unknown --target address 'vmm'" "$DAM" plan "$TMP/s1.dcf" --var tok=r34l-t0ken --target vmm --state "$ST1"
-expect_fail "unknown --replace address 'vmm'" "$DAM" apply "$TMP/s1.dcf" --var tok=r34l-t0ken --replace vmm --state "$ST1"
+expect_fail "unknown --replace address 'vmm'" "$DAM" apply --yes "$TMP/s1.dcf" --var tok=r34l-t0ken --replace vmm --state "$ST1"
 
 echo "==> 6. saved plans: applied as planned; stale or changed plans and inputs are refused"
 ST6C="$TMP/s6count.db"
@@ -236,7 +236,7 @@ expect_fail 'already records' "$DAM" apply "$TMP/plan.json" --vars-file "$TMP/s6
 printf 'env = prod\n' >"$TMP/s6-vars.dcf"
 "$DAM" plan "$TMP/s6.dcf" --vars-file "$TMP/s6-vars.dcf" --var tok=other --state "$ST6" --out "$TMP/plan2.json" >/dev/null
 "$DAM" secret set api api-v2 --state "$ST6"
-expect_fail 'saved plan no longer matches' "$DAM" apply "$TMP/plan2.json" --state "$ST6"
+expect_fail 'saved plan no longer matches' "$DAM" apply --yes "$TMP/plan2.json" --state "$ST6"
 
 echo "==> 7. a moved block renames a resource in state (nothing destroyed or created)"
 cat >"$TMP/s7moved.dcf" <<EOF
@@ -266,7 +266,7 @@ resources {
 }
 EOF
 expect_ok '1 move' "$DAM" plan "$TMP/s7moved.dcf" --state "$ST6C"
-expect_ok 'created 0, updated 0, destroyed 0' "$DAM" apply "$TMP/s7moved.dcf" --state "$ST6C"
+expect_ok 'created 0, updated 0, destroyed 0' "$DAM" apply --yes "$TMP/s7moved.dcf" --state "$ST6C"
 expect_ok 'root_dir' "$DAM" state list --state "$ST6C"
 
 echo "==> 8. import --generate and state stay redacted"
@@ -305,14 +305,14 @@ outputs {
 }
 EOF
 done
-"$DAM" apply "$TMP/s14-app.dcf" --state "$ST14" >/dev/null
-"$DAM" apply "$TMP/s14-infra.dcf" --state "$ST14" >/dev/null
+"$DAM" apply --yes "$TMP/s14-app.dcf" --state "$ST14" >/dev/null
+"$DAM" apply --yes "$TMP/s14-infra.dcf" --state "$ST14" >/dev/null
 expect_ok "s14-app-dir" "$DAM" output where --stack app --state "$ST14"
 expect_ok "s14-infra-dir" "$DAM" output where --stack infra --state "$ST14"
 out="$("$DAM" output --state "$ST14")"
 { grep -F "# stack: app" >/dev/null <<<"$out" && grep -F "s14-infra-dir" >/dev/null <<<"$out"; } || fail "dam output must list both stacks: $out"
 expect_fail "pick one with --stack" "$DAM" output --dcf --state "$ST14"
-expect_ok 'destroyed 1' "$DAM" destroy "$TMP/s14-app.dcf" --state "$ST14"
+expect_ok 'destroyed 1' "$DAM" destroy --yes "$TMP/s14-app.dcf" --state "$ST14"
 expect_ok "s14-infra-dir" "$DAM" output where --stack infra --state "$ST14"
 expect_ok "infra_dir" "$DAM" state list --state "$ST14"
 # Rolling app back (its pre-destroy snapshot) restores app only.
@@ -331,7 +331,7 @@ resources {
 }
 EOF
 expect_ok '- app_dir: destroy' "$DAM" plan "$TMP/s14-app2.dcf" --target app_dir --state "$ST14"
-expect_ok 'destroyed 1' "$DAM" apply "$TMP/s14-app2.dcf" --target app_dir --state "$ST14"
+expect_ok 'destroyed 1' "$DAM" apply --yes "$TMP/s14-app2.dcf" --target app_dir --state "$ST14"
 [[ ! -d "$TMP/s14-app-dir" ]] || fail "--target on an orphan left it in place"
 [[ ! -d "$TMP/s14-keep" ]] || fail "--target created an untargeted resource"
 expect_ok "infra_dir" "$DAM" state list --state "$ST14"
@@ -360,7 +360,7 @@ outputs {
 EOF
 }
 write_s15 c1
-"$DAM" apply "$TMP/s15.dcf" --state "$ST15" >"$TMP/s15-apply.log" 2>&1 || { cat "$TMP/s15-apply.log" >&2; fail "s15 apply"; }
+"$DAM" apply --yes "$TMP/s15.dcf" --state "$ST15" >"$TMP/s15-apply.log" 2>&1 || { cat "$TMP/s15-apply.log" >&2; fail "s15 apply"; }
 curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log15.json"
 TOK15="$(python3 - "$TMP/log15.json" <<'PY'
 import json, sys
@@ -390,9 +390,9 @@ expect_ok '\+ note = "<ephemeral>"' "$DAM" plan "$TMP/s15-more.dcf" --state "$ST
 # The producer changes in place; its update returns no ephemeral outputs (like a
 # connector whose token is shown only once), so dam must keep the stored token.
 write_s15 c2
-expect_ok 'updated 1' "$DAM" apply "$TMP/s15.dcf" --state "$ST15"
+expect_ok 'updated 1' "$DAM" apply --yes "$TMP/s15.dcf" --state "$ST15"
 expect_ok '0 create, 0 update, 0 drift, 0 destroy, 2 unchanged' "$DAM" plan "$TMP/s15.dcf" --state "$ST15"
-"$DAM" apply "$TMP/s15.dcf" --state "$ST15" --replace vm >"$TMP/s15-replace.log" 2>&1 || { cat "$TMP/s15-replace.log" >&2; fail "s15 replace after the producer's update"; }
+"$DAM" apply --yes "$TMP/s15.dcf" --state "$ST15" --replace vm >"$TMP/s15-replace.log" 2>&1 || { cat "$TMP/s15-replace.log" >&2; fail "s15 replace after the producer's update"; }
 curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log15b.json"
 python3 - "$TMP/log15b.json" "$TOK15" <<'PY'
 import json, sys
@@ -461,7 +461,7 @@ outputs {
 EOF
 (cd "$TMP/s16" && expect_ok "valid: stack 'fixes-nested'" "$DAM" validate stack.dcf)
 (cd "$TMP/s16" && expect_ok 'conn -> user' "$DAM" graph stack.dcf)
-(cd "$TMP/s16" && expect_ok 'created 9' "$DAM" apply stack.dcf --state s16.db)
+(cd "$TMP/s16" && expect_ok 'created 9' "$DAM" apply --yes stack.dcf --state s16.db)
 [[ "$(cat "$TMP/s16/out/one.txt")" == "out/conn-b.txt" ]] || fail "nested input reference picked the wrong instance"
 grep -E '^[0-9a-f]{64}$' "$TMP/s16/out/user-a.txt" >/dev/null || fail "nested each reference did not resolve"
 grep -q "port = 8080" "$TMP/s16/out/srv-web.dcf" || fail "for_each over a locals map: each.<field>"
@@ -469,7 +469,7 @@ grep -q "port = 8080" "$TMP/s16/out/srv-web.dcf" || fail "for_each over a locals
 (cd "$TMP/s16" && expect_ok 'picked = out/conn-b.txt' "$DAM" output --state s16.db)
 sed 's/conn\[\${each.key}\]/conn[c]/' "$TMP/s16/stack.dcf" >"$TMP/s16/bad.dcf"
 (cd "$TMP/s16" && expect_fail "references unknown resource 'conn\[c\]'" "$DAM" validate bad.dcf)
-(cd "$TMP/s16" && expect_ok 'destroyed 9' "$DAM" destroy stack.dcf --state s16.db)
+(cd "$TMP/s16" && expect_ok 'destroyed 9' "$DAM" destroy --yes stack.dcf --state s16.db)
 
 echo "==> 12. outputs of switched-off resources are absent"
 mkdir -p "$TMP/s17"
@@ -511,16 +511,16 @@ resources {
 }
 EOF
 (cd "$TMP/s17" && expect_ok "valid: stack 'fixes-up'" "$DAM" validate up.dcf)
-(cd "$TMP/s17" && expect_ok 'created 1' "$DAM" apply up.dcf --state up.db)
+(cd "$TMP/s17" && expect_ok 'created 1' "$DAM" apply --yes up.dcf --state up.db)
 (cd "$TMP/s17" && expect_ok '# opt_path: absent' "$DAM" output --state up.db)
 (cd "$TMP/s17" && expect_ok '# opt_path: absent' "$DAM" output opt_path --state up.db)
 (cd "$TMP/s17" && "$DAM" output --dcf --state up.db) >"$TMP/s17/up.outputs.dcf"
 grep '^opt_path' "$TMP/s17/up.outputs.dcf" >/dev/null && fail "dam output --dcf wrote the absent output"
 grep '^// opt_path: absent' "$TMP/s17/up.outputs.dcf" >/dev/null || fail "dam output --dcf does not say opt_path is absent"
 grep '^a_path = out/a.txt' "$TMP/s17/up.outputs.dcf" >/dev/null || fail "dam output --dcf lost a_path"
-(cd "$TMP/s17" && expect_ok 'created 1' "$DAM" apply down.dcf --state down.db --vars-file up.outputs.dcf)
+(cd "$TMP/s17" && expect_ok 'created 1' "$DAM" apply --yes down.dcf --state down.db --vars-file up.outputs.dcf)
 [[ "$(cat "$TMP/s17/out/down.txt")" == "out/a.txt none" ]] || fail "downstream did not get its default for the absent output: $(cat "$TMP/s17/out/down.txt")"
-(cd "$TMP/s17" && expect_ok 'created 1' "$DAM" apply up.dcf --state up.db --var on=true)
+(cd "$TMP/s17" && expect_ok 'created 1' "$DAM" apply --yes up.dcf --state up.db --var on=true)
 (cd "$TMP/s17" && expect_ok 'opt_path = out/opt.txt' "$DAM" output --dcf --state up.db)
 
 echo "==> 13. list/map inputs and validation blocks"
@@ -579,10 +579,10 @@ EOF
 (cd "$TMP/s18" && expect_ok "valid: stack 'fixes-valid'" "$DAM" validate stack.dcf --var 'zones=[x, y]' --var 'tags={ team = web }')
 (cd "$TMP/s18" && expect_fail "input 'region': region must be a DigitalOcean region slug" "$DAM" validate stack.dcf --var region=Toronto)
 (cd "$TMP/s18" && expect_fail "input 'vpc': vpc overlaps a reserved range" "$DAM" plan stack.dcf --state s18.db --var vpc=192.168.0.0/16)
-(cd "$TMP/s18" && expect_fail "input 'vpc': vpc must be a private" "$DAM" apply stack.dcf --state s18.db --var vpc=10.20.0.1/16)
+(cd "$TMP/s18" && expect_fail "input 'vpc': vpc must be a private" "$DAM" apply --yes stack.dcf --state s18.db --var vpc=10.20.0.1/16)
 (cd "$TMP/s18" && expect_fail "input 'zones': zones must list one or two zones" "$DAM" cost stack.dcf --prices "$ROOT/core/testdata/policy/prices.dcf" --var 'zones=[a, b, c]')
 (cd "$TMP/s18" && expect_fail "input 'zones' expects type 'list'" "$DAM" validate stack.dcf --var zones=a)
-(cd "$TMP/s18" && expect_ok 'created 2' "$DAM" apply stack.dcf --state s18.db --var 'zones=[x, y]' --var 'tags={ team = web }')
+(cd "$TMP/s18" && expect_ok 'created 2' "$DAM" apply --yes stack.dcf --state s18.db --var 'zones=[x, y]' --var 'tags={ team = web }')
 [[ "$(cat "$TMP/s18/out/y.txt")" == "tor1 10.20.0.0/16 web" ]] || fail "list/map inputs: $(cat "$TMP/s18/out/y.txt")"
 [[ ! -e "$TMP/s18/out/a.txt" ]] || fail "a failed validation still applied"
 
@@ -630,7 +630,7 @@ resources {
   }
 }
 EOF
-"$DAM" apply "$TMP/s19.dcf" --state "$ST19" >/dev/null
+"$DAM" apply --yes "$TMP/s19.dcf" --state "$ST19" >/dev/null
 sed 's/size = small/size = large/' "$TMP/s19.dcf" >"$TMP/s19-big.dcf"
 ctl "$P_PROV" '{"fail_read": true}'
 expect_fail 'provider read failed' "$DAM" plan "$TMP/s19-big.dcf" --state "$ST19"
@@ -689,7 +689,7 @@ ctl "$P_PROV" '{"fail_read": false}'
 reads21="$(data_reads)"
 expect_ok 'valid' "$DAM" validate "$TMP/s21.dcf"
 expect_ok '1 create' "$DAM" plan "$TMP/s21.dcf" --state "$ST21"
-expect_ok 'created 1' "$DAM" apply "$TMP/s21.dcf" --state "$ST21"
+expect_ok 'created 1' "$DAM" apply --yes "$TMP/s21.dcf" --state "$ST21"
 [[ "$(data_reads)" == "$reads21" ]] || fail "a data source with when = false was read"
 expect_ok '# ami: absent \(it names a resource or data source switched off' "$DAM" output ami --state "$ST21"
 # With the twin on it is read (the mock answers "not found", so the plan itself may fail).
@@ -739,7 +739,7 @@ reads23="$(data_reads)"
 expect_ok 'valid: .* 1 edge' "$DAM" validate "$TMP/s23.dcf"
 expect_ok 'shipper_token -> conn' "$DAM" graph "$TMP/s23.dcf"
 expect_ok "\+ note = \"\"" "$DAM" plan "$TMP/s23.dcf" --state "$ST23"
-expect_ok 'created 2' "$DAM" apply "$TMP/s23.dcf" --state "$ST23"
+expect_ok 'created 2' "$DAM" apply --yes "$TMP/s23.dcf" --state "$ST23"
 [[ "$(data_reads)" == "$reads23" ]] || fail "a switched-off data source behind ?? was read"
 curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log23.json"
 python3 - "$TMP/log23.json" <<'PY'
@@ -761,7 +761,7 @@ for pat in 'note: "" -> "<known after apply: ref.shipper_token.token>"' \
   grep -F -- "$pat" "$TMP/s23-plan.txt" >/dev/null || { cat "$TMP/s23-plan.txt" >&2; fail "s23 plan lacks $pat"; }
 done
 printf 'name = fixes-fallback\n%s\ninputs {\n  log_shipping = false\n}\nresources {\n  shipper_token {\n    kind = cloud.secret\n    when = "${input.log_shipping}"\n    name = shipper\n  }\n  conn {\n    kind = cloud.vm\n    for_each = [a, b]\n    note = "${ref.shipper_token.token ?? '"''"'}"\n  }\n}\noutputs {\n  tok = "${ref.shipper_token.token ?? '"'off'"'}"\n}\n' "$PROVIDERS" >"$TMP/s23-res.dcf"
-expect_ok 'created 1, updated 2' "$DAM" apply "$TMP/s23-res.dcf" --state "$ST23" --var log_shipping=true
+expect_ok 'created 1, updated 2' "$DAM" apply --yes "$TMP/s23-res.dcf" --state "$ST23" --var log_shipping=true
 curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log23b.json"
 TOK23="$(python3 - "$TMP/log23b.json" <<'PY'
 import json, sys
@@ -779,7 +779,7 @@ expect_ok '^tok = "<sensitive>"' "$DAM" output --state "$ST23"
 expect_ok '3 unchanged' "$DAM" plan "$TMP/s23-res.dcf" --state "$ST23" --var log_shipping=true
 # Back off: the consumers get the fallback again and the token is destroyed.
 expect_ok 'note: "<ephemeral>" -> ""' "$DAM" plan "$TMP/s23-res.dcf" --state "$ST23"
-expect_ok 'updated 2, destroyed 1' "$DAM" apply "$TMP/s23-res.dcf" --state "$ST23"
+expect_ok 'updated 2, destroyed 1' "$DAM" apply --yes "$TMP/s23-res.dcf" --state "$ST23"
 # A typo is not a switched-off resource; `??` follows only a reference; a fallback must be a value.
 sed 's/ref\.shipper_token\.token ?? '"''"'/ref.shiper_token.token ?? '"''"'/' "$TMP/s23-res.dcf" >"$TMP/s23-typo.dcf"
 expect_fail "resource 'conn' references unknown resource 'shiper_token'" "$DAM" validate "$TMP/s23-typo.dcf"
@@ -823,7 +823,7 @@ EOF
 expect_ok 'valid: .* 1 edge' "$DAM" validate "$TMP/s25.dcf"
 expect_ok 'shipper -> conn' "$DAM" graph "$TMP/s25.dcf"
 expect_ok '\+ roles = \[\]' "$DAM" plan "$TMP/s25.dcf" --state "$ST25"
-expect_ok 'created 2' "$DAM" apply "$TMP/s25.dcf" --state "$ST25"
+expect_ok 'created 2' "$DAM" apply --yes "$TMP/s25.dcf" --state "$ST25"
 curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log25.json"
 python3 - "$TMP/log25.json" <<'PY'
 import json, sys
@@ -836,7 +836,7 @@ PY
 for pat in '~ roles: [] -> [log-shipper]' '~ shipper_ids: [] -> ["<known after apply' '~ mode: quiet-a -> ship-a'; do
   grep -F -- "$pat" "$TMP/s25-plan.txt" >/dev/null || { cat "$TMP/s25-plan.txt" >&2; fail "s25 plan lacks $pat"; }
 done
-expect_ok 'created 1, updated 2' "$DAM" apply "$TMP/s25.dcf" --state "$ST25" --var log_shipping=true
+expect_ok 'created 1, updated 2' "$DAM" apply --yes "$TMP/s25.dcf" --state "$ST25" --var log_shipping=true
 curl -sS "http://127.0.0.1:$P_PROV/_log" >"$TMP/log25b.json"
 python3 - "$TMP/log25b.json" <<'PY'
 import json, sys
@@ -918,21 +918,21 @@ expect_ok "Warning: check 'prod': not a production size \(got 'small'\)" "$DAM" 
 expect_ok "Warning: check 'later': known after apply" "$DAM" plan "$TMP/c19.dcf" --state "$ST19"
 expect_ok '"warnings":\["check .prod.: not a production size' "$DAM" plan "$TMP/c19.dcf" --state "$ST19" --json
 # The postcondition fails once a exists: a stays in state, b is never made.
-expect_fail "resource 'a': postcondition failed: a has the wanted path .*; the object was created and is kept in state" "$DAM" apply "$TMP/c19.dcf" --state "$ST19" --var want=/elsewhere
+expect_fail "resource 'a': postcondition failed: a has the wanted path .*; the object was created and is kept in state" "$DAM" apply --yes "$TMP/c19.dcf" --state "$ST19" --var want=/elsewhere
 expect_ok '^a ' "$DAM" state list "$TMP/c19.dcf" --state "$ST19"
 [ -d "$TMP/c19/a/b" ] && fail "b was created after a's postcondition failed"
 # b's precondition waits on a; with a not yet made, the plan leaves it to apply.
 # Once a exists, plan checks it.
 sed 's|regex = ".\*/a" }|regex = ".*/zzz" }|' "$TMP/c19.dcf" >"$TMP/c19-pre.dcf"
 expect_ok '2 create' "$DAM" plan "$TMP/c19-pre.dcf" --state "$TMP/c19-pre.db"
-expect_fail "resource 'b': precondition failed: b sits under a" "$DAM" apply "$TMP/c19-pre.dcf" --state "$TMP/c19-pre.db"
+expect_fail "resource 'b': precondition failed: b sits under a" "$DAM" apply --yes "$TMP/c19-pre.dcf" --state "$TMP/c19-pre.db"
 expect_fail "resource 'b': precondition failed: b sits under a" "$DAM" plan "$TMP/c19-pre.dcf" --state "$ST19"
 # An output precondition: nothing is recorded.
 sed 's|regex = ".\*/a/b" }|regex = ".*/zzz" }|' "$TMP/c19.dcf" >"$TMP/c19-out.dcf"
-expect_fail "output 'dir': precondition failed: dir names b" "$DAM" apply "$TMP/c19-out.dcf" --state "$ST19"
+expect_fail "output 'dir': precondition failed: dir names b" "$DAM" apply --yes "$TMP/c19-out.dcf" --state "$ST19"
 expect_ok 'No outputs recorded' "$DAM" output --state "$ST19"
 # Checks only warn: the apply succeeds and reports what it found.
-out="$("$DAM" apply "$TMP/c19.dcf" --state "$ST19" 2>&1)" || { echo "$out" >&2; fail "apply with a failing check"; }
+out="$("$DAM" apply --yes "$TMP/c19.dcf" --state "$ST19" 2>&1)" || { echo "$out" >&2; fail "apply with a failing check"; }
 grep -F "Warning: check 'prod'" >/dev/null <<<"$out" || { echo "$out" >&2; fail "the apply reports the failing check"; }
 grep -F "check 'later'" >/dev/null <<<"$out" && { echo "$out" >&2; fail "a check that holds after apply still warns"; }
 expect_ok "dir = $TMP/c19/a/b" "$DAM" output --state "$ST19"

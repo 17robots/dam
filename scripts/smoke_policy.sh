@@ -161,13 +161,13 @@ cat >"$TMP/teardown.policy.dcf" <<'EOF'
 changes { forbid = ["destroy", "replace"] }
 teardown_stacks = ["smoke-chan*"]
 EOF
-"$DAM" apply "$TMP/v1.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf" >/dev/null
+"$DAM" apply --yes "$TMP/v1.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf" >/dev/null
 expect_rc 0 'note: 1 change rule\(s\) skipped' "$DAM" policy check "$TMP/v2.dcf" --policy "$TMP/changes.policy.dcf"
 expect_rc 3 'DENY\] changes \(mock.droplet @ web\[1\] \[destroy\]\): destroys need an allowlist entry' \
   "$DAM" plan "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf" --out "$TMP/denied.json"
 [[ ! -e "$TMP/denied.json" ]] || fail "a plan denied by policy must not be saved"
 expect_rc 3 'DENY\] changes \(mock.droplet @ web\[1\] \[destroy\]\)' \
-  "$DAM" apply "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf"
+  "$DAM" apply --yes "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf"
 expect_rc 0 'web\[1\]' "$DAM" state list --state "$ST"
 expect_rc 3 'DENY\] changes \(mock.droplet @ web\[0\] \[replace\]\)' \
   "$DAM" plan "$TMP/v1.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf" --replace 'web[0]'
@@ -185,7 +185,7 @@ expect_rc 0 'policy check PASSED' \
   "$DAM" policy check "$TMP/v2.dcf" --policy "$TMP/teardown.policy.dcf" --plan "$TMP/v2.plan.json"
 expect_rc 3 'changes \(mock.droplet @ web\[1\] \[destroy\]\)' \
   "$DAM" apply "$TMP/v2.plan.json" --state "$ST" --policy "$TMP/changes.policy.dcf"
-expect_rc 0 'destroyed 1' "$DAM" apply "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes-allow.policy.dcf"
+expect_rc 0 'destroyed 1' "$DAM" apply --yes "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes-allow.policy.dcf"
 
 echo "==> 5. cost gate"
 cat >"$TMP/prices.dcf" <<'EOF'
@@ -221,7 +221,7 @@ EOF
 expect_rc 0 'cost gate PASSED' "$DAM" cost "$TMP/v1.dcf" --prices "$TMP/prices.dcf" --state "$ST" --approved "$TMP/approved.dcf"
 expect_rc 1 'approved total 22.00' "$DAM" cost "$TMP/big.dcf" --prices "$TMP/prices.dcf" --state "$ST" --approved "$TMP/approved.dcf"
 # --plan: a saved plan that destroys a droplet lowers the planned total.
-"$DAM" apply "$TMP/v1.dcf" --state "$ST" >/dev/null
+"$DAM" apply --yes "$TMP/v1.dcf" --state "$ST" >/dev/null
 "$DAM" plan "$TMP/v2.dcf" --state "$ST" --out "$TMP/down.plan.json" >/dev/null
 expect_rc 0 'cloud mock: current 22.00, planned 16.00 \(-6.00\), ceiling 16.00 OK' \
   "$DAM" cost "$TMP/v2.dcf" --prices "$TMP/prices.dcf" --state "$ST" --plan "$TMP/down.plan.json" --ceiling mock=16
@@ -314,10 +314,10 @@ expect_rc 1 "unknown field 'forbid_values' \\(use forbid\\)" "$DAM" policy check
 
 echo "==> 8. dam destroy --policy"
 expect_rc 3 'DENY\] changes \(mock.droplet @ web\[0\] \[destroy\]\)' \
-  "$DAM" destroy "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf"
+  "$DAM" destroy --yes "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf"
 expect_rc 3 'destroy rejected by policy change rules \(nothing destroyed\)' \
-  "$DAM" destroy "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf"
+  "$DAM" destroy --yes "$TMP/v2.dcf" --state "$ST" --policy "$TMP/changes.policy.dcf"
 expect_rc 0 'web\[0\]' "$DAM" state list --state "$ST"
-expect_rc 0 'destroyed [1-9]' "$DAM" destroy "$TMP/v2.dcf" --state "$ST" --policy "$TMP/teardown.policy.dcf"
+expect_rc 0 'destroyed [1-9]' "$DAM" destroy --yes "$TMP/v2.dcf" --state "$ST" --policy "$TMP/teardown.policy.dcf"
 
 echo "smoke_policy: all checks passed"

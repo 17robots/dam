@@ -182,7 +182,7 @@ EOF
 sed -i.bak -e "s|@VERSION@|$VERSION_LINE|" -e "s|@P_DIAL@|$P_DIAL|; s|@P_DOOR@|$P_DOOR|; s|@P_DOOR_TUN@|$P_DOOR_TUN|; s|@P_DESK@|$P_DESK|; s|@P_APP@|$P_APP|" infra.dcf && rm -f infra.dcf.bak
 
 dam validate ./infra.dcf
-dam apply ./infra.dcf | tail -2
+dam apply --yes ./infra.dcf | tail -2
 dam output
 curl -fsS "http://127.0.0.1:$P_DIAL/v1/sys/health" >/dev/null || fail "dial not healthy"
 curl -fsS -H "Authorization: Bearer v019-door-tok" "http://127.0.0.1:$P_DOOR/v1/targets" | grep demo-web >/dev/null || fail "door target missing"
@@ -224,18 +224,18 @@ PY
 }
 fp1=$(ca_field fingerprint)
 set_ca_props v019-root-ca 3000
-dam apply ./infra.dcf | tail -1
+dam apply --yes ./infra.dcf | tail -1
 [ "$(ca_field fingerprint)" = "$fp1" ] || fail "replace_existing regenerated a CA that already had the wanted common_name"
 set_ca_props v019-root-ca-2 3000
-dam apply ./infra.dcf | tail -1
+dam apply --yes ./infra.dcf | tail -1
 [ "$(ca_field common_name)" = "v019-root-ca-2" ] || fail "replace_existing did not replace a CA with another common_name"
 fp2=$(ca_field fingerprint)
 [ "$fp2" != "$fp1" ] || fail "new common_name but the same CA"
 set_ca_props v019-root-ca-2 3001
-dam apply ./infra.dcf | tail -1
+dam apply --yes ./infra.dcf | tail -1
 [ "$(ca_field fingerprint)" = "$fp2" ] || fail "replace_existing regenerated the replacement CA on a later update"
 echo "pki_ca replace_existing OK"
-dam destroy ./infra.dcf | tail -1
+dam destroy --yes ./infra.dcf | tail -1
 for p in "$P_DIAL" "$P_DOOR" "$P_DESK" "$P_APP"; do
   if curl -fsS --max-time 1 "http://127.0.0.1:$p/" >/dev/null 2>&1; then fail "port $p still listening after destroy"; fi
 done
@@ -312,11 +312,11 @@ EOF
   podman rmi -f localhost/dam-other:v1 >/dev/null 2>&1 || true
   [ -f keys/other.key.pub ] || fail "draw did not create a second signing key"
   cp keys/other.key.pub keys/draw.key.pub
-  out=$(dam apply ./infra.dcf --replace app_verify 2>&1 || true)
+  out=$(dam apply --yes ./infra.dcf --replace app_verify 2>&1 || true)
   echo "$out" | grep "draw verify failed" >/dev/null || fail "verify gate did not block a wrong key"
   cp keys/good.pub keys/draw.key.pub
   sed -i.bak 's/max_components = 500/max_components = 1/' infra.dcf
-  out=$(dam apply ./infra.dcf 2>&1 || true)
+  out=$(dam apply --yes ./infra.dcf 2>&1 || true)
   echo "$out" | grep "draw sbom failed" >/dev/null || fail "sbom gate did not block"
   sed -i.bak 's/max_components = 1/max_components = 500/' infra.dcf && rm -f infra.dcf.bak
   dam destroy ./infra.dcf | tail -1
@@ -350,7 +350,7 @@ EOF
   latest=$(curl -fsSI https://github.com/17robots/dial/releases/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/v##p')
   [ -n "$latest" ] || fail "cannot look up the latest dial release"
   older=$(curl -fsSL "https://api.github.com/repos/17robots/dial/releases?per_page=5" | python3 -c 'import json,sys; t=[r["tag_name"].lstrip("v") for r in json.load(sys.stdin)]; print(t[1] if len(t)>1 else t[0])')
-  stack "version = \"$older\""; dam apply ./infra.dcf | tail -1
+  stack "version = \"$older\""; dam apply --yes ./infra.dcf | tail -1
   running | grep "/dial/$older/dial" >/dev/null || fail "pinned $older is not the running binary: $(running)"
   stack ""
   dam plan ./infra.dcf | grep "dial" >/dev/null || fail "unpinning did not show drift"
@@ -358,9 +358,9 @@ EOF
   running | grep "/dial/$latest/dial" >/dev/null || fail "latest $latest is not the running binary: $(running)"
   plan_changes | grep "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || fail "versions re-plan not idempotent"
   stack 'version = "0.0.1"'
-  out=$(dam apply ./infra.dcf 2>&1 || true)
+  out=$(dam apply --yes ./infra.dcf 2>&1 || true)
   echo "$out" | grep "unavailable" >/dev/null || fail "bad pin did not fail clearly: $out"
-  stack ""; dam destroy ./infra.dcf | tail -1
+  stack ""; dam destroy --yes ./infra.dcf | tail -1
   echo "versions OK ($older -> $latest)"
 fi
 

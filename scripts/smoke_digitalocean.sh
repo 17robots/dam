@@ -227,7 +227,7 @@ EOF
 VARS=()
 set_vars() { VARS=(--var "ud_web=$UD_WEB" --var "ud_worker=$UD_WORKER"); }
 plan() { "$DAM" plan stack.dcf "${VARS[@]}" 2>&1; }
-apply() { "$DAM" apply stack.dcf "${VARS[@]}" 2>&1; }
+apply() { "$DAM" apply --yes stack.dcf "${VARS[@]}" 2>&1; }
 summary() { grep -E '^Plan:' <<<"$1" | tail -1; }
 expect_summary() {
   local out="$1" want="$2" what="$3"
@@ -402,7 +402,7 @@ out="$("$DAM" plan stack.dcf "${VARS[@]}" --policy "$TMP/replace.policy.dcf" 2>&
 [[ "$rc" == 3 ]] || { echo "$out" >&2; fail "plan --policy with a forbidden replace exited $rc, want 3"; }
 grep -F '[DENY] changes (do.droplet @ web [replace])' >/dev/null <<<"$out" || { echo "$out" >&2; fail "the change rule did not name the replacement"; }
 rc=0
-out="$("$DAM" apply stack.dcf "${VARS[@]}" --policy "$TMP/replace.policy.dcf" 2>&1)" || rc=$?
+out="$("$DAM" apply --yes stack.dcf "${VARS[@]}" --policy "$TMP/replace.policy.dcf" 2>&1)" || rc=$?
 [[ "$rc" == 3 ]] || { echo "$out" >&2; fail "apply --policy with a forbidden replace exited $rc, want 3"; }
 [[ "$(py "'$WEB_ID' in s['droplets']")" == True ]] || fail "policy: the droplet was deleted"
 # create_before_destroy: the new droplet exists before the old one is deleted.
@@ -602,10 +602,10 @@ idempotent "after the per-kind checks"
 
 echo "==> 7. destroy"
 ctl "$P_API" '{"fail_status": 500, "fail_count": -1, "fail_methods": ["DELETE"], "fail_prefix": "/v2/firewalls"}'
-out="$("$DAM" destroy stack.dcf "${VARS[@]}" 2>&1)" && { echo "$out" >&2; fail "destroy with failing deletes succeeded"; }
+out="$("$DAM" destroy --yes stack.dcf "${VARS[@]}" 2>&1)" && { echo "$out" >&2; fail "destroy with failing deletes succeeded"; }
 "$DAM" state list 2>&1 | grep -E 'baseline_fw' >/dev/null || fail "a firewall whose delete failed left the state"
 ctl "$P_API" '{"fail_status": 0}'
-out="$("$DAM" destroy stack.dcf "${VARS[@]}" 2>&1)" || { echo "$out" >&2; fail "destroy failed"; }
+out="$("$DAM" destroy --yes stack.dcf "${VARS[@]}" 2>&1)" || { echo "$out" >&2; fail "destroy failed"; }
 echo "$out" >>"$TMP/all-output.log"
 [[ "$(py 'len(s["droplets"]) + len(s["vpcs"]) + len(s["firewalls"]) + len(s["tags"]) + len(s["reserved_ips"]) + len(s["spaces_keys"]) + len(s["buckets"])')" == 0 ]] || { mock_state >&2; fail "destroy left objects behind"; }
 [[ "$(py 'sorted(p["name"] for p in s["projects"].values())')" == "['default']" ]] || fail "project not deleted"
@@ -646,12 +646,12 @@ resources {
   }
 }
 EOF
-out="$("$DAM" apply stack.dcf --vars-file secrets.dcf 2>&1)" || { echo "$out" >&2; fail "auto-discovered apply failed"; }
+out="$("$DAM" apply --yes stack.dcf --vars-file secrets.dcf 2>&1)" || { echo "$out" >&2; fail "auto-discovered apply failed"; }
 echo "$out" >>"$TMP/all-output.log"
 [[ "$(py '"auto-4004" in s["tags"] and "cah-auto-bucket" in s["buckets"]')" == True ]] || fail "auto-discovered plugin did not create the tag and bucket"
 out="$("$DAM" plan stack.dcf --vars-file secrets.dcf 2>&1)" || { echo "$out" >&2; fail "auto-discovered re-plan failed"; }
 expect_summary "$out" "0 create, 0 update, 0 drift, 0 destroy" "auto-discovered re-plan"
-out="$("$DAM" destroy stack.dcf --vars-file secrets.dcf 2>&1)" || { echo "$out" >&2; fail "auto-discovered destroy failed"; }
+out="$("$DAM" destroy --yes stack.dcf --vars-file secrets.dcf 2>&1)" || { echo "$out" >&2; fail "auto-discovered destroy failed"; }
 [[ "$(py 'len(s["tags"]) + len(s["buckets"])')" == 0 ]] || fail "auto-discovered destroy left objects"
 for f in .dam/state.db*; do
   for secret in "$TOKEN" "$SPACES_SK"; do
@@ -676,12 +676,12 @@ do_env() {
   env DIGITALOCEAN_TOKEN="$TOKEN" DO_API_ENDPOINT="$API" SPACES_ACCESS_KEY_ID="$SPACES_AK" SPACES_SECRET_ACCESS_KEY="$SPACES_SK" \
     DO_SPACES_ENDPOINT="$API" DO_POLL_INTERVAL_MS=20 "$@"
 }
-out="$("$DAM" apply stack.dcf 2>&1)" && { echo "$out" >&2; fail "apply without credentials succeeded"; }
+out="$("$DAM" apply --yes stack.dcf 2>&1)" && { echo "$out" >&2; fail "apply without credentials succeeded"; }
 grep -F 'needs a DigitalOcean API token' >/dev/null <<<"$out" || { echo "$out" >&2; fail "missing-token error"; }
-out="$(do_env "$DAM" apply stack.dcf 2>&1)" || { echo "$out" >&2; fail "auto-discovered apply with environment credentials failed"; }
+out="$(do_env "$DAM" apply --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "auto-discovered apply with environment credentials failed"; }
 echo "$out" >>"$TMP/all-output.log"
 [[ "$(py '"env-4004" in s["tags"] and "cah-env-bucket" in s["buckets"]')" == True ]] || fail "environment credentials did not reach the auto-discovered plugin"
-out="$(do_env "$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "auto-discovered destroy with environment credentials failed"; }
+out="$(do_env "$DAM" destroy --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "auto-discovered destroy with environment credentials failed"; }
 [[ "$(py 'len(s["tags"]) + len(s["buckets"])')" == 0 ]] || fail "environment-credential destroy left objects"
 for f in .dam/state.db*; do
   for secret in "$TOKEN" "$SPACES_SK"; do
@@ -756,7 +756,7 @@ grep -F 'inbound_rules[0]' >/dev/null <<<"$out" && { echo "$out" >&2; fail "the 
 EXTRA_IN=""
 EXTRA_OUT=""
 write_access
-out="$("$DAM" apply stack.dcf --policy guardrails.dcf 2>&1)" || { echo "$out" >&2; fail "apply of the compliant access stack failed"; }
+out="$("$DAM" apply --yes stack.dcf --policy guardrails.dcf 2>&1)" || { echo "$out" >&2; fail "apply of the compliant access stack failed"; }
 # Removing the VPC is refused; the allowlisted scratch bucket may go.
 WITH_DATA=false
 write_access_no_vpc() { grep -v 'kind = do.vpc' stack.dcf >stack.tmp && mv stack.tmp stack.dcf; }
@@ -779,7 +779,7 @@ grep -F -- '-/+ vpc: replace do.vpc (region forces replacement)' >/dev/null <<<"
 grep -F '[DENY] protect-network-and-data (do.vpc @ vpc [replace])' >/dev/null <<<"$out" || { echo "$out" >&2; fail "VPC replacement not denied"; }
 VPC_REGION=nyc3
 write_access
-out="$("$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "destroy of the access stack failed"; }
+out="$("$DAM" destroy --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "destroy of the access stack failed"; }
 cd "$TMP/work"
 
 echo "==> 10. no curl subprocesses spawned; secrets stay out of state and output"

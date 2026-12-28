@@ -106,7 +106,7 @@ DCF
 
 echo "==> 4. plan & apply (with --vars-file + --var override + HTTP provider)"
 "$DAM" plan "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB" | grep '5 create' >/dev/null
-"$DAM" apply "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB"
+"$DAM" apply --yes "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB"
 
 grep -Eq 'vpc_id = cloud-vpc-[0-9]+' "$TMP/out/prod/nodes.dcf"
 grep -q 'vm_ip = "10.0.1.42"' "$TMP/out/prod/nodes.dcf"
@@ -127,11 +127,11 @@ echo "==> 7. external drift detection & repair"
 echo "drifted-content" > "$TMP/out/prod/token.txt"
 "$DAM" refresh "$TMP/stack.dcf" --state "$STATE_DB" | grep '1 drifted' >/dev/null
 "$DAM" plan "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB" | grep '1 drift' >/dev/null
-"$DAM" apply "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB"
+"$DAM" apply --yes "$TMP/stack.dcf" --vars-file "$TMP/vars.dcf" --var env=prod --state "$STATE_DB"
 grep -q 'token=tok-super-secret' "$TMP/out/prod/token.txt"
 
 echo "==> 8. reverse-DAG destroy"
-"$DAM" destroy "$TMP/stack.dcf" --state "$STATE_DB" | grep 'destroyed 5 resource' >/dev/null
+"$DAM" destroy --yes "$TMP/stack.dcf" --state "$STATE_DB" | grep 'destroyed 5 resource' >/dev/null
 [[ ! -e "$TMP/out/prod" ]]
 "$DAM" state list --state "$STATE_DB" | grep 'State is empty.' >/dev/null
 "$DAM" history --state "$STATE_DB" | grep 'action=destroy' >/dev/null
@@ -218,7 +218,7 @@ resources {
 DCF
 "$DAM" secret set deploy_token "tok-super-secret" --state "$CC_DB"
 "$DAM" validate "$CC/stack.dcf"
-"$DAM" apply "$CC/stack.dcf" --state "$CC_DB" > "$TMP/cc-apply.log"
+"$DAM" apply --yes "$CC/stack.dcf" --state "$CC_DB" > "$TMP/cc-apply.log"
 head -n 1 "$CC/user-data.yaml" | grep -qx '#cloud-config'
 grep -qF 'asset="${tool}-${version}-linux.tar.gz"   # not a dam token' "$CC/user-data.yaml"
 grep -qF 'NAME=web' "$CC/user-data.yaml"
@@ -305,8 +305,8 @@ grep -q "unknown --cloud 'bogus'" "$TMP/ux-badcloud.log"
 cp "$UX/local_proj/infra.dcf" "$UX/stack_default/stack.dcf"
 (cd "$UX/stack_default" && "$DAM" validate) | grep -q "valid: stack 'local-infra'"
 (cd "$UX/stack_default" && "$DAM" graph) | grep -q 'work_dir'
-(cd "$UX/stack_default" && "$DAM" apply -y) >/dev/null
-(cd "$UX/stack_default" && "$DAM" destroy -y) >/dev/null
+(cd "$UX/stack_default" && "$DAM" apply --yes -y) >/dev/null
+(cd "$UX/stack_default" && "$DAM" destroy --yes -y) >/dev/null
 
 # rich per-subcommand --help & dam help <cmd>
 "$DAM" plan --help | grep -q -- '--state-file'

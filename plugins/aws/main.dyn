@@ -23,6 +23,7 @@ use "core/encoding/base64"
 use json "core/encoding/json"
 use "core/strings"
 use "std/console"
+use "std/fs"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
@@ -181,6 +182,118 @@ struct AwsCreds {
   region: str,
 }
 
+pub struct AwsIniCreds {
+  access_key: str,
+  secret_key: str,
+  session_token: str,
+  region: str,
+}
+
+fn aws_ini_lower(s: str) str in region {
+  out := #alloc([]u8, s.len)
+  for i in 0..s.len {
+    c := s[i]
+    if c >= 'A' && c <= 'Z' { c = c + 32 }
+    out[i] = c
+  }
+  return #cast(str, out)
+}
+
+fn aws_ini_section_matches(header: str, profile: str, is_config: bool) bool {
+  h := trim_ascii(header)
+  if h == profile { return true }
+  if !is_config { return false }
+  if strings.starts_with(h, "profile ") || strings.starts_with(h, "profile\t") {
+    rest := trim_ascii(h[7..])
+    return rest == profile
+  }
+  return false
+}
+
+fn aws_ini_eq_ci(a: str, lower: str) bool {
+  if a.len != lower.len { return false }
+  for i in 0..a.len {
+    c := a[i]
+    if c >= 'A' && c <= 'Z' { c += 32 }
+    if c != lower[i] { return false }
+  }
+  return true
+}
+
+pub fn aws_parse_ini_profile(text: str, profile: str, is_config: bool, out: *AwsIniCreds) bool in region {
+  if profile.len == 0 || text.len == 0 { return false }
+  in_section := false
+  matched := false
+  start: usize = 0
+  for i in 0..text.len + 1 {
+    if i < text.len && text[i] != '\n' { continue }
+    raw_line := text[start..i]
+    start = i + 1
+    if raw_line.len > 0 && raw_line[raw_line.len - 1] == '\r' {
+      raw_line = raw_line[..raw_line.len - 1]
+    }
+    line := trim_ascii(raw_line)
+    if line.len == 0 || line[0] == '#' || line[0] == ';' { continue }
+    if line[0] == '[' {
+      end := strings.find_byte(line, ']') catch line.len
+      if end > 1 && end < line.len {
+        in_section = aws_ini_section_matches(line[1..end], profile, is_config)
+        if in_section { matched = true }
+      } else {
+        in_section = false
+      }
+      continue
+    }
+    if !in_section { continue }
+    eq := strings.find_byte(line, '=') catch line.len
+    if eq == 0 || eq >= line.len { continue }
+    k := trim_ascii(line[..eq])
+    v := trim_ascii(line[eq + 1..])
+    if v.len == 0 { continue }
+    if aws_ini_eq_ci(k, "aws_access_key_id") && out.access_key.len == 0 {
+      out.access_key = #clone(v)
+    } else if aws_ini_eq_ci(k, "aws_secret_access_key") && out.secret_key.len == 0 {
+      out.secret_key = #clone(v)
+    } else if aws_ini_eq_ci(k, "aws_session_token") && out.session_token.len == 0 {
+      out.session_token = #clone(v)
+    } else if aws_ini_eq_ci(k, "region") && out.region.len == 0 {
+      out.region = #clone(v)
+    }
+  }
+  return matched
+}
+
+pub fn aws_load_shared_creds(profile_in: str, creds_path: str, config_path: str) AwsIniCreds in region {
+  prof := trim_ascii(profile_in)
+  if prof.len == 0 { prof = "default" }
+  out := AwsIniCreds{}
+  if creds_path.len > 0 && fs.exists(creds_path) {
+    ctext := fs.read_text_bounded(creds_path, 1024 * 1024) catch ""
+    _ = aws_parse_ini_profile(ctext, prof, false, &out)
+  }
+  if config_path.len > 0 && fs.exists(config_path) {
+    ftext := fs.read_text_bounded(config_path, 1024 * 1024) catch ""
+    _ = aws_parse_ini_profile(ftext, prof, true, &out)
+  }
+  return out
+}
+
+fn aws_discover_shared_creds() AwsIniCreds in region {
+  prof := trim_ascii(env_or("AWS_PROFILE", ""))
+  if prof.len == 0 { prof = trim_ascii(env_or("AWS_DEFAULT_PROFILE", "")) }
+  if prof.len == 0 { prof = "default" }
+  home := trim_ascii(env_or("HOME", ""))
+  creds_path := trim_ascii(env_or("AWS_SHARED_CREDENTIALS_FILE", ""))
+  if creds_path.len == 0 && home.len > 0 {
+    creds_path = strings.format("{}/.aws/credentials", home)
+  }
+  config_path := trim_ascii(env_or("AWS_CONFIG_FILE", ""))
+  if config_path.len == 0 && home.len > 0 {
+    config_path = strings.format("{}/.aws/config", home)
+  }
+  return aws_load_shared_creds(prof, creds_path, config_path)
+}
+
 fn resolve_creds_and_ep(props: *const json.Value, ep_out: *str, creds_out: *AwsCreds) str in region {
   raw_ep := trim_ascii(json.get<str>(props, "endpoint") catch "")
   if raw_ep.len > 0 {
@@ -191,13 +304,56 @@ fn resolve_creds_and_ep(props: *const json.Value, ep_out: *str, creds_out: *AwsC
   ep_out.* = raw_ep
 
   ak := json.get<str>(props, "access_key") catch ""
-  if ak.len == 0 { ak = env_or("AWS_ACCESS_KEY_ID", "") }
   sk := json.get<str>(props, "secret_key") catch ""
-  if sk.len == 0 { sk = env_or("AWS_SECRET_ACCESS_KEY", "") }
   st := json.get<str>(props, "session_token") catch ""
-  if st.len == 0 { st = env_or("AWS_SESSION_TOKEN", "") }
+  env_ak := env_or("AWS_ACCESS_KEY_ID", "")
+  env_sk := env_or("AWS_SECRET_ACCESS_KEY", "")
+  used_env_creds := false
+  if ak.len == 0 && sk.len == 0 && env_ak.len > 0 && env_sk.len > 0 {
+    ak = env_ak
+    sk = env_sk
+    used_env_creds = true
+  } else {
+    if ak.len == 0 && env_ak.len > 0 {
+      ak = env_ak
+      used_env_creds = true
+    }
+    if sk.len == 0 && env_sk.len > 0 {
+      sk = env_sk
+      used_env_creds = true
+    }
+  }
+  if used_env_creds && st.len == 0 {
+    st = env_or("AWS_SESSION_TOKEN", "")
+  }
+
   reg := trim_ascii(json.get<str>(props, "region") catch "")
-  if reg.len == 0 { reg = trim_ascii(env_or("AWS_REGION", "us-east-1")) }
+  if reg.len == 0 { reg = trim_ascii(env_or("AWS_REGION", "")) }
+  if reg.len == 0 { reg = trim_ascii(env_or("AWS_DEFAULT_REGION", "")) }
+
+  if ak.len == 0 || sk.len == 0 || reg.len == 0 {
+    shared := aws_discover_shared_creds()
+    used_shared_creds := false
+    if ak.len == 0 && sk.len == 0 && shared.access_key.len > 0 && shared.secret_key.len > 0 {
+      ak = shared.access_key
+      sk = shared.secret_key
+      used_shared_creds = true
+    } else {
+      if ak.len == 0 && shared.access_key.len > 0 {
+        ak = shared.access_key
+        used_shared_creds = true
+      }
+      if sk.len == 0 && shared.secret_key.len > 0 {
+        sk = shared.secret_key
+        used_shared_creds = true
+      }
+    }
+    if used_shared_creds && st.len == 0 {
+      st = shared.session_token
+    }
+    if reg.len == 0 && shared.region.len > 0 { reg = shared.region }
+  }
+  if reg.len == 0 { reg = "us-east-1" }
   if !is_valid_aws_region(reg) {
     return strings.format("invalid AWS region '{}': expected lowercase letters, digits, and hyphens", reg)
   }
@@ -206,7 +362,7 @@ fn resolve_creds_and_ep(props: *const json.Value, ep_out: *str, creds_out: *AwsC
       if ak.len == 0 { ak = "test" }
       if sk.len == 0 { sk = "test" }
     } else {
-      return "AWS credentials missing: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or props.access_key / props.secret_key)"
+      return "AWS credentials missing: set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, configure ~/.aws/credentials (AWS_PROFILE), or pass props.access_key/props.secret_key"
     }
   }
   creds_out.* = .{ access_key: ak, secret_key: sk, session_token: st, region: reg }

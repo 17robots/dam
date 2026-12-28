@@ -137,17 +137,118 @@ fn cmd_workspace(args: []str) i32 in region {
   return 2
 }
 
+// Transparent local/remote state handle for `output`, `state`, `history`, and `rollback`.
+// When `--state` is not passed explicitly, auto-discovers `./infra.dcf` or `./stack.dcf`
+// (and respects `--pg-url` / `DAM_PG_URL` / `--backend-config`) so commands operate
+// seamlessly against remote S3 or PostgreSQL state backends.
+struct AutoStateHandle {
+  db_path: str,
+  is_remote: bool,
+  rconn: core.PgRemoteConn,
+  s3conn: core.S3StateConn,
+}
+
+fn open_auto_state(args: []str, write_lock: bool, h: *AutoStateHandle) str in region {
+  h.* = .{}
+  if has_flag(args, "--state") {
+    h.db_path = resolve_state_path(args, "")
+    return ""
+  }
+  pg_url := resolve_pg_url(args)
+  def_stack := resolve_default_stack_path("")
+  if def_stack.len > 0 {
+    loaded := load_stack_cli(def_stack, args)
+    if loaded.ok {
+      if loaded.stack.state_driver == "s3" {
+        h.db_path = resolve_state_path(args, loaded.stack.state_path)
+        h.is_remote = true
+        why: str = ""
+        h.s3conn = core.s3_remote_begin_report(&loaded.stack.state_s3, core.current_workspace(), h.db_path, &why) catch {
+          if why.len > 0 { return why }
+          return "failed to pull/lock S3 remote state"
+        }
+        if !write_lock {
+          core.s3_remote_commit_and_unlock(&h.s3conn, h.db_path, false) catch {}
+          h.s3conn.enabled = false
+        }
+        return ""
+      }
+      eff_pg := pg_url
+      if eff_pg.len == 0 && (strings.starts_with(loaded.stack.state_path, "postgres://") || strings.starts_with(loaded.stack.state_path, "postgresql://")) {
+        eff_pg = loaded.stack.state_path
+      }
+      if eff_pg.len == 0 && loaded.stack.state_driver == "postgres" {
+        return "postgres state backend declared, but DAM_PG_URL / --pg-url is unset"
+      }
+      if eff_pg.len > 0 {
+        cache_base := loaded.stack.state_path
+        if strings.starts_with(cache_base, "postgres://") || strings.starts_with(cache_base, "postgresql://") {
+          cache_base = ".dam/pg-cache.db"
+        }
+        h.db_path = resolve_state_path(args, cache_base)
+        h.is_remote = true
+        if !core.remote_pg_pull(eff_pg, loaded.stack.name, h.db_path, write_lock, &h.rconn) {
+          return "failed to pull PostgreSQL remote state"
+        }
+        if !write_lock {
+          core.remote_pg_close(&h.rconn)
+        }
+        return ""
+      }
+      h.db_path = resolve_state_path(args, loaded.stack.state_path)
+      return ""
+    }
+    if has_flag(args, "--backend-config") || has_flag(args, "--project") { return loaded.error }
+  }
+  if pg_url.len > 0 {
+    sname := find_flag(args, "--stack", "default")
+    h.db_path = resolve_state_path(args, "")
+    h.is_remote = true
+    if !core.remote_pg_pull(pg_url, sname, h.db_path, write_lock, &h.rconn) {
+      return "failed to pull PostgreSQL remote state"
+    }
+    if !write_lock {
+      core.remote_pg_close(&h.rconn)
+    }
+    return ""
+  }
+  h.db_path = resolve_state_path(args, "")
+  return ""
+}
+
+fn finish_auto_state(h: *AutoStateHandle, push_changes: bool) bool in region {
+  if !h.is_remote { return true }
+  if push_changes {
+    core.state_write_begin()
+    ok := push_remote_state(&h.rconn, &h.s3conn, h.db_path)
+    core.state_write_end()
+    core.remote_pg_close(&h.rconn)
+    h.s3conn.enabled = false
+    return ok
+  }
+  if h.s3conn.enabled {
+    core.s3_remote_commit_and_unlock(&h.s3conn, h.db_path, false) catch {}
+    h.s3conn.enabled = false
+  }
+  core.remote_pg_close(&h.rconn)
+  return true
+}
+
 fn cmd_output(args: []str) i32 in region {
   if has_flag(args, "-h") || has_flag(args, "--help") {
-    core.outln("usage: dam output [name] [--stack NAME] [--dcf] [--state PATH|--state-file SNAPSHOT] [--json]")
+    core.outln("usage: dam output [name] [--stack NAME] [--dcf] [--state PATH|--state-file SNAPSHOT] [--pg-url URL] [--backend-config K=V] [--json]")
     core.outln("")
-    core.outln("Print recorded stack outputs from state or a redacted snapshot.")
+    core.outln("Print recorded stack outputs from local/remote state or a redacted snapshot.")
+    core.outln("Auto-discovers ./infra.dcf or ./stack.dcf remote S3/PG backends when --state is omitted.")
     core.outln("")
     core.outln("Flags:")
     core.outln("  --stack NAME            Show outputs for a single stack in a shared state file")
     core.outln("  --dcf                   Render outputs as a valid .dcf file (usable with --vars-file)")
     core.outln("  --state PATH            Override local SQLite state path")
     core.outln("  --state-file SNAPSHOT   Read outputs from a redacted snapshot (`dam state pull --redact`)")
+    core.outln("  --pg-url URL            Use PostgreSQL remote state backend (or DAM_PG_URL)")
+    core.outln("  --backend-config K=V    Override S3 state backend fields (repeatable)")
+    core.outln("  --project FILE          Resolve shared state from project.dcf")
     core.outln("  --output json | --json  Emit structured dam.result/v1 JSON on stdout")
     core.outln("")
     core.outln("Examples:")
@@ -159,6 +260,7 @@ fn cmd_output(args: []str) i32 in region {
   state_file := find_flag(args, "--state-file", "")
   store := core.StateStore{}
   snap := core.RedactedSnapshot{}
+  ah := AutoStateHandle{}
   if state_file.len > 0 {
     if has_flag(args, "--state") {
       core.errln("error: pass either --state or --state-file, not both")
@@ -174,13 +276,22 @@ fn cmd_output(args: []str) i32 in region {
       return 1
     }
   } else {
-    db_path := resolve_state_path(args, "")
-    store = core.open_sqlite_store(db_path) catch {
-      core.errln("error: cannot open state store '{}'", db_path)
+    aerr := open_auto_state(args, false, &ah)
+    if aerr.len > 0 {
+      _ = finish_auto_state(&ah, false)
+      core.errln("error: {}", aerr)
+      return 1
+    }
+    store = core.open_sqlite_store(ah.db_path) catch {
+      _ = finish_auto_state(&ah, false)
+      core.errln("error: cannot open state store '{}'", ah.db_path)
       return 1
     }
   }
-  defer core.close_store(&store)
+  defer {
+    core.close_store(&store)
+    _ = finish_auto_state(&ah, false)
+  }
 
   filter_name := first_positional(args)
   as_dcf := has_flag(args, "--dcf")
@@ -333,32 +444,61 @@ fn cmd_state(args: []str) i32 in region {
   }
 
   addr := first_positional(rest)
-  if sub == "force-unlock" && addr.len > 0 && strings.ends_with(addr, ".dcf") {
-    loaded := load_stack_cli(addr, rest)
-    if !loaded.ok {
-      core.errln("error: {}", loaded.error)
-      return 1
+  if sub == "force-unlock" {
+    fu_stack := addr
+    if fu_stack.len == 0 && !has_flag(rest, "--state") {
+      fu_stack = resolve_default_stack_path("")
     }
-    if loaded.stack.state_driver == "s3" {
-      ws := core.current_workspace()
-      core.s3_force_unlock(&loaded.stack.state_s3, ws) catch {
-        core.errln("error: failed to force-unlock remote S3 state (check the S3 state credentials; see docs/state.md)")
+    if fu_stack.len > 0 && strings.ends_with(fu_stack, ".dcf") {
+      loaded := load_stack_cli(fu_stack, rest)
+      if !loaded.ok {
+        core.errln("error: {}", loaded.error)
         return 1
       }
-      core.outln("force-unlocked remote S3 state s3://{}/{} (workspace={})", loaded.stack.state_s3.bucket, loaded.stack.state_s3.key, ws)
-      return 0
+      if loaded.stack.state_driver == "s3" {
+        ws := core.current_workspace()
+        core.s3_force_unlock(&loaded.stack.state_s3, ws) catch {
+          core.errln("error: failed to force-unlock remote S3 state (check the S3 state credentials; see docs/state.md)")
+          return 1
+        }
+        core.outln("force-unlocked remote S3 state s3://{}/{} (workspace={})", loaded.stack.state_s3.bucket, loaded.stack.state_s3.key, ws)
+        return 0
+      }
     }
   }
 
-  db_path := resolve_state_path(rest, "")
+  if sub != "list" && sub != "show" && sub != "mv" && sub != "rm" && sub != "force-unlock" {
+    core.errln("unknown state subcommand '{}'\n{}", sub, usage)
+    return 2
+  }
+  if (sub == "show" || sub == "rm") && addr.len == 0 {
+    core.errln("usage: dam state {} <address> [--state PATH]", sub)
+    return 2
+  }
+  if sub == "mv" && all_positionals(rest).len < 2 {
+    core.errln("usage: dam state mv <old_addr> <new_addr> [--state PATH]")
+    return 2
+  }
+
+  needs_write := sub == "mv" || sub == "rm"
+  ah := AutoStateHandle{}
+  aerr := open_auto_state(rest, needs_write, &ah)
+  if aerr.len > 0 {
+    _ = finish_auto_state(&ah, false)
+    core.errln("error: {}", aerr)
+    return 1
+  }
+  db_path := ah.db_path
   store := core.open_sqlite_store(db_path) catch {
+    _ = finish_auto_state(&ah, false)
     core.errln("error: cannot open state store '{}'", db_path)
     return 1
   }
-  defer core.close_store(&store)
 
   if sub == "list" {
     items := core.list_resources(&store) catch []
+    core.close_store(&store)
+    _ = finish_auto_state(&ah, false)
     core.api_set_result(core.api_state_list_result(items))
     if items.len == 0 {
       core.outln("State is empty.")
@@ -376,13 +516,19 @@ fn cmd_state(args: []str) i32 in region {
 
   if sub == "show" {
     if addr.len == 0 {
+      core.close_store(&store)
+      _ = finish_auto_state(&ah, false)
       core.errln("usage: dam state show <address> [--state PATH]")
       return 2
     }
     r := core.get_resource(&store, addr) catch {
+      core.close_store(&store)
+      _ = finish_auto_state(&ah, false)
       core.errln("resource '{}' not found in state", addr)
       return 1
     }
+    core.close_store(&store)
+    _ = finish_auto_state(&ah, false)
     core.outln("address = {}", r.address)
     core.outln("kind = {}", r.kind)
     core.outln("provider = {}", r.provider)
@@ -411,38 +557,54 @@ fn cmd_state(args: []str) i32 in region {
   if sub == "mv" {
     mpos := all_positionals(rest)
     if mpos.len < 2 {
+      core.close_store(&store)
+      _ = finish_auto_state(&ah, false)
       core.errln("usage: dam state mv <old_addr> <new_addr> [--state PATH]")
       return 2
     }
     p0 := mpos[0]
     p1 := mpos[1]
     core.move_resource(&store, p0, p1) catch {
+      core.close_store(&store)
+      _ = finish_auto_state(&ah, false)
       core.errln("failed to move '{}' -> '{}' (ensure source exists and destination is unused)", p0, p1)
       return 1
     }
+    core.close_store(&store)
+    if !finish_auto_state(&ah, true) { return 1 }
     core.outln("moved '{}' -> '{}' in state", p0, p1)
     return 0
   }
 
   if sub == "rm" {
     if addr.len == 0 {
+      core.close_store(&store)
+      _ = finish_auto_state(&ah, false)
       core.errln("usage: dam state rm <address> [--state PATH]")
       return 2
     }
     core.delete_resource(&store, addr) catch {
+      core.close_store(&store)
+      _ = finish_auto_state(&ah, false)
       core.errln("failed to remove '{}'", addr)
       return 1
     }
+    core.close_store(&store)
+    if !finish_auto_state(&ah, true) { return 1 }
     core.outln("removed '{}' from state", addr)
     return 0
   }
 
   if sub == "force-unlock" {
     core.force_release_lock(&store)
+    core.close_store(&store)
+    _ = finish_auto_state(&ah, false)
     core.outln("force-unlocked state '{}'", db_path)
     return 0
   }
 
+  core.close_store(&store)
+  _ = finish_auto_state(&ah, false)
   core.errln("unknown state subcommand '{}'", sub)
   return 2
 }
@@ -755,7 +917,9 @@ fn pull_snapshot_data(args: []str, stack: *const core.StackSpec, store: *const c
   out: []core.SnapshotData
   if stack.data_sources.len == 0 || has_flag(args, "--no-data") { return out }
   vars_ok := true
-  vars_file := load_optional_vars_file(args, &vars_ok)
+  auto_base := strings.format("{}/stack.dcf", stack.base_dir)
+  if stack.base_dir.len == 0 || stack.base_dir == "." { auto_base = "stack.dcf" }
+  vars_file := load_optional_vars_file_for(args, auto_base, &vars_ok)
   if !vars_ok {
     core.errln("warning: data sources not recorded (the vars file could not be read); a snapshot plan will not compare values read from them")
     return out
@@ -891,24 +1055,38 @@ fn cmd_state_push(args: []str) i32 in region {
 
 fn cmd_history(args: []str) i32 in region {
   if has_flag(args, "-h") || has_flag(args, "--help") {
-    core.outln("usage: dam history [--state PATH]")
+    core.outln("usage: dam history [--state PATH] [--pg-url URL] [--backend-config K=V] [--project FILE]")
     core.outln("")
-    core.outln("Show recent apply, refresh, and destroy runs recorded in the state store.")
+    core.outln("Show recent apply, refresh, and destroy runs recorded in local or remote state.")
+    core.outln("Auto-discovers ./infra.dcf or ./stack.dcf remote S3/PG backends when --state is omitted.")
     core.outln("")
     core.outln("Flags:")
     core.outln("  --state PATH            Override local SQLite state path")
+    core.outln("  --pg-url URL            Use PostgreSQL remote state backend (or DAM_PG_URL)")
+    core.outln("  --backend-config K=V    Override S3 state backend fields (repeatable)")
+    core.outln("  --project FILE          Resolve shared state from project.dcf")
     core.outln("")
     core.outln("Examples:")
     core.outln("  dam history")
     core.outln("  dam history --state=.dam/state.db")
     return 0
   }
-  db_path := resolve_state_path(args, "")
-  store := core.open_sqlite_store(db_path) catch {
-    core.errln("error: cannot open state store '{}'", db_path)
+  ah := AutoStateHandle{}
+  aerr := open_auto_state(args, false, &ah)
+  if aerr.len > 0 {
+    _ = finish_auto_state(&ah, false)
+    core.errln("error: {}", aerr)
     return 1
   }
-  defer core.close_store(&store)
+  store := core.open_sqlite_store(ah.db_path) catch {
+    _ = finish_auto_state(&ah, false)
+    core.errln("error: cannot open state store '{}'", ah.db_path)
+    return 1
+  }
+  defer {
+    core.close_store(&store)
+    _ = finish_auto_state(&ah, false)
+  }
 
   runs := core.list_runs(&store, 20) catch []
   if runs.len == 0 {
@@ -922,16 +1100,20 @@ fn cmd_history(args: []str) i32 in region {
 }
 
 fn cmd_rollback(args: []str) i32 in region {
-  usage: str = "usage: dam rollback <snapshot_id|--latest> [--list] [--state PATH]"
+  usage: str = "usage: dam rollback <snapshot_id|--latest> [--list] [--state PATH] [--pg-url URL] [--backend-config K=V]"
   if has_flag(args, "-h") || has_flag(args, "--help") {
     core.outln("{}", usage)
     core.outln("")
-    core.outln("List or restore automatic pre-apply / pre-destroy state snapshots.")
+    core.outln("List or restore automatic pre-apply / pre-destroy state snapshots (local or remote S3/PG).")
+    core.outln("Auto-discovers ./infra.dcf or ./stack.dcf remote backends when --state is omitted.")
     core.outln("")
     core.outln("Flags:")
     core.outln("  --list                  List available state snapshots")
     core.outln("  --latest                Restore the most recent snapshot")
     core.outln("  --state PATH            Override local SQLite state path")
+    core.outln("  --pg-url URL            Use PostgreSQL remote state backend (or DAM_PG_URL)")
+    core.outln("  --backend-config K=V    Override S3 state backend fields (repeatable)")
+    core.outln("  --project FILE          Resolve shared state from project.dcf")
     core.outln("")
     core.outln("Examples:")
     core.outln("  dam rollback --list")
@@ -965,15 +1147,23 @@ fn cmd_rollback(args: []str) i32 in region {
     }
   }
 
-  db_path := resolve_state_path(args, "")
-  store := core.open_sqlite_store(db_path) catch {
-    core.errln("error: cannot open state store '{}'", db_path)
+  ah := AutoStateHandle{}
+  aerr := open_auto_state(args, !is_list, &ah)
+  if aerr.len > 0 {
+    _ = finish_auto_state(&ah, false)
+    core.errln("error: {}", aerr)
     return 1
   }
-  defer core.close_store(&store)
+  store := core.open_sqlite_store(ah.db_path) catch {
+    _ = finish_auto_state(&ah, false)
+    core.errln("error: cannot open state store '{}'", ah.db_path)
+    return 1
+  }
 
   if is_list {
     snaps := core.list_state_snapshots(&store, 30) catch []
+    core.close_store(&store)
+    _ = finish_auto_state(&ah, false)
     if snaps.len == 0 {
       core.outln("No state snapshots recorded yet.")
       return 0
@@ -986,15 +1176,22 @@ fn cmd_rollback(args: []str) i32 in region {
 
   lock_err := core.take_state_lock(&store)
   if lock_err.len > 0 {
+    core.close_store(&store)
+    _ = finish_auto_state(&ah, false)
     core.errln("error: {}", lock_err)
     return 1
   }
-  defer core.release_lock(&store)
 
   snap := core.restore_state_snapshot(&store, target_id) catch {
+    core.release_lock(&store)
+    core.close_store(&store)
+    _ = finish_auto_state(&ah, false)
     core.errln("error: state snapshot not found (run `dam rollback --list`)")
     return 1
   }
+  core.release_lock(&store)
+  core.close_store(&store)
+  if !finish_auto_state(&ah, true) { return 1 }
   core.outln("rolled back state to snapshot {} (stack={}, reason={}, {} resources)", snap.id, snap.stack_name, snap.reason, snap.resource_count)
   return 0
 }

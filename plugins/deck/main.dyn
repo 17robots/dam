@@ -1,0 +1,910 @@
+// dam-provider-deck: Pure-Dyn HTTP Provider Plugin for `dam`.
+// Declaratively runs & configures the `deck` pipeline server, workers, and stacks inside `dam`'s DAG:
+//   - deck.server (host?, name?, bind?, port?, dev?, data_dir?, admin_token?, public_url?,
+//                  tls_cert?, tls_key?, secure_cookies?, pg_url?, pg_ca?, server_name?,
+//                  lease_secs?, poll_wait_secs?, version?, bin?)
+//   - deck.worker (host?, name?, server, token, work_dir?, dam_bin?, git_bin?, inherit_env?,
+//                  ca?, poll_wait_secs?, no_cgroup?, version?, bin?)
+//   - deck.stack  (name, repo, branch?, path?, stack_file?, project_file?, recipe?, protect?,
+//                  after?, autodeploy?, approvals?, drift_schedule?, drift_remediate?, pool?,
+//                  proposed_pool?, timeout?, policy_file?, github_repo?, github_comments?,
+//                  server?, token?, ca?, version?, bin?)
+
+use "core/io"
+use "core/parse"
+use json "core/encoding/json"
+use "core/strings"
+use "std/console"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/process"
+use "std/thread/posix"
+use "std/time"
+use curlcfg "../curlcfg"
+use schemas "../../schemas"
+use svc "../service_host"
+
+const DeckRepo: str = "17robots/deck"
+const ProviderSchema: []const u8 = schemas.DeckProviderSchemaSrc
+const ProviderInfo: str = "{\"provider\":\"deck\",\"credentials\":{\"deck.stack\":[\"token\"]},\"replace_on\":{\"deck.stack\":[\"name\",\"server\"]}}"
+
+struct DeckProviderApp {
+  name: str,
+}
+
+fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
+  try http.respond_str(res, body, .{ status: status, content_type: "application/json" })
+}
+
+fn json_err(msg: str) str in region {
+  return strings.format("{{\"error\":{}}}", json.write_string(msg))
+}
+
+fn env_str(k: str, fallback: str) str in region {
+  v := svc.trim_ascii(process.environment(k) catch "")
+  if v.len > 0 { return v }
+  return fallback
+}
+
+fn url_host(h: str) str in region {
+  if h.len == 0 { return h }
+  if h[0] != '[' && strings.contains(h, ":") { return strings.format("[{}]", h) }
+  return h
+}
+
+fn is_http_url(u: str) bool {
+  return strings.starts_with(u, "http://") || strings.starts_with(u, "https://")
+}
+
+fn deck_server_addr_host(props: *const json.Value) str in region {
+  host := svc.prop_str(props, "host", "")
+  if host.len > 0 { return host }
+  bind := svc.prop_str(props, "bind", "127.0.0.1")
+  if bind == "0.0.0.0" || bind == "::" { return "127.0.0.1" }
+  return bind
+}
+
+fn deck_server_tls(props: *const json.Value) bool in region {
+  return svc.prop_str(props, "tls_cert", "").len > 0 || svc.prop_str(props, "tls_key", "").len > 0
+}
+
+fn deck_server_outputs(props: *const json.Value, mode: str) str in region {
+  unit := svc.sanitize_ident(svc.prop_str(props, "name", "deck-server"))
+  port := svc.prop_str(props, "port", "9300")
+  h := url_host(deck_server_addr_host(props))
+  scheme: str = "http"
+  if deck_server_tls(props) { scheme = "https" }
+  addr := strings.format("{}://{}:{}", scheme, h, port)
+  ui_url := strings.format("{}/ui", addr)
+  is_local := svc.prop_str(props, "host", "").len == 0
+  default_dd: str = "/var/lib/deck"
+  if is_local { default_dd = ".deck/data" }
+  data_dir := svc.prop_str(props, "data_dir", default_dd)
+  return strings.format(
+    "{{\"name\":{},\"addr\":{},\"ui_url\":{},\"mode\":{},\"data_dir\":{}}}",
+    json.write_string(unit),
+    json.write_string(addr),
+    json.write_string(ui_url),
+    json.write_string(mode),
+    json.write_string(data_dir),
+  )
+}
+
+/// Returns `""` when `deck.server` props are valid, else an actionable error message.
+pub fn check_deck_server_props(props: *const json.Value) str in region {
+  cert := svc.prop_str(props, "tls_cert", "")
+  key := svc.prop_str(props, "tls_key", "")
+  if (cert.len > 0) != (key.len > 0) {
+    return "deck.server: props.tls_cert and props.tls_key must be set together"
+  }
+  if svc.has_control(cert) || svc.has_control(key) {
+    return "deck.server: props.tls_cert and props.tls_key must not contain control characters"
+  }
+  port := svc.prop_str(props, "port", "")
+  if port.len > 0 && !svc.valid_port(port) {
+    return "deck.server: props.port must be a port number (1-65535)"
+  }
+  bind := svc.prop_str(props, "bind", "")
+  if bind.len > 0 && !svc.valid_host(bind) {
+    return "deck.server: props.bind must be a valid bind address"
+  }
+  data_dir := svc.prop_str(props, "data_dir", "")
+  if data_dir.len > 0 && (svc.has_control(data_dir) || data_dir[0] == '-') {
+    return "deck.server: props.data_dir must be a valid path not starting with '-'"
+  }
+  pub_url := svc.prop_str(props, "public_url", "")
+  if pub_url.len > 0 && (svc.has_control(pub_url) || !is_http_url(pub_url)) {
+    return "deck.server: props.public_url must be an http:// or https:// URL"
+  }
+  return ""
+}
+
+pub fn build_deck_server_spec(base_dir: str, props: *const json.Value) svc.ServiceSpec in region {
+  host := svc.prop_str(props, "host", "")
+  is_local := host.len == 0
+  unit := svc.sanitize_ident(svc.prop_str(props, "name", "deck-server"))
+  default_bind: str = "0.0.0.0"
+  if is_local { default_bind = "127.0.0.1" }
+  bind := svc.prop_str(props, "bind", default_bind)
+  port := svc.prop_str(props, "port", "9300")
+  dev := svc.prop_bool(props, "dev", false)
+  secure_cookies := svc.prop_bool(props, "secure_cookies", false)
+
+  data_raw := svc.prop_str(props, "data_dir", "")
+  data_dir: str = "/var/lib/deck"
+  if is_local {
+    if data_raw.len > 0 {
+      data_dir = svc.resolve_rel(base_dir, data_raw)
+    } else {
+      data_dir = svc.resolve_rel(base_dir, ".deck/data")
+    }
+  } else if data_raw.len > 0 {
+    data_dir = data_raw
+  }
+
+  args: [..]str
+  #push(&args, "server")
+  #push(&args, "--addr")
+  #push(&args, strings.format("{}:{}", url_host(bind), port))
+  #push(&args, "--data-dir")
+  #push(&args, data_dir)
+  if dev { #push(&args, "--dev") }
+  if secure_cookies { #push(&args, "--secure-cookies") }
+
+  tls_cert := svc.prop_str(props, "tls_cert", "")
+  tls_key := svc.prop_str(props, "tls_key", "")
+  if tls_cert.len > 0 && tls_key.len > 0 {
+    #push(&args, "--tls-cert")
+    #push(&args, tls_cert)
+    #push(&args, "--tls-key")
+    #push(&args, tls_key)
+  }
+  pub_url := svc.prop_str(props, "public_url", "")
+  if pub_url.len > 0 {
+    #push(&args, "--public-url")
+    #push(&args, pub_url)
+  }
+  pg_ca := svc.prop_str(props, "pg_ca", "")
+  if pg_ca.len > 0 {
+    #push(&args, "--pg-ca")
+    #push(&args, pg_ca)
+  }
+  sname := svc.prop_str(props, "server_name", "")
+  if sname.len > 0 {
+    #push(&args, "--server-name")
+    #push(&args, sname)
+  }
+  lease_secs := svc.prop_str(props, "lease_secs", "")
+  if lease_secs.len > 0 {
+    #push(&args, "--lease-secs")
+    #push(&args, lease_secs)
+  }
+  poll_secs := svc.prop_str(props, "poll_wait_secs", "")
+  if poll_secs.len > 0 {
+    #push(&args, "--poll-wait-secs")
+    #push(&args, poll_secs)
+  }
+
+  // Secrets always pass via environment variables (mode 0600 env file on SSH, child env locally),
+  // never on CLI argv or world-readable systemd unit files.
+  envs: [..]str
+  admin_tok := svc.prop_str(props, "admin_token", "")
+  if admin_tok.len > 0 {
+    #push(&envs, strings.format("DECK_ADMIN_TOKEN={}", admin_tok))
+  }
+  pg_url := svc.prop_str(props, "pg_url", "")
+  if pg_url.len > 0 {
+    #push(&envs, strings.format("DECK_PG_URL={}", pg_url))
+  }
+
+  mkdirs: [..]str
+  if data_dir.len > 0 { #push(&mkdirs, data_dir) }
+
+  health_url: str = ""
+  if is_local && !deck_server_tls(props) {
+    health_url = strings.format("http://{}:{}/healthz", url_host(deck_server_addr_host(props)), port)
+  }
+
+  return .{
+    host: host,
+    user: svc.prop_str(props, "user", "root"),
+    ssh_port: svc.prop_str(props, "ssh_port", "22"),
+    key: svc.prop_str(props, "key", ""),
+    host_key: svc.prop_str(props, "host_key", ""),
+    known_hosts: svc.prop_str(props, "known_hosts", ""),
+    unit_name: unit,
+    description: "Deck Pipeline Server",
+    tool_repo: DeckRepo,
+    tool_bin_name: "deck",
+    tool_version: svc.prop_str(props, "version", ""),
+    bin_override: svc.prop_str(props, "bin", ""),
+    args: args[..],
+    envs: envs[..],
+    mkdir_paths: mkdirs[..],
+    health_url: health_url,
+    health_port: port,
+    health_path: "/healthz",
+    base_dir: base_dir,
+  }
+}
+
+/// Returns `""` when `deck.worker` props are valid, else an actionable error message.
+pub fn check_deck_worker_props(props: *const json.Value) str in region {
+  server := svc.prop_str(props, "server", "")
+  if server.len == 0 || !is_http_url(server) || svc.has_control(server) {
+    return "deck.worker: props.server is required and must be an http:// or https:// URL"
+  }
+  tok := svc.prop_str(props, "token", "")
+  if tok.len == 0 { return "deck.worker: props.token is required" }
+  if svc.has_control(tok) { return "deck.worker: props.token must not contain control characters" }
+  wd := svc.prop_str(props, "work_dir", "")
+  if wd.len > 0 && (svc.has_control(wd) || wd[0] == '-') {
+    return "deck.worker: props.work_dir must be a valid path not starting with '-'"
+  }
+  ca := svc.prop_str(props, "ca", "")
+  if ca.len > 0 && (svc.has_control(ca) || ca[0] == '-') {
+    return "deck.worker: props.ca must be a valid path not starting with '-'"
+  }
+  return ""
+}
+
+fn prop_csv_or_list(props: *const json.Value, key: str) str in region {
+  items := svc.prop_str_list(props, key)
+  if items.len == 0 { return "" }
+  b: strings.Builder
+  for i in 0..items.len {
+    if i > 0 { strings.push_byte(&b, ',') }
+    strings.push(&b, items[i])
+  }
+  return strings.text(&b)
+}
+
+pub fn build_deck_worker_spec(base_dir: str, props: *const json.Value) svc.ServiceSpec in region {
+  host := svc.prop_str(props, "host", "")
+  is_local := host.len == 0
+  unit := svc.sanitize_ident(svc.prop_str(props, "name", "deck-worker"))
+  server := svc.prop_str(props, "server", "")
+  tok := svc.prop_str(props, "token", "")
+
+  args: [..]str
+  #push(&args, "worker")
+  #push(&args, "--server")
+  #push(&args, server)
+  #push(&args, "--name")
+  #push(&args, unit)
+
+  wd_raw := svc.prop_str(props, "work_dir", "")
+  wd: str = ""
+  if wd_raw.len > 0 {
+    if is_local {
+      wd = svc.resolve_rel(base_dir, wd_raw)
+    } else {
+      wd = wd_raw
+    }
+    #push(&args, "--work-dir")
+    #push(&args, wd)
+  }
+  dam_bin := svc.prop_str(props, "dam_bin", "")
+  if dam_bin.len > 0 {
+    #push(&args, "--dam")
+    #push(&args, dam_bin)
+  }
+  git_bin := svc.prop_str(props, "git_bin", "")
+  if git_bin.len > 0 {
+    #push(&args, "--git")
+    #push(&args, git_bin)
+  }
+  inh := prop_csv_or_list(props, "inherit_env")
+  if inh.len > 0 {
+    #push(&args, "--inherit-env")
+    #push(&args, inh)
+  }
+  ca := svc.prop_str(props, "ca", "")
+  if ca.len > 0 {
+    #push(&args, "--ca")
+    #push(&args, ca)
+  }
+  poll_secs := svc.prop_str(props, "poll_wait_secs", "")
+  if poll_secs.len > 0 {
+    #push(&args, "--poll-wait-secs")
+    #push(&args, poll_secs)
+  }
+  if svc.prop_bool(props, "no_cgroup", false) {
+    #push(&args, "--no-cgroup")
+  }
+
+  envs: [..]str
+  if tok.len > 0 {
+    #push(&envs, strings.format("DECK_WORKER_TOKEN={}", tok))
+  }
+
+  mkdirs: [..]str
+  if wd.len > 0 { #push(&mkdirs, wd) }
+
+  return .{
+    host: host,
+    user: svc.prop_str(props, "user", "root"),
+    ssh_port: svc.prop_str(props, "ssh_port", "22"),
+    key: svc.prop_str(props, "key", ""),
+    host_key: svc.prop_str(props, "host_key", ""),
+    known_hosts: svc.prop_str(props, "known_hosts", ""),
+    unit_name: unit,
+    description: "Deck Pipeline Worker",
+    tool_repo: DeckRepo,
+    tool_bin_name: "deck",
+    tool_version: svc.prop_str(props, "version", ""),
+    bin_override: svc.prop_str(props, "bin", ""),
+    args: args[..],
+    envs: envs[..],
+    mkdir_paths: mkdirs[..],
+    base_dir: base_dir,
+  }
+}
+
+fn deck_worker_outputs(props: *const json.Value, mode: str) str in region {
+  unit := svc.sanitize_ident(svc.prop_str(props, "name", "deck-worker"))
+  server := svc.prop_str(props, "server", "")
+  return strings.format(
+    "{{\"name\":{},\"server\":{},\"mode\":{}}}",
+    json.write_string(unit),
+    json.write_string(server),
+    json.write_string(mode),
+  )
+}
+
+// --- deck.stack (CLI-driven pipeline management via `deck stack ... --json`) ---
+
+/// Returns `""` when `deck.stack` props are valid, else an actionable error message.
+pub fn check_deck_stack_props(props: *const json.Value) str in region {
+  name := svc.prop_str(props, "name", "")
+  if name.len == 0 || svc.has_control(name) || name[0] == '-' {
+    return "deck.stack: props.name is required and must not start with '-'"
+  }
+  repo := svc.prop_str(props, "repo", "")
+  if repo.len == 0 || svc.has_control(repo) || repo[0] == '-' {
+    return "deck.stack: props.repo is required"
+  }
+  server := svc.prop_str(props, "server", "")
+  if server.len > 0 && (!is_http_url(server) || svc.has_control(server)) {
+    return "deck.stack: props.server must be an http:// or https:// URL"
+  }
+  return ""
+}
+
+fn resolve_deck_server(props: *const json.Value) str in region {
+  s := svc.prop_str(props, "server", "")
+  if s.len == 0 { s = env_str("DECK_SERVER", "http://127.0.0.1:9300") }
+  for s.len > 0 && s[s.len - 1] == '/' { s = s[..s.len - 1] }
+  return s
+}
+
+fn resolve_deck_token(props: *const json.Value) str in region {
+  t := svc.prop_str(props, "token", "")
+  if t.len == 0 { t = env_str("DECK_TOKEN", "") }
+  return t
+}
+
+fn resolve_deck_ca(props: *const json.Value) str in region {
+  c := svc.prop_str(props, "ca", "")
+  if c.len == 0 { c = env_str("DECK_CA", "") }
+  return c
+}
+
+fn deck_cli_env(token: str) []str in region {
+  keys: [7]str = ["PATH", "HOME", "USER", "TMPDIR", "DECK_SERVER", "DECK_CA", "SSL_CERT_FILE"]
+  out: [..]str
+  #reserve(&out, keys.len + 1)
+  for k in keys {
+    v := process.environment(k) catch { continue }
+    #push(&out, strings.format("{}={}", k, v))
+  }
+  if token.len > 0 {
+    #push(&out, strings.format("DECK_TOKEN={}", token))
+  } else {
+    env_tok := process.environment("DECK_TOKEN") catch ""
+    if env_tok.len > 0 { #push(&out, strings.format("DECK_TOKEN={}", env_tok)) }
+  }
+  return out[..]
+}
+
+fn push_bool_flag(args: *[..]str, props: *const json.Value, prop: str, flag: str) in region {
+  v := json.object_get(props, prop)
+  if v == nil || v.kind == .Missing || v.kind == .Null { return }
+  #push(args, flag)
+  if svc.prop_bool(props, prop, false) {
+    #push(args, "true")
+  } else {
+    #push(args, "false")
+  }
+}
+
+fn push_opt_flag(args: *[..]str, props: *const json.Value, prop: str, flag: str) in region {
+  val := svc.prop_str(props, prop, "")
+  if val.len > 0 {
+    #push(args, flag)
+    #push(args, val)
+  }
+}
+
+/// Builds argv for `deck stack <op>` (`op` is `"create"`, `"update"`, `"show"`, or `"delete"`).
+/// Token is NEVER placed on argv (passed via `DECK_TOKEN` env var instead).
+pub fn build_deck_stack_args_for_server(bin: str, op: str, props: *const json.Value, stack_name_override: str, server_override: str) []str in region {
+  name := stack_name_override
+  if name.len == 0 { name = svc.prop_str(props, "name", "") }
+  server := server_override
+  if server.len == 0 { server = resolve_deck_server(props) }
+  ca := resolve_deck_ca(props)
+
+  args: [..]str
+  #push(&args, bin)
+  #push(&args, "stack")
+  #push(&args, op)
+  #push(&args, name)
+  if op == "create" || op == "update" {
+    push_opt_flag(&args, props, "repo", "--repo")
+    push_opt_flag(&args, props, "branch", "--branch")
+    push_opt_flag(&args, props, "path", "--path")
+    push_opt_flag(&args, props, "stack_file", "--stack-file")
+    push_opt_flag(&args, props, "project_file", "--project-file")
+    push_opt_flag(&args, props, "recipe", "--recipe")
+    push_opt_flag(&args, props, "protect", "--protect")
+    v_after := json.object_get(props, "after")
+    if v_after != nil && v_after.kind != .Missing && v_after.kind != .Null {
+      #push(&args, "--after")
+      #push(&args, svc.prop_str(props, "after", ""))
+    }
+    push_bool_flag(&args, props, "autodeploy", "--autodeploy")
+    push_opt_flag(&args, props, "approvals", "--approvals")
+    push_opt_flag(&args, props, "drift_schedule", "--drift-schedule")
+    push_bool_flag(&args, props, "drift_remediate", "--drift-remediate")
+    push_opt_flag(&args, props, "pool", "--pool")
+    push_opt_flag(&args, props, "proposed_pool", "--proposed-pool")
+    push_opt_flag(&args, props, "timeout", "--timeout")
+    push_opt_flag(&args, props, "policy_file", "--policy-file")
+    push_opt_flag(&args, props, "github_repo", "--github-repo")
+    push_bool_flag(&args, props, "github_comments", "--github-comments")
+  }
+  #push(&args, "--server")
+  #push(&args, server)
+  if ca.len > 0 {
+    #push(&args, "--ca")
+    #push(&args, ca)
+  }
+  #push(&args, "--json")
+  return args[..]
+}
+
+pub fn build_deck_stack_args(bin: str, op: str, props: *const json.Value, stack_name_override: str) []str in region {
+  return build_deck_stack_args_for_server(bin, op, props, stack_name_override, "")
+}
+
+fn resolve_deck_cli_bin(props: *const json.Value) svc.ToolBin in region {
+  ov := svc.prop_str(props, "bin", "")
+  if ov.len > 0 { return .{ ok: true, path: ov, source: "override" } }
+  return svc.resolve_tool(DeckRepo, "deck", svc.prop_str(props, "version", ""))
+}
+
+fn run_deck_cli_for_server(props: *const json.Value, op: str, name_override: str, server_override: str) process.CapturedText!io.IoErr in region {
+  tb := resolve_deck_cli_bin(props)
+  if !tb.ok { fail .NotFound }
+  argv := build_deck_stack_args_for_server(tb.path, op, props, name_override, server_override)
+  env := deck_cli_env(resolve_deck_token(props))
+  return try process.capture_text(
+    tb.path,
+    argv,
+    .{ environment: env, group: true },
+    .{ timeout: 30 * time.Second, output_limit: 512 * 1024, error_limit: 64 * 1024 },
+  )
+}
+
+fn run_deck_cli(props: *const json.Value, op: str, name_override: str) process.CapturedText!io.IoErr in region {
+  return try run_deck_cli_for_server(props, op, name_override, "")
+}
+
+fn deck_stack_pid(server: str, name: str) str in region {
+  return strings.format("{}|{}", server, name)
+}
+
+fn deck_stack_server_from_pid(pid: str, props: *const json.Value) str in region {
+  bar := strings.find_byte(pid, '|') catch pid.len
+  if bar > 0 && bar < pid.len { return pid[..bar] }
+  return resolve_deck_server(props)
+}
+
+fn deck_stack_name_from_pid(pid: str, props: *const json.Value) str in region {
+  bar := strings.find_byte(pid, '|') catch pid.len
+  if bar < pid.len && bar + 1 < pid.len { return pid[bar + 1..] }
+  if pid.len > 0 { return pid }
+  return svc.prop_str(props, "name", "")
+}
+
+fn deck_stack_name_safe(name: str) bool {
+  return name.len > 0 && name[0] != '-' && !svc.has_control(name)
+}
+
+/// Compares live JSON from `deck stack show --json` against desired/applied `props`.
+pub fn deck_stack_drifted(live: *const json.Value, props: *const json.Value) bool in region {
+  if live == nil || props == nil { return false }
+  str_keys: [14]str = [
+    "repo", "branch", "path", "stack_file", "project_file", "recipe",
+    "protect", "after", "pool", "proposed_pool", "timeout", "policy_file",
+    "drift_schedule", "github_repo",
+  ]
+  for k in str_keys {
+    region scratch {
+      want := svc.prop_str(props, k, "")
+      if want.len == 0 { continue }
+      got := svc.prop_str(live, k, "")
+      if got != want { return true }
+    }
+  }
+  bool_keys: [3]str = ["autodeploy", "drift_remediate", "github_comments"]
+  for k in bool_keys {
+    v := json.object_get(props, k)
+    if v == nil || v.kind == .Missing || v.kind == .Null { continue }
+    if svc.prop_bool(live, k, false) != svc.prop_bool(props, k, false) { return true }
+  }
+  app_v := svc.prop_str(props, "approvals", "")
+  if app_v.len > 0 && svc.prop_str(live, "approvals", "") != app_v { return true }
+  return false
+}
+
+fn deck_stack_outputs_merged(server: str, name: str, live: *const json.Value, props: *const json.Value) str in region {
+  repo := ""
+  branch := ""
+  if live != nil && json.is_object(live) {
+    repo = svc.prop_str(live, "repo", "")
+    branch = svc.prop_str(live, "branch", "")
+  }
+  if repo.len == 0 { repo = svc.prop_str(props, "repo", "") }
+  if branch.len == 0 { branch = svc.prop_str(props, "branch", "main") }
+  return strings.format(
+    "{{\"name\":{},\"server\":{},\"repo\":{},\"branch\":{}}}",
+    json.write_string(name),
+    json.write_string(server),
+    json.write_string(repo),
+    json.write_string(branch),
+  )
+}
+
+fn deck_stack_outputs(server: str, name: str, props: *const json.Value) str in region {
+  return deck_stack_outputs_merged(server, name, nil, props)
+}
+
+fn is_not_found_output(cap: *const process.CapturedText) bool {
+  return strings.contains(cap.errors, "404") ||
+    strings.contains(cap.errors, "not found") ||
+    strings.contains(cap.errors, "Not Found") ||
+    strings.contains(cap.output, "not found")
+}
+
+// --- HTTP Handlers ---
+
+fn handle_fallback(res: *http.Response, _req: *const http.Request, _app: *DeckProviderApp) !io.IoErr {
+  try send_json(res, 404, "{\"error\":\"not found\"}")
+}
+
+fn handle_schema(res: *http.Response, _req: *const http.Request, _app: *DeckProviderApp) !io.IoErr {
+  try http.respond(res, ProviderSchema, .{ status: 200, content_type: "text/plain; charset=utf-8" })
+}
+
+fn handle_info(res: *http.Response, _req: *const http.Request, _app: *DeckProviderApp) !io.IoErr {
+  try send_json(res, 200, ProviderInfo)
+}
+
+fn handle_health(res: *http.Response, req: *const http.Request, _app: *DeckProviderApp) !io.IoErr {
+  try curlcfg.respond_health(res, req, "{\"status\":\"ok\",\"provider\":\"deck\",\"resources\":[\"deck.server\",\"deck.worker\",\"deck.stack\"]}")
+}
+
+fn handle_read(res: *http.Response, req: *const http.Request, _app: *DeckProviderApp) !io.IoErr {
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
+    }
+    kind := json.get<str>(parsed, "kind") catch ""
+    pid := json.get<str>(parsed, "provider_id") catch ""
+    base_dir := json.get<str>(parsed, "base_dir") catch "."
+    props := json.object_get(parsed, "props")
+    applied := json.object_get(parsed, "applied_props")
+    cmp_props := props
+    if applied != nil && json.is_object(applied) { cmp_props = applied }
+
+    if kind == "deck.server" {
+      spec := build_deck_server_spec(base_dir, cmp_props)
+      rr := svc.read_service_since(&spec, nil, pid)
+      if rr.status >= 400 && rr.error.len > 0 {
+        try send_json(res, rr.status, json_err(rr.error))
+        return
+      }
+      outs := deck_server_outputs(cmp_props, rr.mode)
+      body := strings.format(
+        "{{\"exists\":{},\"drifted\":{},\"provider_id\":{},\"outputs\":{}}}",
+        rr.exists,
+        rr.drifted,
+        json.write_string(pid),
+        outs,
+      )
+      try send_json(res, 200, body)
+      return
+    }
+    if kind == "deck.worker" {
+      spec := build_deck_worker_spec(base_dir, cmp_props)
+      rr := svc.read_service_since(&spec, nil, pid)
+      if rr.status >= 400 && rr.error.len > 0 {
+        try send_json(res, rr.status, json_err(rr.error))
+        return
+      }
+      outs := deck_worker_outputs(cmp_props, rr.mode)
+      body := strings.format(
+        "{{\"exists\":{},\"drifted\":{},\"provider_id\":{},\"outputs\":{}}}",
+        rr.exists,
+        rr.drifted,
+        json.write_string(pid),
+        outs,
+      )
+      try send_json(res, 200, body)
+      return
+    }
+    if kind == "deck.stack" {
+      sname := deck_stack_name_from_pid(pid, cmp_props)
+      if !deck_stack_name_safe(sname) {
+        try send_json(res, 400, json_err("deck.stack: invalid stack name in provider_id"))
+        return
+      }
+      server := deck_stack_server_from_pid(pid, cmp_props)
+      cap := run_deck_cli_for_server(cmp_props, "show", sname, server) catch {
+        try send_json(res, 502, json_err("deck.stack: failed to invoke `deck` CLI"))
+        return
+      }
+      if !cap.exit.finished || cap.exit.code != 0 {
+        if is_not_found_output(&cap) {
+          try send_json(res, 200, strings.format("{{\"exists\":false,\"drifted\":false,\"provider_id\":{},\"outputs\":{{}}}}", json.write_string(pid)))
+          return
+        }
+        msg := svc.trim_ascii(cap.errors)
+        if msg.len == 0 { msg = svc.trim_ascii(cap.output) }
+        if msg.len == 0 { msg = "deck stack show failed" }
+        try send_json(res, 502, json_err(msg))
+        return
+      }
+      drifted := false
+      live := json.parse_borrowed(cap.output) catch nil
+      if live != nil && json.is_object(live) {
+        drifted = deck_stack_drifted(live, cmp_props)
+      }
+      outs := deck_stack_outputs_merged(server, sname, live, cmp_props)
+      body := strings.format(
+        "{{\"exists\":true,\"drifted\":{},\"provider_id\":{},\"outputs\":{}}}",
+        drifted,
+        json.write_string(deck_stack_pid(server, sname)),
+        outs,
+      )
+      try send_json(res, 200, body)
+      return
+    }
+    try send_json(res, 400, json_err(strings.format("unsupported deck resource kind '{}'", kind)))
+  }
+}
+
+fn handle_upsert(res: *http.Response, req: *const http.Request, is_update: bool) !io.IoErr {
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
+    }
+    kind := json.get<str>(parsed, "kind") catch ""
+    base_dir := json.get<str>(parsed, "base_dir") catch "."
+    props := json.object_get(parsed, "props")
+
+    if kind == "deck.server" {
+      perr := check_deck_server_props(props)
+      if perr.len > 0 {
+        try send_json(res, 400, json_err(perr))
+        return
+      }
+      spec := build_deck_server_spec(base_dir, props)
+      ar := svc.apply_service(&spec)
+      if !ar.ok {
+        try send_json(res, 500, json_err(ar.error))
+        return
+      }
+      outs := deck_server_outputs(props, ar.mode)
+      body := strings.format(
+        "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{}}}",
+        json.write_string(ar.provider_id),
+        outs,
+      )
+      try send_json(res, 200, body)
+      return
+    }
+    if kind == "deck.worker" {
+      perr := check_deck_worker_props(props)
+      if perr.len > 0 {
+        try send_json(res, 400, json_err(perr))
+        return
+      }
+      spec := build_deck_worker_spec(base_dir, props)
+      ar := svc.apply_service(&spec)
+      if !ar.ok {
+        try send_json(res, 500, json_err(ar.error))
+        return
+      }
+      outs := deck_worker_outputs(props, ar.mode)
+      body := strings.format(
+        "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{}}}",
+        json.write_string(ar.provider_id),
+        outs,
+      )
+      try send_json(res, 200, body)
+      return
+    }
+    if kind == "deck.stack" {
+      perr := check_deck_stack_props(props)
+      if perr.len > 0 {
+        try send_json(res, 400, json_err(perr))
+        return
+      }
+      op: str = "create"
+      if is_update { op = "update" }
+      cap := run_deck_cli(props, op, "") catch {
+        try send_json(res, 500, json_err("deck.stack: failed to invoke `deck` CLI"))
+        return
+      }
+      if !cap.exit.finished || cap.exit.code != 0 {
+        msg := svc.trim_ascii(cap.errors)
+        if msg.len == 0 { msg = svc.trim_ascii(cap.output) }
+        if msg.len == 0 { msg = strings.format("deck stack {} failed", op) }
+        try send_json(res, 500, json_err(msg))
+        return
+      }
+      sname := svc.prop_str(props, "name", "")
+      server := resolve_deck_server(props)
+      outs := deck_stack_outputs(server, sname, props)
+      body := strings.format(
+        "{{\"exists\":true,\"drifted\":false,\"provider_id\":{},\"outputs\":{}}}",
+        json.write_string(deck_stack_pid(server, sname)),
+        outs,
+      )
+      try send_json(res, 200, body)
+      return
+    }
+    try send_json(res, 400, json_err(strings.format("unsupported deck resource kind '{}'", kind)))
+  }
+}
+
+fn handle_create(res: *http.Response, req: *const http.Request, _app: *DeckProviderApp) !io.IoErr {
+  try handle_upsert(res, req, false)
+}
+
+fn handle_update(res: *http.Response, req: *const http.Request, _app: *DeckProviderApp) !io.IoErr {
+  try handle_upsert(res, req, true)
+}
+
+fn handle_delete(res: *http.Response, req: *const http.Request, _app: *DeckProviderApp) !io.IoErr {
+  region {
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json(res, 400, json_err("invalid JSON"))
+      return
+    }
+    kind := json.get<str>(parsed, "kind") catch ""
+    pid := json.get<str>(parsed, "provider_id") catch ""
+    base_dir := json.get<str>(parsed, "base_dir") catch "."
+    props := json.object_get(parsed, "props")
+
+    if kind == "deck.server" {
+      spec := build_deck_server_spec(base_dir, props)
+      dr := svc.delete_service(&spec)
+      if !dr.ok {
+        st := dr.status
+        if st == 0 { st = 500 }
+        try send_json(res, st, json_err(dr.error))
+        return
+      }
+      try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+      return
+    }
+    if kind == "deck.worker" {
+      spec := build_deck_worker_spec(base_dir, props)
+      dr := svc.delete_service(&spec)
+      if !dr.ok {
+        st := dr.status
+        if st == 0 { st = 500 }
+        try send_json(res, st, json_err(dr.error))
+        return
+      }
+      try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+      return
+    }
+    if kind == "deck.stack" {
+      sname := deck_stack_name_from_pid(pid, props)
+      if !deck_stack_name_safe(sname) {
+        try send_json(res, 400, json_err("deck.stack: invalid stack name in provider_id"))
+        return
+      }
+      server := deck_stack_server_from_pid(pid, props)
+      cap := run_deck_cli_for_server(props, "delete", sname, server) catch {
+        try send_json(res, 502, json_err("deck.stack: failed to invoke `deck` CLI"))
+        return
+      }
+      if !cap.exit.finished || cap.exit.code != 0 {
+        if !is_not_found_output(&cap) {
+          msg := svc.trim_ascii(cap.errors)
+          if msg.len == 0 { msg = svc.trim_ascii(cap.output) }
+          if msg.len == 0 { msg = "deck stack delete failed" }
+          try send_json(res, 500, json_err(msg))
+          return
+        }
+      }
+      try send_json(res, 200, "{\"exists\":false,\"outputs\":{}}")
+      return
+    }
+    try send_json(res, 400, json_err(strings.format("unsupported deck resource kind '{}'", kind)))
+  }
+}
+
+fn dispatch_deck(res: *http.Response, req: *const http.Request, router: *http.Router<DeckProviderApp>) !io.IoErr {
+  try http.dispatch(router, res, req)
+}
+
+fn handle_too_large(res: *http.Response, _req: *const http.Request) !io.IoErr {
+  try http.respond_str(res, "{\"error\":\"request too large: provider requests are limited to 1 MiB\"}", .{ status: 413, content_type: "application/json" })
+}
+
+fn main() i32 {
+  port: u16 = 18942
+  region boot(label: "deck.boot", limit: 256 * 1024) {
+    args := process.arguments() catch { return 1 }
+    i: usize = 1
+    for i < args.len {
+      if args[i] == "--schema" {
+        console.print("{}", ProviderSchema)
+        return 0
+      }
+      if args[i] == "--port" && i + 1 < args.len {
+        port = parse.value<u16>(args[i + 1]) catch 18942
+        i += 2
+        continue
+      }
+      i += 1
+    }
+  }
+
+  region app_reg(label: "deck.root") {
+    app := DeckProviderApp{ name: "deck" }
+    spawner := posix.spawner()
+    deck_routes: [7]http.Route<DeckProviderApp> = [
+      http.get("/health", handle_health),
+      http.get("/schema", handle_schema),
+      http.get("/info", handle_info),
+      http.post("/read", handle_read),
+      http.post("/create", handle_create),
+      http.post("/update", handle_update),
+      http.post("/delete", handle_delete),
+    ]
+    router := http.router(deck_routes[..], &app)
+    mws: [1]fn(*http.Response, *const http.Request, *DeckProviderApp, *http.Chain<DeckProviderApp, io.IoErr>) !io.IoErr = [curlcfg.plugin_auth_middleware]
+    router.middlewares = mws[..]
+    router.fallback = handle_fallback
+
+    config := evented.default_config()
+    config.spawner = &spawner
+    config.connections_per_worker = 16
+    config.send_size = 16 * 1024
+    config.overflow_send_size = 256 * 1024
+    config.overflow_send_count = config.connections_per_worker
+    config.upload_size = 1024 * 1024 + 64 * 1024
+    config.upload_count = 2
+    config.request_arena_size = 4 * 1024 * 1024
+    config.on_too_large = handle_too_large
+
+    workers: [1]evented.Worker
+    console.println("dam-provider-deck listening on http://127.0.0.1:{}", port)
+    evented.serve(workers[..], socket.ipv4(127, 0, 0, 1, port), config, dispatch_deck, &router) catch {
+      console.eprintln("error: dam-provider-deck server failed")
+      return 1
+    }
+  }
+  return 0
+}

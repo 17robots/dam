@@ -21,7 +21,7 @@ NET_NAME="dam_e2e_net_$$"
 VOL_NAME="dam_e2e_vol_$$"
 on_exit 'podman network rm -f "$NET_NAME"'
 on_exit 'podman volume rm -f "$VOL_NAME"'
-on_exit '[[ -f "$TMP/infra.dcf" ]] && "$DAM" destroy "$TMP/infra.dcf" --state "$DAM_DB"'
+on_exit '[[ -f "$TMP/infra.dcf" ]] && "$DAM" destroy --yes "$TMP/infra.dcf" --state "$DAM_DB"'
 on_exit '"$DESK" down --state "$DESK_DB"'
 
 echo "==> 1. Start pure-Dyn dam-provider-podman plugin on :$PROV_PORT"
@@ -86,7 +86,7 @@ outputs {
 }
 DCF
 
-"$DAM" apply "$TMP/infra.dcf" --state "$DAM_DB"
+"$DAM" apply --yes "$TMP/infra.dcf" --state "$DAM_DB"
 podman network exists "$NET_NAME"
 podman volume exists "$VOL_NAME"
 grep -q "PODMAN_NETWORK = $NET_NAME" "$TMP/handoff/infra_env.dcf"
@@ -94,7 +94,7 @@ grep -q "PODMAN_NETWORK = $NET_NAME" "$TMP/handoff/infra_env.dcf"
 echo "==> 3. Real Podman drift detection & auto-repair (delete volume externally via podman)"
 podman volume rm -f "$VOL_NAME" >/dev/null
 "$DAM" plan "$TMP/infra.dcf" --state "$DAM_DB" | grep '1 drift' >/dev/null
-"$DAM" apply "$TMP/infra.dcf" --state "$DAM_DB"
+"$DAM" apply --yes "$TMP/infra.dcf" --state "$DAM_DB"
 podman volume exists "$VOL_NAME"
 
 echo "==> 4. Hand off dam's generated DCF directly into desk via pure DCF \`use\`"
@@ -121,7 +121,7 @@ DCF
 
 echo "==> 5. Clean teardown of BOTH desk workloads and dam Podman infrastructure"
 "$DESK" down --state "$DESK_DB" | grep 'stopped 1 managed instance' >/dev/null
-"$DAM" destroy "$TMP/infra.dcf" --state "$DAM_DB" | grep 'destroyed 4 resource' >/dev/null
+"$DAM" destroy --yes "$TMP/infra.dcf" --state "$DAM_DB" | grep 'destroyed 4 resource' >/dev/null
 podman volume exists "$VOL_NAME" && fail "destroy left the volume $VOL_NAME behind"
 podman network exists "$NET_NAME" && fail "destroy left the network $NET_NAME behind"
 

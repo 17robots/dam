@@ -24,7 +24,7 @@ fn schema_env(name: str) str in region {
 /// Default directory where a tool installs its schemas (`$HOME/.<tool>/schemas`).
 pub fn default_schemas_dir(tool: str) str in region out {
   region scratch(label: "kit.schemas.default_dir", limit: 64 * 1024) {
-    home := schema_env("HOME")
+    home := user_home_dir()
     in out {
       if home.len > 0 { return strings.format("{}/.{}/schemas", home, tool) }
       return strings.format(".{}/schemas", tool)
@@ -36,12 +36,15 @@ fn push_dcf_escaped(b: *strings.Builder, s: str) in region {
   start: usize = 0
   for i in 0..s.len {
     c := s[i]
-    if c == '\\' || c == '"' {
+    if c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t' {
       if i > start { strings.push(b, s[start..i]) }
-      if c == '\\' {
-        strings.push(b, "\\\\")
-      } else {
-        strings.push(b, "\\\"")
+      case c {
+        '\\' => { strings.push(b, "\\\\") }
+        '"' => { strings.push(b, "\\\"") }
+        '\n' => { strings.push(b, "\\n") }
+        '\r' => { strings.push(b, "\\r") }
+        '\t' => { strings.push(b, "\\t") }
+        _ => {}
       }
       start = i + 1
     }
@@ -92,33 +95,40 @@ fn upsert_prefix_content(existing: str, prefix_name: str, schema_dir: str) str i
 /// (or `$HOME/.config/dcf/prefixes.dcf`). Returns true when the file was written.
 pub fn register_dcf_prefix(prefix_name: str, schema_dir: str) bool {
   region scratch(label: "kit.schemas.register_prefix", limit: 64 * 1024) {
-    xdg := schema_env("XDG_CONFIG_HOME")
-    reg_dir: str = ""
-    if xdg.len > 0 {
-      reg_dir = strings.format("{}/dcf", xdg)
-    } else {
-      home := schema_env("HOME")
-      if home.len == 0 { return false }
-      reg_dir = strings.format("{}/.config/dcf", home)
-    }
+    reg_dir := xdg_config_dir("dcf")
+    if reg_dir.len == 0 { return false }
     return register_dcf_prefix_in(reg_dir, prefix_name, schema_dir)
+  }
+}
+
+/// Registers `$<prefix_name>` in `<reg_dir>/prefixes.dcf`, returning any I/O error.
+pub fn register_dcf_prefix_in_err(reg_dir: str, prefix_name: str, schema_dir: str) !io.IoErr {
+  region scratch(label: "kit.schemas.prefixes_file", limit: 4 * 1024 * 1024) {
+    try fs.make_directory_all(reg_dir)
+    reg := strings.format("{}/prefixes.dcf", reg_dir)
+    existing: str = ""
+    if fs.exists(reg) {
+      raw := try fs.read_all(reg, 1024 * 1024)
+      existing = #cast(str, raw)
+    }
+    updated := upsert_prefix_content(existing, prefix_name, schema_dir)
+    rnd := try random_hex(8)
+    tmp := strings.format("{}.tmp.{}", reg, rnd)
+    fs.write_text(tmp, updated) catch err {
+      fs.remove(tmp) catch {}
+      fail err
+    }
+    fs.rename(tmp, reg) catch err {
+      fs.remove(tmp) catch {}
+      fail err
+    }
   }
 }
 
 /// Registers `$<prefix_name>` in `<reg_dir>/prefixes.dcf` (exposed for testing).
 pub fn register_dcf_prefix_in(reg_dir: str, prefix_name: str, schema_dir: str) bool {
-  region scratch(label: "kit.schemas.prefixes_file", limit: 4 * 1024 * 1024) {
-    fs.make_directory_all(reg_dir) catch { return false }
-    reg := strings.format("{}/prefixes.dcf", reg_dir)
-    existing: str = ""
-    if fs.exists(reg) {
-      raw := fs.read_all(reg, 1024 * 1024) catch { return false }
-      existing = #cast(str, raw)
-    }
-    updated := upsert_prefix_content(existing, prefix_name, schema_dir)
-    fs.write_text(reg, updated) catch { return false }
-    return true
-  }
+  register_dcf_prefix_in_err(reg_dir, prefix_name, schema_dir) catch { return false }
+  return true
 }
 
 /// Writes `files` into `dir` plus `.version` without touching global `prefixes.dcf`.
@@ -146,21 +156,38 @@ pub fn write_schema_files(
   }
 }
 
-/// Writes `files` into `dir_override` (or `default_schemas_dir`) plus `.version`, and registers
-/// the `$<tool>` prefix for `dcf lsp`. Returns the directory schemas were written into.
-pub fn install_schemas(
+fn install_schemas_inner(
   tool: str,
   version: str,
   files: []const SchemaFile,
   dir_override: str,
+  warn_on_prefix_fail: bool,
 ) str!io.IoErr in region {
   dir := dir_override
   if dir.len == 0 {
     dir = default_schemas_dir(tool)
   }
   try write_schema_files(dir, version, files)
-  _ = register_dcf_prefix(tool, dir)
+  if !register_dcf_prefix(tool, dir) && warn_on_prefix_fail {
+    console.eprintln(
+      "{}: warning: could not register ${} prefix in dcf prefixes.dcf (check HOME/XDG_CONFIG_HOME permissions)",
+      tool,
+      tool,
+    )
+  }
   return dir
+}
+
+/// Writes `files` into `dir_override` (or `default_schemas_dir`) plus `.version`, and registers
+/// the `$<tool>` prefix for `dcf lsp` (printing a warning to stderr if prefix registration fails).
+/// Returns the directory schemas were written into.
+pub fn install_schemas(
+  tool: str,
+  version: str,
+  files: []const SchemaFile,
+  dir_override: str,
+) str!io.IoErr in region {
+  return try install_schemas_inner(tool, version, files, dir_override, true)
 }
 
 /// Installs schemas on first run or after a version bump (or if any declared schema file is
@@ -183,7 +210,7 @@ pub fn ensure_schemas(tool: str, version: str, files: []const SchemaFile) {
       }
       if all_present { return }
     }
-    _ = install_schemas(tool, version, files, dir) catch ""
+    _ = install_schemas_inner(tool, version, files, dir, false) catch ""
   }
 }
 

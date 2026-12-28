@@ -1,0 +1,256 @@
+use "core/strings"
+use "std/fs"
+use "std/net"
+use "std/net/socket"
+use "std/process"
+use "std/testing"
+use "std/thread"
+
+fn bound_listener_port(ln: *const net.Listener) u16 {
+  addr := socket.Address{}
+  socket.local_address(ln.descriptor, &addr) catch { return 0 }
+  return (#cast(u16, addr.bytes[2]) << 8) | #cast(u16, addr.bytes[3])
+}
+
+fn test_deterministic_port_stability_and_bounds() {
+  p1 := deterministic_port("/home/alice/vaults/work", 27000, 1000)
+  p2 := deterministic_port("/home/alice/vaults/work", 27000, 1000)
+  testing.expect(p1 == p2, "same seed yields identical port")
+  testing.expect(p1 >= 27000 && p1 < 28000, "port stays within [base, base+span)")
+
+  seeds: [6]str = [
+    "",
+    "/",
+    "/tmp/a",
+    "/tmp/b",
+    "/home/user/Documents/Trackr",
+    "/workspace/duet-main",
+  ]
+  for s in seeds {
+    p := deterministic_port(s, 27000, 1000)
+    testing.expect(p >= 27000 && p < 28000, "all seeds stay within [27000, 28000)")
+  }
+
+  // Distinct paths should not all collapse to one port.
+  pa := deterministic_port("/vault/alpha", 27000, 1000)
+  pb := deterministic_port("/vault/beta", 27000, 1000)
+  pc := deterministic_port("/vault/gamma", 27000, 1000)
+  testing.expect(pa != pb || pb != pc, "distinct seeds distribute across pool")
+
+  // Edge cases: span 0 / 1 and u16 wrap protection near 65535.
+  testing.expect(deterministic_port("x", 4321, 0) == 4321, "span 0 returns base")
+  testing.expect(deterministic_port("x", 4321, 1) == 4321, "span 1 returns base")
+  hi := deterministic_port("overflow-check", 65530, 100)
+  testing.expect(hi >= 65530, "capped span near 65535 does not overflow u16")
+}
+
+fn test_tcp_port_free_and_pick_available_port() {
+  testing.expect(!is_tcp_port_free("127.0.0.1", 0), "port 0 is rejected")
+  testing.expect(!is_tcp_port_free("not-an-ip", 4321), "invalid host is rejected")
+
+  bind := socket.ipv4(127, 0, 0, 1, 0)
+  ln := net.listen_tcp_ipv4(&bind, 4) catch {
+    testing.expect(false, "listen_tcp_ipv4 should succeed")
+    return
+  }
+  defer net.listener_close(&ln)
+  busy := bound_listener_port(&ln)
+  testing.expect(busy > 0, "ephemeral listener port should be > 0")
+
+  testing.expect(!is_tcp_port_free("127.0.0.1", busy), "bound listener port must not report free")
+  testing.expect(is_tcp_port_open("127.0.0.1", busy), "bound listener port must report open")
+
+  // Occupied preferred port falls back cleanly into fallback range.
+  picked := pick_available_port(busy, 28500, 500)
+  testing.expect(picked != 0, "pick_available_port must return a valid port")
+  testing.expect(picked != busy, "pick_available_port must skip occupied preferred port")
+  testing.expect(picked >= 28500 && picked < 29000, "picked port should come from fallback range")
+  testing.expect(is_tcp_port_free("127.0.0.1", picked), "picked port must be free")
+
+  // When preferred is already free, pick_available_port returns preferred directly.
+  same := pick_available_port(picked, 29000, 500)
+  testing.expect(same == picked, "free preferred port is returned unchanged")
+
+  // When preferred is inside fallback range and occupied, scanning skips it cleanly.
+  fb_base := busy
+  if busy > 2 { fb_base = busy - 1 }
+  shifted := pick_available_port(busy, fb_base, 32)
+  testing.expect(shifted != 0 && shifted != busy, "occupied preferred inside fallback range is skipped")
+  testing.expect(is_tcp_port_free("127.0.0.1", shifted), "shifted port must be free")
+}
+
+nocopy struct HealthServerJob {
+  ln: net.Listener,
+  expected_requests: usize,
+}
+
+fn health_server_worker(job: HealthServerJob) {
+  defer net.listener_close(&job.ln)
+  req_buf: [2048]u8
+  for _ in 0..job.expected_requests {
+    conn := net.listener_accept(&job.ln) catch { break }
+    n := net.connection_read(&conn, req_buf[..]) catch 0
+    req := #cast(str, req_buf[..n])
+    wire := "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    if strings.starts_with(req, "GET /api/health ") {
+      wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 28\r\n\r\n{\"ok\":true,\"service\":\"duet\"}"
+    } else if strings.starts_with(req, "GET /api/v1/meta ") {
+      wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 33\r\n\r\n{\"name\":\"trackr\",\"protocol\":\"v1\"}"
+    } else if strings.starts_with(req, "GET /other ") {
+      wire = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 23\r\n\r\n{\"service\":\"unrelated\"}"
+    } else if strings.starts_with(req, "GET /fail ") {
+      wire = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 28\r\n\r\n{\"ok\":true,\"service\":\"duet\"}"
+    }
+    net.connection_write(&conn, #cast([]const u8, wire)) catch {}
+    net.connection_close(&conn)
+  }
+}
+
+fn test_probe_http_health() {
+  region {
+    bind := socket.ipv4(127, 0, 0, 1, 0)
+    ln := net.listen_tcp_ipv4(&bind, 8) catch {
+      testing.expect(false, "listen_tcp_ipv4 for health server")
+      return
+    }
+    port := bound_listener_port(&ln)
+    job := HealthServerJob{
+      ln: #take(&ln),
+      expected_requests: 5,
+    }
+    scope := thread.scope()
+    defer thread.scope_join(&scope)
+    thread.scope_spawn(&scope, health_server_worker, #take(&job), .{}) catch {
+      testing.expect(false, "spawn health server")
+      return
+    }
+
+    testing.expect(
+      probe_http_health("127.0.0.1", port, "/api/health", `"service":"duet"`),
+      "matching duet /api/health returns true",
+    )
+    testing.expect(
+      !probe_http_health("127.0.0.1", port, "/api/health", `"service":"trackr"`),
+      "non-matching expected_substr returns false",
+    )
+    testing.expect(
+      probe_http_health("localhost", port, "/api/v1/meta", `"name":"trackr"`),
+      "matching trackr /api/v1/meta on localhost returns true",
+    )
+    testing.expect(
+      probe_http_health("127.0.0.1", port, "/other", ""),
+      "empty expected_substr accepts any 200 response",
+    )
+    testing.expect(
+      !probe_http_health("127.0.0.1", port, "/fail", `"service":"duet"`),
+      "non-200 status returns false even when body contains expected_substr",
+    )
+    thread.scope_join(&scope)
+
+    // After server stops, probe returns false cleanly.
+    testing.expect(!probe_http_health("127.0.0.1", port, "/api/health", ""), "closed port returns false")
+  }
+}
+
+fn test_config_defaults_and_colors() {
+  cfg := default_config("trackr", "Trackr", "http://127.0.0.1:27001/")
+  testing.expect(cfg.app_id == "trackr", "app_id preserved")
+  testing.expect(cfg.title == "Trackr", "title preserved")
+  testing.expect(cfg.icon_name == "trackr", "icon_name defaults to app_id")
+  testing.expect(cfg.width == 1280 && cfg.height == 820, "default window dimensions")
+  testing.expect(cfg.background_hex == "#1b1b1b", "default dark background")
+  testing.expect(cfg.allow_clipboard, "clipboard enabled by default")
+  testing.expect(cfg.open_external_links, "external links enabled by default")
+  testing.expect(cfg.persist_state, "state persistence enabled by default")
+  testing.expect(!cfg.devtools, "devtools disabled by default")
+
+  empty := WebviewConfig{}
+  norm := normalize_config(empty)
+  testing.expect(norm.app_id == "app", "empty app_id normalized")
+  testing.expect(norm.title == "app", "empty title falls back to app_id")
+  testing.expect(norm.width == 1280 && norm.height == 820, "zero dimensions normalized")
+  testing.expect(norm.background_hex == "#1b1b1b", "invalid background hex normalized")
+  testing.expect(norm.memory_limit_mb == 512, "zero memory limit normalized")
+
+  clamped := normalize_config(.{ width: 100, height: 99999, background_hex: "#0c0c0d" })
+  testing.expect(clamped.width == 480, "width clamped to minimum")
+  testing.expect(clamped.height == 4320, "height clamped to maximum")
+  testing.expect(clamped.background_hex == "#0c0c0d", "valid background hex kept")
+
+  testing.expect(is_valid_hex_color("#ff00AA"), "valid hex color")
+  testing.expect(!is_valid_hex_color("#fff"), "3-digit hex rejected")
+  testing.expect(!is_valid_hex_color("1b1b1b"), "missing hash rejected")
+  testing.expect(!is_valid_hex_color("#12345z"), "non-hex digit rejected")
+
+  white := parse_hex_color("#ffffff")
+  testing.expect(white.red == 1.0 && white.green == 1.0 && white.blue == 1.0 && white.alpha == 1.0, "parses #ffffff")
+  fallback := parse_hex_color("invalid")
+  testing.expect(fallback.alpha == 1.0 && fallback.red > 0.1 && fallback.red < 0.12, "invalid hex falls back to #1b1b1b")
+}
+
+fn test_url_origin_and_launcher_helpers() {
+  testing.expect(is_safe_http_url("http://127.0.0.1:4321/"), "valid loopback http url")
+  testing.expect(is_safe_http_url("HTTPS://example.com/path?a=1"), "valid case-insensitive https url")
+  testing.expect(!is_safe_http_url("file:///etc/passwd"), "rejects file://")
+  testing.expect(!is_safe_http_url("javascript:alert(1)"), "rejects javascript:")
+  testing.expect(!is_safe_http_url("http://127.0.0.1:4321/a b"), "rejects spaces")
+  testing.expect(!is_safe_http_url("http:///no-host"), "rejects empty host")
+  testing.expect(!is_safe_http_url("http://@"), "rejects userinfo-only authority")
+  testing.expect(!is_safe_http_url("http://:80"), "rejects missing host with port")
+  testing.expect(!is_safe_http_url("http://127.0.0.1\\@evil.com"), "rejects backslash userinfo")
+  testing.expect(directory_of("/foo") == "/", "directory_of root child preserves /")
+
+  testing.expect(is_loopback_host("127.0.0.1"), "127.0.0.1 is loopback")
+  testing.expect(is_loopback_host("127.0.1.5"), "127.0.0.0/8 is loopback")
+  testing.expect(is_loopback_host("LOCALHOST"), "localhost is loopback")
+  testing.expect(is_loopback_host("[::1]"), "[::1] is loopback")
+  testing.expect(!is_loopback_host("192.168.1.10"), "LAN IP is not loopback")
+  testing.expect(!is_loopback_host("example.com"), "remote host is not loopback")
+
+  testing.expect(!is_insecure_remote_url("http://127.0.0.1:4321/"), "loopback http is allowed")
+  testing.expect(!is_insecure_remote_url("https://example.com/"), "remote https is allowed")
+  testing.expect(is_insecure_remote_url("http://example.com/"), "remote cleartext http flagged")
+  testing.expect(is_insecure_remote_url("http://127.0.0.1@evil.com/"), "userinfo authority confusion flagged")
+  testing.expect(is_insecure_remote_url("http://[::1]evil.com/"), "IPv6 suffix smuggling flagged")
+
+  orig := extract_origin("http://127.0.0.1:27042/v/notes/?q=1")
+  testing.expect(orig == "http://127.0.0.1:27042", "extract_origin strips path and query")
+  testing.expect(extract_origin("http://user@127.0.0.1:27042/") == "", "extract_origin rejects userinfo")
+
+  testing.expect(is_allowed_webview_uri("about:blank", orig), "about:blank allowed")
+  testing.expect(is_allowed_webview_uri("http://127.0.0.1:27042/v/main", orig), "same origin allowed")
+  testing.expect(is_allowed_webview_uri("http://localhost:27042/v/main", orig), "localhost on same port allowed")
+  testing.expect(is_allowed_webview_uri("blob:http://127.0.0.1:27042/abc", orig), "same-origin blob allowed")
+  testing.expect(!is_allowed_webview_uri("http://127.0.0.1:270429/evil", orig), "prefix port confusion blocked")
+  testing.expect(!is_allowed_webview_uri("https://evil.example/", orig), "cross-origin blocked")
+
+  embeds: [2]str = ["www.youtube-nocookie.com", "player.vimeo.com"]
+  testing.expect(is_allowed_embed_uri("https://www.youtube-nocookie.com/embed/abc", embeds[..]), "allowed embed host")
+  testing.expect(!is_allowed_embed_uri("https://www.youtube-nocookie.com:443@evil.com/", embeds[..]), "embed userinfo bypass rejected")
+  testing.expect(!is_allowed_embed_uri("http://www.youtube-nocookie.com/embed/abc", embeds[..]), "embed requires https")
+  testing.expect(!is_allowed_embed_uri("https://evil.com/embed/abc", embeds[..]), "unlisted embed host rejected")
+
+  bad_cfg := normalize_config(.{ app_id: "../evil/path" })
+  testing.expect(bad_cfg.app_id == "app", "normalize_config rejects traversal in app_id")
+
+  region {
+    testing.expect(sanitize_download_name("../../etc/passwd", "export.txt") == "_.._etc_passwd", "path separators neutralized")
+    testing.expect(sanitize_download_name("...hidden.md", "export.txt") == "hidden.md", "leading dots stripped")
+    testing.expect(sanitize_download_name("   ", "export.txt") == "export.txt", "blank falls back")
+
+    html := problem_page_html("Duet", "Cannot start", "Port <4321> & busy", "#0d1118")
+    testing.expect(strings.contains(html, "Port &lt;4321&gt; &amp; busy"), "problem_page_html escapes HTML")
+    testing.expect(strings.contains(html, "background:#0d1118"), "problem_page_html uses background color")
+
+    tmp_dir := process.environment_or("TMPDIR", "")
+    if tmp_dir.len == 0 { tmp_dir = process.environment_or("TEMP", "") }
+    if tmp_dir.len == 0 { tmp_dir = process.environment_or("TMP", "/tmp") }
+    tmp_path := strings.format("{}/kit_webview_test_{}.url", trimmed_slashes(tmp_dir), process.process_id())
+    defer remove_desktop_url_at(tmp_path)
+    testing.expect(write_desktop_url_at(tmp_path, "http://127.0.0.1:4321/dashboard?tab=1"), "writes desktop.url")
+    written := fs.read_text(tmp_path) catch ""
+    testing.expect(written == "http://127.0.0.1:4321\n", "desktop.url contains origin only")
+    remove_desktop_url_at(tmp_path)
+    testing.expect(!fs.exists(tmp_path), "remove_desktop_url_at deletes file")
+  }
+}

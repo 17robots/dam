@@ -1,0 +1,176 @@
+#raw
+// Windows WebView backend: Win32 + Edge WebView2 via native C bridge
+// (`native/webview_windows.c`, built into `kit_webview.dll`).
+//
+// Resolves `kit_webview_win_run` dynamically via `kernel32.dll` so packages and
+// tests check and link cleanly on Windows without requiring a prebuilt DLL.
+#target(kernel: windows)
+#link("kernel32")
+
+use "core/c"
+use "std/console"
+
+extern fn win_get_module_handle "GetModuleHandleA"(name: cstr) rawptr
+extern fn win_load_library_ex_w "LoadLibraryExW"(path: *const u16, file: rawptr, flags: u32) rawptr
+extern fn win_free_library "FreeLibrary"(module: rawptr) c.int
+extern fn win_get_proc_address "GetProcAddress"(module: rawptr, symbol: cstr) rawptr
+extern fn win_multi_byte_to_wide_char "MultiByteToWideChar"(
+  code_page: u32,
+  flags: u32,
+  mb: *const u8,
+  mb_len: c.int,
+  wide: *u16,
+  wide_len: c.int,
+) c.int
+
+const CpUtf8: u32 = 65001
+const LoadLibrarySearchAppDir: u32 = 0x00000200
+const LoadLibrarySearchSystem32: u32 = 0x00000800
+
+struct NativeWebviewConfig {
+  app_id: cstr,
+  title: cstr,
+  url: cstr,
+  html: cstr,
+  background_hex: cstr,
+  user_agent: cstr,
+  mouse_nav_event: cstr,
+  width: c.int,
+  height: c.int,
+  min_width: c.int,
+  min_height: c.int,
+  devtools: c.int,
+  allow_clipboard: c.int,
+  open_external_links: c.int,
+  persist_state: c.int,
+  check_exit: fn(rawptr) c.int,
+  check_exit_ctx: rawptr,
+}
+
+struct ExitTrampoline {
+  check: fn(rawptr) i32,
+  ctx: rawptr,
+}
+
+fn exit_trampoline_cb(raw_ctx: rawptr) c.int {
+  if raw_ctx == nil { return 0 }
+  tr := #cast(*ExitTrampoline, raw_ctx)
+  if tr.check == nil { return 0 }
+  return #cast(c.int, tr.check(tr.ctx))
+}
+
+type NativeRunFn = fn(*const NativeWebviewConfig) c.int
+
+fn load_dll_utf8(path: str, flags: u32) rawptr {
+  if path.len == 0 { return nil }
+  region {
+    need := win_multi_byte_to_wide_char(CpUtf8, 0, &path[0], #cast(c.int, path.len), nil, 0)
+    if need <= 0 { return nil }
+    wbuf := #alloc([]u16, #cast(usize, need) + 1)
+    wrote := win_multi_byte_to_wide_char(
+      CpUtf8,
+      0,
+      &path[0],
+      #cast(c.int, path.len),
+      &wbuf[0],
+      need,
+    )
+    if wrote <= 0 { return nil }
+    wbuf[#cast(usize, wrote)] = 0
+    return win_load_library_ex_w(&wbuf[0], nil, flags)
+  }
+}
+
+fn resolve_win_run_fn(bridge_path: str) NativeRunFn {
+  self_mod := win_get_module_handle(nil)
+  if self_mod != nil {
+    sym := win_get_proc_address(self_mod, "kit_webview_win_run")
+    if sym != nil { return #cast(NativeRunFn, sym) }
+  }
+  if bridge_path.len > 0 {
+    h := load_dll_utf8(bridge_path, 0)
+    if h != nil {
+      sym := win_get_proc_address(h, "kit_webview_win_run")
+      if sym != nil { return #cast(NativeRunFn, sym) }
+      _ = win_free_library(h)
+    }
+  }
+  h := load_dll_utf8("kit_webview.dll", LoadLibrarySearchAppDir | LoadLibrarySearchSystem32)
+  if h != nil {
+    sym := win_get_proc_address(h, "kit_webview_win_run")
+    if sym != nil { return #cast(NativeRunFn, sym) }
+    _ = win_free_library(h)
+  }
+  return nil
+}
+
+fn platform_run_webview(cfg: *const WebviewConfig) i32 {
+  region {
+    run_fn := resolve_win_run_fn(cfg.bridge_path)
+    if run_fn == nil {
+      console.eprintln("{}: could not locate kit_webview.dll (build via kit/webview/native/build.py)", cfg.app_id)
+      return 1
+    }
+
+    url_written := false
+    if cfg.html.len == 0 && cfg.desktop_url_file.len > 0 {
+      url_written = write_desktop_url_at(cfg.desktop_url_file, cfg.url)
+    }
+    defer {
+      if url_written { remove_desktop_url_at(cfg.desktop_url_file) }
+    }
+
+    tramp := ExitTrampoline{
+      check: cfg.check_exit,
+      ctx: cfg.check_exit_ctx,
+    }
+    cb: fn(rawptr) c.int = nil
+    cb_ctx: rawptr = nil
+    if cfg.check_exit != nil {
+      cb = exit_trampoline_cb
+      cb_ctx = #cast(rawptr, &tramp)
+    }
+
+    c_url: cstr = nil
+    c_html: cstr = nil
+    if cfg.html.len > 0 {
+      c_html = c.cstr_from_str(cfg.html) catch nil
+    } else if cfg.url.len > 0 {
+      c_url = c.cstr_from_str(cfg.url) catch nil
+    }
+    c_ua: cstr = nil
+    if cfg.user_agent.len > 0 { c_ua = c.cstr_from_str(cfg.user_agent) catch nil }
+    c_mnav: cstr = nil
+    if cfg.mouse_nav_event.len > 0 { c_mnav = c.cstr_from_str(cfg.mouse_nav_event) catch nil }
+
+    devtools_i: c.int = 0
+    if cfg.devtools { devtools_i = 1 }
+    clip_i: c.int = 0
+    if cfg.allow_clipboard { clip_i = 1 }
+    ext_i: c.int = 0
+    if cfg.open_external_links { ext_i = 1 }
+    persist_i: c.int = 0
+    if cfg.persist_state { persist_i = 1 }
+
+    native_cfg := NativeWebviewConfig{
+      app_id: c.cstr_from_str(cfg.app_id) catch nil,
+      title: c.cstr_from_str(cfg.title) catch nil,
+      url: c_url,
+      html: c_html,
+      background_hex: c.cstr_from_str(cfg.background_hex) catch nil,
+      user_agent: c_ua,
+      mouse_nav_event: c_mnav,
+      width: #cast(c.int, cfg.width),
+      height: #cast(c.int, cfg.height),
+      min_width: #cast(c.int, cfg.min_width),
+      min_height: #cast(c.int, cfg.min_height),
+      devtools: devtools_i,
+      allow_clipboard: clip_i,
+      open_external_links: ext_i,
+      persist_state: persist_i,
+      check_exit: cb,
+      check_exit_ctx: cb_ctx,
+    }
+    return #cast(i32, run_fn(&native_cfg))
+  }
+}

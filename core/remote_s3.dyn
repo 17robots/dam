@@ -292,9 +292,143 @@ fn s3_secret_value(name: str, field: str, why: *str) str in region {
   return v
 }
 
+// --- Standard AWS shared credentials (~/.aws/credentials) & config (~/.aws/config) INI reader ---
+
+pub struct AwsSharedCreds {
+  access_key: str,
+  secret_key: str,
+  session_token: str,
+  region: str,
+  profile: str,
+  source: str,
+}
+
+fn aws_ini_lower(s: str) str in region {
+  out := #alloc([]u8, s.len)
+  for i in 0..s.len {
+    c := s[i]
+    if c >= 'A' && c <= 'Z' { c = c + 32 }
+    out[i] = c
+  }
+  return #cast(str, out)
+}
+
+fn aws_ini_section_matches(header: str, profile: str, is_config: bool) bool {
+  h := kit.trim_ascii(header)
+  if h == profile { return true }
+  if !is_config { return false }
+  if strings.starts_with(h, "profile ") || strings.starts_with(h, "profile\t") {
+    rest := kit.trim_ascii(h[7..])
+    return rest == profile
+  }
+  return false
+}
+
+// Parses a single AWS INI file (`credentials` or `config`) for `profile`, filling
+// any still-empty fields of `out`. Returns true if the profile section was found.
+pub fn aws_parse_ini_section(text: str, profile: str, is_config: bool, out: *AwsSharedCreds) bool in region keep {
+  if profile.len == 0 || text.len == 0 { return false }
+  in_section := false
+  matched := false
+  start: usize = 0
+  for i in 0..text.len + 1 {
+    if i < text.len && text[i] != '\n' { continue }
+    raw_line := text[start..i]
+    start = i + 1
+    if raw_line.len > 0 && raw_line[raw_line.len - 1] == '\r' {
+      raw_line = raw_line[..raw_line.len - 1]
+    }
+    line := kit.trim_ascii(raw_line)
+    if line.len == 0 || line[0] == '#' || line[0] == ';' { continue }
+    if line[0] == '[' {
+      end := strings.find_byte(line, ']') catch line.len
+      if end > 1 && end < line.len {
+        in_section = aws_ini_section_matches(line[1..end], profile, is_config)
+        if in_section { matched = true }
+      } else {
+        in_section = false
+      }
+      continue
+    }
+    if !in_section { continue }
+    eq := strings.find_byte(line, '=') catch line.len
+    if eq == 0 || eq >= line.len { continue }
+    v := kit.trim_ascii(line[eq + 1..])
+    if v.len == 0 { continue }
+    region scratch {
+      k := aws_ini_lower(kit.trim_ascii(line[..eq]))
+      if k == "aws_access_key_id" && out.access_key.len == 0 {
+        in keep { out.access_key = #clone(v) }
+      } else if k == "aws_secret_access_key" && out.secret_key.len == 0 {
+        in keep { out.secret_key = #clone(v) }
+      } else if k == "aws_session_token" && out.session_token.len == 0 {
+        in keep { out.session_token = #clone(v) }
+      } else if k == "region" && out.region.len == 0 {
+        in keep { out.region = #clone(v) }
+      }
+    }
+  }
+  return matched
+}
+
+// Loads AWS credentials and default region from explicit credentials/config INI files.
+pub fn aws_resolve_shared_creds_from(profile_in: str, creds_file: str, config_file: str) AwsSharedCreds in region {
+  prof := kit.trim_ascii(profile_in)
+  if prof.len == 0 { prof = "default" }
+  out := AwsSharedCreds{ profile: prof }
+  if creds_file.len > 0 && fs.exists(creds_file) {
+    ctext := fs.read_text_bounded(creds_file, 1024 * 1024) catch ""
+    if aws_parse_ini_section(ctext, prof, false, &out) && out.access_key.len > 0 && out.secret_key.len > 0 {
+      out.source = creds_file
+    }
+  }
+  if config_file.len > 0 && fs.exists(config_file) {
+    ftext := fs.read_text_bounded(config_file, 1024 * 1024) catch ""
+    had_keys := out.access_key.len > 0 && out.secret_key.len > 0
+    if aws_parse_ini_section(ftext, prof, true, &out) && !had_keys && out.access_key.len > 0 && out.secret_key.len > 0 {
+      out.source = config_file
+    }
+  }
+  return out
+}
+
+// Standard AWS shared credentials/config discovery:
+// AWS_PROFILE (or AWS_DEFAULT_PROFILE or "default"),
+// AWS_SHARED_CREDENTIALS_FILE (or ~/.aws/credentials),
+// AWS_CONFIG_FILE (or ~/.aws/config).
+pub fn aws_resolve_shared_creds() AwsSharedCreds in region {
+  prof := kit.trim_ascii(kit.env_or("AWS_PROFILE", ""))
+  if prof.len == 0 { prof = kit.trim_ascii(kit.env_or("AWS_DEFAULT_PROFILE", "")) }
+  if prof.len == 0 { prof = "default" }
+  home := kit.trim_ascii(kit.env_or("HOME", ""))
+  creds_file := kit.trim_ascii(kit.env_or("AWS_SHARED_CREDENTIALS_FILE", ""))
+  if creds_file.len == 0 && home.len > 0 {
+    creds_file = strings.format("{}/.aws/credentials", home)
+  }
+  config_file := kit.trim_ascii(kit.env_or("AWS_CONFIG_FILE", ""))
+  if config_file.len == 0 && home.len > 0 {
+    config_file = strings.format("{}/.aws/config", home)
+  }
+  return aws_resolve_shared_creds_from(prof, creds_file, config_file)
+}
+
+// Resolves AWS region: explicit -> AWS_REGION -> AWS_DEFAULT_REGION -> shared config/credentials -> "us-east-1".
+pub fn aws_resolve_default_region(explicit: str) str in region {
+  r := kit.trim_ascii(explicit)
+  if r.len > 0 { return r }
+  r = kit.trim_ascii(kit.env_or("AWS_REGION", ""))
+  if r.len > 0 { return r }
+  r = kit.trim_ascii(kit.env_or("AWS_DEFAULT_REGION", ""))
+  if r.len > 0 { return r }
+  shared := aws_resolve_shared_creds()
+  if shared.region.len > 0 { return shared.region }
+  return "us-east-1"
+}
+
 // The backend credentials, by precedence: `DAM_STATE_S3_ACCESS_KEY_ID` and
 // `DAM_STATE_S3_SECRET_ACCESS_KEY`, then the state block's `access_key` and
-// `secret_key` secrets, then `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+// `secret_key` secrets, then `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`,
+// then standard AWS shared credentials/config files (~/.aws/credentials, ~/.aws/config).
 // The values stay in memory; errors name secrets, never values.
 pub fn s3_resolve_credentials(cfg: *const StateS3Config, ak: *str, sk: *str, why: *str) bool in region {
   e_ak := kit.env_or("DAM_STATE_S3_ACCESS_KEY_ID", "")
@@ -320,7 +454,13 @@ pub fn s3_resolve_credentials(cfg: *const StateS3Config, ak: *str, sk: *str, why
     sk.* = g_sk
     return true
   }
-  why.* = "no S3 state credentials: set DAM_STATE_S3_ACCESS_KEY_ID and DAM_STATE_S3_SECRET_ACCESS_KEY, access_key and secret_key secrets in the state block, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+  shared := aws_resolve_shared_creds()
+  if shared.access_key.len > 0 && shared.secret_key.len > 0 {
+    ak.* = shared.access_key
+    sk.* = shared.secret_key
+    return true
+  }
+  why.* = "no S3 state credentials: set DAM_STATE_S3_ACCESS_KEY_ID/DAM_STATE_S3_SECRET_ACCESS_KEY, access_key/secret_key secrets in the state block, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or ~/.aws/credentials"
   return false
 }
 
@@ -337,6 +477,10 @@ pub fn s3_resolve_session_token(cfg: *const StateS3Config) str in region {
   g_ak := kit.env_or("AWS_ACCESS_KEY_ID", "")
   g_sk := kit.env_or("AWS_SECRET_ACCESS_KEY", "")
   if g_ak.len > 0 && g_sk.len > 0 { return kit.trim_ascii(kit.env_or("AWS_SESSION_TOKEN", "")) }
+  shared := aws_resolve_shared_creds()
+  if shared.access_key.len > 0 && shared.secret_key.len > 0 {
+    return shared.session_token
+  }
   return ""
 }
 
@@ -374,7 +518,7 @@ pub fn s3_remote_begin_report(cfg: *const StateS3Config, workspace: str, local_d
     eff_key = strings.format("workspaces/{}/{}", workspace, eff_key)
   }
   reg := cfg.region
-  if reg.len == 0 { reg = "us-east-1" }
+  if reg.len == 0 { reg = aws_resolve_default_region("") }
 
   use_enc := cfg.encrypt
   enc_k: [32]u8
@@ -878,7 +1022,7 @@ pub fn s3_force_unlock(cfg: *const StateS3Config, workspace: str) !io.IoErr in r
     eff_key = strings.format("workspaces/{}/{}", workspace, eff_key)
   }
   reg := cfg.region
-  if reg.len == 0 { reg = "us-east-1" }
+  if reg.len == 0 { reg = aws_resolve_default_region("") }
 
   conn := S3StateConn{
     enabled: true,
@@ -936,7 +1080,7 @@ pub fn s3_lock_test(cfg: *const StateS3Config, workspace: str) S3LockTest in reg
     eff_key = strings.format("workspaces/{}/{}", workspace, eff_key)
   }
   reg := cfg.region
-  if reg.len == 0 { reg = "us-east-1" }
+  if reg.len == 0 { reg = aws_resolve_default_region("") }
   conn := S3StateConn{
     enabled: true,
     bucket: cfg.bucket,

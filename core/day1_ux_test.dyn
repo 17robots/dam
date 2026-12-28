@@ -1,0 +1,354 @@
+// Unit tests for Day-1 UX, safety, and delight improvements:
+// 1. Single-plan expected actions verification (plan_actions_from_plan + compare_plan_actions)
+// 2. Standard AWS shared credentials/config INI discovery
+// 3. DAM_VAR_<name> env precedence, *.auto.vars.dcf discovery, and .tfvars conversion
+// 5. Undeclared resource import with --generate DCF emission
+
+use "core/strings"
+use "std/fs"
+use "std/testing"
+use dcf "../deps/dcf"
+use kit "../deps/kit"
+
+fn test_plan_actions_from_plan_detects_divergence() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+    root := tmp_path("/tmp/dam-day1-planact")
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(root) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    src1 := strings.format(
+      "name = act\nresources {{\n  f {{ kind = local.file, path = \"{}/a.txt\", content = \"v1\" }}\n}}\n",
+      root,
+    )
+    src2 := strings.format(
+      "name = act\nresources {{\n  f {{ kind = local.file, path = \"{}/a.txt\", content = \"v2\" }}\n}}\n",
+      root,
+    )
+    l1 := parse_stack_source(src1, root)
+    testing.expect(l1.ok, l1.error)
+    l2 := parse_stack_source(src2, root)
+    testing.expect(l2.ok, l2.error)
+
+    db := strings.format("{}/state.db", root)
+    store := open_sqlite_store(db) catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+
+    p1 := plan_stack(&store, &l1.stack, [], nil)
+    testing.expect(p1.ok && p1.creates == 1, p1.error)
+    acts := plan_actions_from_plan(&p1)
+    testing.expect(acts.len == 1 && acts[0].action == "create" && acts[0].address == "f", "extracted action")
+    testing.expect(compare_plan_actions(acts, &p1).len == 0, "same plan matches")
+
+    p2 := plan_stack(&store, &l2.stack, [], nil)
+    testing.expect(p2.ok, p2.error)
+    diff := compare_plan_actions(acts, &p2)
+    testing.expect(diff.len > 0 && strings.contains(diff, "different props"), diff)
+
+    // apply_stack_opts with check_expected refuses when plan diverges.
+    opts := EngineOptions{ expected_actions: acts, check_expected: true }
+    ares := apply_stack_opts(&store, &l2.stack, [], nil, &opts)
+    testing.expect(!ares.ok && strings.contains(ares.error, "no longer matches"), ares.error)
+  }
+}
+
+fn test_aws_shared_credentials_and_config_ini() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+    root := tmp_path("/tmp/dam-day1-awsini")
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(root) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    creds_path := strings.format("{}/credentials", root)
+    cfg_path := strings.format("{}/config", root)
+    fs.write_text(creds_path, "# comment\n[default]\naws_access_key_id = AKIADEFAULT\naws_secret_access_key = SECRETDEFAULT\n\n[dev]\nAWS_ACCESS_KEY_ID = AKIADEV\nAWS_SECRET_ACCESS_KEY = SECRETDEV\naws_session_token = TOKDEV\n") catch {
+      testing.expect(false, "write creds")
+      return
+    }
+    fs.write_text(cfg_path, "[default]\nregion = eu-west-1\n\n[profile   dev]\nregion = ap-southeast-1\n\n[profile cfgonly]\naws_access_key_id = AKIACFG\naws_secret_access_key = SECRETCFG\nregion = us-west-2\n") catch {
+      testing.expect(false, "write config")
+      return
+    }
+
+    c_def := aws_resolve_shared_creds_from("", creds_path, cfg_path)
+    testing.expect(c_def.access_key == "AKIADEFAULT", c_def.access_key)
+    testing.expect(c_def.secret_key == "SECRETDEFAULT", c_def.secret_key)
+    testing.expect(c_def.region == "eu-west-1", c_def.region)
+    testing.expect(c_def.source == creds_path, c_def.source)
+
+    c_dev := aws_resolve_shared_creds_from("dev", creds_path, cfg_path)
+    testing.expect(c_dev.access_key == "AKIADEV", c_dev.access_key)
+    testing.expect(c_dev.secret_key == "SECRETDEV", c_dev.secret_key)
+    testing.expect(c_dev.session_token == "TOKDEV", c_dev.session_token)
+    testing.expect(c_dev.region == "ap-southeast-1", c_dev.region)
+
+    c_cfg := aws_resolve_shared_creds_from("cfgonly", creds_path, cfg_path)
+    testing.expect(c_cfg.access_key == "AKIACFG", c_cfg.access_key)
+    testing.expect(c_cfg.secret_key == "SECRETCFG", c_cfg.secret_key)
+    testing.expect(c_cfg.region == "us-west-2", c_cfg.region)
+    testing.expect(c_cfg.source == cfg_path, c_cfg.source)
+
+    c_miss := aws_resolve_shared_creds_from("nonexistent", creds_path, cfg_path)
+    testing.expect(c_miss.access_key.len == 0 && c_miss.region.len == 0, "missing profile empty")
+  }
+}
+
+fn test_dam_var_env_precedence_and_types() {
+  region {
+    src := "name = envtest\ninputs {\n  env = dev\n  replicas = 1\n  enabled = false\n  secret_tok { type = string, default = \"d\", sensitive = true }\n}\n"
+    l := parse_stack_source(src, ".")
+    testing.expect(l.ok, l.error)
+
+    problem: dcf.Problem
+    _ = problem
+    vf := dcf.parse_tree("env = staging\nreplicas = 2\n", &problem) catch {
+      testing.expect(false, "parse vf")
+      return
+    }
+
+    // Precedence: default < vars_file < DAM_VAR_* < --var
+    env_vars: [3]KvPair = [
+      .{ key: "env", value: "from-env" },
+      .{ key: "replicas", value: "5" },
+      .{ key: "enabled", value: "true" },
+    ]
+    cli_vars: [1]KvPair = [
+      .{ key: "env", value: "from-cli" },
+    ]
+    res := resolve_inputs_with_env(&l.stack, cli_vars[..], vf, env_vars[..])
+    testing.expect(res.ok, res.error)
+    testing.expect(lookup_input(res.inputs, "env").as_text == "from-cli", "--var beats DAM_VAR_")
+    testing.expect(lookup_input(res.inputs, "replicas").as_text == "5", "DAM_VAR_ beats vars_file")
+    testing.expect(lookup_input(res.inputs, "enabled").as_text == "true", "DAM_VAR_ bool parses")
+
+    // Bad type in DAM_VAR_ fails cleanly
+    bad_env: [1]KvPair = [.{ key: "replicas", value: "not-an-int" }]
+    bres := resolve_inputs_with_env(&l.stack, [], nil, bad_env[..])
+    testing.expect(!bres.ok && strings.contains(bres.error, "DAM_VAR_replicas"), bres.error)
+  }
+}
+
+fn test_discover_auto_vars_files_order() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+    root := tmp_path("/tmp/dam-day1-autovars")
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(root) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    fs.write_text(strings.format("{}/infra.dcf", root), "name = av\n") catch {}
+    fs.write_text(strings.format("{}/z.auto.vars.dcf", root), "a = \"z\"\n") catch {}
+    fs.write_text(strings.format("{}/dam.auto.vars.dcf", root), "a = \"dam\"\n") catch {}
+    fs.write_text(strings.format("{}/a.auto.vars.dcf", root), "a = \"a\"\n") catch {}
+    fs.write_text(strings.format("{}/manual.vars.dcf", root), "a = \"manual\"\n") catch {}
+    fs.write_text(strings.format("{}/.hidden.auto.vars.dcf", root), "a = \"hidden\"\n") catch {}
+
+    found := discover_auto_vars_files(strings.format("{}/infra.dcf", root))
+    testing.expect(found.len == 3, strings.format("expected 3, got {}", found.len))
+    testing.expect(strings.ends_with(found[0], "/dam.auto.vars.dcf"), found[0])
+    testing.expect(strings.ends_with(found[1], "/a.auto.vars.dcf"), found[1])
+    testing.expect(strings.ends_with(found[2], "/z.auto.vars.dcf"), found[2])
+  }
+}
+
+fn test_convert_tfvars_and_out_names() {
+  region {
+    testing.expect(tfvars_out_name("terraform.tfvars") == "dam.auto.vars.dcf", "terraform.tfvars")
+    testing.expect(tfvars_out_name("prod.auto.tfvars") == "prod.auto.vars.dcf", "auto.tfvars")
+    testing.expect(tfvars_out_name("staging.tfvars") == "staging.vars.dcf", "named tfvars")
+
+    tv_src := ConvertSource{
+      path: "prod.tfvars",
+      text: "region = \"us-east-1\"\nreplicas = 3\nenabled = true\ncidrs = [\"10.0.0.0/16\", \"10.1.0.0/16\"]\ntags = {\n  env = \"prod\"\n  team = \"core\"\n}\nempty = null\n",
+    }
+    res := convert_tfvars(tv_src)
+    testing.expect(res.ok && res.unsupported == 0, res.error)
+    testing.expect(strings.contains(res.text, "region = \"us-east-1\"") || strings.contains(res.text, "region = us-east-1"), res.text)
+    testing.expect(strings.contains(res.text, "replicas = 3"), res.text)
+    testing.expect(strings.contains(res.text, "enabled = true"), res.text)
+
+    // Verify generated .vars.dcf parses cleanly as a DCF table
+    problem: dcf.Problem
+    _ = problem
+    tree := dcf.parse_tree(res.text, &problem) catch {
+      testing.expect(false, strings.format("generated vars.dcf invalid: {}", res.text))
+      return
+    }
+    testing.expect(dcf.kind(tree) == .Table, "vars table")
+    testing.expect(dcf.get(tree, "replicas").magnitude == 3, "replicas value")
+    testing.expect(dcf.is_missing(dcf.get(tree, "empty")), "null omitted")
+  }
+}
+
+fn test_import_undeclared_resource_and_generate_dcf() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+    root := tmp_path("/tmp/dam-day1-import")
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(root) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    f_path := strings.format("{}/existing.txt", root)
+    fs.write_text(f_path, "hello imported\n") catch {
+      testing.expect(false, "write existing file")
+      return
+    }
+
+    // Stack does NOT declare `imported_cfg` at all!
+    l := parse_stack_source("name = imp\n", root)
+    testing.expect(l.ok, l.error)
+    db := strings.format("{}/state.db", root)
+    store := open_sqlite_store(db) catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+
+    res := import_undeclared_resource(&store, &l.stack, "local.file", "imported_cfg", f_path)
+    testing.expect(res.ok, res.error)
+    testing.expect(res.provider_id == f_path, res.provider_id)
+    testing.expect(strings.contains(res.generated_dcf, "imported_cfg {"), res.generated_dcf)
+    testing.expect(strings.contains(res.generated_dcf, "kind = local.file"), res.generated_dcf)
+    testing.expect(strings.contains(res.generated_dcf, "hello imported"), res.generated_dcf)
+
+    // Verify row persisted in state store
+    row := get_resource(&store, "imported_cfg") catch {
+      testing.expect(false, "state row missing")
+      return
+    }
+    testing.expect(row.kind == "local.file" && row.provider_id == f_path && row.status == "ready", row.status)
+
+    // Invalid kind fails cleanly
+    bad := import_undeclared_resource(&store, &l.stack, "badkind", "x", f_path)
+    testing.expect(!bad.ok && strings.contains(bad.error, "invalid resource kind"), bad.error)
+  }
+}
+
+fn test_single_plan_bundle_apply_without_replan() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+    root := tmp_path("/tmp/dam-wave2c-bundle")
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(root) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    out_f := strings.format("{}/single.txt", root)
+    src := strings.format(
+      "name = bundle\nresources {{\n  f {{ kind = local.file, path = \"{}\", content = \"once\" }}\n}}\n",
+      out_f,
+    )
+    loaded := parse_stack_source(src, root)
+    testing.expect(loaded.ok, loaded.error)
+
+    db := strings.format("{}/state.db", root)
+    store := open_sqlite_store(db) catch {
+      testing.expect(false, "open store")
+      return
+    }
+    defer close_store(&store)
+
+    opts := EngineOptions{}
+    bundle := plan_stack_for_apply(&store, &loaded.stack, [], nil, &opts)
+    testing.expect(bundle.plan.ok && bundle.plan.creates == 1 && bundle.has_prep, bundle.plan.error)
+    opts.expected_actions = plan_actions_from_plan(&bundle.plan)
+    opts.check_expected = true
+
+    ares := apply_stack_with_bundle(&store, &loaded.stack, [], nil, &opts, &bundle)
+    testing.expect(ares.ok && ares.created == 1, ares.error)
+    testing.expect(fs.exists(out_f), "file created by precomputed plan bundle")
+  }
+}
+
+fn test_color_policy_respects_no_color_and_term_dumb() {
+  testing.expect(!use_ansi_color_from(true, "1", "always", "1", "xterm-256color"), "NO_COLOR always disables")
+  testing.expect(!use_ansi_color_from(true, "", "", "", "dumb"), "TERM=dumb disables color on TTY")
+  testing.expect(use_ansi_color_from(true, "", "", "", "xterm-256color"), "TTY with color TERM enables")
+  testing.expect(!use_ansi_color_from(false, "", "", "", "xterm-256color"), "non-TTY disables by default")
+  testing.expect(use_ansi_color_from(false, "", "1", "", "dumb"), "DAM_COLOR=1 forces color")
+  testing.expect(!use_ansi_color_from(true, "", "never", "1", "xterm-256color"), "DAM_COLOR=never disables")
+  testing.expect(use_ansi_color_from(false, "", "", "1", "dumb"), "CLICOLOR_FORCE=1 enables via kit.use_color_from_env")
+}
+
+fn test_dial_config_discovery_and_plugin_env_forwarding() {
+  region {
+    td := scratch_dir()
+    defer scratch_dir_done(&td)
+    root := tmp_path("/tmp/dam-wave2c-dialcfg")
+    fs.remove_tree_in(root) catch {}
+    sub := strings.format("{}/a/b", root)
+    fs.make_directory_all(sub) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    ucfg := strings.format("{}/config.dcf", root)
+    fs.write_text(ucfg, "current = prod\ncontexts {\n  prod {\n    server = \"https://dial.example.com\"\n    token = \"tok_from_login\"\n    namespace = \"ops\"\n    cacert = \"/etc/dial/ca.pem\"\n  }\n}\n") catch {}
+    fs.write_text(strings.format("{}/.dial.dcf", root), "namespace = \"project-ns\"\ntoken = \"ignored-project-token\"\n") catch {}
+
+    resolved := kit.resolve_dial_config_with(sub, "", "", "", "", ucfg)
+    testing.expect(resolved.addr == "https://dial.example.com", resolved.addr)
+    testing.expect(resolved.token == "tok_from_login", "inherits token from dial login config.dcf and ignores .dial.dcf token")
+    testing.expect(resolved.namespace == "project-ns", "upward .dial.dcf overrides namespace")
+    testing.expect(resolved.cacert == "/etc/dial/ca.pem", "inherits cacert from config.dcf")
+
+    // Plugin env forwarding: DIAL_CACERT, deck DECK_*, and draw DO/Spaces/Dial vars
+    environ: [10]str = [
+      "PATH=/usr/bin",
+      "DIAL_ADDR=https://dial.internal:8200",
+      "DIAL_TOKEN=dtok",
+      "DIAL_NAMESPACE=prod",
+      "DIAL_CACERT=/etc/dial/ca.pem",
+      "DIGITALOCEAN_TOKEN=dotok",
+      "SPACES_ACCESS_KEY_ID=spkey",
+      "SPACES_SECRET_ACCESS_KEY=spsec",
+      "DECK_SERVER=http://127.0.0.1:9300",
+      "DECK_TOKEN=decktok",
+    ]
+    no_extra: []const str
+
+    draw_env := select_plugin_env("draw", "dam-provider-draw", no_extra, environ[..])
+    has_do := false
+    has_sp_ak := false
+    has_sp_sk := false
+    has_dial_ca := false
+    has_deck_in_draw := false
+    for e in draw_env {
+      if e == "DIGITALOCEAN_TOKEN=dotok" { has_do = true }
+      if e == "SPACES_ACCESS_KEY_ID=spkey" { has_sp_ak = true }
+      if e == "SPACES_SECRET_ACCESS_KEY=spsec" { has_sp_sk = true }
+      if e == "DIAL_CACERT=/etc/dial/ca.pem" { has_dial_ca = true }
+      if strings.starts_with(e, "DECK_") { has_deck_in_draw = true }
+    }
+    testing.expect(has_do && has_sp_ak && has_sp_sk && has_dial_ca, "draw receives DO, Spaces, and Dial CA env")
+    testing.expect(!has_deck_in_draw, "draw does not receive unrelated DECK_* env")
+
+    deck_env := select_plugin_env("deck", "dam-provider-deck", no_extra, environ[..])
+    has_deck_srv := false
+    has_deck_tok := false
+    has_deck_dial_ca := false
+    has_do_in_deck := false
+    for e in deck_env {
+      if e == "DECK_SERVER=http://127.0.0.1:9300" { has_deck_srv = true }
+      if e == "DECK_TOKEN=decktok" { has_deck_tok = true }
+      if e == "DIAL_CACERT=/etc/dial/ca.pem" { has_deck_dial_ca = true }
+      if strings.starts_with(e, "DIGITALOCEAN_") { has_do_in_deck = true }
+    }
+    testing.expect(has_deck_srv && has_deck_tok && has_deck_dial_ca, "deck receives DECK_* and DIAL_CACERT")
+    testing.expect(!has_do_in_deck, "deck does not receive DO secrets")
+
+    door_env := select_plugin_env("door", "dam-provider-door", no_extra, environ[..])
+    door_has_ca := false
+    for e in door_env {
+      if e == "DIAL_CACERT=/etc/dial/ca.pem" { door_has_ca = true }
+    }
+    testing.expect(door_has_ca, "door receives DIAL_CACERT")
+  }
+}

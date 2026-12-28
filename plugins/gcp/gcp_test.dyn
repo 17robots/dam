@@ -1,0 +1,128 @@
+// Unit tests for dam-provider-gcp credential auto-discovery (ADC path resolution,
+// base64url encoding, authorized_user OAuth2 refresh exchange against a loopback
+// mock token endpoint, and service_account error handling).
+
+use "core/strings"
+use atomic "core/sync/atomic"
+use "std/fs"
+use stdnet "std/net"
+use "std/net/socket"
+use "std/process"
+use "std/testing"
+use "std/thread/posix"
+use "std/time"
+
+fn test_gcp_base64url_encode() {
+  region {
+    // Raw bytes that produce '+', '/', and '=' in standard base64
+    raw: [4]u8 = [0xfb, 0xff, 0xfe, 0x01]
+    enc := gcp_base64url_encode(raw[..])
+    testing.expect(!strings.contains(enc, "+"), enc)
+    testing.expect(!strings.contains(enc, "/"), enc)
+    testing.expect(!strings.contains(enc, "="), enc)
+    testing.expect(gcp_base64url_encode("{\"alg\":\"RS256\",\"typ\":\"JWT\"}") == "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9", "RS256 header")
+  }
+}
+
+fn test_gcp_adc_path_resolution() {
+  region {
+    root := strings.format("/tmp/dam-gcp-adc-test-{}", process.process_id())
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(strings.format("{}/.config/gcloud", root)) catch {}
+    fs.make_directory_all(strings.format("{}/csdk", root)) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    home_adc := strings.format("{}/.config/gcloud/application_default_credentials.json", root)
+    csdk_adc := strings.format("{}/csdk/application_default_credentials.json", root)
+    fs.write_text(home_adc, "{}") catch {}
+    fs.write_text(csdk_adc, "{}") catch {}
+
+    // Explicit GOOGLE_APPLICATION_CREDENTIALS wins
+    testing.expect(gcp_adc_path_from("/custom/sa.json", strings.format("{}/csdk", root), root) == "/custom/sa.json", "explicit GAC wins")
+    // CLOUDSDK_CONFIG next
+    testing.expect(gcp_adc_path_from("", strings.format("{}/csdk", root), root) == csdk_adc, "CLOUDSDK_CONFIG next")
+    // HOME/.config/gcloud fallback
+    testing.expect(gcp_adc_path_from("", "", root) == home_adc, "HOME fallback")
+  }
+}
+
+nocopy struct MockOAuthServer {
+  port: u16,
+  listener: stdnet.Listener,
+  got_refresh: *const atomic.AtomicU32,
+}
+
+fn run_mock_oauth_once(srv: MockOAuthServer) {
+  listener := #take(&srv.listener)
+  defer stdnet.listener_close(&listener)
+  region scratch {
+    conn := stdnet.listener_accept(&listener) catch { return }
+    defer stdnet.connection_close(&conn)
+    socket.receive_timeout(conn.descriptor, 5 * time.Second) catch {}
+    buf := #alloc([]u8, 16 * 1024)
+    used: usize = 0
+    for used < buf.len {
+      n := stdnet.connection_read(&conn, buf[used..]) catch { break }
+      if n == 0 { break }
+      used += n
+      raw_s := #cast(str, buf[..used])
+      if strings.contains(raw_s, "refresh_token=rt-xyz") {
+        atomic.store_u32(srv.got_refresh, 1, atomic.SeqCst)
+        break
+      }
+      if strings.contains(raw_s, "\r\n\r\n") && used > 128 { break }
+    }
+    resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 49\r\nConnection: close\r\n\r\n{\"access_token\":\"ya29.mock-tok\",\"expires_in\":900}"
+    _ = stdnet.connection_write(&conn, resp) catch {}
+  }
+}
+
+fn test_gcp_authorized_user_oauth_exchange() {
+  region {
+    addr := socket.ipv4(127, 0, 0, 1, 0)
+    l := stdnet.listen_tcp_ipv4(&addr, 4) catch {
+      testing.expect(false, "listen loopback")
+      return
+    }
+    local := socket.Address{}
+    socket.local_address(l.descriptor, &local) catch {
+      stdnet.listener_close(&l)
+      testing.expect(false, "local_address")
+      return
+    }
+    port := (#cast(u16, local.bytes[2]) << 8) | #cast(u16, local.bytes[3])
+    got_refresh := atomic.AtomicU32{}
+    job := MockOAuthServer{ port: port, listener: #take(&l), got_refresh: &got_refresh }
+    th := posix.spawn<MockOAuthServer>(run_mock_oauth_once, #take(&job), .{ stack_size: 256 * 1024 }) catch {
+      testing.expect(false, "spawn mock oauth")
+      return
+    }
+
+    url := strings.format("http://127.0.0.1:{}/token", port)
+    adc := "{\"type\":\"authorized_user\",\"client_id\":\"cid-1\",\"client_secret\":\"csec-2\",\"refresh_token\":\"rt-xyz\"}"
+    tok: str = ""
+    ttl: i64 = 0
+    err := gcp_exchange_adc_json(adc, url, &tok, &ttl)
+    posix.join(th) catch {}
+
+    testing.expect(err.len == 0, err)
+    testing.expect(atomic.load_u32(&got_refresh, atomic.SeqCst) == 1, "sent grant_type=refresh_token with refresh_token")
+    testing.expect(tok == "ya29.mock-tok", tok)
+    testing.expect(ttl == 900, "expires_in parsed")
+  }
+}
+
+fn test_gcp_adc_error_cases() {
+  region {
+    tok: str = ""
+    ttl: i64 = 0
+    e1 := gcp_exchange_adc_json("{\"type\":\"authorized_user\"}", "", &tok, &ttl)
+    testing.expect(strings.contains(e1, "missing client_id"), e1)
+
+    e2 := gcp_exchange_adc_json("{\"type\":\"service_account\",\"client_email\":\"a@b\"}", "", &tok, &ttl)
+    testing.expect(strings.contains(e2, "missing client_email or private_key"), e2)
+
+    e3 := gcp_exchange_adc_json("{\"type\":\"unknown_type\"}", "", &tok, &ttl)
+    testing.expect(strings.contains(e3, "unsupported GCP ADC"), e3)
+  }
+}

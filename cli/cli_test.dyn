@@ -2,7 +2,11 @@
 // Levenshtein "did you mean" command suggestions, and confirmation parsing.
 
 use "core/strings"
+use "std/fs"
+use "std/process"
 use "std/testing"
+use dcf "../deps/dcf"
+use kit "../deps/kit"
 
 fn test_flag_equals_parsing() {
   region {
@@ -49,10 +53,14 @@ fn test_flag_equals_parsing() {
     e_bool := check_command_flags("plan", bad_bool[..], &rc)
     testing.expect(strings.contains(e_bool, "does not take a value") && rc == 2, e_bool)
 
-    // Unknown flag rejected with rc 1
+    // Unknown flag rejected with rc 2 (and "did you mean" for typos)
     bad_unk: [2]str = ["infra.dcf", "--bogus=1"]
     e_unk := check_command_flags("plan", bad_unk[..], &rc)
-    testing.expect(strings.contains(e_unk, "unknown flag") && rc == 1, e_unk)
+    testing.expect(strings.contains(e_unk, "unknown flag") && rc == 2, e_unk)
+
+    bad_typo: [2]str = ["infra.dcf", "--destory"]
+    e_typo := check_command_flags("plan", bad_typo[..], &rc)
+    testing.expect(rc == 2 && strings.contains(e_typo, "did you mean '--destroy'?"), e_typo)
 
     // --yes, -y, --auto-approve accepted on apply and destroy
     a_yes: [2]str = ["infra.dcf", "--yes"]
@@ -69,11 +77,11 @@ fn test_flag_equals_parsing() {
 }
 
 fn test_levenshtein_and_did_you_mean() {
-  testing.expect(levenshtein("plan", "plan") == 0, "same")
-  testing.expect(levenshtein("aply", "apply") == 1, "insertion")
-  testing.expect(levenshtein("paln", "plan") == 2, "transposition")
-  testing.expect(levenshtein("destory", "destroy") == 2, "destory")
-  testing.expect(levenshtein("", "abc") == 3, "empty")
+  testing.expect(kit.levenshtein("plan", "plan") == 0, "same")
+  testing.expect(kit.levenshtein("aply", "apply") == 1, "insertion")
+  testing.expect(kit.levenshtein("paln", "plan") == 2, "transposition")
+  testing.expect(kit.levenshtein("destory", "destroy") == 2, "destory")
+  testing.expect(kit.levenshtein("", "abc") == 3, "empty")
 
   testing.expect(suggest_command("aply", KnownCommands[..]) == "apply", "aply -> apply")
   testing.expect(suggest_command("paln", KnownCommands[..]) == "plan", "paln -> plan")
@@ -110,4 +118,180 @@ fn test_confirm_parsing_and_auto_approve() {
   testing.expect(is_auto_approved(a2[..]), "-y")
   testing.expect(is_auto_approved(a3[..]), "--auto-approve")
   testing.expect(!is_auto_approved(a4[..]), "none")
+
+  // Non-TTY confirmation gate: fail-closed unless --yes/-y/--auto-approve, saved plan, or --output json
+  testing.expect(!noninteractive_approved(false, a4[..], false), "plain non-TTY refused")
+  testing.expect(noninteractive_approved(false, a1[..], false), "--yes approved")
+  testing.expect(noninteractive_approved(true, a4[..], false), "saved plan approved")
+  testing.expect(noninteractive_approved(false, a4[..], true), "--output json approved")
+}
+
+fn test_noninteractive_apply_and_destroy_fail_closed() {
+  region {
+    root := strings.format("/tmp/dam-cli-nonint-{}", process.process_id())
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(root) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    stack_p := strings.format("{}/infra.dcf", root)
+    state_p := strings.format("{}/state.db", root)
+    out_f := strings.format("{}/hello.txt", root)
+    fs.write_text(stack_p, strings.format("name = nonint\nresources {{\n  f {{ kind = local.file, path = \"{}\", content = \"hi\" }}\n}}\n", out_f)) catch {
+      testing.expect(false, "write stack")
+      return
+    }
+
+    // In `dyn test`, stdin/stdout are non-TTY unless attached; verify non-TTY refusal!
+    if !is_interactive_tty() {
+      a_no: [3]str = [stack_p, "--state", state_p]
+      testing.expect(cmd_apply(a_no[..]) == 2, "non-TTY apply without --yes must exit 2")
+      testing.expect(!fs.exists(out_f), "refused apply must not create resources")
+
+      d_no: [3]str = [stack_p, "--state", state_p]
+      testing.expect(cmd_destroy(d_no[..]) == 2, "non-TTY destroy without --yes must exit 2")
+    }
+
+    // With --yes: succeeds!
+    a_yes: [4]str = [stack_p, "--state", state_p, "--yes"]
+    testing.expect(cmd_apply(a_yes[..]) == 0, "apply --yes succeeds")
+    testing.expect(fs.exists(out_f), "resource created")
+
+    d_yes: [4]str = [stack_p, "--state", state_p, "--yes"]
+    testing.expect(cmd_destroy(d_yes[..]) == 0, "destroy --yes succeeds")
+    testing.expect(!fs.exists(out_f), "resource destroyed")
+  }
+}
+
+fn test_cli_auto_vars_loading_precedence() {
+  region {
+    root := strings.format("/tmp/dam-cli-autovars-{}", process.process_id())
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(root) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    stack_p := strings.format("{}/infra.dcf", root)
+    fs.write_text(stack_p, "name = av\ninputs {\n  a = def\n  b = def\n  c = def\n  d = def\n}\n") catch {}
+    fs.write_text(strings.format("{}/dam.auto.vars.dcf", root), "a = \"from-dam\"\nb = \"from-dam\"\nc = \"from-dam\"\n") catch {}
+    fs.write_text(strings.format("{}/10.auto.vars.dcf", root), "b = \"from-10\"\nc = \"from-10\"\n") catch {}
+    fs.write_text(strings.format("{}/20.auto.vars.dcf", root), "c = \"from-20\"\n") catch {}
+    exp_p := strings.format("{}/explicit.vars.dcf", root)
+    fs.write_text(exp_p, "c = \"from-explicit\"\nd = \"from-explicit\"\n") catch {}
+
+    args: [3]str = [stack_p, "--vars-file", exp_p]
+    ok := true
+    vf := load_optional_vars_file_for(args[..], stack_p, &ok)
+    testing.expect(ok && vf != nil, "loaded merged auto + explicit vars")
+    testing.expect(dcf.get(vf, "a").text == "from-dam", "dam.auto.vars.dcf")
+    testing.expect(dcf.get(vf, "b").text == "from-10", "10.auto.vars.dcf overrides dam.auto")
+    testing.expect(dcf.get(vf, "c").text == "from-explicit", "--vars-file overrides 20.auto")
+    testing.expect(dcf.get(vf, "d").text == "from-explicit", "explicit d")
+  }
+}
+
+fn test_init_templates_backends_and_doctor() {
+  region {
+    testing.expect(init_default_cloud(true) == "podman", "podman when available")
+    testing.expect(init_default_cloud(false) == "local", "local when podman absent")
+
+    clouds: [5]str = ["local", "podman", "aws", "gcp", "do"]
+    backends: [3]str = ["local", "s3", "pg"]
+    for c in clouds {
+      for b in backends {
+        region scratch {
+          body := init_stack_template(c, b)
+          testing.expect(body.len > 0, strings.format("{}/{} non-empty", c, b))
+          if c == "aws" {
+            testing.expect(!strings.contains(body, "ami-0c55b159cbfafe1f0"), "dead 2020 AMI removed")
+            testing.expect(!strings.contains(body, "my-desk-uploads"), "colliding bucket removed")
+            testing.expect(strings.contains(body, "aws.ssm_parameter"), "uses SSM AMI data source")
+          }
+          parsed := core.parse_stack_source(body, ".")
+          testing.expect(parsed.ok, strings.format("{}/{}: {}", c, b, parsed.error))
+          if b == "s3" {
+            testing.expect(parsed.stack.state_driver == "s3", "s3 driver")
+          } else if b == "pg" {
+            testing.expect(parsed.stack.state_driver == "postgres", "postgres driver")
+          }
+        }
+      }
+    }
+
+    // Flags for init --backend, doctor, output/history/rollback --pg-url / --backend-config
+    rc: i32 = 0
+    iargs: [4]str = ["--cloud", "aws", "--backend", "s3"]
+    testing.expect(check_command_flags("init", iargs[..], &rc).len == 0, "init --cloud --backend")
+    dargs: [2]str = ["--state", ".dam/state.db"]
+    testing.expect(check_command_flags("doctor", dargs[..], &rc).len == 0, "doctor --state")
+    oargs: [4]str = ["--pg-url", "postgres://localhost/dam", "--backend-config", "bucket=b"]
+    testing.expect(check_command_flags("output", oargs[..], &rc).len == 0, "output remote flags")
+    testing.expect(check_command_flags("history", oargs[..], &rc).len == 0, "history remote flags")
+    testing.expect(check_command_flags("rollback", oargs[..], &rc).len == 0, "rollback remote flags")
+    testing.expect(suggest_command("doctr", KnownCommands[..]) == "doctor", "doctr -> doctor")
+
+    // doctor_sanitize_pg_url must never leak credentials
+    safe := doctor_sanitize_pg_url("postgres://admin:supersecret@db.internal:5432/dam?sslmode=require")
+    testing.expect(!strings.contains(safe, "supersecret") && !strings.contains(safe, "admin"), safe)
+    testing.expect(safe == "postgres://db.internal:5432/dam", safe)
+
+    // doctor_collect_checks + kit.format_doctor_report (human & JSON)
+    empty_args: []str
+    checks := doctor_collect_checks(empty_args)
+    has_dam := false
+    has_provs := false
+    has_dcf := false
+    has_prefix := false
+    has_dial := false
+    has_git := false
+    has_ssh := false
+    has_podman := false
+    has_tofu := false
+    for c in checks {
+      if c.name == "dam" && c.status == .Ok { has_dam = true }
+      if c.name == "providers" { has_provs = true }
+      if c.name == "dcf" { has_dcf = true }
+      if c.name == "dcf prefix $dam" { has_prefix = true }
+      if c.name == "dial" { has_dial = true }
+      if c.name == "git" { has_git = true }
+      if c.name == "ssh" { has_ssh = true }
+      if c.name == "podman" { has_podman = true }
+      if c.name == "tofu" { has_tofu = true }
+    }
+    testing.expect(has_dam && has_provs && has_dcf && has_prefix && has_dial, "core doctor checks present")
+    testing.expect(has_git && has_ssh && has_podman && has_tofu, "optional tool doctor checks present")
+    jrep := kit.format_doctor_report("dam", core.dam_version(), checks, true, false)
+    testing.expect(strings.contains(jrep, "\"tool\":\"dam\"") && strings.contains(jrep, "\"checks\":["), jrep)
+    hrep := kit.format_doctor_report("dam", core.dam_version(), checks, false, false)
+    testing.expect(strings.contains(hrep, "dam ") && strings.contains(hrep, "doctor"), hrep)
+    testing.expect(strings.contains(NonInteractiveConfirmError, "Refusing to run non-interactive apply/destroy without --yes / --auto-approve"), NonInteractiveConfirmError)
+  }
+}
+
+fn test_cli_import_undeclared_generate() {
+  region {
+    root := strings.format("/tmp/dam-cli-impgen-{}", process.process_id())
+    fs.remove_tree_in(root) catch {}
+    fs.make_directory_all(root) catch {}
+    defer fs.remove_tree_in(root) catch {}
+
+    stack_p := strings.format("{}/infra.dcf", root)
+    state_p := strings.format("{}/state.db", root)
+    target_f := strings.format("{}/adopted.txt", root)
+    fs.write_text(stack_p, "name = impcli\n") catch {}
+    fs.write_text(target_f, "adopted body\n") catch {}
+
+    // 4-arg form: <stack.dcf> <kind> <addr> <provider_id> --generate --state PATH
+    iargs: [7]str = [stack_p, "local.file", "my_adopted", target_f, "--generate", "--state", state_p]
+    testing.expect(cmd_import(iargs[..]) == 0, "cmd_import undeclared --generate succeeds")
+
+    st := core.open_sqlite_store(state_p) catch {
+      testing.expect(false, "open state")
+      return
+    }
+    defer core.close_store(&st)
+    row := core.get_resource(&st, "my_adopted") catch {
+      testing.expect(false, "resource saved in state")
+      return
+    }
+    testing.expect(row.kind == "local.file" && row.provider_id == target_f, row.provider_id)
+  }
 }

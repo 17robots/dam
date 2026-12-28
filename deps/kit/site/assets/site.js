@@ -1,9 +1,9 @@
-// DCF documentation site client behaviors:
+// Documentation site client behaviors:
 //   - 3-way theme toggle (Light / Warm / Dark)
 //   - Persistent sidebar collapse & mobile drawer
-//   - Hero app.dcf / app.schema.dcf interactive tab switcher
+//   - Hero code tab switcher (optional data-cmd / data-out updates)
 //   - Reading progress bar, copy buttons, keyboard prev/next navigation
-//   - Search over search.json with section filter tabs and <mark> highlighting
+//   - Command-palette search modal (Cmd/Ctrl+K or /) over search.json
 (function () {
   "use strict";
   var doc = document;
@@ -51,6 +51,12 @@
       syncThemeButton();
       try { localStorage.setItem("dcf-theme", next); } catch (e) {}
     });
+  }
+
+  // Adapt shortcut key hint for non-macOS platforms
+  var kbdHint = doc.querySelector(".search-kbd");
+  if (kbdHint && navigator.platform && !/Mac|iPhone|iPad/i.test(navigator.platform)) {
+    kbdHint.textContent = "Ctrl K";
   }
 
   // Hero code tab switcher (optional data-cmd / data-out updates hero terminal strip)
@@ -143,8 +149,9 @@
     button.className = "copy";
     button.textContent = "Copy";
     button.addEventListener("click", function () {
-      var code = block.querySelector("code").textContent;
-      copyText(code, function () {
+      var codeEl = block.querySelector("code");
+      if (!codeEl) return;
+      copyText(codeEl.textContent, function () {
         button.textContent = "Copied";
         button.classList.add("done");
         setTimeout(function () { button.textContent = "Copy"; button.classList.remove("done"); }, 1500);
@@ -174,18 +181,25 @@
     track();
   }
 
-  // Search over search.json
+  // Command palette search over search.json
+  var openBtn = doc.getElementById("dcf-search-open");
+  var closeBtn = doc.getElementById("dcf-search-close");
   var input = doc.getElementById("dcf-search");
   var panel = doc.getElementById("dcf-panel");
   var tabsEl = doc.getElementById("dcf-search-tabs");
   var list = doc.getElementById("dcf-results");
   var footEl = doc.getElementById("dcf-search-foot");
   if (!input || !panel || !list) return;
+
   var index = null, loading = null, shown = [], selected = -1, activeTab = "All";
   var tabNames = ["All"];
+  var lastFocused = null;
 
   function load() {
-    if (!loading) loading = fetch(base + "search.json").then(function (r) { return r.json(); }).then(function (data) {
+    if (!loading) loading = fetch(base + "search.json").then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (data) {
       var seen = { All: true };
       tabNames = ["All"];
       data.pages.forEach(function (p) {
@@ -204,6 +218,9 @@
           top: !e[1],
         };
       });
+    }, function (err) {
+      loading = null;
+      throw err;
     });
     return loading;
   }
@@ -293,7 +310,7 @@
       if (activeTab === name) b.className = "active";
       b.textContent = name + " (" + n + ")";
       b.addEventListener("mousedown", function (e) { e.preventDefault(); });
-      b.addEventListener("click", function () { activeTab = name; render(); });
+      b.addEventListener("click", function () { activeTab = name; render(); input.focus(); });
       tabsEl.appendChild(b);
     });
   }
@@ -303,7 +320,23 @@
     list.textContent = "";
     selected = -1;
     shown = [];
-    if (!query || !index) { panel.hidden = !query; return; }
+    if (!index) return;
+
+    if (!query) {
+      var topPages = index.filter(function (e) { return e.top; });
+      var topCounts = { All: topPages.length };
+      topPages.forEach(function (e) { topCounts[e.group] = (topCounts[e.group] || 0) + 1; });
+      if (activeTab !== "All" && !topCounts[activeTab]) activeTab = "All";
+      renderTabs(topCounts);
+      shown = topPages
+        .filter(function (e) { return activeTab === "All" || e.group === activeTab; })
+        .slice(0, 12);
+      shown.forEach(function (e) { list.appendChild(item(e, [])); });
+      if (footEl) footEl.setAttribute("data-count", shown.length + (shown.length === 1 ? " page" : " pages"));
+      if (shown.length) select(0);
+      return;
+    }
+
     var words = query.split(/\s+/);
     var matched = [];
     var counts = { All: 0 };
@@ -333,30 +366,64 @@
       var total = counts[activeTab] || 0;
       footEl.setAttribute("data-count", total + (total === 1 ? " match" : " matches"));
     }
-    panel.hidden = false;
     if (shown.length) select(0);
   }
 
-  input.addEventListener("focus", function () { load().then(render, function () {}); });
+  function showLoadError() {
+    list.textContent = "";
+    var failed = doc.createElement("li");
+    failed.className = "empty";
+    failed.textContent = "Search requires serving the site over HTTP.";
+    list.appendChild(failed);
+  }
+
+  function openSearch() {
+    if (!panel.hidden) { input.focus(); input.select(); return; }
+    lastFocused = doc.activeElement;
+    panel.hidden = false;
+    doc.body.classList.add("search-open");
+    input.focus();
+    input.select();
+    load().then(render, showLoadError);
+  }
+
+  function closeSearch() {
+    if (panel.hidden) return;
+    panel.hidden = true;
+    doc.body.classList.remove("search-open");
+    input.blur();
+    if (lastFocused && typeof lastFocused.focus === "function") lastFocused.focus();
+  }
+
+  if (openBtn) openBtn.addEventListener("click", openSearch);
+  if (closeBtn) closeBtn.addEventListener("click", closeSearch);
+  panel.addEventListener("click", function (event) {
+    if (event.target === panel) { closeSearch(); return; }
+    if (event.target.closest("#dcf-results a")) closeSearch();
+  });
+
   input.addEventListener("input", function () {
     activeTab = "All";
-    if (index) render(); else load().then(render, function () {
-      list.textContent = "";
-      var failed = doc.createElement("li");
-      failed.className = "empty";
-      failed.textContent = "Search needs the site served over HTTP.";
-      list.appendChild(failed);
-      panel.hidden = false;
-    });
+    if (index) render(); else load().then(render, showLoadError);
   });
-  input.addEventListener("keydown", function (event) {
+  panel.addEventListener("keydown", function (event) {
+    if (event.key === "Tab") {
+      var focusables = panel.querySelectorAll("input, button:not([disabled]), a[href]");
+      if (focusables.length) {
+        var first = focusables[0], last = focusables[focusables.length - 1];
+        if (event.shiftKey && doc.activeElement === first) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && doc.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
+      return;
+    }
     if (event.key === "ArrowDown" && shown.length) { event.preventDefault(); select((selected + 1) % shown.length); }
     else if (event.key === "ArrowUp" && shown.length) { event.preventDefault(); select((selected + shown.length - 1) % shown.length); }
-    else if (event.key === "Enter" && shown[selected]) { location.href = shown[selected].url; panel.hidden = true; }
-    else if (event.key === "Escape") { input.value = ""; panel.hidden = true; input.blur(); }
+    else if (event.key === "Enter" && doc.activeElement === input && shown[selected]) { event.preventDefault(); location.href = shown[selected].url; closeSearch(); }
+    else if (event.key === "Escape") { event.preventDefault(); closeSearch(); }
   });
-  doc.addEventListener("click", function (event) { if (!event.target.closest(".search")) panel.hidden = true; });
+
   doc.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && !panel.hidden) { event.preventDefault(); closeSearch(); return; }
     if (event.key === "Escape" && doc.body.classList.contains("nav-open")) { drawer(false); return; }
     if (event.key === "Escape" && mobileNav && mobileNav.open) {
       mobileNav.open = false;
@@ -365,15 +432,14 @@
       return;
     }
     var t = event.target;
-    var typing = t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable;
+    var typing = t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable;
     if ((!typing && !event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "/" || event.key === "s" || event.key === "S")) ||
         ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")) {
       event.preventDefault();
-      input.focus();
-      input.select();
+      openSearch();
       return;
     }
-    if (!typing && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && panel.hidden) {
+    if (!typing && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && panel.hidden && !doc.body.classList.contains("nav-open")) {
       if (event.key === "ArrowLeft") { var prev = doc.querySelector(".pager .previous"); if (prev) location.href = prev.href; }
       else if (event.key === "ArrowRight") { var next = doc.querySelector(".pager .next"); if (next) location.href = next.href; }
     }

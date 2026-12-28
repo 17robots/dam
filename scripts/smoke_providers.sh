@@ -67,7 +67,7 @@ EOF
   ctl "$P_API" "{\"status\": $nf_status, \"body\": \"$nf_body\"}"
   expect_ok '1 drift' "$DAM" plan "$stack" --state "$st"
   ctl "$P_API" '{"status": 503, "body": "down"}'
-  expect_fail 'failed' "$DAM" destroy "$stack" --state "$st"
+  expect_fail 'failed' "$DAM" destroy --yes "$stack" --state "$st"
   expect_ok 'obj' "$DAM" state list --state "$st"
   ctl "$P_API" '{"status": 0}'
 }
@@ -150,21 +150,21 @@ resources {
 EOF
 r53() { curl -sS "$API/_r53"; }
 ctl "$P_API" '{"status": 0}'
-"$DAM" apply "$TMP/s11.dcf" --state "$ST11" >/dev/null
+"$DAM" apply --yes "$TMP/s11.dcf" --state "$ST11" >/dev/null
 r53 | grep '"www.example.com."' >/dev/null || fail "route53 record not created: $(r53)"
-expect_ok 'destroyed 1' "$DAM" destroy "$TMP/s11.dcf" --state "$ST11"
+expect_ok 'destroyed 1' "$DAM" destroy --yes "$TMP/s11.dcf" --state "$ST11"
 [[ "$(r53)" == "[]" ]] || fail "route53 destroy left the record behind: $(r53)"
 # Already gone: the delete succeeds.
-"$DAM" apply "$TMP/s11.dcf" --state "$ST11" >/dev/null
+"$DAM" apply --yes "$TMP/s11.dcf" --state "$ST11" >/dev/null
 curl -sS -X POST "$API/_r53" >/dev/null
-expect_ok 'destroyed 1' "$DAM" destroy "$TMP/s11.dcf" --state "$ST11"
+expect_ok 'destroyed 1' "$DAM" destroy --yes "$TMP/s11.dcf" --state "$ST11"
 # A failed delete keeps the record in state.
-"$DAM" apply "$TMP/s11.dcf" --state "$ST11" >/dev/null
+"$DAM" apply --yes "$TMP/s11.dcf" --state "$ST11" >/dev/null
 ctl "$P_API" '{"status": 503, "body": "down"}'
-expect_fail 'failed' "$DAM" destroy "$TMP/s11.dcf" --state "$ST11"
+expect_fail 'failed' "$DAM" destroy --yes "$TMP/s11.dcf" --state "$ST11"
 expect_ok 'www' "$DAM" state list --state "$ST11"
 ctl "$P_API" '{"status": 0}'
-expect_ok 'destroyed 1' "$DAM" destroy "$TMP/s11.dcf" --state "$ST11"
+expect_ok 'destroyed 1' "$DAM" destroy --yes "$TMP/s11.dcf" --state "$ST11"
 [[ "$(r53)" == "[]" ]] || fail "route53 record left behind: $(r53)"
 
 # plugin_delete PORT JSON: the HTTP status of a direct /delete call

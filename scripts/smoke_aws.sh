@@ -131,7 +131,7 @@ EOF
 }
 
 plan() { "$DAM" plan stack.dcf 2>&1; }
-apply() { "$DAM" apply stack.dcf 2>&1; }
+apply() { "$DAM" apply --yes stack.dcf 2>&1; }
 summary() { grep -E '^Plan:' <<<"$1" | tail -1; }
 expect_summary() {
   local out="$1" want="$2" what="$3"
@@ -233,7 +233,7 @@ resources {
 }
 EOF
 clear_log
-out="$("$DAM" apply bad.dcf --state bad.db 2>&1)" && { echo "$out" >&2; fail "a rule with no source was applied"; }
+out="$("$DAM" apply --yes bad.dcf --state bad.db 2>&1)" && { echo "$out" >&2; fail "a rule with no source was applied"; }
 grep -F 'ingress[0] names no source' >/dev/null <<<"$out" || { echo "$out" >&2; fail "no-source error"; }
 [[ "$(py 'len(calls("CreateSecurityGroup"))')" == 0 ]] || fail "a group was created for a rejected rule"
 cat >vm.dcf <<EOF
@@ -245,11 +245,11 @@ resources {
   vm { kind = aws.ec2_instance, ami = ami-1, metadata_options { http_tokens = sometimes }, endpoint = "$API" }
 }
 EOF
-out="$("$DAM" apply vm.dcf --state vm.db 2>&1)" && { echo "$out" >&2; fail "a bad metadata option was applied"; }
+out="$("$DAM" apply --yes vm.dcf --state vm.db 2>&1)" && { echo "$out" >&2; fail "a bad metadata option was applied"; }
 grep -F 'metadata_options.http_tokens: expected one of "required", "optional"' >/dev/null <<<"$out" || { echo "$out" >&2; fail "schema error for http_tokens"; }
 # A value the schema allows but AWS does not is the plugin's error.
 sed -i.bak 's/http_tokens = sometimes/http_put_response_hop_limit = 99/' vm.dcf
-out="$("$DAM" apply vm.dcf --state vm.db 2>&1)" && { echo "$out" >&2; fail "a bad hop limit was applied"; }
+out="$("$DAM" apply --yes vm.dcf --state vm.db 2>&1)" && { echo "$out" >&2; fail "a bad hop limit was applied"; }
 grep -F "metadata_options.http_put_response_hop_limit '99' must be 1-64" >/dev/null <<<"$out" || { echo "$out" >&2; fail "hop limit error"; }
 [[ "$(py 'len(calls("RunInstances"))')" == 0 ]] || fail "an instance was launched with a bad metadata option"
 cat >secret.dcf <<EOF
@@ -280,7 +280,7 @@ resources {
 EOF
 clear_log
 curl -sS -X POST -d '{"action": "RevokeSecurityGroupEgress"}' "$API/_fail" >/dev/null
-out="$("$DAM" apply half.dcf --state half.db 2>&1)" && { echo "$out" >&2; fail "a half-configured group was recorded"; }
+out="$("$DAM" apply --yes half.dcf --state half.db 2>&1)" && { echo "$out" >&2; fail "a half-configured group was recorded"; }
 grep -F 'removed it again' >/dev/null <<<"$out" || { echo "$out" >&2; fail "rollback message"; }
 LOCKED="$(py '[c["params"]["GroupId"] for c in log if c["action"]=="RevokeSecurityGroupEgress"][0]')"
 [[ "$(py "[c['GroupId'] for c in calls('DeleteSecurityGroup')]")" == "['$LOCKED']" ]] || fail "the failed group was not deleted"
@@ -289,7 +289,7 @@ out="$("$DAM" apply half.dcf --state half.db 2>&1)" || { echo "$out" >&2; fail "
 
 echo "==> 6. destroy deletes everything but the default group, which is forgotten"
 clear_log
-out="$("$DAM" destroy stack.dcf 2>&1)" || { echo "$out" >&2; fail "destroy"; }
+out="$("$DAM" destroy --yes stack.dcf 2>&1)" || { echo "$out" >&2; fail "destroy"; }
 [[ "$(py 'sorted(c["action"] for c in log if c["action"].startswith(("Delete", "Terminate")))')" == "['DeleteSecurityGroup', 'DeleteSecurityGroup', 'DeleteSubnet', 'DeleteVpc', 'TerminateInstances']" ]] \
   || fail "destroy calls: $(py 'sorted(c["action"] for c in log)')"
 [[ "$(py "[c for c in log if '$DEFAULT' in json.dumps(c)]")" == "[]" ]] || fail "destroy touched the default group"
@@ -325,12 +325,12 @@ outputs {
   role_arn = "\${ref.role.arn}"
 }
 EOF
-out="$(AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" apply core.dcf --state core.db 2>&1)" || { echo "$out" >&2; fail "apply through a plugin binary path"; }
+out="$(AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" apply --yes core.dcf --state core.db 2>&1)" || { echo "$out" >&2; fail "apply through a plugin binary path"; }
 outs="$("$DAM" output --dcf --state core.db)"
 for want in 'ami_id = .*ami-ubuntu-2404' 'vpc_id = .*vpc-[0-9]+' 'role_arn = .*arn:aws:iam::123456789012:role/app-role'; do
   grep -E "$want" >/dev/null <<<"$outs" || { echo "$outs" >&2; fail "outputs lack /$want/"; }
 done
-out="$(AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" destroy core.dcf --state core.db 2>&1)" || { echo "$out" >&2; fail "destroy through a plugin binary path"; }
+out="$(AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DAM" destroy --yes core.dcf --state core.db 2>&1)" || { echo "$out" >&2; fail "destroy through a plugin binary path"; }
 [[ "$(py 'len(calls("DeleteRole"))')" == 1 ]] || fail "the IAM role was not deleted"
 
 echo "PASS: smoke_aws (EC2 groups, metadata, root volume, IPv6, default group, SSM and AMI lookups, IAM roles)"

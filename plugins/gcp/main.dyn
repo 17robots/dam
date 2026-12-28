@@ -5,15 +5,18 @@
 //                                  desk_server?, desk_token?, desk_labels?, access_token?, api_base?)
 //   - gcp.sql_instance     (props: project, name, region?, tier?, database_version?, access_token?, api_base?)
 
+use "core/encoding/base64"
 use "core/io"
 use "core/parse"
 use json "core/encoding/json"
 use "core/strings"
 use "std/console"
+use "std/fs"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
 use "std/process"
+use "std/sync"
 use "std/thread/posix"
 use "std/time"
 use curlcfg "../curlcfg"
@@ -152,6 +155,254 @@ fn json_str_array(items: []const str) str in region {
   return strings.text(&b)
 }
 
+const DefaultGcpTokenUri: str = "https://oauth2.googleapis.com/token"
+const DefaultGcpScope: str = "https://www.googleapis.com/auth/cloud-platform"
+
+struct GcpTokenCache {
+  source_buf: [512]u8,
+  source_len: usize,
+  token_buf: [4096]u8,
+  token_len: usize,
+  expires_at_s: i64,
+}
+
+g_gcp_token_cache: sync.Locked<GcpTokenCache>
+
+fn gcp_now_unix_secs() i64 {
+  return time.realtime_now().seconds
+}
+
+fn gcp_env_or(key: str, fallback: str) str in region {
+  v := process.environment(key) catch ""
+  if v.len > 0 { return v }
+  return fallback
+}
+
+pub fn gcp_base64url_encode(data: []const u8) str in region {
+  std_b64 := base64.encode_str(data)
+  b: strings.Builder
+  strings.reserve(&b, std_b64.len)
+  for c in std_b64 {
+    if c == '+' {
+      strings.push_byte(&b, '-')
+    } else if c == '/' {
+      strings.push_byte(&b, '_')
+    } else if c != '=' {
+      strings.push_byte(&b, c)
+    }
+  }
+  return strings.text(&b)
+}
+
+pub fn gcp_adc_path_from(gac_env: str, cloudsdk_cfg: str, home: str) str in region {
+  gac := trim_ascii(gac_env)
+  if gac.len > 0 { return gac }
+  cfg := trim_ascii(cloudsdk_cfg)
+  if cfg.len > 0 {
+    cand := strings.format("{}/application_default_credentials.json", cfg)
+    if fs.exists(cand) { return cand }
+  }
+  h := trim_ascii(home)
+  if h.len > 0 {
+    cand := strings.format("{}/.config/gcloud/application_default_credentials.json", h)
+    if fs.exists(cand) { return cand }
+  }
+  return ""
+}
+
+fn gcp_cache_get(source: str) str in region {
+  now := gcp_now_unix_secs()
+  tok_buf: [4096]u8
+  tok_len: usize = 0
+  st := sync.acquire(&g_gcp_token_cache)
+  if st.token_len > 0 && st.source_len == source.len && now + 60 < st.expires_at_s {
+    cached_src := #cast(str, st.source_buf[..st.source_len])
+    if cached_src == source {
+      tok_len = st.token_len
+      for i in 0..tok_len { tok_buf[i] = st.token_buf[i] }
+    }
+  }
+  sync.release(&g_gcp_token_cache)
+  if tok_len > 0 { return #clone(#cast(str, tok_buf[..tok_len])) }
+  return ""
+}
+
+fn gcp_cache_put(source: str, token: str, expires_in_s: i64) {
+  if source.len > 512 || token.len > 4096 { return }
+  ttl := expires_in_s
+  if ttl <= 0 {
+    ttl = 300
+  } else if ttl <= 60 { return }
+  exp := gcp_now_unix_secs() + ttl
+  st := sync.acquire(&g_gcp_token_cache)
+  defer sync.release(&g_gcp_token_cache)
+  for i in 0..st.token_len { st.token_buf[i] = 0 }
+  for i in 0..source.len { st.source_buf[i] = source[i] }
+  st.source_len = source.len
+  for i in 0..token.len { st.token_buf[i] = token[i] }
+  st.token_len = token.len
+  st.expires_at_s = exp
+}
+
+fn gcp_post_token_form(token_uri: str, form_body: str, tok_out: *str, ttl_out: *i64) str in region keep {
+  ep_err := curlcfg.validate_endpoint_url(token_uri)
+  if ep_err.len > 0 { return ep_err }
+  hdrs: [1]http.Header = [
+    .{ name: "Content-Type", value: "application/x-www-form-urlencoded" },
+  ]
+  resp := curlcfg.request("POST", token_uri, hdrs[..], form_body, curlcfg.default_options()) catch err {
+    return strings.format("GCP OAuth2 token request failed: {}", io.text(err))
+  }
+  body_s := #cast(str, resp.body)
+  if !resp.ok {
+    snippet := trim_ascii(body_s)
+    if snippet.len > 256 { snippet = snippet[..256] }
+    return strings.format("GCP OAuth2 token endpoint returned HTTP {}: {}", resp.status, snippet)
+  }
+  doc := json.parse_borrowed(body_s) catch {
+    return "GCP OAuth2 token endpoint returned invalid JSON"
+  }
+  tok := trim_ascii(json.get<str>(doc, "access_token") catch "")
+  if tok.len == 0 { return "GCP OAuth2 token endpoint response missing access_token" }
+  ttl := json.get<i64>(doc, "expires_in") catch 3600
+  in keep {
+    tok_out.* = #clone(tok)
+    ttl_out.* = ttl
+  }
+  return ""
+}
+
+fn gcp_sign_rs256_openssl(signing_input: str, private_key_pem: str, sig_out: *str) str in region keep {
+  openssl_bin := process.find_executable("openssl") catch ""
+  if openssl_bin.len == 0 {
+    return "service_account JWT signing requires `openssl` on PATH (or set GOOGLE_OAUTH_ACCESS_TOKEN / install gcloud)"
+  }
+  tmp_dir := trim_ascii(gcp_env_or("TMPDIR", "/tmp"))
+  if tmp_dir.len == 0 { tmp_dir = "/tmp" }
+  key_path := strings.format("{}/dam-gcp-sa-{}-{}.pem", tmp_dir, process.process_id(), time.monotonic_ns())
+  kf := fs.create_private(key_path) catch {
+    return "failed to create private temp file for GCP service account signing"
+  }
+  w_ok := true
+  io.write_str(fs.writer(&kf), private_key_pem) catch { w_ok = false }
+  fs.close(&kf)
+  defer fs.remove(key_path) catch {}
+  if !w_ok { return "failed to write private key for GCP service account signing" }
+
+  in_path := strings.format("{}/dam-gcp-jwt-{}-{}.in", tmp_dir, process.process_id(), time.monotonic_ns())
+  inf := fs.create_private(in_path) catch {
+    return "failed to create temp file for GCP JWT payload"
+  }
+  iw_ok := true
+  io.write_str(fs.writer(&inf), signing_input) catch { iw_ok = false }
+  fs.close(&inf)
+  defer fs.remove(in_path) catch {}
+  if !iw_ok { return "failed to write GCP JWT signing input" }
+
+  sig_path := strings.format("{}/dam-gcp-jwt-{}-{}.sig", tmp_dir, process.process_id(), time.monotonic_ns())
+  sf := fs.create_private(sig_path) catch {
+    return "failed to create private temp file for GCP JWT signature"
+  }
+  fs.close(&sf)
+  defer fs.remove(sig_path) catch {}
+
+  sargs: [8]str = [openssl_bin, "dgst", "-sha256", "-sign", key_path, "-out", sig_path, in_path]
+  empty_cap := process.CapturedText{}
+  cap := process.capture_text(openssl_bin,
+    sargs[..],
+    .{ group: true },
+    .{ timeout: 10 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch empty_cap
+  if !cap.exit.finished || cap.exit.code != 0 {
+    return strings.format("openssl failed to sign GCP service account JWT: {}", trim_ascii(cap.errors))
+  }
+  empty_bytes: []u8
+  sig_bytes := fs.read_all(sig_path, 4096) catch empty_bytes
+  if sig_bytes.len == 0 { return "openssl produced an empty JWT signature" }
+  in keep {
+    sig_out.* = gcp_base64url_encode(sig_bytes)
+  }
+  return ""
+}
+
+// Exchanges an ADC JSON document (`authorized_user` or `service_account`) for a
+// bearer access token. `token_uri_override` (if non-empty) overrides the OAuth2
+// token URL (used by tests or GOOGLE_OAUTH_TOKEN_URI).
+pub fn gcp_exchange_adc_json(adc_text: str, token_uri_override: str, tok_out: *str, ttl_out: *i64) str in region {
+  doc := json.parse_borrowed(adc_text) catch {
+    return "invalid GCP ADC JSON"
+  }
+  cred_type := trim_ascii(json.get<str>(doc, "type") catch "")
+  token_uri := trim_ascii(token_uri_override)
+  if token_uri.len == 0 {
+    token_uri = trim_ascii(json.get<str>(doc, "token_uri") catch "")
+  }
+  if token_uri.len == 0 { token_uri = DefaultGcpTokenUri }
+
+  if cred_type == "authorized_user" {
+    cid := trim_ascii(json.get<str>(doc, "client_id") catch "")
+    csec := trim_ascii(json.get<str>(doc, "client_secret") catch "")
+    rtok := trim_ascii(json.get<str>(doc, "refresh_token") catch "")
+    if cid.len == 0 || csec.len == 0 || rtok.len == 0 {
+      return "GCP authorized_user ADC JSON missing client_id, client_secret, or refresh_token"
+    }
+    form := strings.format(
+      "grant_type=refresh_token&client_id={}&client_secret={}&refresh_token={}",
+      curlcfg.url_encode_component(cid),
+      curlcfg.url_encode_component(csec),
+      curlcfg.url_encode_component(rtok),
+    )
+    return gcp_post_token_form(token_uri, form, tok_out, ttl_out)
+  }
+
+  if cred_type == "service_account" {
+    email := trim_ascii(json.get<str>(doc, "client_email") catch "")
+    pkey := json.get<str>(doc, "private_key") catch ""
+    if email.len == 0 || pkey.len == 0 {
+      return "GCP service_account JSON missing client_email or private_key"
+    }
+    now := gcp_now_unix_secs()
+    exp := now + 3600
+    hdr_b64 := gcp_base64url_encode("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")
+    claims_json := strings.format(
+      "{{\"iss\":{},\"scope\":{},\"aud\":{},\"exp\":{},\"iat\":{}}}",
+      json.write_string(email),
+      json.write_string(DefaultGcpScope),
+      json.write_string(token_uri),
+      exp,
+      now,
+    )
+    claims_b64 := gcp_base64url_encode(claims_json)
+    signing_input := strings.format("{}.{}", hdr_b64, claims_b64)
+    sig_b64: str = ""
+    serr := gcp_sign_rs256_openssl(signing_input, pkey, &sig_b64)
+    if serr.len > 0 { return serr }
+    assertion := strings.format("{}.{}", signing_input, sig_b64)
+    form := strings.format(
+      "grant_type={}&assertion={}",
+      curlcfg.url_encode_component("urn:ietf:params:oauth:grant-type:jwt-bearer"),
+      curlcfg.url_encode_component(assertion),
+    )
+    return gcp_post_token_form(token_uri, form, tok_out, ttl_out)
+  }
+
+  return strings.format("unsupported GCP ADC credential type '{}'", cred_type)
+}
+
+fn gcp_gcloud_print_access_token() str in region {
+  gcloud_bin := process.find_executable("gcloud") catch ""
+  if gcloud_bin.len == 0 { return "" }
+  args: [4]str = [gcloud_bin, "auth", "print-access-token", "--quiet"]
+  empty_cap := process.CapturedText{}
+  cap := process.capture_text(gcloud_bin,
+    args[..],
+    .{ group: true },
+    .{ timeout: 10 * time.Second, output_limit: 8192, error_limit: 4096 },
+  ) catch empty_cap
+  if cap.exit.finished && cap.exit.code == 0 { return trim_ascii(cap.output) }
+  return ""
+}
+
 fn resolve_gcp_conn(props: *const json.Value, base_out: *str, tok_out: *str) str in region {
   raw_base := trim_ascii(json.get<str>(props, "api_base") catch "")
   if raw_base.len > 0 {
@@ -162,12 +413,52 @@ fn resolve_gcp_conn(props: *const json.Value, base_out: *str, tok_out: *str) str
   base_out.* = raw_base
 
   tok := json.get<str>(props, "access_token") catch ""
-  if tok.len == 0 { tok = process.environment("GOOGLE_OAUTH_ACCESS_TOKEN") catch "" }
+  if tok.len == 0 { tok = trim_ascii(gcp_env_or("GOOGLE_OAUTH_ACCESS_TOKEN", "")) }
+  adc_err: str = ""
+  if tok.len == 0 {
+    gac_env := gcp_env_or("GOOGLE_APPLICATION_CREDENTIALS", "")
+    adc_path := gcp_adc_path_from(gac_env, gcp_env_or("CLOUDSDK_CONFIG", ""), gcp_env_or("HOME", ""))
+    if adc_path.len > 0 {
+      cached := gcp_cache_get(adc_path)
+      if cached.len > 0 {
+        tok = cached
+      } else if fs.exists(adc_path) {
+        adc_text := fs.read_text_bounded(adc_path, 512 * 1024) catch ""
+        if adc_text.len > 0 {
+          ttl: i64 = 3600
+          ex_tok: str = ""
+          ex_err := gcp_exchange_adc_json(adc_text, gcp_env_or("GOOGLE_OAUTH_TOKEN_URI", ""), &ex_tok, &ttl)
+          if ex_err.len == 0 && ex_tok.len > 0 {
+            gcp_cache_put(adc_path, ex_tok, ttl)
+            tok = ex_tok
+          } else {
+            adc_err = ex_err
+          }
+        }
+      } else if trim_ascii(gac_env).len > 0 {
+        adc_err = strings.format("GOOGLE_APPLICATION_CREDENTIALS file '{}' does not exist", adc_path)
+      }
+    }
+  }
+  if tok.len == 0 && !is_loopback_endpoint(raw_base) {
+    cached_gc := gcp_cache_get("gcloud")
+    if cached_gc.len > 0 {
+      tok = cached_gc
+    } else {
+      gc_tok := gcp_gcloud_print_access_token()
+      if gc_tok.len > 0 {
+        gcp_cache_put("gcloud", gc_tok, 1800)
+        tok = gc_tok
+      }
+    }
+  }
   if tok.len == 0 {
     if is_loopback_endpoint(raw_base) {
       tok = "test-gcp-token"
+    } else if adc_err.len > 0 {
+      return strings.format("GCP credentials failed: {}", adc_err)
     } else {
-      return "GCP credentials missing: set GOOGLE_OAUTH_ACCESS_TOKEN or props.access_token"
+      return "GCP credentials missing: set GOOGLE_OAUTH_ACCESS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS, ~/.config/gcloud/application_default_credentials.json, gcloud auth login, or props.access_token"
     }
   }
   tok_out.* = tok

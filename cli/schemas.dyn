@@ -11,7 +11,7 @@ use dcf "../deps/dcf"
 use kit "../deps/kit"
 use schemas "../schemas"
 
-const DamBaseSchemas: [19]kit.SchemaFile = [
+const DamBaseSchemas: [20]kit.SchemaFile = [
   .{ rel_path: "input.schema.dcf", content: schemas.InputSchemaSrc },
   .{ rel_path: "provider.schema.dcf", content: schemas.ProviderSchemaSrc },
   .{ rel_path: "resource_meta.schema.dcf", content: schemas.ResourceMetaSchemaSrc },
@@ -30,6 +30,7 @@ const DamBaseSchemas: [19]kit.SchemaFile = [
   .{ rel_path: "providers/desk.schema.dcf", content: schemas.DeskProviderSchemaSrc },
   .{ rel_path: "providers/dial.schema.dcf", content: schemas.DialProviderSchemaSrc },
   .{ rel_path: "providers/door.schema.dcf", content: schemas.DoorProviderSchemaSrc },
+  .{ rel_path: "providers/deck.schema.dcf", content: schemas.DeckProviderSchemaSrc },
   .{ rel_path: "providers/do.schema.dcf", content: schemas.DigitalOceanProviderSchemaSrc },
 ]
 
@@ -232,7 +233,7 @@ fn assemble_resource_schema(dir: str, pdir: str) SchemaInstallInfo in region kee
   type_names: [..]str
 
   // Always start with deterministic order for built-in shipped providers, then any extra discovered ones.
-  builtins: [10]str = ["aws", "gcp", "cloudflare", "podman", "ssh", "draw", "desk", "dial", "door", "do"]
+  builtins: [11]str = ["aws", "gcp", "cloudflare", "podman", "ssh", "draw", "desk", "dial", "door", "deck", "do"]
   for b in builtins {
     region scratch {
       pfile := strings.format("{}/{}.schema.dcf", pdir, b)
@@ -447,24 +448,64 @@ fn cmd_schemas(args: []str) i32 in region {
   return 0
 }
 
+fn init_default_cloud(has_podman: bool) str {
+  if has_podman { return "podman" }
+  return "local"
+}
+
+fn init_backend_block(stack_name: str, backend: str) str in region {
+  if backend == "s3" {
+    return strings.format("\n// S3 remote state backend (override with --backend-config or DAM_STATE_S3_*; encrypts with DAM_STATE_KEY)\nstate {{\n  driver = s3\n  bucket = \"my-dam-state\"\n  key = \"{}/state.db\"\n  region = \"us-east-1\"\n  encrypt = true\n}}\n", stack_name)
+  }
+  if backend == "pg" {
+    return "\n// PostgreSQL remote state backend (set DAM_PG_URL or pass --pg-url)\nstate {\n  driver = postgres\n  path = \".dam/pg-cache.db\"\n}\n"
+  }
+  return ""
+}
+
+fn init_stack_template(cloud: str, backend: str) str in region {
+  if cloud == "aws" {
+    sb := init_backend_block("aws-infra", backend)
+    return strings.format("// Starter AWS dam stack (dam-provider-aws is auto-discovered on PATH)\nname = aws-infra\n{}\ninputs {{\n  region = us-east-1\n  project = \"my-app\"\n  env = dev\n  ami_ssm_path = \"/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id\"\n}}\n\ndata {{\n  ubuntu_ami {{\n    kind = aws.ssm_parameter\n    name = \"${{input.ami_ssm_path}}\"\n    region = \"${{input.region}}\"\n  }}\n}}\n\nresources {{\n  uploads {{\n    kind = aws.s3_bucket\n    bucket = \"${{input.project}}-${{input.env}}-uploads\"\n    region = \"${{input.region}}\"\n  }}\n  control_plane {{\n    kind = aws.ec2_instance\n    name = \"${{input.project}}-${{input.env}}-cp\"\n    ami = \"${{data.ubuntu_ami.value}}\"\n    instance_type = \"t3.small\"\n    region = \"${{input.region}}\"\n  }}\n}}\n\noutputs {{\n  bucket = \"${{ref.uploads.bucket}}\"\n  cp_ip = \"${{ref.control_plane.ip}}\"\n}}\n", sb)
+  }
+  if cloud == "gcp" {
+    sb := init_backend_block("gcp-infra", backend)
+    return strings.format("// Starter GCP dam stack (dam-provider-gcp is auto-discovered on PATH)\nname = gcp-infra\n{}\ninputs {{\n  project {{ type = string }}\n  zone = us-central1-a\n  env = dev\n}}\n\nresources {{\n  uploads {{\n    kind = gcp.storage_bucket\n    project = \"${{input.project}}\"\n    bucket = \"${{input.project}}-${{input.env}}-uploads\"\n  }}\n  control_plane {{\n    kind = gcp.compute_instance\n    project = \"${{input.project}}\"\n    zone = \"${{input.zone}}\"\n    name = \"app-${{input.env}}-cp\"\n    machine_type = \"e2-small\"\n  }}\n}}\n\noutputs {{\n  bucket = \"${{ref.uploads.bucket}}\"\n  cp_name = \"${{ref.control_plane.name}}\"\n}}\n", sb)
+  }
+  if cloud == "do" {
+    sb := init_backend_block("do-infra", backend)
+    return strings.format("// Starter DigitalOcean dam stack (dam-provider-do is auto-discovered on PATH; set DIGITALOCEAN_TOKEN)\nname = do-infra\n{}\ninputs {{\n  region = nyc3\n  size = \"s-1vcpu-1gb\"\n  image = \"ubuntu-24-04-x64\"\n}}\n\nresources {{\n  vpc {{\n    kind = do.vpc\n    name = \"app-vpc\"\n    region = \"${{input.region}}\"\n  }}\n  web {{\n    kind = do.droplet\n    name = \"app-web\"\n    region = \"${{input.region}}\"\n    size = \"${{input.size}}\"\n    image = \"${{input.image}}\"\n    vpc_uuid = \"${{ref.vpc.id}}\"\n    tags = [\"web\"]\n  }}\n}}\n\noutputs {{\n  vpc_id = \"${{ref.vpc.id}}\"\n  web_ip = \"${{ref.web.ipv4_address}}\"\n}}\n", sb)
+  }
+  if cloud == "local" {
+    sb := init_backend_block("local-infra", backend)
+    return strings.format("// Starter local dam stack (uses built-in local.* resources; no provider plugin required)\nname = local-infra\n{}\ninputs {{\n  env = dev\n  out_dir = \"./generated\"\n}}\n\nresources {{\n  work_dir {{\n    kind = local.dir\n    path = \"${{input.out_dir}}/${{input.env}}\"\n  }}\n  readme {{\n    kind = local.file\n    path = \"${{ref.work_dir.path}}/README.txt\"\n    content = \"Managed by dam (env=${{input.env}})\\n\"\n  }}\n  app_config {{\n    kind = local.template_dcf\n    path = \"${{ref.work_dir.path}}/config.dcf\"\n    data {{\n      env = \"${{input.env}}\"\n      readme = \"${{ref.readme.path}}\"\n    }}\n  }}\n}}\n\noutputs {{\n  work_dir = \"${{ref.work_dir.path}}\"\n  config_file = \"${{ref.app_config.path}}\"\n}}\n", sb)
+  }
+  if cloud == "podman" {
+    sb := init_backend_block("local-infra", backend)
+    return strings.format("// Starter Podman dam stack (dam-provider-podman is auto-discovered on PATH)\nname = local-infra\n{}\ninputs {{\n  release = v1\n}}\n\nresources {{\n  app_net {{\n    kind = podman.network\n    name = \"myapp_net\"\n  }}\n  app_vol {{\n    kind = podman.volume\n    name = \"myapp_vol\"\n  }}\n  desk_env {{\n    kind = local.template_dcf\n    path = \"./generated/app_env.dcf\"\n    data {{\n      RELEASE = \"${{input.release}}\"\n      VOL_NAME = \"${{ref.app_vol.name}}\"\n    }}\n  }}\n}}\n\noutputs {{\n  network = \"${{ref.app_net.name}}\"\n  volume = \"${{ref.app_vol.name}}\"\n}}\n", sb)
+  }
+  return ""
+}
+
 fn cmd_init(args: []str) i32 in region {
   if has_flag(args, "-h") || has_flag(args, "--help") {
-    core.outln("usage: dam init [infra.dcf] [--cloud podman|local|aws|gcp|do]")
+    core.outln("usage: dam init [infra.dcf] [--cloud local|podman|aws|gcp|do] [--backend local|s3|pg]")
     core.outln("")
     core.outln("Scaffold a starter dam stack file with //@schema $dam/stack and install DCF schemas for dcf lsp.")
     core.outln("")
     core.outln("Flags:")
-    core.outln("  --cloud TEMPLATE        Starter template to generate (default: podman)")
-    core.outln("                            podman  Podman network/volume + local.template_dcf")
+    core.outln("  --cloud TEMPLATE        Starter template (default: podman if podman is on PATH, else local)")
     core.outln("                            local   Zero-plugin local.dir, local.file & local.template_dcf")
-    core.outln("                            aws     AWS S3 bucket + EC2 instance")
+    core.outln("                            podman  Podman network/volume + local.template_dcf")
+    core.outln("                            aws     AWS SSM Ubuntu AMI data source + S3 bucket + EC2 instance")
     core.outln("                            gcp     GCP Storage bucket + Compute Engine instance")
     core.outln("                            do      DigitalOcean VPC + Droplet (alias: digitalocean)")
+    core.outln("  --backend BACKEND       State backend to scaffold: local (default), s3, or pg (alias: postgres)")
     core.outln("")
     core.outln("Examples:")
     core.outln("  dam init")
     core.outln("  dam init --cloud=local")
-    core.outln("  dam init prod.dcf --cloud do")
+    core.outln("  dam init prod.dcf --cloud aws --backend s3")
     return 0
   }
   out_path := first_positional(args)
@@ -473,21 +514,22 @@ fn cmd_init(args: []str) i32 in region {
     core.errln("error: '{}' already exists", out_path)
     return 1
   }
-  cloud := find_flag(args, "--cloud", "podman")
+  cloud := find_flag(args, "--cloud", "")
+  if cloud.len == 0 {
+    podman_found := (process.find_executable("podman") catch "").len > 0
+    cloud = init_default_cloud(podman_found)
+  }
   if cloud == "digitalocean" { cloud = "do" }
-  body: str = ""
-  if cloud == "aws" {
-    body = "// Starter AWS dam stack (dam-provider-aws is auto-discovered on PATH)\nname = aws-infra\n\ninputs {\n  region = us-east-1\n  ami = ami-0c55b159cbfafe1f0\n}\n\nresources {\n  uploads {\n    kind = aws.s3_bucket\n    bucket = \"my-desk-uploads\"\n    region = \"${input.region}\"\n  }\n  control_plane {\n    kind = aws.ec2_instance\n    name = \"desk-cp\"\n    ami = \"${input.ami}\"\n    instance_type = \"t3.small\"\n    region = \"${input.region}\"\n  }\n}\n\noutputs {\n  bucket = \"${ref.uploads.bucket}\"\n  cp_ip = \"${ref.control_plane.ip}\"\n}\n"
-  } else if cloud == "gcp" {
-    body = "// Starter GCP dam stack (dam-provider-gcp is auto-discovered on PATH)\nname = gcp-infra\n\ninputs {\n  project { type = string }\n  zone = us-central1-a\n}\n\nresources {\n  uploads {\n    kind = gcp.storage_bucket\n    project = \"${input.project}\"\n    bucket = \"my-desk-uploads\"\n  }\n  control_plane {\n    kind = gcp.compute_instance\n    project = \"${input.project}\"\n    zone = \"${input.zone}\"\n    name = \"desk-cp\"\n    machine_type = \"e2-small\"\n  }\n}\n\noutputs {\n  bucket = \"${ref.uploads.bucket}\"\n  cp_name = \"${ref.control_plane.name}\"\n}\n"
-  } else if cloud == "do" {
-    body = "// Starter DigitalOcean dam stack (dam-provider-do is auto-discovered on PATH; set DIGITALOCEAN_TOKEN)\nname = do-infra\n\ninputs {\n  region = nyc3\n  size = \"s-1vcpu-1gb\"\n  image = \"ubuntu-24-04-x64\"\n}\n\nresources {\n  vpc {\n    kind = do.vpc\n    name = \"app-vpc\"\n    region = \"${input.region}\"\n  }\n  web {\n    kind = do.droplet\n    name = \"app-web\"\n    region = \"${input.region}\"\n    size = \"${input.size}\"\n    image = \"${input.image}\"\n    vpc_uuid = \"${ref.vpc.id}\"\n    tags = [\"web\"]\n  }\n}\n\noutputs {\n  vpc_id = \"${ref.vpc.id}\"\n  web_ip = \"${ref.web.ipv4_address}\"\n}\n"
-  } else if cloud == "local" {
-    body = "// Starter local dam stack (uses built-in local.* resources; no provider plugin required)\nname = local-infra\n\ninputs {\n  env = dev\n  out_dir = \"./generated\"\n}\n\nresources {\n  work_dir {\n    kind = local.dir\n    path = \"${input.out_dir}/${input.env}\"\n  }\n  readme {\n    kind = local.file\n    path = \"${ref.work_dir.path}/README.txt\"\n    content = \"Managed by dam (env=${input.env})\\n\"\n  }\n  app_config {\n    kind = local.template_dcf\n    path = \"${ref.work_dir.path}/config.dcf\"\n    data {\n      env = \"${input.env}\"\n      readme = \"${ref.readme.path}\"\n    }\n  }\n}\n\noutputs {\n  work_dir = \"${ref.work_dir.path}\"\n  config_file = \"${ref.app_config.path}\"\n}\n"
-  } else if cloud == "podman" {
-    body = "// Starter Podman dam stack (dam-provider-podman is auto-discovered on PATH)\nname = local-infra\n\ninputs {\n  release = v1\n}\n\nresources {\n  app_net {\n    kind = podman.network\n    name = \"myapp_net\"\n  }\n  app_vol {\n    kind = podman.volume\n    name = \"myapp_vol\"\n  }\n  desk_env {\n    kind = local.template_dcf\n    path = \"./generated/app_env.dcf\"\n    data {\n      RELEASE = \"${input.release}\"\n      VOL_NAME = \"${ref.app_vol.name}\"\n    }\n  }\n}\n\noutputs {\n  network = \"${ref.app_net.name}\"\n  volume = \"${ref.app_vol.name}\"\n}\n"
-  } else {
-    core.errln("error: unknown --cloud '{}' (expected podman, local, aws, gcp, or do)", cloud)
+  backend := find_flag(args, "--backend", "local")
+  if backend == "sqlite" { backend = "local" }
+  if backend == "postgres" || backend == "postgresql" { backend = "pg" }
+  if backend != "local" && backend != "s3" && backend != "pg" {
+    core.errln("error: unknown --backend '{}' (expected local, s3, or pg)", backend)
+    return 2
+  }
+  body := init_stack_template(cloud, backend)
+  if body.len == 0 {
+    core.errln("error: unknown --cloud '{}' (expected local, podman, aws, gcp, or do)", cloud)
     return 2
   }
   schema_path := install_dam_schemas()
@@ -496,6 +538,6 @@ fn cmd_init(args: []str) i32 in region {
     core.errln("error: failed to write '{}'", out_path)
     return 1
   }
-  core.outln("created '{}' (cloud={}, schemas installed for dcf lsp; run: dam validate {} && dam plan {})", out_path, cloud, out_path, out_path)
+  core.outln("created '{}' (cloud={}, backend={}, schemas installed for dcf lsp; run: dam validate {} && dam plan {})", out_path, cloud, backend, out_path, out_path)
   return 0
 }

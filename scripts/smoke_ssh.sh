@@ -132,7 +132,7 @@ no_token_in_unit() {
 
 echo "### 1. dial.server as root"
 stack root 'root_token = "smoke-root-token"'
-dam apply ./infra.dcf | tail -1
+dam apply --yes ./infra.dcf | tail -1
 healthy "$P_DIAL" /v1/sys/health
 on_host 'systemctl is-active --quiet dial' || fail "dial unit not active"
 no_token_in_unit "latest"
@@ -145,14 +145,14 @@ stack root "version = \"$older\"
 # A new pin changes the stack's props, so it plans as an update (drift is judged
 # against the props last applied).
 plan_tail | grep "1 update" >/dev/null || fail "version pin did not plan an update: $(plan_tail)"
-dam apply ./infra.dcf | tail -1
+dam apply --yes ./infra.dcf | tail -1
 on_host '/usr/local/bin/dial version' | grep " $older" >/dev/null || fail "remote dial was not changed to $older"
 no_token_in_unit "pinned $older"
 on_host 'systemctl stop dial'
 plan_tail | grep "1 drift" >/dev/null || fail "stopped service did not show drift"
-dam apply ./infra.dcf | tail -1
+dam apply --yes ./infra.dcf | tail -1
 on_host 'systemctl is-active --quiet dial' || fail "apply did not restart the stopped service"
-dam destroy ./infra.dcf | tail -1
+dam destroy --yes ./infra.dcf | tail -1
 on_host '[ ! -f /etc/systemd/system/dial.service ]' || fail "destroy left the unit behind"
 echo "root OK (dial $latest, pinned $older)"
 
@@ -187,7 +187,7 @@ stack deploy '' "  gate {
     server = \"\${ref.cp.addr}\"
     token = \"smoke-desk-token\"
   }"
-dam apply ./infra.dcf | tail -1
+dam apply --yes ./infra.dcf | tail -1
 healthy "$P_DIAL" /v1/sys/health
 healthy "$P_DOOR" /v1/health
 healthy "$P_DESK" /api/v1/health
@@ -204,7 +204,7 @@ idempotent "deploy"
 on_host 'systemctl restart dial'
 sleep 2
 curl -fsS "http://127.0.0.1:$P_DIAL/v1/sys/health" | grep "\"sealed\":false" >/dev/null || fail "dial dev server came back sealed after a systemd restart"
-dam destroy ./infra.dcf | tail -1
+dam destroy --yes ./infra.dcf | tail -1
 on_host 'ls /etc/systemd/system/ | grep -E "^(dial|door|desk)" ' && fail "units left behind" || true
 echo "deploy OK"
 
@@ -245,28 +245,28 @@ resources {
   }
 }
 EOF
-dam apply ./infra.dcf | tail -1
+dam apply --yes ./infra.dcf | tail -1
 on_host 'stat -c %U /home/deploy/notes.txt' | grep '^deploy$' >/dev/null || fail "ssh.file without sudo should be owned by the login user"
 on_host 'cat /etc/dam-banner' | grep 'managed by dam' >/dev/null || fail "ssh.file with sudo = true did not write /etc"
 on_host 'cat /home/deploy/reload-shell' | grep 'bash$' >/dev/null || fail "reload_cmd did not run in the login shell: $(on_host 'cat /home/deploy/reload-shell' 2>&1)"
 on_host 'systemctl is-active --quiet dam-ticker' || fail "ssh.systemd_unit not active"
 idempotent "ssh kinds"
-dam destroy ./infra.dcf | tail -1
+dam destroy --yes ./infra.dcf | tail -1
 on_host '[ ! -f /etc/systemd/system/dam-ticker.service ]' || fail "ssh.systemd_unit left behind"
 echo "ssh kinds OK"
 
 echo "### 4. sudo that needs a password"
 stack deploy ''
-dam apply ./infra.dcf | tail -1
+dam apply --yes ./infra.dcf | tail -1
 on_host 'rm /etc/sudoers.d/deploy'
-if out=$(dam destroy ./infra.dcf 2>&1); then fail "destroy reported success although sudo fails: $(echo "$out" | tail -1)"; fi
+if out=$(dam destroy --yes ./infra.dcf 2>&1); then fail "destroy reported success although sudo fails: $(echo "$out" | tail -1)"; fi
 echo "$out" | grep "a password is required" >/dev/null || fail "destroy error is not the sudo error: $(echo "$out" | tail -1)"
 on_host 'systemctl is-active --quiet dial' || fail "dial should still run after the failed destroy"
 on_host "echo 'deploy ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/deploy"
-dam destroy ./infra.dcf | tail -1
+dam destroy --yes ./infra.dcf | tail -1
 on_host 'systemctl is-active --quiet dial' && fail "destroy after fixing sudo left dial running"
 on_host 'rm /etc/sudoers.d/deploy'
-out=$(dam apply ./infra.dcf 2>&1 || true)
+out=$(dam apply --yes ./infra.dcf 2>&1 || true)
 echo "$out" | grep "a password is required" >/dev/null || fail "expected a clear sudo error, got: $(echo "$out" | tail -1)"
 echo "$out" | grep "post-quantum" >/dev/null && fail "ssh notices leaked into the error"
 rm -f infra.dcf

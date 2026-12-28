@@ -1,0 +1,344 @@
+// Interactive TTY detection, hidden-echo secret prompting, fail-closed destructive
+// confirmations, and TTY-aware progress / stage reporting for 17robots CLIs.
+
+use "core/strings"
+use "std/console"
+use "std/fs"
+use "std/terminal"
+
+const PromptSecretMaxBytes: usize = 64 * 1024
+
+pub struct PromptResult {
+  ok: bool,
+  value: str,
+  cancelled: bool,
+  error: str,
+}
+
+pub struct ConfirmResult {
+  ok: bool,
+  confirmed: bool,
+  cancelled: bool,
+  error: str,
+}
+
+pub struct Progress {
+  label: str,
+  interactive: bool,
+  color: bool,
+  step: usize,
+  total: usize,
+}
+
+/// Returns true only when both stdin (fd 0) and stdout (fd 1) are attached to a TTY.
+pub fn is_interactive_tty() bool {
+  return terminal.is_attached(0) && terminal.is_attached(1)
+}
+
+fn prompt_zero_bytes(buf: []u8) {
+  for i in 0..buf.len {
+    buf[i] = 0
+  }
+}
+
+fn prompt_apply_secret_bytes(raw_bytes: []const u8) PromptResult in region {
+  out: [..]u8
+  #reserve(&out, 128)
+  for ch in raw_bytes {
+    if ch == '\r' || ch == '\n' { break }
+    if ch == 3 {
+      prompt_zero_bytes(out[..])
+      return .{ ok: false, cancelled: true, error: "cancelled" }
+    }
+    if ch == 4 {
+      if out.len == 0 { return .{ ok: false, cancelled: true, error: "cancelled" } }
+      break
+    }
+    if ch == 127 || ch == 8 {
+      // Pop a full UTF-8 codepoint (continuation bytes 10xxxxxx + lead byte).
+      for out.len > 0 {
+        last_b := out[out.len - 1]
+        out[out.len - 1] = 0
+        _ = #pop(&out) catch 0
+        if (last_b & 0xc0) != 0x80 { break }
+      }
+      continue
+    }
+    if ch < 0x20 { continue }
+    if out.len < PromptSecretMaxBytes {
+      #push(&out, ch)
+    }
+  }
+  return .{ ok: true, value: #cast(str, out[..]) }
+}
+
+/// Reads a secret line from TTY stdin with terminal echo disabled via `std/terminal.raw(0)`.
+/// Fails closed with an actionable error when stdin is not a TTY.
+pub fn read_secret(prompt: str) PromptResult in region {
+  if !terminal.is_attached(0) {
+    return .{
+      ok: false,
+      error: "Refusing to read secret from non-interactive stdin (attach a TTY or pass value via flag/env/file)",
+    }
+  }
+  if prompt.len > 0 {
+    console.eprint("{}", prompt)
+  }
+  saved := terminal.raw(0) catch {
+    console.eprintln("")
+    return .{ ok: false, error: "failed to disable terminal echo on stdin" }
+  }
+  restored := false
+  defer {
+    if !restored {
+      terminal.restore(0, &saved) catch {}
+    }
+  }
+
+  stdin_file := fs.adopt_handle(0)
+  out: [..]u8
+  #reserve(&out, 128)
+  buf: [1]u8
+  esc_state: u8 = 0 // 0=normal, 1=saw ESC, 2=in CSI (\x1b[...)
+  for {
+    n := fs.read(&stdin_file, buf[..]) catch {
+      prompt_zero_bytes(out[..])
+      terminal.restore(0, &saved) catch {}
+      restored = true
+      console.eprintln("")
+      return .{ ok: false, error: "failed to read secret from stdin" }
+    }
+    if n == 0 {
+      if out.len == 0 {
+        terminal.restore(0, &saved) catch {}
+        restored = true
+        console.eprintln("")
+        return .{ ok: false, cancelled: true, error: "cancelled" }
+      }
+      break
+    }
+    ch := buf[0]
+    if esc_state == 1 {
+      if ch == '[' || ch == 'O' {
+        esc_state = 2
+      } else {
+        esc_state = 0
+      }
+      continue
+    }
+    if esc_state == 2 {
+      if ch >= 0x40 && ch <= 0x7e { esc_state = 0 }
+      continue
+    }
+    if ch == 0x1b {
+      esc_state = 1
+      continue
+    }
+    if ch == '\r' || ch == '\n' { break }
+    if ch == 3 {
+      // Ctrl-C
+      prompt_zero_bytes(out[..])
+      terminal.restore(0, &saved) catch {}
+      restored = true
+      console.eprintln("")
+      return .{ ok: false, cancelled: true, error: "cancelled" }
+    }
+    if ch == 4 {
+      // Ctrl-D
+      if out.len == 0 {
+        terminal.restore(0, &saved) catch {}
+        restored = true
+        console.eprintln("")
+        return .{ ok: false, cancelled: true, error: "cancelled" }
+      }
+      break
+    }
+    if ch == 127 || ch == 8 {
+      // Backspace / DEL — pop a full UTF-8 codepoint.
+      for out.len > 0 {
+        last_b := out[out.len - 1]
+        out[out.len - 1] = 0
+        _ = #pop(&out) catch 0
+        if (last_b & 0xc0) != 0x80 { break }
+      }
+      continue
+    }
+    if ch < 0x20 { continue }
+    if out.len < PromptSecretMaxBytes {
+      #push(&out, ch)
+    }
+  }
+  terminal.restore(0, &saved) catch {}
+  restored = true
+  console.eprintln("")
+  return .{ ok: true, value: #cast(str, out[..]) }
+}
+
+fn prompt_read_line_stdin() PromptResult in region {
+  stdin_file := fs.adopt_handle(0)
+  out: [..]u8
+  #reserve(&out, 64)
+  buf: [1]u8
+  eof_empty := false
+  for {
+    n := fs.read(&stdin_file, buf[..]) catch {
+      return .{ ok: false, error: "failed to read response from stdin" }
+    }
+    if n == 0 {
+      if out.len == 0 { eof_empty = true }
+      break
+    }
+    ch := buf[0]
+    if ch == '\n' { break }
+    if ch == '\r' { continue }
+    if out.len < 4096 {
+      #push(&out, ch)
+    }
+  }
+  if eof_empty { return .{ ok: false, cancelled: true, error: "cancelled" } }
+  return .{ ok: true, value: #cast(str, out[..]) }
+}
+
+/// Pure decision logic for `confirm_action` (exposed for deterministic testing).
+pub fn confirm_action_with_input(
+  interactive: bool,
+  yes_flag: bool,
+  required_word: str,
+  line: str,
+) ConfirmResult {
+  if yes_flag { return .{ ok: true, confirmed: true } }
+  if !interactive {
+    return .{
+      ok: false,
+      confirmed: false,
+      error: "Refusing to proceed in non-interactive mode without --yes",
+    }
+  }
+  trimmed := strings.trim(line)
+  if required_word.len > 0 { return .{ ok: true, confirmed: trimmed == required_word } }
+  ok_yes := strings.equal_ascii_fold(trimmed, "y") || strings.equal_ascii_fold(trimmed, "yes")
+  return .{ ok: true, confirmed: ok_yes }
+}
+
+/// Confirms a destructive action interactively.
+/// - When `yes_flag` is true, immediately confirms without prompting.
+/// - When `yes_flag` is false and stdin/stdout is not an interactive TTY, **fails closed**
+///   with `"Refusing to proceed in non-interactive mode without --yes"`.
+/// - When `required_word` is non-empty, requires the user to type `required_word` verbatim;
+///   otherwise accepts `y` or `yes` (case-insensitive), defaulting to No.
+pub fn confirm_action(prompt: str, yes_flag: bool, required_word: str) ConfirmResult in region {
+  if yes_flag { return .{ ok: true, confirmed: true } }
+  if !is_interactive_tty() {
+    return .{
+      ok: false,
+      confirmed: false,
+      error: "Refusing to proceed in non-interactive mode without --yes",
+    }
+  }
+  if required_word.len > 0 {
+    console.eprint("{} (type '{}' to confirm): ", prompt, required_word)
+  } else {
+    console.eprint("{} [y/N]: ", prompt)
+  }
+  line_res := prompt_read_line_stdin()
+  if line_res.cancelled {
+    console.eprintln("")
+    return .{ ok: true, confirmed: false, cancelled: true }
+  }
+  if !line_res.ok { return .{ ok: false, confirmed: false, error: line_res.error } }
+  return confirm_action_with_input(true, false, required_word, line_res.value)
+}
+
+// ------------------------------------------------------------ progress & stage output
+
+/// Formats a single stage line (`==> <stage>: <detail>` or `==> <stage>`).
+pub fn format_stage(stage: str, detail: str, color: bool) str in region {
+  b := strings.make_builder(stage.len + detail.len + 32)
+  if color { strings.push(&b, AnsiCyan) }
+  strings.push(&b, "==>")
+  if color { strings.push(&b, AnsiReset) }
+  strings.push_byte(&b, ' ')
+  if color { strings.push(&b, AnsiBold) }
+  strings.push(&b, stage)
+  if color { strings.push(&b, AnsiReset) }
+  if detail.len > 0 {
+    strings.push(&b, ": ")
+    strings.push(&b, detail)
+  }
+  return strings.text(&b)
+}
+
+/// Prints a TTY-aware styled stage progress line to stderr.
+pub fn print_stage(stage: str, detail: str) {
+  region scratch(label: "kit.prompt.stage", limit: 32 * 1024) {
+    color := use_color(2)
+    console.eprintln("{}", format_stage(stage, detail, color))
+  }
+}
+
+/// Starts a TTY-aware progress reporter on stderr.
+pub fn progress_start(label: str, total: usize) Progress {
+  interactive := terminal.is_attached(2)
+  if interactive {
+    region scratch(label: "kit.prompt.term_check", limit: 4 * 1024) {
+      t := process.environment("TERM") catch ""
+      if t == "dumb" { interactive = false }
+    }
+  }
+  return .{
+    label: label,
+    interactive: interactive,
+    color: use_color(2),
+    step: 0,
+    total: total,
+  }
+}
+
+/// Formats a progress update line (without carriage return / trailing newline).
+pub fn format_progress_line(p: *const Progress, detail: str) str in region {
+  b := strings.make_builder(p.label.len + detail.len + 48)
+  if p.total > 0 {
+    if p.color { strings.push(&b, AnsiCyan) }
+    strings.push_format(&b, "[{}/{}]", p.step, p.total)
+    if p.color { strings.push(&b, AnsiReset) }
+    strings.push_byte(&b, ' ')
+  }
+  if p.color { strings.push(&b, AnsiBold) }
+  strings.push(&b, p.label)
+  if p.color { strings.push(&b, AnsiReset) }
+  if detail.len > 0 {
+    strings.push(&b, ": ")
+    strings.push(&b, detail)
+  }
+  return strings.text(&b)
+}
+
+/// Emits a progress update to stderr (overwrites the current line on a TTY, prints a line otherwise).
+pub fn progress_update(p: *Progress, step: usize, detail: str) {
+  p.step = step
+  region scratch(label: "kit.prompt.progress_update", limit: 32 * 1024) {
+    line := format_progress_line(p, detail)
+    if p.interactive {
+      console.eprint("\r\x1b[2K{}", line)
+    } else {
+      console.eprintln("{}", line)
+    }
+  }
+}
+
+/// Finishes a progress reporter with a styled completion line on stderr.
+pub fn progress_done(p: *Progress, detail: str) {
+  if p.total > 0 { p.step = p.total }
+  region scratch(label: "kit.prompt.progress_done", limit: 32 * 1024) {
+    msg := p.label
+    if detail.len > 0 {
+      msg = strings.format("{}: {}", p.label, detail)
+    }
+    line := format_ok(msg, p.color)
+    if p.interactive {
+      console.eprintln("\r\x1b[2K{}", line)
+    } else {
+      console.eprintln("{}", line)
+    }
+  }
+}

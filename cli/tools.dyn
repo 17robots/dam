@@ -1,10 +1,13 @@
 // `dam plugin init` (a provider plugin scaffold) and `dam discover` (SSH hosts
 // on a network, as DCF).
 
+use json "core/encoding/json"
 use "core/parse"
 use atomic "core/sync/atomic"
 use "core/strings"
 use "std/fs"
+use "std/net/dns"
+use "std/net/http"
 use "std/net/socket"
 use "std/process"
 use "std/thread/posix"
@@ -149,9 +152,27 @@ fn expand_discover_targets(spec: str) []str in region {
   return out[..]
 }
 
-fn tcp_port_open(ip: str, port: u16) bool in region {
-  addr_str := strings.format("{}:{}", ip, port)
-  sa := socket.parse_ipv4(addr_str) catch { return false }
+fn tcp_port_open(host: str, port: u16) bool in region {
+  addr_str := strings.format("{}:{}", host, port)
+  sa := socket.parse_ipv4(addr_str) catch {
+    res := dns.lookup_ipv4(host, 2 * time.Second) catch { return false }
+    if res.len == 0 { return false }
+    ip4 := res[0]
+    sa2 := socket.ipv4(ip4.a, ip4.b, ip4.c, ip4.d, port)
+    fd2 := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
+    defer socket.close(fd2)
+    socket.nonblocking(fd2, true) catch { return false }
+    conn2 := true
+    socket.connect_ipv4(fd2, &sa2) catch err {
+      if !socket.would_block(err) { return false }
+      conn2 = false
+    }
+    if conn2 { return true }
+    ev2 := socket.wait(fd2, socket.PollWritable | socket.PollError | socket.PollHangup, 500 * time.Millisecond) catch { return false }
+    if ev2 == 0 { return false }
+    socket.pending_error(fd2) catch { return false }
+    return true
+  }
   fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
   defer socket.close(fd)
   socket.nonblocking(fd, true) catch { return false }
@@ -372,5 +393,348 @@ fn cmd_discover(args: []str) i32 in region {
   } else {
     core.out("{}", rendered)
   }
+  return 0
+}
+
+// --- `dam doctor`: environment, provider plugins, credentials, tools, Dial, and stack backend check ---
+
+const BundledProviders: [12]str = [
+  "podman", "ssh", "cloudflare", "aws", "gcp", "do", "draw", "desk", "dial", "door", "deck", "tf",
+]
+
+fn doctor_find_provider_bin(name: str) str in region {
+  bin := strings.format("dam-provider-{}", name)
+  exe := kit.self_executable("dam")
+  if exe.len == 0 { exe = fs.read_link("/proc/self/exe") catch "" }
+  if exe.len > 0 {
+    d := core.parent_dir_of(exe)
+    if d.len > 0 && d != "." {
+      sib := strings.format("{}/{}", d, bin)
+      if fs.is_executable(sib) { return sib }
+    }
+  }
+  return process.find_executable(bin) catch ""
+}
+
+fn doctor_strip_url_userinfo(url: str) str in region {
+  scheme_end := strings.find(url, "://") catch { return url }
+  prefix := url[..scheme_end + 3]
+  rest := url[scheme_end + 3..]
+  slash := strings.find_byte(rest, '/') catch rest.len
+  q := strings.find_byte(rest, '?') catch rest.len
+  auth_end := slash
+  if q < auth_end { auth_end = q }
+  authority := rest[..auth_end]
+  last_at := authority.len
+  for i in 0..authority.len {
+    if authority[i] == '@' { last_at = i }
+  }
+  if last_at < authority.len {
+    return strings.format("{}{}{}", prefix, authority[last_at + 1..], rest[auth_end..])
+  }
+  return url
+}
+
+fn doctor_probe_url(raw_url: str, default_port: u16) bool in region {
+  trimmed := kit.trim_ascii(raw_url)
+  if trimmed.len == 0 { return false }
+  url := trimmed
+  if strings.starts_with(url, "postgres://") {
+    url = strings.format("http://{}", url[11..])
+  } else if strings.starts_with(url, "postgresql://") {
+    url = strings.format("http://{}", url[13..])
+  } else if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") {
+    url = strings.format("http://{}", url)
+  }
+  url = doctor_strip_url_userinfo(url)
+  parsed := http.parse_url(url) catch { return false }
+  host := parsed.host
+  if host.len == 0 { return false }
+  if host == "localhost" { host = "127.0.0.1" }
+  port := parsed.port
+  if port == 0 {
+    if parsed.scheme == "https" {
+      port = 443
+    } else {
+      port = default_port
+    }
+  }
+  return tcp_port_open(host, port)
+}
+
+fn doctor_sanitize_pg_url(raw: str) str in region {
+  rest := kit.trim_ascii(raw)
+  if strings.starts_with(rest, "postgres://") {
+    rest = rest[11..]
+  } else if strings.starts_with(rest, "postgresql://") {
+    rest = rest[13..]
+  }
+  // Drop query params and user:pass@ credentials before host (split on LAST `@`).
+  q := strings.find_byte(rest, '?') catch rest.len
+  rest = rest[..q]
+  slash := strings.find_byte(rest, '/') catch rest.len
+  authority := rest[..slash]
+  db_part := rest[slash..]
+  last_at := authority.len
+  for i in 0..authority.len {
+    if authority[i] == '@' { last_at = i }
+  }
+  hostport := authority
+  if last_at < authority.len { hostport = authority[last_at + 1..] }
+  if hostport.len == 0 { return "postgres://(configured)" }
+  return strings.format("postgres://{}{}", hostport, db_part)
+}
+
+fn doctor_gcp_cred_status() str in region {
+  if kit.trim_ascii(kit.env_or("GOOGLE_OAUTH_ACCESS_TOKEN", "")).len > 0 {
+    return "ok (GOOGLE_OAUTH_ACCESS_TOKEN)"
+  }
+  gac := kit.trim_ascii(kit.env_or("GOOGLE_APPLICATION_CREDENTIALS", ""))
+  if gac.len > 0 {
+    if fs.exists(gac) { return strings.format("ok (GOOGLE_APPLICATION_CREDENTIALS={})", gac) }
+    return strings.format("missing (GOOGLE_APPLICATION_CREDENTIALS='{}' not found)", gac)
+  }
+  csdk := kit.trim_ascii(kit.env_or("CLOUDSDK_CONFIG", ""))
+  if csdk.len > 0 {
+    cand := strings.format("{}/application_default_credentials.json", csdk)
+    if fs.exists(cand) { return strings.format("ok ({})", cand) }
+  }
+  home := kit.trim_ascii(kit.env_or("HOME", ""))
+  if home.len > 0 {
+    cand := strings.format("{}/.config/gcloud/application_default_credentials.json", home)
+    if fs.exists(cand) { return strings.format("ok ({})", cand) }
+  }
+  gc := process.find_executable("gcloud") catch ""
+  if gc.len > 0 { return "ok (gcloud CLI on PATH)" }
+  return "not configured"
+}
+
+fn doctor_aws_cred_status() str in region {
+  reg := core.aws_resolve_default_region("")
+  ak := kit.trim_ascii(kit.env_or("AWS_ACCESS_KEY_ID", ""))
+  sk := kit.trim_ascii(kit.env_or("AWS_SECRET_ACCESS_KEY", ""))
+  if ak.len > 0 && sk.len > 0 {
+    return strings.format("ok (env AWS_ACCESS_KEY_ID, region={})", reg)
+  }
+  shared := core.aws_resolve_shared_creds()
+  if shared.access_key.len > 0 && shared.secret_key.len > 0 {
+    return strings.format("ok (profile '{}', source={}, region={})", shared.profile, shared.source, reg)
+  }
+  return strings.format("not configured (default region={})", reg)
+}
+
+fn doctor_collect_checks(args: []str) []kit.DoctorCheck in region keep {
+  checks: [..]kit.DoctorCheck
+  #reserve(&checks, 16)
+
+  // 1. dam version
+  #push(&checks, .{
+    name: "dam",
+    status: .Ok,
+    detail: core.dam_version(),
+  })
+
+  // 2. Discovered provider plugins (`dam-provider-*`)
+  found_provs: [..]str
+  #reserve(&found_provs, BundledProviders.len)
+  for p in BundledProviders {
+    found := false
+    region scratch {
+      pbin := doctor_find_provider_bin(p)
+      found = pbin.len > 0
+    }
+    if found { #push(&found_provs, p) }
+  }
+  fb := strings.Builder{}
+  for i in 0..found_provs.len {
+    if i > 0 { strings.push(&fb, ", ") }
+    strings.push(&fb, found_provs[i])
+  }
+  if found_provs.len > 0 {
+    #push(&checks, .{
+      name: "providers",
+      status: .Ok,
+      detail: strings.format("{}/{}: {}", found_provs.len, BundledProviders.len, strings.text(&fb)),
+    })
+  } else {
+    #push(&checks, .{
+      name: "providers",
+      status: .Warn,
+      detail: strings.format("0/{} found on PATH (built-in local.* still works)", BundledProviders.len),
+      hint: "install dam-provider-* binaries beside dam or on PATH",
+    })
+  }
+
+  // 3. dcf binary & `$dam` schema prefix registration
+  #push(&checks, kit.check_binary_on_path("dcf", false, "install dcf for schema validation and editor LSP"))
+  #push(&checks, kit.check_dcf_prefix("dam"))
+
+  // 4. Dial client discovery (`DIAL_ADDR`/env > `.dial.dcf` > `dial login` config.dcf)
+  dial_cfg := kit.resolve_dial_config("")
+  if dial_cfg.addr.len == 0 {
+    legacy_url := kit.trim_ascii(kit.env_or("DIAL_URL", ""))
+    if legacy_url.len > 0 {
+      dial_cfg.addr = legacy_url
+      dial_cfg.source = "env(DIAL_URL)"
+    }
+  }
+  if dial_cfg.addr.len > 0 {
+    meta := strings.Builder{}
+    strings.push(&meta, dial_cfg.addr)
+    if dial_cfg.source.len > 0 {
+      strings.push_format(&meta, " ({}", dial_cfg.source)
+      if dial_cfg.token.len > 0 { strings.push(&meta, ", token set") } else { strings.push(&meta, ", no token") }
+      if dial_cfg.cacert.len > 0 { strings.push(&meta, ", cacert") }
+      strings.push_byte(&meta, ')')
+    }
+    if doctor_probe_url(dial_cfg.addr, 80) {
+      #push(&checks, .{
+        name: "dial",
+        status: .Ok,
+        detail: strings.format("reachable: {}", strings.text(&meta)),
+      })
+    } else {
+      #push(&checks, .{
+        name: "dial",
+        status: .Warn,
+        detail: strings.format("unreachable: {}", strings.text(&meta)),
+        hint: "verify dial server is running or re-run 'dial login'",
+      })
+    }
+  } else {
+    #push(&checks, .{
+      name: "dial",
+      status: .Warn,
+      detail: "not configured (optional)",
+      hint: "run 'dial login' or set DIAL_ADDR / DIAL_TOKEN for ${secret.*} KV lookup",
+    })
+  }
+
+  // 5. Common optional tools (`podman`, `git`, `ssh`, `tofu`)
+  #push(&checks, kit.check_binary_on_path("podman", false, "install podman for podman.* resources"))
+  #push(&checks, kit.check_binary_on_path("git", false, "install git for remote git modules"))
+  #push(&checks, kit.check_binary_on_path("ssh", false, "install openssh client for ssh.* and remote service resources"))
+  #push(&checks, kit.check_binary_on_path("tofu", false, "install OpenTofu (tofu) for tf.* bridge resources"))
+
+  // 6. Cloud credentials summary (never prints secret values)
+  aws_st := doctor_aws_cred_status()
+  gcp_st := doctor_gcp_cred_status()
+  do_tok := kit.trim_ascii(kit.env_or("DIGITALOCEAN_TOKEN", ""))
+  if do_tok.len == 0 { do_tok = kit.trim_ascii(kit.env_or("DO_TOKEN", "")) }
+  do_st: str = "not configured"
+  if do_tok.len > 0 { do_st = "ok" }
+  cf_tok := kit.trim_ascii(kit.env_or("CLOUDFLARE_API_TOKEN", ""))
+  cf_key := kit.trim_ascii(kit.env_or("CLOUDFLARE_API_KEY", ""))
+  cf_st: str = "not configured"
+  if cf_tok.len > 0 || cf_key.len > 0 { cf_st = "ok" }
+  any_cloud := strings.starts_with(aws_st, "ok") || strings.starts_with(gcp_st, "ok") || do_st == "ok" || cf_st == "ok"
+  cred_status := kit.DoctorStatus.Warn
+  if any_cloud { cred_status = .Ok }
+  #push(&checks, .{
+    name: "credentials",
+    status: cred_status,
+    detail: strings.format("aws={}, gcp={}, do={}, cloudflare={}", aws_st, gcp_st, do_st, cf_st),
+  })
+
+  // 7. Active stack & state backend readiness (if stack arg or ./infra.dcf / ./stack.dcf present)
+  stack_path := resolve_default_stack_path(first_positional(args))
+  if stack_path.len > 0 {
+    loaded := load_stack_cli(stack_path, args)
+    if !loaded.ok {
+      #push(&checks, .{
+        name: "stack",
+        status: .Fail,
+        detail: strings.format("invalid stack '{}': {}", stack_path, loaded.error),
+      })
+    } else {
+      ws := core.current_workspace()
+      pg_url := resolve_pg_url(args)
+      if loaded.stack.state_driver == "s3" {
+        ak: str = ""
+        sk: str = ""
+        why: str = ""
+        creds_ok := core.s3_resolve_credentials(&loaded.stack.state_s3, &ak, &sk, &why)
+        if creds_ok {
+          #push(&checks, .{
+            name: "stack",
+            status: .Ok,
+            detail: strings.format("{} ({}) -> s3://{}/{} (workspace={})", loaded.stack.name, stack_path, loaded.stack.state_s3.bucket, loaded.stack.state_s3.key, ws),
+          })
+        } else {
+          #push(&checks, .{
+            name: "stack",
+            status: .Fail,
+            detail: strings.format("{} ({}) -> s3://{}/{} missing credentials: {}", loaded.stack.name, stack_path, loaded.stack.state_s3.bucket, loaded.stack.state_s3.key, why),
+          })
+        }
+      } else if pg_url.len > 0 || loaded.stack.state_driver == "postgres" {
+        eff_pg := pg_url
+        if eff_pg.len == 0 && (strings.starts_with(loaded.stack.state_path, "postgres://") || strings.starts_with(loaded.stack.state_path, "postgresql://")) {
+          eff_pg = loaded.stack.state_path
+        }
+        if eff_pg.len == 0 {
+          #push(&checks, .{
+            name: "stack",
+            status: .Fail,
+            detail: strings.format("{} ({}) -> postgres backend declared, but DAM_PG_URL / --pg-url is unset", loaded.stack.name, stack_path),
+          })
+        } else {
+          safe_pg := doctor_sanitize_pg_url(eff_pg)
+          if doctor_probe_url(eff_pg, 5432) {
+            #push(&checks, .{
+              name: "stack",
+              status: .Ok,
+              detail: strings.format("{} ({}) -> {} (reachable)", loaded.stack.name, stack_path, safe_pg),
+            })
+          } else {
+            #push(&checks, .{
+              name: "stack",
+              status: .Fail,
+              detail: strings.format("{} ({}) -> {} (unreachable)", loaded.stack.name, stack_path, safe_pg),
+            })
+          }
+        }
+      } else {
+        db_path := resolve_state_path(args, loaded.stack.state_path)
+        exists_note: str = "will be created on first apply"
+        if fs.exists(db_path) { exists_note = "exists" }
+        #push(&checks, .{
+          name: "stack",
+          status: .Ok,
+          detail: strings.format("{} ({}) -> sqlite {} (workspace={}, {})", loaded.stack.name, stack_path, db_path, ws, exists_note),
+        })
+      }
+    }
+  }
+
+  return checks[..]
+}
+
+fn cmd_doctor(args: []str) i32 in region {
+  if has_flag(args, "-h") || has_flag(args, "--help") {
+    core.outln("usage: dam doctor [stack.dcf] [--state PATH] [--pg-url URL] [--backend-config K=V] [--project FILE] [--json]")
+    core.outln("")
+    core.outln("Check dam version, installed dam-provider-* plugins, dcf & $dam schema prefix,")
+    core.outln("Dial client config, optional tools (podman/git/ssh/tofu), credentials, and state backend.")
+    core.outln("")
+    core.outln("Examples:")
+    core.outln("  dam doctor")
+    core.outln("  dam doctor --json")
+    core.outln("  dam doctor infra.dcf --json")
+    return 0
+  }
+
+  checks := doctor_collect_checks(args)
+  has_fail := false
+  for c in checks {
+    if c.status == .Fail { has_fail = true }
+  }
+  json_report := kit.format_doctor_report("dam", core.dam_version(), checks, true, false)
+  core.api_set_result(json_report)
+  if !core.api_json() {
+    human_report := kit.format_doctor_report("dam", core.dam_version(), checks, false, kit.use_color(1))
+    core.outln("{}", human_report)
+  }
+  if has_fail { return 1 }
   return 0
 }

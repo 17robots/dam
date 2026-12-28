@@ -1,0 +1,706 @@
+// Unified XDG paths, upward project file discovery, multi-context CLI config
+// persistence (~/.config/<tool>/config.dcf, mode 0600), and shared Dial client discovery.
+
+use "core/io"
+use fspath "core/path"
+use "core/strings"
+use "std/fs"
+use "std/process"
+
+pub struct ContextEntry {
+  name: str,
+  server: str,
+  token: str,
+  namespace: str,
+  cacert: str,
+}
+
+pub struct ContextStore {
+  current: str,
+  entries: []ContextEntry,
+  path: str,
+}
+
+pub struct DialClientConfig {
+  addr: str,
+  token: str,
+  namespace: str,
+  cacert: str,
+  /// Provenance summary (e.g. "env", ".dial.dcf", "config.dcf").
+  source: str,
+  /// Resolved upward `.dial.dcf` path if discovered.
+  project_file: str,
+  /// Resolved user `config.dcf` path if loaded.
+  config_file: str,
+}
+
+fn ctx_trim_trailing_slash(s: str) str {
+  t := strings.trim(s)
+  for t.len > 1 && (t[t.len - 1] == '/' || t[t.len - 1] == '\\') {
+    t = t[..t.len - 1]
+  }
+  return t
+}
+
+fn ctx_normalize_url(s: str) str {
+  t := strings.trim(s)
+  for t.len > 0 && t[t.len - 1] == '/' {
+    t = t[..t.len - 1]
+  }
+  return t
+}
+
+fn ctx_parent_dir(p: str) str {
+  t := ctx_trim_trailing_slash(p)
+  if t.len == 0 || t == "/" { return "" }
+  if t.len == 2 && t[1] == ':' { return "" }
+  i := t.len
+  for i > 0 {
+    i -= 1
+    if t[i] == '/' || t[i] == '\\' {
+      if i == 0 { return "/" }
+      if i == 2 && t[1] == ':' { return t[..3] }
+      return t[..i]
+    }
+  }
+  return ""
+}
+
+/// Returns the user's home directory from `HOME` or `USERPROFILE`, or `""` when unset.
+pub fn user_home_dir() str in region {
+  h := strings.trim(env_or("HOME", ""))
+  if h.len > 0 { return ctx_trim_trailing_slash(h) }
+  up := strings.trim(env_or("USERPROFILE", ""))
+  if up.len > 0 { return ctx_trim_trailing_slash(up) }
+  return ""
+}
+
+/// Pure XDG directory resolver (exposed for deterministic testing).
+pub fn xdg_dir_from_env(xdg_val: str, home: str, default_sub: str, tool: str) str in region {
+  x := ctx_trim_trailing_slash(xdg_val)
+  if x.len > 0 {
+    if tool.len == 0 { return x }
+    return strings.format("{}/{}", x, tool)
+  }
+  h := ctx_trim_trailing_slash(home)
+  if h.len > 0 {
+    if tool.len == 0 { return strings.format("{}/{}", h, default_sub) }
+    return strings.format("{}/{}/{}", h, default_sub, tool)
+  }
+  if tool.len == 0 { return default_sub }
+  return strings.format("{}/{}", default_sub, tool)
+}
+
+/// Returns `$XDG_CONFIG_HOME/<tool>` (or `$HOME/.config/<tool>` / `$USERPROFILE/.config/<tool>`).
+pub fn xdg_config_dir(tool: str) str in region {
+  return xdg_dir_from_env(env_or("XDG_CONFIG_HOME", ""), user_home_dir(), ".config", tool)
+}
+
+/// Returns `$XDG_DATA_HOME/<tool>` (or `$HOME/.local/share/<tool>`).
+pub fn xdg_data_dir(tool: str) str in region {
+  return xdg_dir_from_env(env_or("XDG_DATA_HOME", ""), user_home_dir(), ".local/share", tool)
+}
+
+/// Returns `$XDG_CACHE_HOME/<tool>` (or `$HOME/.cache/<tool>`).
+pub fn xdg_cache_dir(tool: str) str in region {
+  return xdg_dir_from_env(env_or("XDG_CACHE_HOME", ""), user_home_dir(), ".cache", tool)
+}
+
+/// Walks upward from `start_dir` (defaulting to current working directory when empty)
+/// looking for `filename`. Returns the matching file path, or `""` when not found.
+pub fn find_upward(start_dir: str, filename: str) str in region {
+  if filename.len == 0 { return "" }
+  dir := ctx_trim_trailing_slash(start_dir)
+  if dir.len == 0 {
+    dir = ctx_trim_trailing_slash(process.current_directory() catch "")
+  }
+  if dir.len == 0 { return "" }
+  for _ in 0..64 {
+    cand: str = ""
+    if dir == "/" {
+      cand = strings.format("/{}", filename)
+    } else {
+      cand = strings.format("{}/{}", dir, filename)
+    }
+    meta := fs.metadata(cand) catch fs.Metadata{}
+    if fs.is_file(meta) { return cand }
+    if dir == "/" { break }
+    par := ctx_parent_dir(dir)
+    if par.len == 0 || par == dir { break }
+    dir = par
+  }
+  return ""
+}
+
+/// Primary config file path: `<xdg_config_dir(tool)>/config.dcf`.
+pub fn context_config_path(tool: str) str in region {
+  return strings.format("{}/config.dcf", xdg_config_dir(tool))
+}
+
+/// Legacy fallback config file path: `<home>/.<tool>/config.dcf` (or `""` if home is unknown).
+pub fn context_legacy_path(tool: str) str in region {
+  h := user_home_dir()
+  if h.len == 0 { return "" }
+  return strings.format("{}/.{}/config.dcf", h, tool)
+}
+
+// ------------------------------------------------------------ pure-Dyn DCF subset parser/serializer
+
+fn ctx_push_dcf_quoted(b: *strings.Builder, s: str) in region {
+  strings.push_byte(b, '"')
+  for ch in s {
+    case ch {
+      '\\' => strings.push(b, "\\\\")
+      '"' => strings.push(b, "\\\"")
+      '\n' => strings.push(b, "\\n")
+      '\r' => strings.push(b, "\\r")
+      '\t' => strings.push(b, "\\t")
+      _ => strings.push_byte(b, ch)
+    }
+  }
+  strings.push_byte(b, '"')
+}
+
+fn ctx_is_bare_ident(s: str) bool {
+  if s.len == 0 { return false }
+  for i in 0..s.len {
+    c := s[i]
+    alpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+    digit := c >= '0' && c <= '9'
+    if i == 0 && !alpha { return false }
+    if !alpha && !digit { return false }
+  }
+  return true
+}
+
+fn ctx_strip_line_comment(line: str) str {
+  in_quote := false
+  esc := false
+  for i in 0..line.len {
+    c := line[i]
+    if esc {
+      esc = false
+      continue
+    }
+    if in_quote {
+      if c == '\\' {
+        esc = true
+      } else if c == '"' {
+        in_quote = false
+      }
+      continue
+    }
+    if c == '"' {
+      in_quote = true
+      continue
+    }
+    if c == '#' { return line[..i] }
+    if c == '/' && i + 1 < line.len && line[i + 1] == '/' { return line[..i] }
+  }
+  return line
+}
+
+fn ctx_unquote_dcf(raw: str) str in region {
+  s := strings.trim(raw)
+  if s.len < 2 || s[0] != '"' { return s }
+  b := strings.make_builder(s.len)
+  i: usize = 1
+  for i < s.len {
+    c := s[i]
+    if c == '"' { break }
+    if c == '\\' && i + 1 < s.len {
+      i += 1
+      n := s[i]
+      case n {
+        '\\' => strings.push_byte(&b, '\\')
+        '"' => strings.push_byte(&b, '"')
+        'n' => strings.push_byte(&b, '\n')
+        'r' => strings.push_byte(&b, '\r')
+        't' => strings.push_byte(&b, '\t')
+        _ => strings.push_byte(&b, n)
+      }
+      i += 1
+      continue
+    }
+    strings.push_byte(&b, c)
+    i += 1
+  }
+  return strings.text(&b)
+}
+
+fn ctx_apply_kv(entry: *ContextEntry, key: str, val: str) {
+  case key {
+    "server", "addr" => { entry.server = ctx_normalize_url(val) }
+    "token" => { entry.token = strings.trim(val) }
+    "namespace" => { entry.namespace = strings.trim(val) }
+    "cacert" => { entry.cacert = strings.trim(val) }
+    _ => {}
+  }
+}
+
+/// Parses a tool `config.dcf` supporting both multi-context blocks (`current = ...`, `contexts { ... }`)
+/// and legacy flat single-server files (`server = ...`, `token = ...`, `namespace = ...`, `cacert = ...`).
+pub fn context_parse(raw: str, path: str) ContextStore in region {
+  store := ContextStore{ path: path }
+  entries: [..]ContextEntry
+  flat := ContextEntry{ name: "default" }
+  has_flat := false
+
+  in_contexts := false
+  in_entry := false
+  cur_entry := ContextEntry{}
+
+  lines := strings.splitter(raw, "\n")
+  for strings.next(&lines) {
+    clean := strings.trim(ctx_strip_line_comment(lines.item))
+    if clean.len == 0 { continue }
+
+    if clean == "}" {
+      if in_entry {
+        if cur_entry.name.len > 0 { #push(&entries, cur_entry) }
+        cur_entry = .{}
+        in_entry = false
+      } else if in_contexts {
+        in_contexts = false
+      }
+      continue
+    }
+
+    if !in_contexts {
+      if strings.ends_with(clean, "{") {
+        head := strings.trim(clean[..clean.len - 1])
+        if head == "contexts" {
+          in_contexts = true
+          continue
+        }
+      }
+      eq := strings.find_byte(clean, '=') catch clean.len
+      if eq < clean.len {
+        k := strings.trim(clean[..eq])
+        v := ctx_unquote_dcf(clean[eq + 1..])
+        if k == "current" {
+          store.current = strings.trim(v)
+        } else if k == "server" || k == "addr" || k == "token" || k == "namespace" || k == "cacert" {
+          ctx_apply_kv(&flat, k, v)
+          has_flat = true
+        }
+      }
+      continue
+    }
+
+    // Inside `contexts { ... }`.
+    if !in_entry {
+      if strings.ends_with(clean, "{") {
+        raw_name := strings.trim(clean[..clean.len - 1])
+        cur_entry = .{ name: ctx_unquote_dcf(raw_name) }
+        in_entry = true
+      }
+      continue
+    }
+
+    // Inside a specific context entry block.
+    eq := strings.find_byte(clean, '=') catch clean.len
+    if eq < clean.len {
+      k := strings.trim(clean[..eq])
+      v := ctx_unquote_dcf(clean[eq + 1..])
+      ctx_apply_kv(&cur_entry, k, v)
+    }
+  }
+
+  if in_entry && cur_entry.name.len > 0 {
+    #push(&entries, cur_entry)
+  }
+
+  if entries.len == 0 && has_flat {
+    #push(&entries, flat)
+    if store.current.len == 0 { store.current = "default" }
+  }
+
+  store.entries = entries[..]
+  if store.current.len == 0 && store.entries.len > 0 {
+    store.current = store.entries[0].name
+  }
+  return store
+}
+
+/// Serializes `store` into a DCF configuration file suitable for `config.dcf`.
+pub fn context_serialize(tool: str, store: *const ContextStore) str in region {
+  b := strings.make_builder(256 + store.entries.len * 128)
+  if tool.len > 0 {
+    strings.push_format(&b, "// {} CLI contexts (mode 0600)\n", tool)
+  } else {
+    strings.push(&b, "// CLI contexts (mode 0600)\n")
+  }
+  if store.current.len > 0 {
+    strings.push(&b, "current = ")
+    ctx_push_dcf_quoted(&b, store.current)
+    strings.push_byte(&b, '\n')
+  }
+  strings.push(&b, "\ncontexts {\n")
+  for e in store.entries {
+    if e.name.len == 0 { continue }
+    strings.push(&b, "  ")
+    if ctx_is_bare_ident(e.name) {
+      strings.push(&b, e.name)
+    } else {
+      ctx_push_dcf_quoted(&b, e.name)
+    }
+    strings.push(&b, " {\n")
+    if e.server.len > 0 {
+      strings.push(&b, "    server = ")
+      ctx_push_dcf_quoted(&b, ctx_normalize_url(e.server))
+      strings.push_byte(&b, '\n')
+    }
+    if e.token.len > 0 {
+      strings.push(&b, "    token = ")
+      ctx_push_dcf_quoted(&b, e.token)
+      strings.push_byte(&b, '\n')
+    }
+    if e.namespace.len > 0 {
+      strings.push(&b, "    namespace = ")
+      ctx_push_dcf_quoted(&b, e.namespace)
+      strings.push_byte(&b, '\n')
+    }
+    if e.cacert.len > 0 {
+      strings.push(&b, "    cacert = ")
+      ctx_push_dcf_quoted(&b, e.cacert)
+      strings.push_byte(&b, '\n')
+    }
+    strings.push(&b, "  }\n")
+  }
+  strings.push(&b, "}\n")
+  return strings.text(&b)
+}
+
+/// Loads contexts from an explicit file path (returns empty store with `path` if missing/unreadable).
+pub fn context_load_file(path: str) ContextStore in region {
+  if path.len == 0 || !fs.exists(path) { return .{ path: path } }
+  raw := fs.read_text_bounded(path, 256 * 1024) catch { return .{ path: path } }
+  return context_parse(raw, path)
+}
+
+/// Loads contexts for `tool` from `~/.config/<tool>/config.dcf`, falling back to `~/.<tool>/config.dcf`.
+pub fn context_load(tool: str) ContextStore in region {
+  primary := context_config_path(tool)
+  if primary.len > 0 && fs.exists(primary) { return context_load_file(primary) }
+  legacy := context_legacy_path(tool)
+  if legacy.len > 0 && fs.exists(legacy) { return context_load_file(legacy) }
+  return .{ path: primary }
+}
+
+fn ctx_check_private_target(root: fs.Root, base: str) !io.IoErr {
+  info_ok := true
+  info: fs.Metadata
+  for _ in 0..1 {
+    info = fs.metadata_in(root, base) catch err {
+      case err {
+        .NotFound => {
+          info_ok = false
+          break
+        }
+        .InvalidInput => { fail .PermissionDenied }
+        _ => { fail err }
+      }
+    }
+  }
+  if info_ok && !fs.is_file(info) { fail .PermissionDenied }
+}
+
+fn ctx_write_private_atomic(path: str, text: str) !io.IoErr {
+  if path.len == 0 { fail .InvalidInput }
+  region scratch(label: "kit.context.write_private", limit: 256 * 1024) {
+    dir := fspath.dirname(path)
+    base := fspath.basename(path)
+    if base.len == 0 || base == "." || base == ".." { fail .InvalidInput }
+    if dir.len > 0 && dir != "." {
+      try fs.make_directory_all(dir)
+    }
+    root_dir := dir
+    if root_dir.len == 0 { root_dir = "." }
+    root := fs.Root{ path: root_dir }
+    try ctx_check_private_target(root, base)
+
+    rnd := try random_hex(8)
+    tmp_path := strings.format("{}.tmp.{}", path, rnd)
+    f := try fs.create_private(tmp_path)
+    write_ok := true
+    write_err: io.IoErr = .InvalidInput
+    io.write_str(fs.writer(&f), text) catch err {
+      write_ok = false
+      write_err = err
+    }
+    if write_ok {
+      fs.sync(&f) catch err {
+        write_ok = false
+        write_err = err
+      }
+    }
+    fs.close(&f)
+    if !write_ok {
+      fs.remove(tmp_path) catch {}
+      fail write_err
+    }
+    ctx_check_private_target(root, base) catch err {
+      fs.remove(tmp_path) catch {}
+      fail err
+    }
+    fs.rename(tmp_path, path) catch err {
+      fs.remove(tmp_path) catch {}
+      fail err
+    }
+  }
+}
+
+/// Atomically writes `store` to `path` with mode `0600` (refusing symlinks).
+pub fn context_save_file(path: str, tool: str, store: *const ContextStore) !io.IoErr {
+  region scratch(label: "kit.context.save_file", limit: 512 * 1024) {
+    text := context_serialize(tool, store)
+    try ctx_write_private_atomic(path, text)
+  }
+}
+
+/// Atomically writes `store` to `~/.config/<tool>/config.dcf` with mode `0600`.
+pub fn context_save(tool: str, store: *const ContextStore) !io.IoErr {
+  region scratch(label: "kit.context.save", limit: 512 * 1024) {
+    target := store.path
+    if target.len == 0 { target = context_config_path(tool) }
+    try context_save_file(target, tool, store)
+  }
+}
+
+/// Returns the active context entry (matching `store.current`, or first entry if unset),
+/// or an empty `ContextEntry` if `store` has no entries.
+pub fn context_current(store: *const ContextStore) ContextEntry {
+  if store.current.len > 0 {
+    for e in store.entries {
+      if e.name == store.current { return e }
+    }
+  }
+  if store.entries.len > 0 { return store.entries[0] }
+  return .{}
+}
+
+/// Looks up a named context entry, returning an empty `ContextEntry` (`name.len == 0`) if absent.
+pub fn context_find(store: *const ContextStore, name: str) ContextEntry {
+  if name.len == 0 { return .{} }
+  for e in store.entries {
+    if e.name == name { return e }
+  }
+  return .{}
+}
+
+/// Inserts or updates `entry` in `store` by `entry.name`. Sets `store.current` when
+/// `set_current` is true or `store.current` is currently empty.
+pub fn context_upsert(store: *ContextStore, entry: ContextEntry, set_current: bool) in region {
+  if entry.name.len == 0 { return }
+  replaced := false
+  out: [..]ContextEntry
+  #reserve(&out, store.entries.len + 1)
+  for e in store.entries {
+    if e.name == entry.name {
+      #push(&out, entry)
+      replaced = true
+    } else {
+      #push(&out, e)
+    }
+  }
+  if !replaced {
+    #push(&out, entry)
+  }
+  store.entries = out[..]
+  if set_current || store.current.len == 0 {
+    store.current = entry.name
+  }
+}
+
+/// Switches `store.current` to `name` if it exists; returns true on success.
+pub fn context_use(store: *ContextStore, name: str) bool {
+  if name.len == 0 { return false }
+  for e in store.entries {
+    if e.name == name {
+      store.current = e.name
+      return true
+    }
+  }
+  return false
+}
+
+/// Removes the named context entry from `store`. Returns true when an entry was removed.
+/// If the removed entry was `current`, switches `current` to the first remaining entry (or `""`).
+pub fn context_remove(store: *ContextStore, name: str) bool in region {
+  if name.len == 0 { return false }
+  removed := false
+  out: [..]ContextEntry
+  #reserve(&out, store.entries.len)
+  for e in store.entries {
+    if e.name == name {
+      removed = true
+    } else {
+      #push(&out, e)
+    }
+  }
+  if !removed { return false }
+  store.entries = out[..]
+  if store.current == name {
+    if store.entries.len > 0 {
+      store.current = store.entries[0].name
+    } else {
+      store.current = ""
+    }
+  }
+  return true
+}
+
+// ------------------------------------------------------------ shared Dial discovery
+
+fn ctx_parse_project_dial(path: str) ContextEntry in region {
+  raw := fs.read_text_bounded(path, 64 * 1024) catch { return .{} }
+  entry := ContextEntry{}
+  lines := strings.splitter(raw, "\n")
+  for strings.next(&lines) {
+    clean := strings.trim(ctx_strip_line_comment(lines.item))
+    if clean.len == 0 { continue }
+    eq := strings.find_byte(clean, '=') catch clean.len
+    if eq >= clean.len { continue }
+    k := strings.trim(clean[..eq])
+    v := ctx_unquote_dcf(clean[eq + 1..])
+    // Security: `.dial.dcf` is committed to Git and MUST NEVER supply a bearer token.
+    if k == "server" || k == "addr" {
+      entry.server = ctx_normalize_url(v)
+    } else if k == "namespace" {
+      entry.namespace = strings.trim(v)
+    } else if k == "cacert" {
+      entry.cacert = strings.trim(v)
+    }
+  }
+  return entry
+}
+
+/// Pure testable core of `resolve_dial_config`: resolves `addr`, `token`, `namespace`, `cacert`
+/// in priority order:
+/// 1. Env vars (`DIAL_ADDR`, `DIAL_TOKEN`, `DIAL_NAMESPACE`, `DIAL_CACERT`)
+/// 2. Upward `.dial.dcf` from `cwd` (`server`/`addr`, `namespace`, `cacert` — never `token`)
+/// 3. User `config.dcf` (current context or legacy single-server keys)
+pub fn resolve_dial_config_with(
+  cwd: str,
+  env_addr: str,
+  env_token: str,
+  env_ns: str,
+  env_ca: str,
+  user_cfg_path: str,
+) DialClientConfig in region {
+  res := DialClientConfig{}
+
+  // Layer 3: user config (~/.config/dial/config.dcf or legacy fallback)
+  ucfg := context_load_file(user_cfg_path)
+  if ucfg.entries.len > 0 {
+    cur := context_current(&ucfg)
+    res.config_file = user_cfg_path
+    if cur.server.len > 0 { res.addr = ctx_normalize_url(cur.server) }
+    if cur.token.len > 0 { res.token = cur.token }
+    if cur.namespace.len > 0 { res.namespace = cur.namespace }
+    if cur.cacert.len > 0 { res.cacert = cur.cacert }
+    res.source = "config.dcf"
+  }
+
+  // Layer 2: upward `.dial.dcf` from cwd (never supplies a token, and never
+  // forwards a user token from a different server or untrusted CA override).
+  proj_path := find_upward(cwd, ".dial.dcf")
+  if proj_path.len > 0 {
+    res.project_file = proj_path
+    proj := ctx_parse_project_dial(proj_path)
+    if proj.server.len > 0 && proj.server != res.addr {
+      // Switch to a saved context matching the project's server if one exists;
+      // otherwise clear the inherited token/cacert so a repo's `.dial.dcf`
+      // cannot exfiltrate bearer tokens to a different host.
+      matched := false
+      for e in ucfg.entries {
+        if ctx_normalize_url(e.server) == proj.server {
+          res.addr = proj.server
+          res.token = e.token
+          res.namespace = e.namespace
+          res.cacert = e.cacert
+          matched = true
+          break
+        }
+      }
+      if !matched {
+        res.addr = proj.server
+        res.token = ""
+        res.cacert = ""
+      }
+    }
+    if proj.namespace.len > 0 { res.namespace = proj.namespace }
+    if proj.cacert.len > 0 && proj.cacert != res.cacert {
+      // Never send an inherited bearer token under a repo-supplied CA override.
+      res.cacert = proj.cacert
+      res.token = ""
+    }
+    if res.source.len == 0 {
+      res.source = ".dial.dcf"
+    } else {
+      res.source = ".dial.dcf+config.dcf"
+    }
+  }
+
+  // Layer 1: environment variables (highest priority)
+  ea := ctx_normalize_url(env_addr)
+  et := strings.trim(env_token)
+  en := strings.trim(env_ns)
+  ec := strings.trim(env_ca)
+  used_env := false
+  if ea.len > 0 {
+    res.addr = ea
+    used_env = true
+  }
+  if et.len > 0 {
+    res.token = et
+    used_env = true
+  }
+  if en.len > 0 {
+    res.namespace = en
+    used_env = true
+  }
+  if ec.len > 0 {
+    res.cacert = ec
+    used_env = true
+  }
+  if used_env {
+    if res.source.len == 0 {
+      res.source = "env"
+    } else {
+      res.source = strings.format("env+{}", res.source)
+    }
+  }
+
+  return res
+}
+
+/// Resolves Dial client connection settings from `cwd` in priority order:
+/// 1. `DIAL_ADDR`, `DIAL_TOKEN`, `DIAL_NAMESPACE`, `DIAL_CACERT`
+/// 2. Upward `.dial.dcf` from `cwd` (never reads `token` from project file)
+/// 3. `DIAL_CONFIG`, `~/.config/dial/config.dcf`, or legacy `~/.dial/config.dcf`
+pub fn resolve_dial_config(cwd: str) DialClientConfig in region {
+  cfg_path := strings.trim(env_or("DIAL_CONFIG", ""))
+  if cfg_path.len == 0 {
+    primary := context_config_path("dial")
+    if primary.len > 0 && fs.exists(primary) {
+      cfg_path = primary
+    } else {
+      legacy := context_legacy_path("dial")
+      if legacy.len > 0 && fs.exists(legacy) {
+        cfg_path = legacy
+      } else {
+        cfg_path = primary
+      }
+    }
+  }
+  return resolve_dial_config_with(
+    cwd,
+    env_or("DIAL_ADDR", ""),
+    env_or("DIAL_TOKEN", ""),
+    env_or("DIAL_NAMESPACE", ""),
+    env_or("DIAL_CACERT", ""),
+    cfg_path,
+  )
+}

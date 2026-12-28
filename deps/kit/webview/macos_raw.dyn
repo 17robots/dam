@@ -1,0 +1,151 @@
+#raw
+// macOS WebView backend: Cocoa NSWindow + WKWebView via native Objective-C bridge
+// (`native/webview_macos.m`, built into `libkit_webview.dylib`).
+//
+// Resolves `kit_webview_macos_run` dynamically via `dlsym` (first checking
+// already-linked process symbols via `RTLD_DEFAULT`, then `dlopen` on
+// `cfg.bridge_path` or `libkit_webview.dylib`) so packages and tests link cleanly
+// on macOS even without prebuilding the dylib.
+#target(kernel: darwin)
+
+use "core/c"
+use "std/console"
+
+extern fn native_dlopen "dlopen"(path: cstr, flags: c.int) rawptr
+extern fn native_dlsym "dlsym"(handle: rawptr, symbol: cstr) rawptr
+extern fn native_dlclose "dlclose"(handle: rawptr) c.int
+
+// Darwin <dlfcn.h>: RTLD_LAZY (0x1) | RTLD_LOCAL (0x4).
+const RtldLazyLocal: c.int = 5
+// On Darwin, RTLD_DEFAULT is (void*)-2.
+const RtldDefaultAddr: usize = #max(usize) - 1
+
+struct NativeWebviewConfig {
+  app_id: cstr,
+  title: cstr,
+  url: cstr,
+  html: cstr,
+  background_hex: cstr,
+  user_agent: cstr,
+  mouse_nav_event: cstr,
+  width: c.int,
+  height: c.int,
+  min_width: c.int,
+  min_height: c.int,
+  devtools: c.int,
+  allow_clipboard: c.int,
+  open_external_links: c.int,
+  persist_state: c.int,
+  check_exit: fn(rawptr) c.int,
+  check_exit_ctx: rawptr,
+}
+
+struct ExitTrampoline {
+  check: fn(rawptr) i32,
+  ctx: rawptr,
+}
+
+fn exit_trampoline_cb(raw_ctx: rawptr) c.int {
+  if raw_ctx == nil { return 0 }
+  tr := #cast(*ExitTrampoline, raw_ctx)
+  if tr.check == nil { return 0 }
+  return #cast(c.int, tr.check(tr.ctx))
+}
+
+type NativeRunFn = fn(*const NativeWebviewConfig) c.int
+
+fn resolve_macos_run_fn(bridge_path: str) NativeRunFn {
+  rtld_default := #cast(rawptr, RtldDefaultAddr)
+  sym := native_dlsym(rtld_default, "kit_webview_macos_run")
+  if sym != nil { return #cast(NativeRunFn, sym) }
+
+  candidates: [2]str = [
+    bridge_path,
+    "@executable_path/libkit_webview.dylib",
+  ]
+  region {
+    for cand in candidates {
+      if cand.len == 0 { continue }
+      c_path := c.cstr_from_str(cand) catch nil
+      if c_path == nil { continue }
+      h := native_dlopen(c_path, RtldLazyLocal)
+      if h != nil {
+        s := native_dlsym(h, "kit_webview_macos_run")
+        if s != nil { return #cast(NativeRunFn, s) }
+        _ = native_dlclose(h)
+      }
+    }
+  }
+  return nil
+}
+
+fn platform_run_webview(cfg: *const WebviewConfig) i32 {
+  region {
+    run_fn := resolve_macos_run_fn(cfg.bridge_path)
+    if run_fn == nil {
+      console.eprintln("{}: could not locate libkit_webview.dylib (build via kit/webview/native/build.py)", cfg.app_id)
+      return 1
+    }
+
+    url_written := false
+    if cfg.html.len == 0 && cfg.desktop_url_file.len > 0 {
+      url_written = write_desktop_url_at(cfg.desktop_url_file, cfg.url)
+    }
+    defer {
+      if url_written { remove_desktop_url_at(cfg.desktop_url_file) }
+    }
+
+    tramp := ExitTrampoline{
+      check: cfg.check_exit,
+      ctx: cfg.check_exit_ctx,
+    }
+    cb: fn(rawptr) c.int = nil
+    cb_ctx: rawptr = nil
+    if cfg.check_exit != nil {
+      cb = exit_trampoline_cb
+      cb_ctx = #cast(rawptr, &tramp)
+    }
+
+    c_url: cstr = nil
+    c_html: cstr = nil
+    if cfg.html.len > 0 {
+      c_html = c.cstr_from_str(cfg.html) catch nil
+    } else if cfg.url.len > 0 {
+      c_url = c.cstr_from_str(cfg.url) catch nil
+    }
+    c_ua: cstr = nil
+    if cfg.user_agent.len > 0 { c_ua = c.cstr_from_str(cfg.user_agent) catch nil }
+    c_mnav: cstr = nil
+    if cfg.mouse_nav_event.len > 0 { c_mnav = c.cstr_from_str(cfg.mouse_nav_event) catch nil }
+
+    devtools_i: c.int = 0
+    if cfg.devtools { devtools_i = 1 }
+    clip_i: c.int = 0
+    if cfg.allow_clipboard { clip_i = 1 }
+    ext_i: c.int = 0
+    if cfg.open_external_links { ext_i = 1 }
+    persist_i: c.int = 0
+    if cfg.persist_state { persist_i = 1 }
+
+    native_cfg := NativeWebviewConfig{
+      app_id: c.cstr_from_str(cfg.app_id) catch nil,
+      title: c.cstr_from_str(cfg.title) catch nil,
+      url: c_url,
+      html: c_html,
+      background_hex: c.cstr_from_str(cfg.background_hex) catch nil,
+      user_agent: c_ua,
+      mouse_nav_event: c_mnav,
+      width: #cast(c.int, cfg.width),
+      height: #cast(c.int, cfg.height),
+      min_width: #cast(c.int, cfg.min_width),
+      min_height: #cast(c.int, cfg.min_height),
+      devtools: devtools_i,
+      allow_clipboard: clip_i,
+      open_external_links: ext_i,
+      persist_state: persist_i,
+      check_exit: cb,
+      check_exit_ctx: cb_ctx,
+    }
+    return #cast(i32, run_fn(&native_cfg))
+  }
+}

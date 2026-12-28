@@ -166,7 +166,7 @@ CONN_EXTRA=""
 echo "### 1. TLS gateway, connector and via target"
 write_stack 1 "\${ref.door.tls_pin}"
 PLAN1="$(dam plan ./infra.dcf)" || { echo "$PLAN1" >&2; fail "first plan"; }
-dam apply ./infra.dcf > apply1.log 2>&1 || { cat apply1.log >&2; fail "first apply"; }
+dam apply --yes ./infra.dcf > apply1.log 2>&1 || { cat apply1.log >&2; fail "first apply"; }
 dam output door_addr | grep -F "https://127.0.0.1:$P_API" >/dev/null || fail "door addr is not https"
 dam output door_pin | grep -F "$WANT_PIN" >/dev/null || { dam output door_pin >&2; fail "tls_pin output is not the certificate's pin ($WANT_PIN)"; }
 dam output connector_gateway | grep -F "127.0.0.1:$P_CONN" >/dev/null || fail "connector_addr output"
@@ -226,7 +226,7 @@ grep -F "open sid=" connector1.log >/dev/null || { cat connector1.log >&2; fail 
 echo "### 4. rotate, and a wrong pin"
 write_stack 2 "\${ref.door.tls_pin}"
 dam plan ./infra.dcf | grep -F "vpc" | grep -E "replace|-/\+" >/dev/null || { dam plan ./infra.dcf >&2; fail "rotate does not plan a replacement"; }
-dam apply ./infra.dcf > apply2.log 2>&1 || { cat apply2.log >&2; fail "rotate apply"; }
+dam apply --yes ./infra.dcf > apply2.log 2>&1 || { cat apply2.log >&2; fail "rotate apply"; }
 TOK2="$(cat secrets/vpc-a.token)"
 [ "$TOK2" != "$TOK1" ] || fail "rotate kept the old token"
 assert_not_in_state "$TOK2" "after rotate"
@@ -250,7 +250,7 @@ api /v1/connectors | grep -F '"connected":true' >/dev/null || { cat connector2.l
 # An in-place update (description) keeps the token dam stored: door shows it only once.
 sed 's/^    name = "vpc-a"$/    name = "vpc-a"\
     description = "changed in place"/' infra.dcf > infra.tmp && mv infra.tmp infra.dcf
-dam apply ./infra.dcf > apply_desc.log 2>&1 || { cat apply_desc.log >&2; fail "an in-place connector update failed"; }
+dam apply --yes ./infra.dcf > apply_desc.log 2>&1 || { cat apply_desc.log >&2; fail "an in-place connector update failed"; }
 grep -F "updated 1" apply_desc.log >/dev/null || { cat apply_desc.log >&2; fail "the description change was not an in-place update"; }
 [ "$(cat secrets/vpc-a.token)" = "$TOK2" ] || fail "an in-place update changed the token file"
 api /v1/connectors | grep -F '"connected":true' >/dev/null || fail "the connector dropped after an in-place update"
@@ -260,7 +260,7 @@ write_stack 2 "$BAD_PIN"
 if dam apply ./infra.dcf > apply_badpin.log 2>&1; then fail "an apply with a wrong pin succeeded"; fi
 grep -F "pin mismatch" apply_badpin.log >/dev/null || { cat apply_badpin.log >&2; fail "a wrong pin did not report a pin mismatch"; }
 write_stack 2 "\${ref.door.tls_pin}"
-dam apply ./infra.dcf > apply3.log 2>&1 || { cat apply3.log >&2; fail "apply after restoring the pin"; }
+dam apply --yes ./infra.dcf > apply3.log 2>&1 || { cat apply3.log >&2; fail "apply after restoring the pin"; }
 
 echo "### 4b. a stopped gateway is drift, not an error; the apply restarts it and keeps the token"
 DOOR_PID="$(cut -d'|' -f1 .dam/services/door.pid)"
@@ -268,7 +268,7 @@ kill "$DOOR_PID"
 for _ in $(seq 1 50); do kill -0 "$DOOR_PID" 2>/dev/null || break; sleep 0.1; done
 PLAN_DOWN="$(dam plan ./infra.dcf 2>&1)" || { echo "$PLAN_DOWN" >&2; fail "plan failed while the gateway was down"; }
 printf '%s\n' "$PLAN_DOWN" | grep -E "vpc: .*drift|drift.*vpc" >/dev/null || { echo "$PLAN_DOWN" >&2; fail "the connector does not show as drift while the gateway is down"; }
-dam apply ./infra.dcf > apply_down.log 2>&1 || { cat apply_down.log >&2; fail "apply did not bring the gateway back"; }
+dam apply --yes ./infra.dcf > apply_down.log 2>&1 || { cat apply_down.log >&2; fail "apply did not bring the gateway back"; }
 [ "$(cat secrets/vpc-a.token)" = "$TOK2" ] || fail "restarting the gateway changed the connector token"
 assert_not_in_state "$TOK2" "after the gateway restart"
 for _ in $(seq 1 400); do
@@ -291,14 +291,14 @@ api /v1/tokens | grep -F "\"id\":\"$TID1\"" >/dev/null || fail "token $TID1 is n
 
 TOK_DESC="shipper, renamed"
 write_stack 2 "\${ref.door.tls_pin}"
-dam apply ./infra.dcf > apply_tokdesc.log 2>&1 || { cat apply_tokdesc.log >&2; fail "description update"; }
+dam apply --yes ./infra.dcf > apply_tokdesc.log 2>&1 || { cat apply_tokdesc.log >&2; fail "description update"; }
 grep -F "updated 1" apply_tokdesc.log >/dev/null || { cat apply_tokdesc.log >&2; fail "a description change was not one in-place update"; }
 [ "$(cat secrets/ship.token)" = "$ST1" ] || fail "an in-place update changed the token"
 
 TOK_ROLES='"log-shipper", "viewer"'
 write_stack 2 "\${ref.door.tls_pin}"
 dam plan ./infra.dcf | grep -F "ship" | grep -E "replace|-/\+" >/dev/null || { dam plan ./infra.dcf >&2; fail "a roles change does not plan a replacement"; }
-dam apply ./infra.dcf > apply_tokroles.log 2>&1 || { cat apply_tokroles.log >&2; fail "roles change apply"; }
+dam apply --yes ./infra.dcf > apply_tokroles.log 2>&1 || { cat apply_tokroles.log >&2; fail "roles change apply"; }
 ST2="$(cat secrets/ship.token)"
 [ "$ST2" != "$ST1" ] || fail "a roles change kept the old token"
 [ "$(whoami "$ST1")" = 401 ] || fail "the replaced token still works"
@@ -308,12 +308,12 @@ assert_not_in_state "$ST2" "door.token after replace"
 TID2="$(dam state show ship | grep -oE 'dtok_[0-9a-f]+' | head -1)"
 curl -fsS --cacert tls/cert.pem -H "Authorization: Bearer $ADMIN" -X POST -d '{}' "https://127.0.0.1:$P_API/v1/tokens/$TID2/revoke" >/dev/null || fail "revoking the token by hand"
 dam plan ./infra.dcf | grep -F "ship" | grep -E "missing externally|recreate" >/dev/null || { dam plan ./infra.dcf >&2; fail "a revoked token does not plan a new one"; }
-dam apply ./infra.dcf > apply_tokremint.log 2>&1 || { cat apply_tokremint.log >&2; fail "re-mint apply"; }
+dam apply --yes ./infra.dcf > apply_tokremint.log 2>&1 || { cat apply_tokremint.log >&2; fail "re-mint apply"; }
 ST3="$(cat secrets/ship.token)"
 [ "$ST3" != "$ST2" ] && [ "$(whoami "$ST3")" = 200 ] || fail "the token was not minted again"
 dam plan ./infra.dcf | tail -1 | grep -F "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || { dam plan ./infra.dcf >&2; fail "re-plan after re-mint is not clean"; }
-dam destroy ./infra.dcf --target ship_token > destroy_tok0.log 2>&1 || { cat destroy_tok0.log >&2; fail "destroy --target ship_token"; }
-dam destroy ./infra.dcf --target ship > destroy_tok.log 2>&1 || { cat destroy_tok.log >&2; fail "destroy --target ship"; }
+dam destroy --yes ./infra.dcf --target ship_token > destroy_tok0.log 2>&1 || { cat destroy_tok0.log >&2; fail "destroy --target ship_token"; }
+dam destroy --yes ./infra.dcf --target ship > destroy_tok.log 2>&1 || { cat destroy_tok.log >&2; fail "destroy --target ship"; }
 [ "$(whoami "$ST3")" = 401 ] || fail "destroy did not revoke the token"
 
 echo "### 4d. door.connector roles and max_client_sessions (door 0.6.0+)"
@@ -392,13 +392,13 @@ case "$DOOR_VER" in
 esac
 
 echo "### 5. destroy revokes; an older door is refused"
-dam destroy ./infra.dcf --target vpc > destroy1.log 2>&1 || { cat destroy1.log >&2; fail "destroy --target vpc"; }
+dam destroy --yes ./infra.dcf --target vpc > destroy1.log 2>&1 || { cat destroy1.log >&2; fail "destroy --target vpc"; }
 api /v1/connectors | grep -F '"status":"revoked"' >/dev/null || { api /v1/connectors >&2; fail "destroy did not revoke the connector"; }
 rc=0
 for _ in $(seq 1 100); do kill -0 "$CONN2" 2>/dev/null || break; sleep 0.1; done
 wait "$CONN2" 2>/dev/null || rc=$?
 [ "$rc" = 3 ] || { cat connector2.log >&2; fail "the connector did not exit 3 after destroy (exit $rc)"; }
-dam destroy ./infra.dcf > destroy2.log 2>&1 || { cat destroy2.log >&2; fail "destroy"; }
+dam destroy --yes ./infra.dcf > destroy2.log 2>&1 || { cat destroy2.log >&2; fail "destroy"; }
 if curl -ksS "https://127.0.0.1:$P_API/v1/health" >/dev/null 2>&1; then fail "door still runs after destroy"; fi
 
 mkdir -p "$TMP/old" && cd "$TMP/old"
@@ -483,9 +483,9 @@ write_old_stack '    max_client_sessions = 16'
 if dam apply ./infra.dcf > apply_oldgw2.log 2>&1; then fail "max_client_sessions was accepted by a door 0.5 gateway"; fi
 grep -F "need door 0.6.0 or newer" apply_oldgw2.log >/dev/null || { cat apply_oldgw2.log >&2; fail "no clear error for max_client_sessions on an older gateway"; }
 write_old_stack ''
-dam apply ./infra.dcf > apply_oldgw3.log 2>&1 || { cat apply_oldgw3.log >&2; fail "a connector without client props on a door 0.5 gateway"; }
+dam apply --yes ./infra.dcf > apply_oldgw3.log 2>&1 || { cat apply_oldgw3.log >&2; fail "a connector without client props on a door 0.5 gateway"; }
 { grep -F '"name": "vpc-old"' creates.log >/dev/null && ! grep -F '"roles"' creates.log >/dev/null; } || { cat creates.log >&2; fail "the connector was not created, or was sent roles"; }
 dam plan ./infra.dcf | tail -1 | grep -F "0 create, 0 update, 0 drift, 0 destroy" >/dev/null || { dam plan ./infra.dcf >&2; fail "re-plan against the door 0.5 gateway is not clean"; }
-dam destroy ./infra.dcf > destroy_oldgw.log 2>&1 || { cat destroy_oldgw.log >&2; fail "destroy against the door 0.5 gateway"; }
+dam destroy --yes ./infra.dcf > destroy_oldgw.log 2>&1 || { cat destroy_oldgw.log >&2; fail "destroy against the door 0.5 gateway"; }
 
 echo "PASS: door connectors and TLS"

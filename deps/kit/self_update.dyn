@@ -196,6 +196,8 @@ struct Fetched {
 }
 
 // Downloads url with curl; not ok on any failure (no curl, network, HTTP error, too big).
+// Kept on curl (matching self_update.sh) so HTTPS_PROXY / CURL_CA_BUNDLE and offline mock-curl
+// tests work identically for metadata and archive downloads.
 fn su_fetch(url: str) Fetched in region {
   cap := process.capture_text(
     "/bin/sh",
@@ -213,13 +215,59 @@ fn su_fetch(url: str) Fetched in region {
   return .{ ok: true, body: cap.output }
 }
 
+/// Extracts a valid `MAJOR.MINOR.PATCH` release version from a GitHub `/releases/tag/v?X.Y.Z`
+/// redirect `Location` header, or `""` when the header does not match.
+pub fn self_update_parse_latest_location(loc: str) str {
+  marker := "/releases/tag/"
+  idx := strings.find(loc, marker) catch { return "" }
+  rest := loc[idx + marker.len..]
+  end: usize = 0
+  for end < rest.len &&
+    rest[end] != '/' &&
+    rest[end] != '?' &&
+    rest[end] != '#' &&
+    rest[end] != ' ' &&
+    rest[end] != '\r' &&
+    rest[end] != '\n' {
+    end += 1
+  }
+  ver := su_strip_v(rest[..end])
+  if !self_update_valid_version(ver) { return "" }
+  return ver
+}
+
 /// Newest release of `repo` (e.g. "17robots/desk") without the "v", or "" when the
 /// lookup fails. Follows GitHub's /releases/latest redirect; no API token needed.
+/// Uses kit's pure-Dyn `http_client.dyn` first (zero `curl` subprocess), falling back to
+/// `curl` when `HTTPS_PROXY`/`https_proxy` is set or native HTTPS fails.
 pub fn self_update_latest(repo: str) str in region out {
   region scratch(label: "kit.self_update.latest", limit: 256 * 1024) {
+    url := strings.format("https://github.com/{}/releases/latest", repo)
+    proxy := process.environment("HTTPS_PROXY") catch ""
+    if proxy.len == 0 { proxy = process.environment("https_proxy") catch "" }
+    if proxy.len == 0 { proxy = process.environment("ALL_PROXY") catch "" }
+    if proxy.len == 0 { proxy = process.environment("all_proxy") catch "" }
+    if proxy.len == 0 { proxy = process.environment("CURL_CA_BUNDLE") catch "" }
+    if proxy.len == 0 { proxy = process.environment("SSL_CERT_FILE") catch "" }
+    if proxy.len == 0 { proxy = process.environment("SSL_CERT_DIR") catch "" }
+    if proxy.len == 0 {
+      client := http_client_make(true, 10)
+      defer http_client_release(&client)
+      resp := http_client_do_no_redirect(&client, "HEAD", url, [], []) catch HttpResp{}
+      if resp.status >= 300 && resp.status < 400 {
+        ver := self_update_parse_latest_location(http_header(&resp, "Location"))
+        if ver.len > 0 {
+          in out {
+            return #clone(ver)
+          }
+        }
+      }
+    }
+
+    // Fallback to curl (supports HTTPS_PROXY, custom CURL_CA_BUNDLE, etc.).
     script := strings.format(
       "command -v curl >/dev/null 2>&1 || exit 1; curl -fsSI --proto '=https' --tlsv1.2 --max-time 10 {} | tr -d '\\r' | sed -n 's#^[Ll]ocation: .*/releases/tag/v\\{{0,1\\}}\\([^/[:space:]]*\\).*#\\1#p' | head -n 1",
-      process.shell_quote(strings.format("https://github.com/{}/releases/latest", repo)),
+      process.shell_quote(url),
     )
     cap := su_sh(script, 20) catch { return "" }
     if !cap.exit.finished || cap.exit.code != 0 { return "" }
@@ -252,6 +300,7 @@ fn su_from_argv(bin: str) str in region {
   args := process.arguments() catch { return "" }
   a0 := bin
   if args.len > 0 && args[0].len > 0 { a0 = args[0] }
+  if a0.len == 0 { return "" }
   if a0[0] == '/' { return a0 }
   if strings.contains(a0, "/") {
     cwd := process.current_directory() catch ""
@@ -473,7 +522,7 @@ pub fn run_self_update(repo: str, bin: str, current: str, min_signed: str, args:
       "--force" => { force = true }
       "--version" => {
         if i + 1 >= args.len {
-          console.eprintln("{} self-update: unknown argument '{}'", bin, a)
+          console.eprintln("{} self-update: '--version' requires a value", bin)
           return 2
         }
         i += 1
@@ -490,7 +539,9 @@ pub fn run_self_update(repo: str, bin: str, current: str, min_signed: str, args:
         return 0
       }
       _ => {
-        if a.len > 0 && a[0] != '-' && want.len == 0 {
+        if strings.starts_with(a, "--version=") && a.len > 10 {
+          want = a[10..]
+        } else if a.len > 0 && a[0] != '-' && want.len == 0 {
           want = a
         } else {
           console.eprintln("{} self-update: unknown argument '{}'", bin, a)

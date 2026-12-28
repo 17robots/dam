@@ -1,0 +1,383 @@
+// Cross-platform desktop launcher helpers: URL & origin security validation,
+// adaptive HTTP health polling, desktop.url discovery, download filename
+// sanitization, and styled fallback error HTML rendering.
+
+use "core/io"
+use "core/parse"
+use "core/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+fn ascii_lower_byte(b: u8) u8 {
+  if b >= 'A' && b <= 'Z' { return b + 32 }
+  return b
+}
+
+fn eq_ascii_icase(a: str, b: str) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+  }
+  return true
+}
+
+fn starts_with_icase(s: str, prefix: str) bool {
+  if s.len < prefix.len { return false }
+  return eq_ascii_icase(s[..prefix.len], prefix)
+}
+
+/// Removes trailing `/` and `\` characters while keeping root `"/"` intact.
+pub fn trimmed_slashes(path: str) str {
+  n := path.len
+  for n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\') { n -= 1 }
+  return path[..n]
+}
+
+/// Returns the parent directory of `path`, or `""` if it has no separator.
+pub fn directory_of(path: str) str {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' || path[i] == '\\' {
+      if i == 0 { return path[..1] }
+      return path[..i]
+    }
+  }
+  return ""
+}
+
+fn is_ascii_digits(s: str) bool {
+  if s.len == 0 { return false }
+  for b in s {
+    if b < '0' || b > '9' { return false }
+  }
+  return true
+}
+
+/// Returns true when `raw` is a well-formed `http://` or `https://` URL with
+/// a non-empty, userinfo-free authority and no control characters or whitespace.
+pub fn is_safe_http_url(raw: str) bool {
+  if raw.len < 8 { return false }
+  for b in raw {
+    if b <= 0x20 || b == 0x7f { return false }
+  }
+  rest_start: usize = 0
+  if starts_with_icase(raw, "http://") {
+    rest_start = 7
+  } else if starts_with_icase(raw, "https://") {
+    rest_start = 8
+  } else {
+    return false
+  }
+  if rest_start >= raw.len { return false }
+  rest := raw[rest_start..]
+  auth_end := rest.len
+  for i in 0..rest.len {
+    ch := rest[i]
+    if ch == '/' || ch == '?' || ch == '#' {
+      auth_end = i
+      break
+    }
+    if ch == '@' || ch == '\\' { return false }
+  }
+  auth := rest[..auth_end]
+  if auth.len == 0 { return false }
+  if auth[0] == '[' {
+    close_idx := strings.find_byte(auth, ']') catch { return false }
+    if close_idx <= 1 { return false }
+    tail := auth[close_idx + 1..]
+    if tail.len > 0 {
+      if tail[0] != ':' || !is_ascii_digits(tail[1..]) { return false }
+    }
+    return true
+  }
+  colon_idx := strings.find_byte(auth, ':') catch auth.len
+  if colon_idx == 0 { return false }
+  if colon_idx < auth.len && !is_ascii_digits(auth[colon_idx + 1..]) { return false }
+  return true
+}
+
+fn is_loopback_ipv4_host(host: str) bool {
+  if !strings.starts_with(host, "127.") { return false }
+  parts: i32 = 0
+  start: usize = 0
+  for i in 0..(host.len + 1) {
+    if i == host.len || host[i] == '.' {
+      seg := host[start..i]
+      if seg.len == 0 || seg.len > 3 { return false }
+      if seg.len > 1 && seg[0] == '0' { return false }
+      for j in 0..seg.len {
+        if seg[j] < '0' || seg[j] > '9' { return false }
+      }
+      val := parse.value<u64>(seg) catch 999
+      if val > 255 { return false }
+      if parts == 0 && val != 127 { return false }
+      parts += 1
+      start = i + 1
+    }
+  }
+  return parts == 4
+}
+
+/// Returns true when `host` is `localhost`, `[::1]`, `::1`, or a `127.0.0.0/8` IPv4 address.
+pub fn is_loopback_host(host: str) bool {
+  if host.len == 0 { return false }
+  if host == "[::1]" || host == "::1" { return true }
+  if eq_ascii_icase(host, "localhost") { return true }
+  return is_loopback_ipv4_host(host)
+}
+
+/// Returns true when `url` uses cleartext `http://` targeting a non-loopback host
+/// (or a malformed authority containing `@` or `\`).
+pub fn is_insecure_remote_url(url: str) bool {
+  if starts_with_icase(url, "https://") { return false }
+  if !starts_with_icase(url, "http://") { return false }
+  rest := url[7..]
+  auth_end := rest.len
+  for i in 0..rest.len {
+    ch := rest[i]
+    if ch == '/' || ch == '?' || ch == '#' {
+      auth_end = i
+      break
+    }
+  }
+  auth := rest[..auth_end]
+  if auth.len == 0 || strings.contains(auth, "@") || strings.contains(auth, "\\") { return true }
+  host := auth
+  if auth[0] == '[' {
+    close_idx := strings.find_byte(auth, ']') catch { return true }
+    tail := auth[close_idx + 1..]
+    if tail.len > 0 && (tail[0] != ':' || !is_ascii_digits(tail[1..])) { return true }
+    host = auth[..close_idx + 1]
+  } else {
+    colon_idx := strings.find_byte(auth, ':') catch auth.len
+    if colon_idx < auth.len && !is_ascii_digits(auth[colon_idx + 1..]) { return true }
+    host = auth[..colon_idx]
+  }
+  return !is_loopback_host(host)
+}
+
+/// Extracts the scheme + authority origin (`"http(s)://host[:port]"`) from `url`,
+/// or `""` when `url` is not a valid HTTP(S) URL with a safe authority.
+pub fn extract_origin(url: str) str {
+  if !is_safe_http_url(url) { return "" }
+  prefix_len: usize = 7
+  if starts_with_icase(url, "https://") { prefix_len = 8 }
+  i := prefix_len
+  for i < url.len && url[i] != '/' && url[i] != '?' && url[i] != '#' {
+    if url[i] == '@' || url[i] == '\\' { return "" }
+    i += 1
+  }
+  if i == prefix_len { return "" }
+  return url[..i]
+}
+
+/// Returns true when `uri` belongs to `origin` (exact match or followed by `/`, `?`, or `#`).
+pub fn matches_origin(uri: str, origin: str) bool {
+  if origin.len == 0 || uri.len < origin.len { return false }
+  if !starts_with_icase(uri, origin) { return false }
+  if uri.len == origin.len { return true }
+  next := uri[origin.len]
+  return next == '/' || next == '?' || next == '#'
+}
+
+/// Returns true when `uri` is allowed to load directly inside the WebView:
+/// `about:blank`, same-origin `http(s)` (treating `127.0.0.1:PORT` and `localhost:PORT`
+/// as equivalent local origins), or same-origin `blob:`.
+pub fn is_allowed_webview_uri(uri: str, allowed_origin: str) bool {
+  if uri.len == 0 { return false }
+  if starts_with_icase(uri, "about:blank") {
+    if uri.len == 11 { return true }
+    next := uri[11]
+    return next == '#' || next == '?'
+  }
+  if allowed_origin.len == 0 { return false }
+  if matches_origin(uri, allowed_origin) { return true }
+  if starts_with_icase(uri, "blob:") && matches_origin(uri[5..], allowed_origin) { return true }
+  if starts_with_icase(allowed_origin, "http://127.0.0.1:") {
+    port_part := allowed_origin[17..]
+    if starts_with_icase(uri, "http://localhost:") && uri.len >= 17 + port_part.len {
+      if eq_ascii_icase(uri[17..17 + port_part.len], port_part) {
+        if uri.len == 17 + port_part.len { return true }
+        next := uri[17 + port_part.len]
+        if next == '/' || next == '?' || next == '#' { return true }
+      }
+    }
+  } else if starts_with_icase(allowed_origin, "http://localhost:") {
+    port_part := allowed_origin[17..]
+    if starts_with_icase(uri, "http://127.0.0.1:") && uri.len >= 17 + port_part.len {
+      if eq_ascii_icase(uri[17..17 + port_part.len], port_part) {
+        if uri.len == 17 + port_part.len { return true }
+        next := uri[17 + port_part.len]
+        if next == '/' || next == '?' || next == '#' { return true }
+      }
+    }
+  }
+  return false
+}
+
+/// Returns true when `uri` is an `https://` URL whose hostname matches one of `allowed_hosts`.
+pub fn is_allowed_embed_uri(uri: str, allowed_hosts: []const str) bool {
+  if allowed_hosts.len == 0 || !starts_with_icase(uri, "https://") || !is_safe_http_url(uri) {
+    return false
+  }
+  rest := uri[8..]
+  auth_end := rest.len
+  for i in 0..rest.len {
+    ch := rest[i]
+    if ch == '/' || ch == '?' || ch == '#' {
+      auth_end = i
+      break
+    }
+    if ch == '@' || ch == '\\' { return false }
+  }
+  auth := rest[..auth_end]
+  if auth.len == 0 { return false }
+  colon_idx := strings.find_byte(auth, ':') catch auth.len
+  if colon_idx < auth.len && !is_ascii_digits(auth[colon_idx + 1..]) { return false }
+  host := auth[..colon_idx]
+  if host.len == 0 { return false }
+  for h in allowed_hosts {
+    if h.len > 0 && eq_ascii_icase(host, h) { return true }
+  }
+  return false
+}
+
+/// Polls `probe_http_health(host, port, health_path, expected_substr)` with an
+/// adaptive interval (`2ms -> 5ms -> 10ms`) until the server responds healthy or
+/// `timeout_ms` elapses. Fails early with `.Unsupported` if `child` (when non-nil)
+/// exits before becoming healthy, or `.WouldBlock` on timeout.
+pub fn wait_for_http_health(
+  child: *process.Child,
+  host: str,
+  port: u16,
+  health_path: str,
+  expected_substr: str,
+  timeout_ms: i64,
+) !io.IoErr {
+  limit := timeout_ms
+  if limit <= 0 { limit = 15000 }
+  start := time.monotonic_now()
+  for {
+    if child != nil {
+      status := try process.wait(child, true)
+      if status.finished { fail .Unsupported }
+    }
+    if probe_http_health(host, port, health_path, expected_substr) { return }
+    now := time.monotonic_now()
+    elapsed_ms := (now.seconds - start.seconds) * 1000 + (now.nanoseconds - start.nanoseconds) / 1000000
+    if elapsed_ms >= limit { break }
+    step_ms: i64 = 10
+    if elapsed_ms < 100 {
+      step_ms = 2
+    } else if elapsed_ms < 500 {
+      step_ms = 5
+    }
+    rem := limit - elapsed_ms
+    if step_ms > rem { step_ms = rem }
+    time.sleep(step_ms * time.Millisecond)
+  }
+  fail .WouldBlock
+}
+
+/// Writes `url`'s origin followed by a newline to `path` (for CLI/MCP desktop
+/// discovery). Returns true when written.
+pub fn write_desktop_url_at(path: str, url: str) bool {
+  if path.len == 0 { return false }
+  origin := extract_origin(url)
+  if origin.len == 0 { return false }
+  region {
+    content := strings.format("{}\n", origin)
+    wrote := true
+    fs.write_all(path, #cast([]const u8, content)) catch { wrote = false }
+    return wrote
+  }
+}
+
+/// Best-effort removal of a previously written desktop URL discovery file.
+pub fn remove_desktop_url_at(path: str) {
+  if path.len == 0 { return }
+  fs.remove(path) catch {}
+}
+
+/// Sanitizes a WebView-suggested download filename against path traversal,
+/// control characters, and empty/dot names.
+pub fn sanitize_download_name(raw: str, fallback: str) str in region {
+  fb := fallback
+  if fb.len == 0 { fb = "download" }
+  s := strings.trim(raw)
+  if s.len == 0 { return fb }
+  b := strings.make_builder(s.len)
+  for i in 0..s.len {
+    ch := s[i]
+    ok :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '.' || ch == '-' || ch == '_' || ch == ' '
+    if ok {
+      strings.push_byte(&b, ch)
+    } else {
+      strings.push_byte(&b, '_')
+    }
+  }
+  out := strings.trim(strings.text(&b))
+  for out.len > 0 && out[0] == '.' {
+    out = out[1..]
+  }
+  out = strings.trim(out)
+  if out.len == 0 || out == "." || out == ".." { return fb }
+  if out.len > 180 { out = out[..180] }
+  return out
+}
+
+/// HTML-escapes `&`, `<`, `>`, `"`, and `'`.
+pub fn escape_html(src: str) str in region {
+  b := strings.make_builder(src.len + 16)
+  for ch in src {
+    if ch == '&' {
+      strings.push(&b, "&amp;")
+    } else if ch == '<' {
+      strings.push(&b, "&lt;")
+    } else if ch == '>' {
+      strings.push(&b, "&gt;")
+    } else if ch == '"' {
+      strings.push(&b, "&quot;")
+    } else if ch == '\'' {
+      strings.push(&b, "&#39;")
+    } else {
+      strings.push_byte(&b, ch)
+    }
+  }
+  return strings.text(&b)
+}
+
+/// Renders a clean, self-contained dark HTML error page suitable for `WebviewConfig.html`.
+pub fn problem_page_html(app_name: str, heading: str, message: str, bg_hex: str) str in region {
+  title := app_name
+  if title.len == 0 { title = "App" }
+  head := heading
+  if head.len == 0 { head = strings.format("{} could not open", title) }
+  bg := bg_hex
+  if !is_valid_hex_color(bg) { bg = "#1b1b1b" }
+  return strings.format(
+    "<!doctype html><html><head><meta charset=utf-8><title>{}</title><style>body{{background:{};color:#e5e7eb;font:15px system-ui,-apple-system,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:580px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:12px;background:rgba(255,255,255,.04)}}h1{{font-size:18px;margin:0 0 12px}}p{{line-height:1.5;color:#cbd5e1;margin:0;white-space:pre-wrap;word-break:break-word}}</style></head><body><main class=problem><h1>{}</h1><p>{}</p></main></body></html>",
+    escape_html(title),
+    bg,
+    escape_html(head),
+    escape_html(message),
+  )
+}
+
+/// Resolves the current executable path, falling back to `argv0` and `PATH` lookup.
+pub fn self_executable_path(argv0: str, fallback_name: str) str in region {
+  exe := fs.read_link("/proc/self/exe") catch ""
+  if exe.len > 0 { return exe }
+  if argv0.len > 0 && fs.exists(argv0) { return argv0 }
+  if fallback_name.len > 0 {
+    found := process.find_executable(fallback_name) catch ""
+    if found.len > 0 { return found }
+  }
+  return ""
+}

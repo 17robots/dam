@@ -4,11 +4,12 @@ Dam is a DCF-native Infrastructure as Code engine written in Dyn. It replaces Te
 
 ## Install
 
-Install Dam (along with all 7 bundled provider plugins) via [mise](https://mise.jdx.dev/):
+Install Dam (along with all 12 bundled provider plugins: `podman`, `ssh`, `cloudflare`, `aws`, `gcp`, `do`, `draw`, `desk`, `dial`, `door`, `deck`, and `tf`) via [mise](https://mise.jdx.dev/):
 
 ```bash
 mise use -g github:17robots/dcf@latest github:17robots/dam@latest
 dam --version
+dam doctor
 ```
 
 Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On Linux it needs glibc 2.34+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm or newer) and `libsqlite3` and `libssl3`. Upgrade later with `dam self-update`.
@@ -38,7 +39,7 @@ dam plan stack.dcf --destroy --out destroy.plan && dam apply destroy.plan
 
 ### Starter Stack (`dam init`)
 
-Scaffold a starter stack (supports `--cloud podman|aws|gcp`):
+Scaffold a starter stack (supports `--cloud local|podman|aws|gcp|do` and `--backend local|s3|pg`; defaults to `podman` when `podman` is on `PATH`, otherwise `local`):
 
 ```bash
 dam init infra.dcf --cloud podman

@@ -163,6 +163,6 @@ destroy_stacks() {
   # Hooks run last first: the destroy, then the leftover services.
   for d in "$@"; do
     on_exit "for f in '$d'/.dam/services/*.pid; do [ -f \"\$f\" ] && kill \"\$(cut -d'|' -f1 \"\$f\")\"; done"
-    on_exit "[ -f '$d/infra.dcf' ] && (cd '$d' && '$DAM' destroy ./infra.dcf)"
+    on_exit "[ -f '$d/infra.dcf' ] && (cd '$d' && '$DAM' destroy ./infra.dcf --yes)"
   done
 }

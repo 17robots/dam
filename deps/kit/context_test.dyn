@@ -1,0 +1,133 @@
+use fspath "core/path"
+use "core/strings"
+use "std/fs"
+use "std/testing"
+
+fn test_context_xdg_paths() {
+  region {
+    testing.expect(xdg_dir_from_env("/custom/cfg", "/home/alice", ".config", "dial") == "/custom/cfg/dial", "XDG env wins")
+    testing.expect(xdg_dir_from_env("/custom/cfg/", "/home/alice", ".config", "dial") == "/custom/cfg/dial", "trims trailing slash")
+    testing.expect(xdg_dir_from_env("", "/home/alice", ".config", "desk") == "/home/alice/.config/desk", "HOME config fallback")
+    testing.expect(xdg_dir_from_env("", "/home/alice", ".local/share", "dam") == "/home/alice/.local/share/dam", "HOME data fallback")
+    testing.expect(xdg_dir_from_env("", "/home/alice", ".cache", "deck") == "/home/alice/.cache/deck", "HOME cache fallback")
+    testing.expect(xdg_dir_from_env("", "", ".config", "door") == ".config/door", "relative fallback without HOME")
+  }
+}
+
+fn test_context_multi_and_legacy_roundtrip() {
+  region {
+    // Legacy flat single-server config parses as default context.
+    legacy := "// old dial config\nserver = \"https://dial.local:8200/\"\ntoken = \"tok-legacy\"\ncacert = \"/etc/ca.pem\"\n"
+    st := context_parse(legacy, "/tmp/cfg.dcf")
+    testing.expect(st.current == "default", "legacy sets current=default")
+    cur := context_current(&st)
+    testing.expect(cur.server == "https://dial.local:8200", "normalizes trailing slash")
+    testing.expect(cur.token == "tok-legacy", "reads token")
+    testing.expect(cur.cacert == "/etc/ca.pem", "reads cacert")
+
+    // Upsert, switch, serialize, parse, remove.
+    context_upsert(&st, .{
+      name: "prod-us",
+      server: "https://dial.prod:8200",
+      token: "tok-prod",
+      namespace: "payments",
+    }, true)
+    testing.expect(st.current == "prod-us", "upsert with set_current activates prod-us")
+    testing.expect(context_use(&st, "default"), "switch back to default")
+    testing.expect(!context_use(&st, "nonexistent"), "use unknown context returns false")
+    testing.expect(context_use(&st, "prod-us"), "switch to prod-us")
+
+    serialized := context_serialize("dial", &st)
+    testing.expect(strings.contains(serialized, "\"prod-us\" {"), "hyphenated name is quoted")
+    st2 := context_parse(serialized, "/tmp/cfg.dcf")
+    testing.expect(st2.current == "prod-us", "roundtrip preserves current")
+    testing.expect(st2.entries.len == 2, "roundtrip preserves both entries")
+    p := context_current(&st2)
+    testing.expect(p.server == "https://dial.prod:8200" && p.token == "tok-prod" && p.namespace == "payments", "roundtrip preserves entry fields")
+
+    testing.expect(context_remove(&st2, "prod-us"), "remove active entry succeeds")
+    testing.expect(st2.current == "default", "removing active entry falls back to remaining entry")
+    testing.expect(!context_remove(&st2, "prod-us"), "removing missing entry returns false")
+  }
+}
+
+fn test_context_find_upward_save_0600_and_dial_discovery() {
+  region {
+    rnd := random_hex(6) catch "test"
+    root := strings.format("/tmp/kit-ctx-test-{}", rnd)
+    nested := fspath.join(root, "a/b/c")
+    cfg_file := fspath.join(root, "dial-config.dcf")
+    proj_file := fspath.join(root, "a/.dial.dcf")
+
+    fs.make_directory_all(nested) catch {
+      testing.expect(false, "mkdir nested")
+      return
+    }
+    defer {
+      fs.remove(proj_file) catch {}
+      fs.remove(cfg_file) catch {}
+      fs.remove_directory(nested) catch {}
+      fs.remove_directory(fspath.join(root, "a/b")) catch {}
+      fs.remove_directory(fspath.join(root, "a")) catch {}
+      fs.remove_directory(root) catch {}
+    }
+
+    // Save multi-context file with 0600 permissions.
+    store := ContextStore{}
+    context_upsert(&store, .{
+      name: "work",
+      server: "https://cfg.dial:8200",
+      token: "cfg-token",
+      namespace: "cfg-ns",
+      cacert: "/cfg/ca.pem",
+    }, true)
+    context_save_file(cfg_file, "dial", &store) catch {
+      testing.expect(false, "context_save_file succeeds")
+      return
+    }
+    info := fs.metadata(cfg_file) catch {
+      testing.expect(false, "stat saved config")
+      return
+    }
+    testing.expect((info.mode & 0o777) == 0o600, "saved context config has mode 0600")
+
+    // Write project `.dial.dcf` (including a bogus `token = evil` that MUST be ignored).
+    fs.write_text(proj_file, "namespace = \"proj-ns\"\nserver = \"https://proj.dial:8200/\"\ntoken = \"evil-token\"\n") catch {
+      testing.expect(false, "write .dial.dcf")
+      return
+    }
+
+    // Upward discovery from `root/a/b/c` finds `root/a/.dial.dcf`.
+    found := find_upward(nested, ".dial.dcf")
+    testing.expect(found == proj_file, "find_upward locates .dial.dcf in ancestor dir")
+    testing.expect(find_upward(nested, "does-not-exist.dcf").len == 0, "find_upward returns empty when absent")
+
+    // Security & priority check: when `.dial.dcf` points to a DIFFERENT server not in config.dcf,
+    // it overrides addr/namespace and CLEARS the inherited token (preventing cross-origin exfiltration).
+    d1 := resolve_dial_config_with(nested, "", "", "", "", cfg_file)
+    testing.expect(d1.addr == "https://proj.dial:8200", "project .dial.dcf overrides addr")
+    testing.expect(d1.namespace == "proj-ns", "project .dial.dcf overrides namespace")
+    testing.expect(d1.token.len == 0, "different-server .dial.dcf clears inherited token and ignores token key")
+    testing.expect(d1.project_file == proj_file, "records project_file")
+    testing.expect(d1.config_file == cfg_file, "records config_file")
+
+    // When `.dial.dcf` points to the SAME server as a saved context, it keeps that context's token
+    // (still ignoring any bogus `token` key inside `.dial.dcf`).
+    fs.write_text(proj_file, "namespace = \"proj-ns\"\nserver = \"https://cfg.dial:8200/\"\ntoken = \"evil-token\"\n") catch {
+      testing.expect(false, "rewrite .dial.dcf same server")
+      return
+    }
+    d_same := resolve_dial_config_with(nested, "", "", "", "", cfg_file)
+    testing.expect(d_same.addr == "https://cfg.dial:8200", "same-server .dial.dcf keeps normalized addr")
+    testing.expect(d_same.namespace == "proj-ns", "same-server .dial.dcf overrides namespace")
+    testing.expect(d_same.token == "cfg-token", "same-server .dial.dcf keeps config.dcf token and ignores evil token")
+    testing.expect(d_same.cacert == "/cfg/ca.pem", "falls back to config.dcf cacert")
+
+    // Priority check: env vars override everything.
+    d2 := resolve_dial_config_with(nested, "https://env.dial:8200/", "env-tok", "env-ns", "/env/ca.pem", cfg_file)
+    testing.expect(d2.addr == "https://env.dial:8200", "env DIAL_ADDR wins")
+    testing.expect(d2.token == "env-tok", "env DIAL_TOKEN wins")
+    testing.expect(d2.namespace == "env-ns", "env DIAL_NAMESPACE wins")
+    testing.expect(d2.cacert == "/env/ca.pem", "env DIAL_CACERT wins")
+  }
+}

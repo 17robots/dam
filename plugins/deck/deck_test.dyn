@@ -1,0 +1,107 @@
+// Unit tests for dam-provider-deck (deck.server, deck.worker, deck.stack).
+
+use json "core/encoding/json"
+use "core/strings"
+use "std/testing"
+
+fn has_arg(args: []const str, needle: str) bool {
+  for a in args {
+    if a == needle { return true }
+  }
+  return false
+}
+
+fn any_contains(list: []const str, sub: str) bool {
+  for s in list {
+    if strings.contains(s, sub) { return true }
+  }
+  return false
+}
+
+fn test_deck_server_validation_and_spec() {
+  region {
+    good := json.parse_borrowed("{\"name\":\"ci-deck\",\"port\":9310,\"admin_token\":\"super-secret-admin-token-1234\",\"pg_url\":\"postgres://u:pw@db:5432/deck\",\"public_url\":\"https://deck.example.com\"}") catch {
+      testing.expect(false, "parse good server")
+      return
+    }
+    testing.expect(check_deck_server_props(good).len == 0, "valid server props")
+    spec := build_deck_server_spec("/tmp/proj", good)
+    testing.expect(spec.tool_repo == "17robots/deck" && spec.tool_bin_name == "deck", "tool repo/bin")
+    testing.expect(has_arg(spec.args, "server") && has_arg(spec.args, "127.0.0.1:9310"), "server addr arg")
+    testing.expect(has_arg(spec.args, "--public-url") && has_arg(spec.args, "https://deck.example.com"), "public-url")
+    // Secrets must stay in envs, NEVER on argv!
+    testing.expect(!any_contains(spec.args, "super-secret-admin-token-1234"), "admin token not in argv")
+    testing.expect(!any_contains(spec.args, "postgres://u:pw"), "pg_url not in argv")
+    testing.expect(any_contains(spec.envs, "DECK_ADMIN_TOKEN=super-secret-admin-token-1234"), "admin token in env")
+    testing.expect(any_contains(spec.envs, "DECK_PG_URL=postgres://u:pw@db:5432/deck"), "pg_url in env")
+
+    bad_tls := json.parse_borrowed("{\"tls_cert\":\"/etc/deck/cert.pem\"}") catch { return }
+    testing.expect(strings.contains(check_deck_server_props(bad_tls), "tls_cert"), "unpaired tls_cert rejected")
+
+    bad_port := json.parse_borrowed("{\"port\":99999}") catch { return }
+    testing.expect(strings.contains(check_deck_server_props(bad_port), "port"), "invalid port rejected")
+
+    bad_pub := json.parse_borrowed("{\"public_url\":\"ftp://bad\"}") catch { return }
+    testing.expect(strings.contains(check_deck_server_props(bad_pub), "public_url"), "non-http public_url rejected")
+  }
+}
+
+fn test_deck_worker_validation_and_spec() {
+  region {
+    good := json.parse_borrowed("{\"name\":\"build-01\",\"server\":\"http://127.0.0.1:9300\",\"token\":\"deck_worker_secret_xyz\",\"inherit_env\":[\"AWS_REGION\",\"DIAL_ADDR\"],\"no_cgroup\":true}") catch {
+      testing.expect(false, "parse good worker")
+      return
+    }
+    testing.expect(check_deck_worker_props(good).len == 0, "valid worker props")
+    spec := build_deck_worker_spec("/tmp/proj", good)
+    testing.expect(has_arg(spec.args, "worker") && has_arg(spec.args, "--server") && has_arg(spec.args, "http://127.0.0.1:9300"), "worker args")
+    testing.expect(has_arg(spec.args, "--inherit-env") && has_arg(spec.args, "AWS_REGION,DIAL_ADDR"), "inherit_env list")
+    testing.expect(has_arg(spec.args, "--no-cgroup"), "no_cgroup flag")
+    testing.expect(!any_contains(spec.args, "deck_worker_secret_xyz"), "worker token not in argv")
+    testing.expect(any_contains(spec.envs, "DECK_WORKER_TOKEN=deck_worker_secret_xyz"), "worker token in env")
+
+    no_tok := json.parse_borrowed("{\"server\":\"http://127.0.0.1:9300\"}") catch { return }
+    testing.expect(strings.contains(check_deck_worker_props(no_tok), "token"), "missing token rejected")
+
+    bad_srv := json.parse_borrowed("{\"server\":\"not-a-url\",\"token\":\"tok\"}") catch { return }
+    testing.expect(strings.contains(check_deck_worker_props(bad_srv), "server"), "bad server rejected")
+  }
+}
+
+fn test_deck_stack_validation_args_and_drift() {
+  region {
+    good := json.parse_borrowed("{\"name\":\"prod-infra\",\"repo\":\"https://github.com/acme/infra.git\",\"branch\":\"main\",\"stack_file\":\"infra.dcf\",\"autodeploy\":true,\"approvals\":2,\"pool\":\"linux\",\"server\":\"http://127.0.0.1:9300\",\"token\":\"deck_tok_secret\"}") catch {
+      testing.expect(false, "parse good stack")
+      return
+    }
+    testing.expect(check_deck_stack_props(good).len == 0, "valid stack props")
+    args := build_deck_stack_args("/usr/local/bin/deck", "create", good, "")
+    testing.expect(has_arg(args, "stack") && has_arg(args, "create") && has_arg(args, "prod-infra"), "create subcommand")
+    testing.expect(has_arg(args, "--repo") && has_arg(args, "https://github.com/acme/infra.git"), "repo flag")
+    testing.expect(has_arg(args, "--autodeploy") && has_arg(args, "true"), "autodeploy flag")
+    testing.expect(has_arg(args, "--approvals") && has_arg(args, "2"), "approvals flag")
+    testing.expect(has_arg(args, "--json"), "json flag")
+    testing.expect(!any_contains(args, "deck_tok_secret"), "stack token never placed on argv")
+
+    same_live := json.parse_borrowed("{\"name\":\"prod-infra\",\"repo\":\"https://github.com/acme/infra.git\",\"branch\":\"main\",\"stack_file\":\"infra.dcf\",\"autodeploy\":true,\"approvals\":2,\"pool\":\"linux\"}") catch { return }
+    testing.expect(!deck_stack_drifted(same_live, good), "matching live stack has no drift")
+
+    drifted_live := json.parse_borrowed("{\"name\":\"prod-infra\",\"repo\":\"https://github.com/acme/infra.git\",\"branch\":\"develop\",\"stack_file\":\"infra.dcf\",\"autodeploy\":true,\"approvals\":2,\"pool\":\"linux\"}") catch { return }
+    testing.expect(deck_stack_drifted(drifted_live, good), "branch change detected as drift")
+
+    drifted_auto := json.parse_borrowed("{\"name\":\"prod-infra\",\"repo\":\"https://github.com/acme/infra.git\",\"branch\":\"main\",\"stack_file\":\"infra.dcf\",\"autodeploy\":false,\"approvals\":2,\"pool\":\"linux\"}") catch { return }
+    testing.expect(deck_stack_drifted(drifted_auto, good), "autodeploy change detected as drift")
+
+    bad_name := json.parse_borrowed("{\"name\":\"-evil\",\"repo\":\"https://github.com/acme/infra.git\"}") catch { return }
+    testing.expect(strings.contains(check_deck_stack_props(bad_name), "name"), "dash-prefixed name rejected")
+
+    // ProviderInfo and ProviderSchema sanity
+    info := json.parse_borrowed(ProviderInfo) catch {
+      testing.expect(false, "ProviderInfo valid JSON")
+      return
+    }
+    prov_name := json.get<str>(info, "provider") catch ""
+    testing.expect(prov_name == "deck", "provider name")
+    testing.expect(strings.contains(#cast(str, ProviderSchema), "type DeckServer") && strings.contains(#cast(str, ProviderSchema), "type DeckStack") && strings.contains(#cast(str, ProviderSchema), "type DeckWorker"), "embedded schema")
+  }
+}

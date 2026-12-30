@@ -2,26 +2,47 @@
 // Windows WebView backend: Win32 + Edge WebView2 via native C bridge
 // (`native/webview_windows.c`, built into `kit_webview.dll`).
 //
-// Resolves `kit_webview_win_run` dynamically via `kernel32.dll` so packages and
-// tests check and link cleanly on Windows without requiring a prebuilt DLL.
+// Resolves `kit_webview_win_run` dynamically via `std/dynlib` + `kernel32.dll`
+// so packages and tests check and link cleanly on Windows without requiring
+// `#link("kernel32")` or a prebuilt DLL.
 #target(kernel: windows)
-#link("kernel32")
 
 use "core/c"
 use "std/console"
+use "std/dynlib"
 
-extern fn win_get_module_handle "GetModuleHandleA"(name: cstr) rawptr
-extern fn win_load_library_ex_w "LoadLibraryExW"(path: *const u16, file: rawptr, flags: u32) rawptr
-extern fn win_free_library "FreeLibrary"(module: rawptr) c.int
-extern fn win_get_proc_address "GetProcAddress"(module: rawptr, symbol: cstr) rawptr
-extern fn win_multi_byte_to_wide_char "MultiByteToWideChar"(
-  code_page: u32,
-  flags: u32,
-  mb: *const u8,
-  mb_len: c.int,
-  wide: *u16,
-  wide_len: c.int,
-) c.int
+type GetModuleHandleAFn = fn(cstr) rawptr
+type LoadLibraryExWFn = fn(*const u16, rawptr, u32) rawptr
+type FreeLibraryFn = fn(rawptr) c.int
+type GetProcAddressFn = fn(rawptr, cstr) rawptr
+type MultiByteToWideCharFn = fn(u32, u32, *const u8, c.int, *u16, c.int) c.int
+
+struct Kernel32Api {
+  get_module_handle: GetModuleHandleAFn,
+  load_library_ex_w: LoadLibraryExWFn,
+  free_library: FreeLibraryFn,
+  get_proc_address: GetProcAddressFn,
+  multi_byte_to_wide_char: MultiByteToWideCharFn,
+}
+
+fn load_kernel32_api() Kernel32Api {
+  api := Kernel32Api{}
+  nil_h: dynlib.Handle = nil
+  k32 := dynlib.open("kernel32.dll", 0) catch nil_h
+  if k32 == nil { return api }
+  nil_p: rawptr = nil
+  p_gmh := dynlib.symbol(k32, "GetModuleHandleA") catch nil_p
+  p_lle := dynlib.symbol(k32, "LoadLibraryExW") catch nil_p
+  p_fl := dynlib.symbol(k32, "FreeLibrary") catch nil_p
+  p_gpa := dynlib.symbol(k32, "GetProcAddress") catch nil_p
+  p_mb := dynlib.symbol(k32, "MultiByteToWideChar") catch nil_p
+  if p_gmh != nil { api.get_module_handle = #cast(GetModuleHandleAFn, p_gmh) }
+  if p_lle != nil { api.load_library_ex_w = #cast(LoadLibraryExWFn, p_lle) }
+  if p_fl != nil { api.free_library = #cast(FreeLibraryFn, p_fl) }
+  if p_gpa != nil { api.get_proc_address = #cast(GetProcAddressFn, p_gpa) }
+  if p_mb != nil { api.multi_byte_to_wide_char = #cast(MultiByteToWideCharFn, p_mb) }
+  return api
+}
 
 const CpUtf8: u32 = 65001
 const LoadLibrarySearchAppDir: u32 = 0x00000200
@@ -61,13 +82,13 @@ fn exit_trampoline_cb(raw_ctx: rawptr) c.int {
 
 type NativeRunFn = fn(*const NativeWebviewConfig) c.int
 
-fn load_dll_utf8(path: str, flags: u32) rawptr {
-  if path.len == 0 { return nil }
+fn load_dll_utf8(api: *const Kernel32Api, path: str, flags: u32) rawptr {
+  if path.len == 0 || api.multi_byte_to_wide_char == nil || api.load_library_ex_w == nil { return nil }
   region {
-    need := win_multi_byte_to_wide_char(CpUtf8, 0, &path[0], #cast(c.int, path.len), nil, 0)
+    need := api.multi_byte_to_wide_char(CpUtf8, 0, &path[0], #cast(c.int, path.len), nil, 0)
     if need <= 0 { return nil }
-    wbuf := #alloc([]u16, #cast(usize, need) + 1)
-    wrote := win_multi_byte_to_wide_char(
+    wbuf := #alloc_many(u16, #cast(usize, need) + 1)
+    wrote := api.multi_byte_to_wide_char(
       CpUtf8,
       0,
       &path[0],
@@ -77,29 +98,33 @@ fn load_dll_utf8(path: str, flags: u32) rawptr {
     )
     if wrote <= 0 { return nil }
     wbuf[#cast(usize, wrote)] = 0
-    return win_load_library_ex_w(&wbuf[0], nil, flags)
+    return api.load_library_ex_w(&wbuf[0], nil, flags)
   }
 }
 
 fn resolve_win_run_fn(bridge_path: str) NativeRunFn {
-  self_mod := win_get_module_handle(nil)
-  if self_mod != nil {
-    sym := win_get_proc_address(self_mod, "kit_webview_win_run")
-    if sym != nil { return #cast(NativeRunFn, sym) }
-  }
-  if bridge_path.len > 0 {
-    h := load_dll_utf8(bridge_path, 0)
-    if h != nil {
-      sym := win_get_proc_address(h, "kit_webview_win_run")
+  api := load_kernel32_api()
+  if api.get_proc_address == nil { return nil }
+  if api.get_module_handle != nil {
+    self_mod := api.get_module_handle(nil)
+    if self_mod != nil {
+      sym := api.get_proc_address(self_mod, "kit_webview_win_run")
       if sym != nil { return #cast(NativeRunFn, sym) }
-      _ = win_free_library(h)
     }
   }
-  h := load_dll_utf8("kit_webview.dll", LoadLibrarySearchAppDir | LoadLibrarySearchSystem32)
+  if bridge_path.len > 0 {
+    h := load_dll_utf8(&api, bridge_path, 0)
+    if h != nil {
+      sym := api.get_proc_address(h, "kit_webview_win_run")
+      if sym != nil { return #cast(NativeRunFn, sym) }
+      if api.free_library != nil { _ = api.free_library(h) }
+    }
+  }
+  h := load_dll_utf8(&api, "kit_webview.dll", LoadLibrarySearchAppDir | LoadLibrarySearchSystem32)
   if h != nil {
-    sym := win_get_proc_address(h, "kit_webview_win_run")
+    sym := api.get_proc_address(h, "kit_webview_win_run")
     if sym != nil { return #cast(NativeRunFn, sym) }
-    _ = win_free_library(h)
+    if api.free_library != nil { _ = api.free_library(h) }
   }
   return nil
 }
@@ -171,6 +196,6 @@ fn platform_run_webview(cfg: *const WebviewConfig) i32 {
       check_exit: cb,
       check_exit_ctx: cb_ctx,
     }
-    return #cast(i32, run_fn(&native_cfg))
+    return run_fn(&native_cfg)
   }
 }
